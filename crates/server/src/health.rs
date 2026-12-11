@@ -732,7 +732,9 @@ pub fn compute(i: &Inputs, now: i64) -> Vec<Check> {
     let mut out = Vec::new();
     clamd_checks(i, now, &mut out);
     coverage_checks(i, &mut out);
-    if !i.endpoints.is_empty() {
+    // This server's own self-test, when it scans folders (an agent-only setup has none to run).
+    let local = !i.roots.is_empty() || i.schedules.iter().any(|s| s.agent_id.is_none());
+    if !i.endpoints.is_empty() && local {
         out.push(eicar_check(i, None, "", now, "/admin/protect".to_owned()));
     }
     agent_checks(i, now, &mut out);
@@ -1581,6 +1583,11 @@ mod tests {
             .fix;
         assert_eq!(fix, "/admin/protect?agent=8");
         assert_eq!(level(&c, "coverage:root:/scan"), Level::Warn);
+        assert!(c.iter().any(|c| c.key == "eicar:server"));
+        // Agents only: this server has no self-test to run, so none is asked for.
+        i.roots.clear();
+        i.schedules.retain(|s| s.agent_id.is_some());
+        assert!(!compute(&i, NOW).iter().any(|c| c.key == "eicar:server"));
         // No roots and no agents: say so.
         let i = Inputs {
             endpoints: vec![up("default", DAY)],
