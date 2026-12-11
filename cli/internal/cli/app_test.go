@@ -580,3 +580,53 @@ func TestAgentsSchedulesAndCancel(t *testing.T) {
 	}
 	check(t, h.run("schedules", "add", "x"), 2)
 }
+
+func TestAgentEnrollCodeGoesToAFileOnly(t *testing.T) {
+	const code = "pal_enroll_syntheticsyntheticsyntheticsynthetic0.abcd"
+	var made atomic.Int64
+	h := testCLI(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "POST /api/v1/agent-enrollments":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["uses"] != float64(3) || body["ttl_minutes"] != float64(30) || body["name"] != "edge" {
+				t.Error("enroll-code body", body)
+			}
+			made.Add(1)
+			w.WriteHeader(201)
+			writeJSON(w, map[string]any{"id": 7, "code": code, "prefix": "pal_enroll_synt", "expires_at": "2026-12-11T12:00:00Z", "server_url": "https://10.0.0.1:8080"})
+		case "GET /api/v1/agent-enrollments":
+			writeJSON(w, []map[string]any{{"id": 7, "prefix": "pal_enroll_synt", "uses_total": 3, "uses_left": 2, "state": "active", "created_by": "admin"}})
+		case "DELETE /api/v1/agent-enrollments/7":
+			w.WriteHeader(204)
+		default:
+			t.Error("unexpected route", r.Method, r.URL.Path)
+			w.WriteHeader(404)
+		}
+	})
+	out := filepath.Join(t.TempDir(), "enroll-code")
+	got := h.run("agents", "enroll-code", "--out", out, "--uses", "3", "--ttl", "30", "--name", "edge")
+	check(t, got, 0, "pal_enroll_synt...", "--code-file enroll-code", "https://10.0.0.1:8080")
+	if strings.Contains(got.out+got.stderr, code) {
+		t.Error("the code was printed")
+	}
+	saved, err := os.ReadFile(out)
+	if err != nil || strings.TrimSpace(string(saved)) != code {
+		t.Fatal("code not saved", err)
+	}
+	if runtime.GOOS != "windows" {
+		if info, _ := os.Stat(out); info.Mode().Perm() != 0600 {
+			t.Error("code file mode", info.Mode().Perm())
+		}
+	}
+	// An existing file is refused before any code is made; printing is never an option.
+	check(t, h.run("agents", "enroll-code", "--out", out), 2)
+	check(t, h.run("agents", "enroll-code", "--out", "-"), 2)
+	check(t, h.run("agents", "enroll-code"), 2)
+	if made.Load() != 1 {
+		t.Error("codes made", made.Load())
+	}
+	check(t, h.run("agents", "codes"), 0, "pal_enroll_synt...", "active", "1/3")
+	check(t, h.run("agents", "revoke-code", "7"), 0, "7")
+	check(t, h.run("agents", "revoke-code", "x"), 2)
+}
