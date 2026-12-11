@@ -7,6 +7,8 @@
 //! against the roots the agent reported, for a quick answer in the UI.
 
 pub mod client;
+pub mod enroll;
+pub mod install;
 pub mod outbox;
 pub mod policy;
 pub mod proto;
@@ -53,7 +55,23 @@ pub struct Hub {
     mismatch: std::sync::Mutex<std::collections::HashMap<i64, (u32, String)>>,
     /// The latest problem seen with each agent, for the Agents page: id to (when, what to do).
     problems: std::sync::Mutex<std::collections::HashMap<i64, (i64, String)>>,
+    /// Refused connections that name no agent (unknown token, certificate, enrollment), newest first.
+    rejections: std::sync::Mutex<std::collections::VecDeque<Rejection>>,
+    /// Enrollment attempts per address, and from everywhere together.
+    pub enroll_per_ip: crate::auth::ratelimit::RateLimit,
+    pub enroll_all: crate::auth::ratelimit::RateLimit,
 }
+
+/// A refused agent connection, kept in memory for the Agents page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rejection {
+    pub at: i64,
+    pub ip: String,
+    pub what: String,
+}
+
+/// Refused connections kept for the Agents page.
+const MAX_REJECTIONS: usize = 20;
 
 impl Default for Hub {
     fn default() -> Self {
@@ -61,6 +79,15 @@ impl Default for Hub {
             tx: watch::channel(0).0,
             mismatch: std::sync::Mutex::default(),
             problems: std::sync::Mutex::default(),
+            rejections: std::sync::Mutex::default(),
+            enroll_per_ip: crate::auth::ratelimit::RateLimit::new(
+                enroll::PER_IP_PER_MIN,
+                Duration::from_secs(60),
+            ),
+            enroll_all: crate::auth::ratelimit::RateLimit::new(
+                enroll::ALL_PER_MIN,
+                Duration::from_secs(60),
+            ),
         }
     }
 }
@@ -97,6 +124,28 @@ impl Hub {
     /// (when, what to do) for the latest problem with this agent.
     pub fn last_problem(&self, agent_id: i64) -> Option<(i64, String)> {
         self.problems.lock().ok()?.get(&agent_id).cloned()
+    }
+
+    /// Remember a refused connection; the same address and reason only moves to the top.
+    pub fn note_rejection(&self, ip: impl Into<String>, what: impl Into<String>) {
+        let (ip, what) = (ip.into(), what.into());
+        if let Ok(mut g) = self.rejections.lock() {
+            g.retain(|r| !(r.ip == ip && r.what == what));
+            g.push_front(Rejection {
+                at: now_ms(),
+                ip,
+                what,
+            });
+            g.truncate(MAX_REJECTIONS);
+        }
+    }
+
+    /// Refused connections, newest first.
+    pub fn rejections(&self) -> Vec<Rejection> {
+        self.rejections
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     fn set_mismatch(&self, agent_id: i64, v: Option<(u32, String)>) {
@@ -147,6 +196,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/agent/v1/poll", post(poll))
         .route("/agent/v1/jobs/{id}/result", post(result))
         .route("/agent/v1/events", post(events))
+        .route("/agent/v1/enroll", post(enroll::enroll))
 }
 
 fn reply(status: StatusCode, msg: &'static str) -> Response {
@@ -192,11 +242,27 @@ impl FromRequestParts<Arc<AppState>> for Caller {
             }
             Ok(None) => {
                 tracing::warn!(event = "agent.auth_failed", ip = %ip, "unknown agent token");
+                st.agents.note_rejection(
+                    ip.to_string(),
+                    format!(
+                        "Refused an unknown agent token ({}…): it was replaced with New token, or its agent was removed. Put the current token in AGENT_TOKEN_FILE on that host.",
+                        token_prefix(secret)
+                    ),
+                );
                 Err(reply(StatusCode::UNAUTHORIZED, "invalid agent token"))
             }
             Err(_) => Err(reply(StatusCode::SERVICE_UNAVAILABLE, "unavailable")),
         }
     }
+}
+
+/// The first characters of a presented token, as the Agents page shows them; never the whole token.
+fn token_prefix(secret: &str) -> String {
+    secret
+        .chars()
+        .take(crate::db::agents::SECRET_PREFIX.len() + 4)
+        .filter(|c| c.is_ascii_alphanumeric() || "_-".contains(*c))
+        .collect()
 }
 
 fn clip(s: &str, n: usize) -> String {

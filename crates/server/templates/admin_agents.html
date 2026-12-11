@@ -32,6 +32,30 @@
 </details>
 {% endif %}
 </div></section>{% endif %}
+{% if let Some(k) = code %}<section class="card secret-reveal mt-3" id="enroll-code">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-ticket-alt" aria-hidden="true"></i> {{ nav.t("Enrollment code") }}</h2><span class="badge badge-warn">{{ nav.t("shown once") }}</span></div>
+<div class="card-body">
+{% if !k.https %}<div class="callout callout-danger" role="alert"><i class="fas fa-lock-open callout-icon" aria-hidden="true"></i><div class="callout-body"><strong>{{ nav.t("Agents need HTTPS.") }}</strong> {{ nav.t("This server is plain HTTP, so the code and the token would travel unencrypted. Add") }} <code>TLS_SELF_SIGNED: "true"</code> {{ nav.t("to the palisade service's environment, restart it, revoke this code and make a new one.") }}</div></div>{% endif %}
+<p class="secret-label"><strong>{{ nav.t("Code") }}</strong> <span class="small text-muted">{{ nav.t("(only its hash is kept; works") }} {{ k.uses }}× {{ nav.t("until") }} {{ k.expires }})</span></p>
+<div class="secret-value"><code id="enroll-code-value" class="text-break user-select-all">{{ k.code }}</code><button class="btn btn-sm btn-primary" type="button" data-copy="enroll-code-value"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div>
+{% if k.pinned %}<p class="small text-muted">{{ nav.t("The part after the dot is this server's certificate fingerprint: the agent checks the server against it before it sends the code.") }}</p>{% endif %}
+<ol class="step-list mt-3">
+<li>{{ nav.t("On the agent host, save the code in a file: run") }} <code class="user-select-all">(umask 077; cat &gt; enroll-code)</code>{{ nav.t(", paste the code, press Enter, then Ctrl-D. This keeps it out of your shell history.") }}</li>
+<li>{{ nav.t("Then pick one of the ways below. The agent swaps the code for its own token and shows up here.") }}</li>
+</ol>
+{% if k.https %}<h3 class="h6 mt-3">{{ nav.t("Docker") }}</h3>
+<p class="small mb-1">{{ nav.t("Let the agent read the code:") }} <code class="user-select-all">sudo chown 10001 enroll-code</code>{{ nav.t(", save this as") }} <code>compose.yaml</code> {{ nav.t("next to it and run") }} <code class="user-select-all">docker compose up -d</code></p>
+<div class="code-block"><pre><code id="code-compose">{{ k.compose }}</code></pre><button class="btn btn-sm code-copy" type="button" data-copy="code-compose"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div>
+{% else %}<details class="disclosure"><summary>{{ nav.t("Private VPN or mesh only: compose for plain HTTP") }}</summary>
+<div class="code-block"><pre><code id="code-compose">{{ k.compose }}</code></pre><button class="btn btn-sm code-copy" type="button" data-copy="code-compose"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div>
+</details>{% endif %}
+<h3 class="h6 mt-3">{{ nav.t("Without Docker (systemd, OpenRC or any supervisor)") }}</h3>
+<div class="code-block"><pre><code id="code-install">{{ k.install }}</code></pre><button class="btn btn-sm code-copy" type="button" data-copy="code-install"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div>
+<p class="small text-muted">{{ nav.t("It writes /etc/palisade-agent and a service for this host, then prints the commands that start it. clamd on that host must be able to read the same folders.") }}</p>
+<h3 class="h6 mt-3">{{ nav.t("Only the token") }}</h3>
+<div class="code-block"><pre><code id="code-enroll">{{ k.enroll }}</code></pre><button class="btn btn-sm code-copy" type="button" data-copy="code-enroll"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div>
+<p class="small text-muted mb-0">{{ nav.t("Writes the token to a file with mode 0600 and prints nothing secret. Server address in these commands:") }} <code>{{ k.server }}</code></p>
+</div></section>{% endif %}
 <details class="card add-panel mt-3" id="add-agent"{% if rows.is_empty() || nav.error.is_some() %} open{% endif %}>
 <summary class="card-head"><h2 class="card-title"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Add agent") }}</h2><span class="card-sub">{{ nav.t("You get a one-time token and a ready compose file for the agent host.") }}</span><i class="fas fa-chevron-down add-panel-chevron" aria-hidden="true"></i></summary>
 <div class="card-body">
@@ -52,6 +76,37 @@
 <div class="form-actions"><button class="btn btn-primary" type="submit"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Add agent") }}</button></div>
 </form>
 </div></details>
+<details class="card add-panel mt-3" id="enroll-codes"{% if confirm.active && code.is_none() %} open{% endif %}>
+<summary class="card-head"><h2 class="card-title"><i class="fas fa-ticket-alt" aria-hidden="true"></i> {{ nav.t("Enrollment codes") }}</h2><span class="card-sub">{{ nav.t("A short-lived code lets agent hosts set themselves up: no token to copy by hand.") }}</span><i class="fas fa-chevron-down add-panel-chevron" aria-hidden="true"></i></summary>
+<div class="card-body">
+{% include "_confirm.html" %}
+{% if confirm.active %}<form method="post" action="/admin/agents/enrollments" class="form-stack mt-3">
+<input type="hidden" name="_csrf" value="{{ nav.csrf }}">
+<input type="hidden" name="choices" value="1">
+<div class="form-grid">
+<div class="field"><label class="form-label" for="ec-name">{{ nav.t("Agent name (optional)") }}</label><input class="form-control" id="ec-name" name="name" maxlength="64" pattern="[A-Za-z0-9._\-]+" autocomplete="off" aria-describedby="ec-name-help"><div class="form-text" id="ec-name-help">{{ nav.t("Empty: each host uses its own host name.") }}</div></div>
+<div class="field"><label class="form-label" for="ec-uses">{{ nav.t("Hosts it may enroll") }}</label><input class="form-control" id="ec-uses" name="uses" type="number" min="1" max="{{ max_uses }}" value="1" required></div>
+<div class="field"><label class="form-label" for="ec-ttl">{{ nav.t("Valid for (minutes)") }}</label><input class="form-control" id="ec-ttl" name="ttl" type="number" min="1" max="{{ max_ttl }}" value="60" required aria-describedby="ec-ttl-help"><div class="form-text" id="ec-ttl-help">{{ nav.t("At most 24 hours.") }}</div></div>
+<div class="field field-wide"><label class="form-label" for="ec-server">{{ nav.t("Server address, as the agent host reaches it") }}</label><input class="form-control" id="ec-server" name="server" maxlength="255" value="{{ server }}" autocomplete="off"></div>
+<div class="field"><label class="form-label" for="ec-folder">{{ nav.t("Folder to scan on that host") }}</label><input class="form-control" id="ec-folder" name="folder" maxlength="255" value="{{ default_folder }}" autocomplete="off"></div>
+</div>
+<fieldset class="form-section"><legend class="form-section-title">{{ nav.t("That host lets this server") }}</legend>
+<div class="check-grid">{% for c in allow_choices %}<div class="form-check"><input class="form-check-input" type="checkbox" id="ec-{{ c.0 }}" name="allow" value="{{ c.0 }}"{% if c.2 %} checked{% endif %}><label class="form-check-label" for="ec-{{ c.0 }}">{{ c.1 }} <code class="small">{{ c.0 }}</code></label></div>{% endfor %}</div>
+<div class="form-text">{{ nav.t("Goes into the commands as AGENT_ALLOW. The agent host decides; this server can never widen it.") }}</div></fieldset>
+<div class="form-actions"><button class="btn btn-primary" type="submit"><i class="fas fa-ticket-alt" aria-hidden="true"></i> {{ nav.t("Make enrollment code") }}</button></div>
+</form>{% endif %}
+{% if !codes.is_empty() %}<div class="table-responsive mt-3"><table class="table table-sm align-middle">
+<thead><tr><th>{{ nav.t("Code") }}</th><th>{{ nav.t("State") }}</th><th>{{ nav.t("Used") }}</th><th>{{ nav.t("Expires") }}</th><th>{{ nav.t("Name") }}</th><th>{{ nav.t("Made by") }}</th><th><span class="visually-hidden">{{ nav.t("Actions") }}</span></th></tr></thead>
+<tbody>{% for k in codes %}<tr>
+<td><code class="small">{{ k.prefix }}…</code></td>
+<td>{% if k.state == "active" %}<span class="badge badge-ok">{{ nav.t("open") }}</span>{% else if k.state == "used" %}<span class="badge badge-muted">{{ nav.t("used up") }}</span>{% else if k.state == "expired" %}<span class="badge badge-muted">{{ nav.t("expired") }}</span>{% else %}<span class="badge badge-muted">{{ nav.t("revoked") }}</span>{% endif %}</td>
+<td class="small tabular">{{ k.uses }}</td>
+<td class="small text-nowrap">{{ k.expires }}</td>
+<td class="small">{{ k.name }}</td>
+<td class="small">{{ k.created_by }}</td>
+<td>{% if k.state == "active" %}<details class="confirm"><summary class="btn btn-sm btn-outline-danger">{{ nav.t("Revoke") }}</summary><div class="confirm-box"><p>{{ nav.t("Revoke code") }} {{ k.prefix }}…{{ nav.t("? Hosts that have not enrolled yet can no longer use it. Agents already enrolled keep working.") }}</p><form method="post" action="/admin/agents/enrollments/{{ k.id }}/revoke"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-danger" type="submit">{{ nav.t("Revoke code") }}</button></form></div></details>{% endif %}</td>
+</tr>{% endfor %}</tbody></table></div>{% endif %}
+</div></details>
 <section class="card mt-3">
 <div class="card-head"><h2 class="card-title">{{ nav.t("Connected hosts") }}</h2></div>
 <div class="table-responsive">
@@ -60,7 +115,7 @@
 <tbody>
 {% for r in rows %}<tr>
 <td><strong>{{ r.name }}</strong> <code class="small">{{ r.prefix }}…</code><div class="small text-muted">{% if !r.version.is_empty() %}v{{ r.version }} · {% endif %}{% if !r.ip.is_empty() %}{{ r.ip }} · {% endif %}{{ nav.t("seen") }} {{ r.last_seen }}</div>{% if !r.problem.is_empty() %}<div class="small text-danger"><i class="fas fa-exclamation-circle" aria-hidden="true"></i> {{ nav.t("Last problem") }} {{ r.problem }}</div>{% endif %}</td>
-<td>{% if r.state == "online" %}<span class="badge badge-ok"><span class="status-dot is-ok" aria-hidden="true"></span>{{ nav.t("online") }}</span>{% else if r.state == "offline" %}<span class="badge badge-danger">{{ nav.t("offline") }}</span>{% else if r.state == "version mismatch" %}<span class="badge badge-warn">{{ nav.t("version mismatch") }}</span><div class="small">{{ r.hint }}</div>{% else if r.state == "never connected" %}<span class="badge badge-muted">{{ nav.t("never connected") }}</span><div class="small text-muted">{{ nav.t("On its host,") }} <code>docker compose logs palisade-agent</code> {{ nav.t("says why.") }}</div>{% else %}<span class="badge badge-muted">{{ r.state }}</span>{% endif %}</td>
+<td>{% if r.state == "online" %}<span class="badge badge-ok"><span class="status-dot is-ok" aria-hidden="true"></span>{{ nav.t("online") }}</span>{% else if r.state == "offline" %}<span class="badge badge-danger">{{ nav.t("offline") }}</span>{% else if r.state == "version mismatch" %}<span class="badge badge-warn">{{ nav.t("version mismatch") }}</span><div class="small">{{ r.hint }}</div>{% else if r.state == "never connected" %}<span class="badge badge-muted">{{ nav.t("never connected") }}</span><div class="small text-muted">{{ nav.t("On its host,") }} <code>docker compose logs palisade-agent</code> {{ nav.t("says why.") }}{% if !rejections.is_empty() %} {{ nav.t("See Refused connections below.") }}{% endif %}</div>{% else %}<span class="badge badge-muted">{{ r.state }}</span>{% endif %}</td>
 <td class="small text-break">{{ r.clamd }}</td>
 <td class="small text-break">{% for p in r.roots %}<div><code>{{ p }}</code></div>{% endfor %}</td>
 <td class="small text-nowrap tabular">{{ r.running }}/{{ r.slots }} {{ nav.t("running") }}{% if r.queued > 0 %}<div>{{ r.queued }} {{ nav.t("queued") }}</div>{% endif %}</td>
@@ -79,4 +134,10 @@
 </tr>{% else %}<tr class="empty-row"><td colspan="6">{% let g = crate::web::setup::guide("agents") %}{% include "_empty.html" %}</td></tr>{% endfor %}
 </tbody></table>
 </div></section>
+{% if !rejections.is_empty() %}<section class="card mt-3" id="refused">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-ban" aria-hidden="true"></i> {{ nav.t("Refused connections") }}</h2><span class="card-sub">{{ nav.t("Recent attempts this server turned away, newest first; kept until restart.") }}</span></div>
+<div class="table-responsive"><table class="table table-sm align-middle">
+<thead><tr><th>{{ nav.t("When") }}</th><th>{{ nav.t("From") }}</th><th>{{ nav.t("What to do") }}</th></tr></thead>
+<tbody>{% for r in rejections %}<tr><td class="small text-nowrap">{{ r.at }}</td><td class="small"><code>{{ r.ip }}</code></td><td class="small">{{ r.what }}</td></tr>{% endfor %}</tbody></table></div>
+</section>{% endif %}
 {% endblock %}

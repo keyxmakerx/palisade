@@ -269,6 +269,7 @@ pub(crate) async fn confirm_view(
 pub(crate) fn confirm_next(raw: &str) -> &'static str {
     match raw {
         "/admin/users" => "/admin/users",
+        "/admin/agents" => "/admin/agents",
         _ => "/account/security",
     }
 }
@@ -301,6 +302,9 @@ async fn confirm(
         }
         Err(m) if next == "/admin/users" => {
             super::admin::users_result(&st, &s, &u, Some(m.to_owned()), None).await
+        }
+        Err(m) if next == "/admin/agents" => {
+            super::ux::back(&s, "/admin/agents", Some(m.to_owned()), None)
         }
         Err(m) => security(&st, &s, &u, Some(m.to_owned()), None, None, Vec::new()).await,
     }

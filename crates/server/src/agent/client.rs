@@ -115,8 +115,8 @@ fn build(cfg: Config) -> anyhow::Result<Agent> {
             "AGENT_SERVER_URL is plain HTTP (AGENT_ALLOW_PLAINTEXT=true): the token and results are unencrypted"
         );
     }
-    let tls = match &cfg.agent_server_fingerprint {
-        Some(fp) => pinned_tls(fp)?,
+    let tls = match configured_pin(&cfg)? {
+        Some(fp) => pinned_tls(&fp)?,
         None => crate::webhook::client_tls(cfg.agent_ca_file.as_deref())?,
     };
     let http = reqwest::Client::builder()
@@ -161,7 +161,10 @@ fn build(cfg: Config) -> anyhow::Result<Agent> {
     })
 }
 
-pub async fn run(cfg: Config) -> anyhow::Result<()> {
+pub async fn run(mut cfg: Config) -> anyhow::Result<()> {
+    if cfg.agent_token().is_none() && cfg.agent_enroll_code_file.is_some() {
+        self_enroll(&mut cfg).await?;
+    }
     if let Some(w) = crate::quarantine::prepare_dir(cfg.quarantine_dir.as_deref()) {
         tracing::warn!(event = "config.warning", "{w}");
     }
@@ -509,6 +512,445 @@ pub async fn check(cfg: Config) -> Result<(), String> {
         Err(PollError::Refused(s)) => Err(refused_hint(s).to_owned()),
         Err(PollError::Other { hint, .. }) => Err(hint),
     }
+}
+
+// ---- enrollment: trade a code for this agent's token ----
+
+/// The pin from AGENT_SERVER_FINGERPRINT_FILE (wins) or AGENT_SERVER_FINGERPRINT.
+/// A file that does not exist counts as unset; one that exists but cannot be read stops the agent.
+fn configured_pin(cfg: &Config) -> anyhow::Result<Option<String>> {
+    if let Some(f) = &cfg.agent_server_fingerprint_file {
+        match std::fs::read_to_string(f) {
+            Ok(s) if !s.trim().is_empty() => return Ok(Some(s.trim().to_owned())),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => anyhow::bail!(
+                "cannot read AGENT_SERVER_FINGERPRINT_FILE {}: {e}",
+                f.display()
+            ),
+        }
+    }
+    Ok(cfg.agent_server_fingerprint.clone())
+}
+
+/// What `enroll` needs; everything comes from flags, the environment or the code file.
+pub struct EnrollPlan {
+    pub server: Url,
+    /// The whole code as the admin got it: `pal_enroll_<secret>[.<fingerprint>]`.
+    pub code: String,
+    pub name: Option<String>,
+    pub host_id: String,
+    pub force: bool,
+    /// A pin set on this host; it must agree with the code's.
+    pub pin: Option<String>,
+    pub ca_file: Option<std::path::PathBuf>,
+    pub allow_plaintext: bool,
+}
+
+/// A finished enrollment. The token goes to a file at once and is never printed.
+pub struct Enrolled {
+    pub agent_id: i64,
+    pub name: String,
+    pub token: String,
+    /// The certificate the code pinned, as 64 hex digits.
+    pub fingerprint: Option<String>,
+    /// AGENT_ALLOW the admin suggested.
+    pub allow: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum EnrollError {
+    /// Trying again will not help: what to do instead.
+    Refused(String),
+    /// The server may answer later.
+    Transient(String),
+}
+
+impl std::fmt::Display for EnrollError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(m) | Self::Transient(m) => f.write_str(m),
+        }
+    }
+}
+
+/// Split a code into its secret part and the fingerprint it carries.
+pub fn parse_code(raw: &str) -> Result<(String, Option<String>), EnrollError> {
+    use crate::db::enrollments::{CODE_PREFIX, normalise_fingerprint};
+    let raw = raw.trim();
+    let bad = || {
+        EnrollError::Refused(format!(
+            "that is not a whole enrollment code: it starts with {CODE_PREFIX}; copy it again from Admin > Agents"
+        ))
+    };
+    let (secret, fp) = match raw.split_once('.') {
+        Some((s, f)) => (s, Some(normalise_fingerprint(f).ok_or_else(bad)?)),
+        None => (raw, None),
+    };
+    let body = secret.strip_prefix(CODE_PREFIX).ok_or_else(bad)?;
+    if body.len() < 32
+        || body.len() > 100
+        || !body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(bad());
+    }
+    Ok((secret.to_owned(), fp))
+}
+
+/// Read a code from a file, or from stdin for `-`, so it never sits in shell history.
+pub fn read_code(path: &std::path::Path) -> anyhow::Result<String> {
+    use std::io::Read;
+    let mut s = String::new();
+    if path.as_os_str() == "-" {
+        std::io::stdin()
+            .take(4096)
+            .read_to_string(&mut s)
+            .map_err(|e| anyhow::anyhow!("cannot read the enrollment code from stdin: {e}"))?;
+    } else {
+        std::fs::File::open(path)
+            .and_then(|f| f.take(4096).read_to_string(&mut s))
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "cannot read the enrollment code file {}: {e}",
+                    path.display()
+                )
+            })?;
+    }
+    Ok(s.trim().to_owned())
+}
+
+/// Ask the server for this host's token. With a fingerprint in the code the server's
+/// certificate is checked against it before the code is sent: nothing is trusted on first use.
+pub async fn enroll(plan: &EnrollPlan) -> Result<Enrolled, EnrollError> {
+    use crate::db::enrollments::normalise_fingerprint;
+    let (secret, code_fp) = parse_code(&plan.code)?;
+    let base = &plan.server;
+    if !matches!(base.scheme(), "http" | "https")
+        || base.host().is_none()
+        || !base.username().is_empty()
+        || base.password().is_some()
+    {
+        return Err(EnrollError::Refused(
+            "the server address must be an http(s) URL without a user name".into(),
+        ));
+    }
+    let host_pin = match &plan.pin {
+        Some(p) => Some(normalise_fingerprint(p).ok_or_else(|| {
+            EnrollError::Refused("AGENT_SERVER_FINGERPRINT must be a SHA-256 in hex".into())
+        })?),
+        None => None,
+    };
+    let pin = match (code_fp.clone(), host_pin) {
+        (Some(c), Some(h)) if c != h => {
+            return Err(EnrollError::Refused(
+                "the fingerprint in the enrollment code differs from AGENT_SERVER_FINGERPRINT on this host; remove the old setting or make a new code".into(),
+            ));
+        }
+        (c, h) => c.or(h),
+    };
+    if base.scheme() == "http" {
+        if pin.is_some() {
+            return Err(EnrollError::Refused(
+                "this server uses HTTPS (the code carries its certificate): write https:// in the server address".into(),
+            ));
+        }
+        if !plan.allow_plaintext {
+            return Err(EnrollError::Refused(
+                "the server address is plain http://, which would send the code and token unencrypted. Turn on HTTPS on the server (TLS_SELF_SIGNED=true) and make a new code; only on a private VPN or mesh set AGENT_ALLOW_PLAINTEXT=true".into(),
+            ));
+        }
+    }
+    let tls = match &pin {
+        Some(fp) => pinned_tls(fp),
+        None => crate::webhook::client_tls(plan.ca_file.as_deref()),
+    }
+    .map_err(|e| EnrollError::Refused(e.to_string()))?;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .user_agent(concat!("palisade-agent/", env!("CARGO_PKG_VERSION")))
+        .tls_backend_preconfigured(tls)
+        .build()
+        .map_err(|e| EnrollError::Refused(e.to_string()))?;
+    let url = base
+        .join("agent/v1/enroll")
+        .map_err(|_| EnrollError::Refused("the server address is not usable".into()))?;
+    let req = super::proto::EnrollRequest {
+        code: secret,
+        name: plan.name.clone(),
+        host_id: plan.host_id.clone(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        protocol: Some(PROTOCOL),
+        force: plan.force,
+    };
+    let r = http.post(url).json(&req).send().await.map_err(|e| {
+        let detail = error_chain(&e);
+        if detail.contains("AGENT_SERVER_FINGERPRINT") {
+            EnrollError::Refused(
+                "the server's certificate does not match the fingerprint in the enrollment code, so the code was not sent. Check the address (a proxy in front of the server has its own certificate) or make a new code".into(),
+            )
+        } else {
+            EnrollError::Transient(explain(&detail, e.is_timeout(), base))
+        }
+    })?;
+    let status = r.status();
+    let message = |body: &serde_json::Value, fallback: &str| {
+        body.get("message")
+            .and_then(|m| m.as_str())
+            .map_or_else(|| fallback.to_owned(), |m| clean_text(m, 300))
+    };
+    match status.as_u16() {
+        201 => {
+            let got: super::proto::EnrollResponse = r.json().await.map_err(|_| {
+                EnrollError::Transient(
+                    "the answer was not from a Palisade server: check the server address".into(),
+                )
+            })?;
+            if !got.token.starts_with(crate::db::agents::SECRET_PREFIX) {
+                return Err(EnrollError::Refused(
+                    "the server sent no usable token".into(),
+                ));
+            }
+            Ok(Enrolled {
+                agent_id: got.agent_id,
+                name: clean_text(&got.name, 64),
+                token: got.token,
+                fingerprint: code_fp,
+                allow: got.allow.map(|a| clean_text(&a, 255)),
+            })
+        }
+        401 => Err(EnrollError::Refused(
+            "the server refused the enrollment code: it is wrong, expired, used up or revoked. Make a new one in Admin > Agents".into(),
+        )),
+        409 => {
+            let body: serde_json::Value = r.json().await.unwrap_or_default();
+            Err(EnrollError::Refused(message(
+                &body,
+                "this host is already enrolled; keep its token, or enroll again with --force",
+            )))
+        }
+        426 => Err(EnrollError::Refused(
+            "this agent and the server speak different protocol versions; update the older one".into(),
+        )),
+        429 => Err(EnrollError::Transient(
+            "too many enrollment attempts; waiting before the next".into(),
+        )),
+        400 => Err(EnrollError::Refused(
+            "the server did not accept the request; update this agent".into(),
+        )),
+        s if s >= 500 => Err(EnrollError::Transient(status_hint(status, base))),
+        _ => Err(EnrollError::Refused(status_hint(status, base))),
+    }
+}
+
+fn clean_text(s: &str, n: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(n).collect()
+}
+
+/// Write a file through a temporary file in the same folder, so it is never half-written,
+/// with `mode` from the start (0600 for the token).
+pub fn write_atomic(path: &std::path::Path, data: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    if !dir.exists() {
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            b.mode(0o700);
+        }
+        b.create(&dir)?;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let tmp = dir.join(format!(".{name}.{}.tmp", crate::db::new_id()));
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let written = (|| {
+        let mut f = o.open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written?;
+    if let Ok(d) = std::fs::File::open(&dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// A stable id for this host: kept in `dir/host_id`; first made from /etc/machine-id
+/// (hashed, so the machine id itself never leaves the host) or at random in a container.
+pub fn host_id(dir: &std::path::Path, machine_id: &std::path::Path) -> anyhow::Result<String> {
+    let file = dir.join("host_id");
+    if let Ok(s) = std::fs::read_to_string(&file) {
+        let s = s.trim();
+        if super::enroll::valid_host_id(s) {
+            return Ok(s.to_owned());
+        }
+    }
+    let id = match std::fs::read_to_string(machine_id) {
+        Ok(m) if m.trim().len() >= 16 => {
+            let d = Sha256::digest(format!("palisade-agent:{}", m.trim()).as_bytes());
+            d.iter().take(16).map(|b| format!("{b:02x}")).collect()
+        }
+        _ => {
+            let r = crate::auth::token::random_secret();
+            let d = Sha256::digest(r.as_bytes());
+            d.iter()
+                .take(16)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        }
+    };
+    write_atomic(&file, format!("{id}\n").as_bytes(), 0o644)
+        .map_err(|e| anyhow::anyhow!("cannot save the host id in {}: {e}", file.display()))?;
+    Ok(id)
+}
+
+/// This host's name, cut to what an agent name allows.
+pub fn host_name() -> Option<String> {
+    let raw = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .or_else(|_| std::fs::read_to_string("/etc/hostname"))
+        .ok()?;
+    let n: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c))
+        .take(64)
+        .collect();
+    (!n.is_empty()).then_some(n)
+}
+
+/// Where enrollment writes things.
+pub struct EnrollFiles {
+    pub token: std::path::PathBuf,
+    pub fingerprint: std::path::PathBuf,
+}
+
+/// Enroll and write the token (0600) and the fingerprint the code pinned. Retries while the
+/// server cannot be reached when `retry` is set; a refused code stops at once.
+pub async fn enroll_to_files(
+    plan: &EnrollPlan,
+    files: &EnrollFiles,
+    retry: bool,
+) -> anyhow::Result<Enrolled> {
+    let mut wait = Duration::from_secs(2);
+    let got = loop {
+        match enroll(plan).await {
+            Ok(e) => break e,
+            Err(EnrollError::Transient(m)) if retry => {
+                tracing::warn!(event = "agent.enroll_retry", server = %plan.server, "cannot enroll yet: {m}; retrying in {} s", wait.as_secs());
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(60));
+            }
+            Err(e) => anyhow::bail!("enrollment failed: {e}"),
+        }
+    };
+    write_atomic(&files.token, format!("{}\n", got.token).as_bytes(), 0o600).map_err(|e| {
+        anyhow::anyhow!(
+            "enrolled as {} but cannot write the token to {}: {e}; fix the folder and enroll again with --force",
+            got.name,
+            files.token.display()
+        )
+    })?;
+    if let Some(fp) = &got.fingerprint {
+        write_atomic(&files.fingerprint, format!("{fp}\n").as_bytes(), 0o644).map_err(|e| {
+            anyhow::anyhow!(
+                "cannot write the server fingerprint to {}: {e}",
+                files.fingerprint.display()
+            )
+        })?;
+    }
+    Ok(got)
+}
+
+/// First start of a container with AGENT_ENROLL_CODE_FILE and no token yet: enroll, keep the
+/// token and pin in the data volume, then carry on as a normal agent.
+async fn self_enroll(cfg: &mut Config) -> anyhow::Result<()> {
+    let Some(code_file) = cfg.agent_enroll_code_file.clone() else {
+        return Ok(());
+    };
+    let Some(token) = cfg.agent_token_file.clone() else {
+        anyhow::bail!(
+            "AGENT_ENROLL_CODE_FILE is set, so also set AGENT_TOKEN_FILE to a writable file in the data volume (e.g. /app/data/agent_token) for the token"
+        );
+    };
+    let Some(server) = cfg.agent_server_url.clone() else {
+        anyhow::bail!("set AGENT_SERVER_URL to the server's address");
+    };
+    let code = read_code(&code_file)?;
+    let (_, code_fp) = parse_code(&code).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let fingerprint = match (&cfg.agent_server_fingerprint_file, code_fp) {
+        (Some(f), _) => f.clone(),
+        (None, None) => token.with_file_name("server_fingerprint"),
+        (None, Some(fp)) => {
+            // Without a file to keep it in, the pin would be gone after a restart.
+            if cfg
+                .agent_server_fingerprint
+                .as_deref()
+                .and_then(crate::db::enrollments::normalise_fingerprint)
+                .as_deref()
+                != Some(fp.as_str())
+            {
+                anyhow::bail!(
+                    "the enrollment code pins the server certificate: set AGENT_SERVER_FINGERPRINT_FILE to a file in the data volume (e.g. /app/data/server_fingerprint) so the pin is kept"
+                );
+            }
+            token.with_file_name("server_fingerprint")
+        }
+    };
+    let dir = token.parent().map_or_else(
+        || std::path::PathBuf::from("."),
+        std::path::Path::to_path_buf,
+    );
+    let plan = EnrollPlan {
+        server,
+        code,
+        name: cfg.agent_name.clone().or_else(host_name),
+        host_id: host_id(&dir, std::path::Path::new("/etc/machine-id"))?,
+        force: false,
+        pin: configured_pin(cfg)?,
+        ca_file: cfg.agent_ca_file.clone(),
+        allow_plaintext: cfg.agent_allow_plaintext,
+    };
+    tracing::info!(event = "agent.enrolling", server = %plan.server, "no agent token yet: enrolling with AGENT_ENROLL_CODE_FILE");
+    let got = enroll_to_files(
+        &plan,
+        &EnrollFiles {
+            token: token.clone(),
+            fingerprint: fingerprint.clone(),
+        },
+        true,
+    )
+    .await?;
+    tracing::info!(event = "agent.enrolled", agent = %got.name, agent_id = got.agent_id, token_file = %token.display(), "enrolled; the code file is no longer needed");
+    if got.fingerprint.is_some() {
+        cfg.agent_server_fingerprint_file = Some(fingerprint);
+    }
+    if let Some(a) = &got.allow {
+        tracing::info!(event = "agent.allow_hint", suggested = %a, "the server suggests this AGENT_ALLOW; this host keeps its own setting");
+    }
+    Ok(())
 }
 
 /// clamd's version string, refreshed at most once a minute.

@@ -23,9 +23,87 @@ pub enum Command {
     /// Give `admin` a new one-time password in DATA_DIR/bootstrap-admin-password.
     ResetAdmin,
     /// Run as a remote agent: take scan jobs from AGENT_SERVER_URL and scan with the local clamd.
-    Agent,
+    Agent(AgentArgs),
     /// Install the host-check and firewall units on the host mounted at --root; run once as root.
     HostSetup(HostSetup),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct AgentArgs {
+    #[command(subcommand)]
+    pub action: Option<AgentAction>,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum AgentAction {
+    /// Trade an enrollment code (Admin > Agents) for this agent's token; prints nothing secret.
+    Enroll(EnrollArgs),
+    /// Set this agent up as a service on a host without Docker (systemd, OpenRC or any supervisor).
+    Install(InstallArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct EnrollArgs {
+    /// The server, as this host reaches it (default: AGENT_SERVER_URL).
+    #[arg(long)]
+    pub server: Option<url::Url>,
+    /// File holding the enrollment code, or - for stdin (default: AGENT_ENROLL_CODE_FILE).
+    #[arg(long)]
+    pub code_file: Option<std::path::PathBuf>,
+    /// Name to ask for; a name set on the code wins (default: AGENT_NAME, else the host name).
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Where to write the token, mode 0600 (default: AGENT_TOKEN_FILE, else DATA_DIR/agent_token).
+    #[arg(long)]
+    pub token_file: Option<std::path::PathBuf>,
+    /// Where to keep the server certificate fingerprint from the code (default: AGENT_SERVER_FINGERPRINT_FILE, else next to the token).
+    #[arg(long)]
+    pub fingerprint_file: Option<std::path::PathBuf>,
+    /// Replace the token of the agent this host already has.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum InitSystem {
+    Auto,
+    Systemd,
+    Openrc,
+    None,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct InstallArgs {
+    /// Service manager to write for; auto picks systemd or OpenRC from the running host.
+    #[arg(long, value_enum, default_value = "auto")]
+    pub init: InitSystem,
+    /// Write under this folder instead of / (for packaging and tests).
+    #[arg(long, default_value = "/")]
+    pub prefix: std::path::PathBuf,
+    /// The server, as this host reaches it (https://).
+    #[arg(long)]
+    pub server: url::Url,
+    /// Folders this agent may scan, comma-separated; clamd must see the same paths.
+    #[arg(long, value_delimiter = ',', required = true)]
+    pub roots: Vec<std::path::PathBuf>,
+    /// This host's clamd (default: the usual socket for the distribution).
+    #[arg(long)]
+    pub clamd: Option<clamd::Endpoint>,
+    /// What this host lets the server ask for (AGENT_ALLOW).
+    #[arg(long, default_value = "scan,canaries,checks")]
+    pub allow: String,
+    /// The palisade binary the service runs (default: this one).
+    #[arg(long)]
+    pub bin: Option<std::path::PathBuf>,
+    /// Enroll first with the code in this file (- for stdin), writing /etc/palisade-agent/agent_token.
+    #[arg(long)]
+    pub code_file: Option<std::path::PathBuf>,
+    /// Name to ask for when enrolling.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Replace files that differ from what would be written, and the token when enrolling.
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -91,6 +169,10 @@ pub struct Config {
     /// Address users open, e.g. https://clamav.example.com; passkeys are bound to its host name.
     #[arg(long, env = "PUBLIC_URL", global = true)]
     pub public_url: Option<url::Url>,
+
+    /// Address agents use to reach this server, when it differs from PUBLIC_URL (e.g. a VPN address).
+    #[arg(long, env = "AGENT_PUBLIC_URL", global = true)]
+    pub agent_public_url: Option<url::Url>,
 
     /// Database URL: sqlite://, postgres://, mysql:// or mariadb://. Defaults to SQLite in DATA_DIR.
     #[arg(long, env = "DATABASE_URL", hide_env_values = true, global = true)]
@@ -643,6 +725,18 @@ pub struct Config {
     /// Agent mode: folder that keeps unsent results across agent restarts; without it they are held in memory.
     #[arg(long, env = "AGENT_QUEUE_DIR", global = true)]
     pub agent_queue_dir: Option<std::path::PathBuf>,
+
+    /// Agent mode: file with the server certificate SHA-256 to pin; wins over AGENT_SERVER_FINGERPRINT. Enrollment writes it.
+    #[arg(long, env = "AGENT_SERVER_FINGERPRINT_FILE", global = true)]
+    pub agent_server_fingerprint_file: Option<std::path::PathBuf>,
+
+    /// Agent mode: file with an enrollment code; used on first start when there is no token yet.
+    #[arg(long, env = "AGENT_ENROLL_CODE_FILE", global = true)]
+    pub agent_enroll_code_file: Option<std::path::PathBuf>,
+
+    /// Agent mode: name to ask for when enrolling (default: the host name).
+    #[arg(long, env = "AGENT_NAME", global = true)]
+    pub agent_name: Option<String>,
 }
 
 impl Config {

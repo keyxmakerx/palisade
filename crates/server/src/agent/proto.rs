@@ -56,6 +56,37 @@ pub struct PollRequest {
     pub kinds: Vec<String>,
 }
 
+/// `POST /agent/v1/enroll`: trade an enrollment code for an agent token.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EnrollRequest {
+    /// The code's secret part (`pal_enroll_...`); a trailing `.fingerprint` is ignored.
+    pub code: String,
+    /// The name the agent asks for; a name set on the code wins.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Stable id of the host, so enrolling the same host again finds its agent.
+    pub host_id: String,
+    #[serde(default)]
+    pub version: String,
+    /// The agent's protocol; checked like a poll when sent.
+    #[serde(default)]
+    pub protocol: Option<u32>,
+    /// Replace the token of the agent this host already has.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// 201 answer to an enrollment.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EnrollResponse {
+    pub agent_id: i64,
+    pub name: String,
+    pub token: String,
+    /// AGENT_ALLOW the admin suggested with the code; the host decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CanaryState {
     pub path: String,
