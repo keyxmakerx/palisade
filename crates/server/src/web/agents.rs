@@ -217,16 +217,18 @@ async fn show(
         } else {
             "offline"
         };
-        // A refusal from the address this agent last used is most likely about it.
-        let problem = st.agents.last_problem(a.id).or_else(|| {
-            rejections
-                .iter()
-                .find(|r| {
-                    a.last_ip.as_deref() == Some(r.ip.as_str())
-                        && a.last_seen_at.is_none_or(|t| r.at > t)
-                })
-                .map(|r| (r.at, r.what.clone()))
-        });
+        // A refusal from the address this agent last used is most likely about it; the newer one wins.
+        let refused = rejections
+            .iter()
+            .find(|r| {
+                a.last_ip.as_deref() == Some(r.ip.as_str())
+                    && a.last_seen_at.is_none_or(|t| r.at > t)
+            })
+            .map(|r| (r.at, r.what.clone()));
+        let problem = match (st.agents.last_problem(a.id), refused) {
+            (Some(p), Some(r)) => Some(if r.0 > p.0 { r } else { p }),
+            (p, r) => p.or(r),
+        };
         rows.push(AgentRow {
             id: a.id,
             name: a.name,

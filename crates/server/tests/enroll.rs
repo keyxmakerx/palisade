@@ -408,6 +408,21 @@ async fn sqlx_set_last_seen(st: &AppState, id: i64) {
 #[tokio::test]
 async fn unknown_agent_tokens_show_as_refused_connections() {
     let t = setup().await;
+    // An agent last seen from that address, before its token was replaced.
+    let (a, _) =
+        t.st.db
+            .create_agent("old-box", "admin")
+            .await
+            .expect("agent");
+    let hb = palisade::db::agents::Heartbeat {
+        ip: "10.9.0.9",
+        version: "9",
+        clamd_version: None,
+        roots: &[],
+        slots: 1,
+    };
+    t.st.db.heartbeat_agent(a.id, &hb).await.expect("hb");
+    sqlx_set_last_seen(&t.st, a.id).await;
     let mut req = Request::post("/agent/v1/poll")
         .header(header::AUTHORIZATION, "Bearer pal_agent_abcdOLDTOKEN")
         .header(header::CONTENT_TYPE, "application/json")
@@ -423,6 +438,30 @@ async fn unknown_agent_tokens_show_as_refused_connections() {
         r[0].what.contains("pal_agent_abcd…") && !r[0].what.contains("OLDTOKEN"),
         "{}",
         r[0].what
+    );
+    // The Agents page lists it, and puts it on the row of the agent last seen there.
+    let admin =
+        t.st.db
+            .user_by_username("admin")
+            .await
+            .expect("q")
+            .expect("admin");
+    let (raw, _) =
+        t.st.db
+            .create_session(&admin.id, 3_600_000, None, None)
+            .await
+            .expect("s");
+    let (_, html) = page(
+        &t.app,
+        get("/admin/agents", &format!("palisade_session={raw}")),
+    )
+    .await;
+    assert!(html.contains("Refused connections") && html.contains("10.9.0.9"));
+    let row = &html[html.find("<strong>old-box</strong>").expect("row")..];
+    let row = &row[..row.find("</tr>").expect("end")];
+    assert!(
+        row.contains("Last problem") && row.contains("unknown agent token"),
+        "{row}"
     );
 }
 
