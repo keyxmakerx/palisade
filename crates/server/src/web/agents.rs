@@ -28,6 +28,8 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/admin/agents/{id}/rotate", post(rotate))
         .route("/admin/agents/{id}/delete", post(delete))
         .route("/admin/agents/{id}/rename", post(rename))
+        .route("/admin/agents/enrollments", post(create_code))
+        .route("/admin/agents/enrollments/{id}/revoke", post(revoke_code))
 }
 
 pub struct AgentRow {
@@ -119,8 +121,49 @@ struct AgentsPage {
     no_https: bool,
     allow_choices: &'static [(&'static str, &'static str, bool)],
     default_folder: &'static str,
-    /// "Confirm it's you": adding an agent or a new token needs it (step-up).
+    /// Enrollment codes from the last week.
+    codes: Vec<CodeRow>,
+    /// A code just made, shown once.
+    code: Option<CodeReveal>,
+    /// "Confirm it's you" before making a code.
     confirm: super::mfa::ConfirmView,
+    /// Refused connections no agent row can show (unknown token, certificate, enrollment).
+    rejections: Vec<RejectionRow>,
+    max_uses: i64,
+    max_ttl: i64,
+}
+
+pub struct CodeRow {
+    id: i64,
+    prefix: String,
+    state: &'static str,
+    uses: String,
+    expires: String,
+    name: String,
+    created_by: String,
+}
+
+pub struct RejectionRow {
+    at: String,
+    ip: String,
+    what: String,
+}
+
+/// A new enrollment code with ready commands; shown once, never kept for a redirect.
+pub struct CodeReveal {
+    code: String,
+    expires: String,
+    uses: i64,
+    /// The address in the commands, and whether it is https://.
+    server: String,
+    https: bool,
+    pinned: bool,
+    /// Compose that enrolls on first start and keeps its token in the data volume.
+    compose: String,
+    /// One line for a host without Docker.
+    install: String,
+    /// One line that only fetches a token.
+    enroll: String,
 }
 
 async fn page(State(st): State<Arc<AppState>>, auth: Auth, headers: HeaderMap) -> Response {
@@ -128,22 +171,33 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth, headers: HeaderMap) -
         Ok(x) => x,
         Err(r) => return r,
     };
-    let confirm = super::mfa::confirm_view(&st, &s, &u, "/admin/agents").await;
-    show(&st, &headers, Nav::new("agents", &s, &u), None, confirm).await
+    show(
+        &st,
+        &headers,
+        Nav::new("agents", &s, &u),
+        &s,
+        &u,
+        None,
+        None,
+    )
+    .await
 }
 
 async fn show(
     st: &AppState,
     h: &HeaderMap,
     nav: Nav,
+    sess: &Session,
+    me: &User,
     enroll: Option<Enroll>,
-    confirm: super::mfa::ConfirmView,
+    code: Option<CodeReveal>,
 ) -> Response {
     let Ok(list) = st.db.list_agents().await else {
         return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
     };
     let now = now_ms();
     let schedules = st.db.list_schedules().await.unwrap_or_default();
+    let rejections = st.agents.rejections();
     let mut rows = Vec::with_capacity(list.len());
     for a in list {
         let protect = super::protect::offer_for_agent(&a, &schedules);
@@ -169,6 +223,18 @@ async fn show(
         } else {
             "offline"
         };
+        // A refusal from the address this agent last used is most likely about it; the newer one wins.
+        let refused = rejections
+            .iter()
+            .find(|r| {
+                a.last_ip.as_deref() == Some(r.ip.as_str())
+                    && a.last_seen_at.is_none_or(|t| r.at > t)
+            })
+            .map(|r| (r.at, r.what.clone()));
+        let problem = match (st.agents.last_problem(a.id), refused) {
+            (Some(p), Some(r)) => Some(if r.0 > p.0 { r } else { p }),
+            (p, r) => p.or(r),
+        };
         rows.push(AgentRow {
             id: a.id,
             name: a.name,
@@ -176,9 +242,7 @@ async fn show(
             enabled: a.enabled,
             state,
             last_seen: a.last_seen_at.map_or_else(|| "never".into(), fmt_ts),
-            problem: st
-                .agents
-                .last_problem(a.id)
+            problem: problem
                 .map(|(at, what)| format!("{}: {what}", fmt_ts(at)))
                 .unwrap_or_default(),
             ip: a.last_ip.unwrap_or_default(),
@@ -203,9 +267,26 @@ async fn show(
         None
     };
     let server = server_url(st, h);
+    let codes = st
+        .db
+        .list_enrollments()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| CodeRow {
+            id: e.id,
+            state: e.state(now),
+            uses: format!("{}/{}", e.uses_total - e.uses_left, e.uses_total),
+            expires: fmt_ts(e.expires_at),
+            name: e.name.unwrap_or_default(),
+            created_by: e.created_by,
+            prefix: e.prefix,
+        })
+        .collect();
     render(
         status,
         &AgentsPage {
+            confirm: super::mfa::confirm_view(st, sess, me, "/admin/agents").await,
             nav,
             rows,
             enroll,
@@ -214,7 +295,18 @@ async fn show(
             server,
             allow_choices: &ALLOW_CHOICES,
             default_folder: DEFAULT_FOLDER,
-            confirm,
+            codes,
+            code,
+            rejections: rejections
+                .into_iter()
+                .map(|r| RejectionRow {
+                    at: fmt_ts(r.at),
+                    ip: r.ip,
+                    what: r.what,
+                })
+                .collect(),
+            max_uses: crate::db::enrollments::MAX_USES,
+            max_ttl: crate::db::enrollments::MAX_TTL_MIN,
         },
     )
 }
@@ -234,8 +326,7 @@ async fn result(
     let mut nav = Nav::new("agents", s, me);
     nav.error = error;
     nav.success = success;
-    let confirm = super::mfa::confirm_view(st, s, me, "/admin/agents").await;
-    show(st, h, nav, Some(enroll), confirm).await
+    show(st, h, nav, s, me, Some(enroll), None).await
 }
 
 /// A server address that drops into the agent's compose file as is: http(s),
@@ -261,16 +352,13 @@ fn clean_server_url(raw: &str) -> Option<String> {
         .then(|| s.to_owned())
 }
 
-/// The address agents should use: PUBLIC_URL when set, else what the browser used to reach us.
+/// The address agents should use: AGENT_PUBLIC_URL or PUBLIC_URL when set, else what the browser used to reach us.
 fn server_url(st: &AppState, h: &HeaderMap) -> String {
     let tls = st.cfg.tls_enabled();
-    if let Some(mut u) = st.cfg.public_url.clone() {
-        if tls {
-            let _ = u.set_scheme("https");
-        }
-        if let Some(s) = clean_server_url(u.as_str()) {
-            return s;
-        }
+    if let Some(u) = crate::agent::enroll::configured_url(&st.cfg)
+        && let Some(s) = clean_server_url(u.as_str())
+    {
+        return s;
     }
     let scheme = if tls { "https" } else { "http" };
     let host = h
@@ -323,17 +411,29 @@ impl Choices {
     }
 }
 
+/// How the agent gets its token: pasted into a file, or enrolled with a code on first start.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cred {
+    Token,
+    Code,
+}
+
 /// The agent host's compose file: the agent, and a clamd that sees the same folder.
-fn compose(c: &Choices, fingerprint: Option<&str>, plaintext: bool) -> String {
+fn compose(c: &Choices, cred: Cred, fingerprint: Option<&str>, plaintext: bool) -> String {
     let folder = &c.folder;
     let mut env = vec![format!(
         "      AGENT_SERVER_URL: {}  # how this host reaches the server",
         c.server
     )];
-    if let Some(fp) = fingerprint {
-        env.push(format!(
+    match (cred, fingerprint) {
+        (Cred::Token, Some(fp)) => env.push(format!(
             "      AGENT_SERVER_FINGERPRINT: {fp}  # pins the server's certificate"
-        ));
+        )),
+        (Cred::Code, Some(_)) => env.push(
+            "      AGENT_SERVER_FINGERPRINT_FILE: /app/data/server_fingerprint  # pin from the code, kept here"
+                .to_owned(),
+        ),
+        (_, None) => {}
     }
     if plaintext {
         env.push(
@@ -341,11 +441,30 @@ fn compose(c: &Choices, fingerprint: Option<&str>, plaintext: bool) -> String {
                 .to_owned(),
         );
     }
-    env.push("      AGENT_TOKEN_FILE: /run/secrets/agent_token".to_owned());
+    let secret = match cred {
+        Cred::Token => {
+            env.push("      AGENT_TOKEN_FILE: /run/secrets/agent_token".to_owned());
+            "agent_token"
+        }
+        Cred::Code => {
+            env.push(
+                "      AGENT_ENROLL_CODE_FILE: /run/secrets/enroll_code  # used once, on first start"
+                    .to_owned(),
+            );
+            env.push(
+                "      AGENT_TOKEN_FILE: /app/data/agent_token  # written by the enrollment"
+                    .to_owned(),
+            );
+            "enroll_code"
+        }
+    };
     env.push(format!(
         "      AGENT_ALLOW: {}  # what this host lets the server do",
         c.allow.join(",")
     ));
+    env.push(
+        "      AGENT_QUEUE_DIR: /app/data/queue  # unsent results survive restarts".to_owned(),
+    );
     env.push("      CLAMD_ENDPOINT: tcp://clamav:3310  # the clamd below".to_owned());
     env.push(format!(
         "      SCAN_ROOTS: {folder}  # folders the agent may scan; clamd sees the same path"
@@ -354,11 +473,14 @@ fn compose(c: &Choices, fingerprint: Option<&str>, plaintext: bool) -> String {
     if quarantine {
         env.push("      QUARANTINE_DIR: /quarantine  # where infected files are moved".to_owned());
     }
-    let mut vols = vec![if quarantine {
-        format!("      - {folder}:{folder}  # read-write so infected files can be moved")
-    } else {
-        format!("      - {folder}:{folder}:ro")
-    }];
+    let mut vols = vec![
+        "      - agent-data:/app/data  # queue and agent state".to_owned(),
+        if quarantine {
+            format!("      - {folder}:{folder}  # read-write so infected files can be moved")
+        } else {
+            format!("      - {folder}:{folder}:ro")
+        },
+    ];
     if quarantine {
         vols.push("      - ./quarantine:/quarantine  # mkdir quarantine; chown 10001".to_owned());
     }
@@ -383,18 +505,26 @@ fn compose(c: &Choices, fingerprint: Option<&str>, plaintext: bool) -> String {
     if c.allows("timers") {
         vols.push("      - /var/lib/palisade/timers:/var/lib/palisade/timers".to_owned());
     }
+    let secret_file = match cred {
+        Cred::Token => "    file: ./agent_token  # made in the steps above",
+        Cred::Code => {
+            "    file: ./enroll-code  # made in the steps above; delete it once the agent is online"
+        }
+    };
     format!(
         "services:
   palisade-agent:
     image: ghcr.io/keyxmakerx/palisade:latest
     command: agent
     restart: unless-stopped
+    mem_limit: 256m  # caps memory if scans spike
     depends_on:
-      - clamav
+      clamav:
+        condition: service_healthy
     environment:
 {env}
     secrets:
-      - agent_token
+      - {secret}
     read_only: true
     cap_drop:
       - ALL
@@ -406,15 +536,22 @@ fn compose(c: &Choices, fingerprint: Option<&str>, plaintext: bool) -> String {
   clamav:
     image: clamav/clamav:latest  # first start downloads signatures (a few minutes)
     restart: unless-stopped
+    healthcheck:
+      test: [\"CMD\", \"clamdcheck.sh\"]  # answers once clamd has loaded its signatures
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 10m
     volumes:
       - clamav-db:/var/lib/clamav
       - {folder}:{folder}:ro
 
 secrets:
-  agent_token:
-    file: ./agent_token  # made in the steps above
+  {secret}:
+{secret_file}
 
 volumes:
+  agent-data:
   clamav-db:
 ",
         env = env.join("\n"),
@@ -436,11 +573,11 @@ fn enroll(st: &AppState, name: String, secret: String, c: &Choices, rotated: boo
         secret,
         rotated,
         https,
-        compose: compose(c, fingerprint.as_deref(), false),
+        compose: compose(c, Cred::Token, fingerprint.as_deref(), false),
         plaintext_compose: if https {
             String::new()
         } else {
-            compose(c, None, true)
+            compose(c, Cred::Token, None, true)
         },
         pinned: fingerprint.is_some(),
     }
@@ -709,6 +846,171 @@ async fn delete(
     }
 }
 
+// ---- enrollment codes ----
+
+/// The ready commands for a new code. The code itself only ever goes into a file.
+fn code_reveal(code: String, e: &crate::db::enrollments::Enrollment, c: &Choices) -> CodeReveal {
+    let https = c.server.starts_with("https://");
+    let pinned = code.contains('.');
+    let roots = &c.folder;
+    let name = e
+        .name
+        .as_deref()
+        .map(|n| format!(" --name {n}"))
+        .unwrap_or_default();
+    CodeReveal {
+        expires: fmt_ts(e.expires_at),
+        uses: e.uses_total,
+        server: c.server.clone(),
+        https,
+        pinned,
+        compose: compose(c, Cred::Code, pinned.then_some(""), !https),
+        install: format!(
+            "sudo palisade agent install --server {} --code-file enroll-code --roots {roots}{name}",
+            c.server
+        ),
+        enroll: format!(
+            "palisade agent enroll --server {} --code-file enroll-code --token-file ./agent_token{name}",
+            c.server
+        ),
+        code,
+    }
+}
+
+fn form_get<'a>(f: &'a [(String, String)], k: &str) -> &'a str {
+    f.iter().find(|(n, _)| n == k).map_or("", |(_, v)| v.trim())
+}
+
+async fn create_code(
+    State(st): State<Arc<AppState>>,
+    auth: Auth,
+    info: RequestInfo,
+    headers: HeaderMap,
+    Form(f): Form<Vec<(String, String)>>,
+) -> Response {
+    let (s, me) = match admin_post(auth, Some(form_get(&f, "_csrf"))) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    // Each code can mint agent tokens: a stolen session alone must not make one.
+    if !super::mfa::is_confirmed(&st, &s) {
+        return result(
+            &st,
+            &s,
+            &me,
+            Some("Confirm it's you first, then make the code.".into()),
+            None,
+            None,
+        )
+        .await;
+    }
+    let num = |k: &str| -> Result<Option<i64>, String> {
+        match form_get(&f, k) {
+            "" => Ok(None),
+            v => v
+                .parse::<i64>()
+                .map(Some)
+                .map_err(|_| "Uses and minutes are whole numbers.".to_owned()),
+        }
+    };
+    let (uses, ttl) = match (num("uses"), num("ttl")) {
+        (Ok(u), Ok(t)) => (u, t),
+        (Err(m), _) | (_, Err(m)) => return result(&st, &s, &me, Some(m), None, None).await,
+    };
+    // The name is optional here; the rest of the form is the same as Add agent.
+    let mut fields = f.clone();
+    fields.retain(|(k, _)| k != "name");
+    fields.push(("name".into(), "x".into()));
+    let choices = match parse_create(&st, &headers, &fields) {
+        Ok((_, c)) => c,
+        Err(m) => return result(&st, &s, &me, Some(m), None, None).await,
+    };
+    let allow = choices.allow.join(",");
+    let made = crate::agent::enroll::create_code(
+        &st,
+        crate::agent::enroll::CodeRequest {
+            uses,
+            ttl_minutes: ttl,
+            name: Some(form_get(&f, "name")),
+            allow: Some(&allow),
+            created_by: &me.username,
+            created_by_id: Some(&me.id),
+        },
+    )
+    .await;
+    match made {
+        Ok((code, e)) => {
+            audit(
+                &st,
+                &me,
+                &info,
+                "AGENT_ENROLL_CODE_CREATE",
+                format!(
+                    "{}… ({} uses, until {})",
+                    e.prefix,
+                    e.uses_total,
+                    fmt_ts(e.expires_at)
+                ),
+            )
+            .await;
+            let reveal = code_reveal(code, &e, &choices);
+            let mut nav = Nav::new("agents", &s, &me);
+            nav.success = Some("Enrollment code made. Copy it now: it is shown only once.".into());
+            show(&st, &headers, nav, &s, &me, None, Some(reveal)).await
+        }
+        Err(m) => result(&st, &s, &me, Some(m), None, None).await,
+    }
+}
+
+async fn revoke_code(
+    State(st): State<Arc<AppState>>,
+    auth: Auth,
+    info: RequestInfo,
+    Path(id): Path<i64>,
+    Form(f): Form<ActionForm>,
+) -> Response {
+    let (s, me) = match admin_post(auth, f.csrf.as_deref()) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let Ok(Some(e)) = st.db.enrollment(id).await else {
+        return result(&st, &s, &me, Some("No such code.".into()), None, None).await;
+    };
+    match st.db.revoke_enrollment(id).await {
+        Ok(true) => {
+            audit(
+                &st,
+                &me,
+                &info,
+                "AGENT_ENROLL_CODE_REVOKE",
+                format!("{}…", e.prefix),
+            )
+            .await;
+            result(
+                &st,
+                &s,
+                &me,
+                None,
+                Some(format!("Code {}… revoked.", e.prefix)),
+                None,
+            )
+            .await
+        }
+        Ok(false) => {
+            result(
+                &st,
+                &s,
+                &me,
+                Some("That code was already revoked.".into()),
+                None,
+                None,
+            )
+            .await
+        }
+        Err(_) => error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable."),
+    }
+}
+
 /// Agent names: letters, digits, dots, dashes and underscores, as in compose.
 fn valid_agent_name(name: &str) -> bool {
     !name.is_empty()
@@ -822,7 +1124,7 @@ mod tests {
     #[test]
     fn compose_follows_the_choices() {
         let mut c = Choices::defaults("https://nas:8080".into());
-        let y = compose(&c, Some("AB:CD"), false);
+        let y = compose(&c, Cred::Token, Some("AB:CD"), false);
         assert!(y.contains("AGENT_SERVER_URL: https://nas:8080"));
         assert!(y.contains("AGENT_SERVER_FINGERPRINT: AB:CD"));
         assert!(y.contains("AGENT_ALLOW: scan,canaries,checks "));
@@ -834,7 +1136,7 @@ mod tests {
         );
         c.folder = "/srv/media".into();
         c.allow = vec!["scan", "firewall", "quarantine"];
-        let y = compose(&c, None, true);
+        let y = compose(&c, Cred::Token, None, true);
         assert!(y.contains("AGENT_ALLOW: scan,firewall,quarantine "));
         assert!(y.contains("AGENT_ALLOW_PLAINTEXT: \"true\""));
         assert!(y.contains("QUARANTINE_DIR: /quarantine"));

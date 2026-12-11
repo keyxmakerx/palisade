@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -64,9 +67,30 @@ func when(value *time.Time) string {
 	return value.UTC().Format(time.RFC3339)
 }
 
+const agentsHelp = "usage: clamctl agents list | enroll-code --out FILE [--uses N] [--ttl MINUTES] [--name NAME] [--allow LIST] | codes | revoke-code ID"
+
 func (a *App) agents(ctx context.Context, options globals, args []string, client *apiClient) (int, error) {
+	if len(args) > 0 {
+		switch args[0] {
+		case "enroll-code":
+			return a.enrollCode(ctx, options, args[1:], client)
+		case "codes":
+			return a.enrollCodes(ctx, options, args[1:], client)
+		case "revoke-code":
+			if len(args) != 2 {
+				return 2, usage(agentsHelp)
+			}
+			if _, err := strconv.ParseInt(args[1], 10, 64); err != nil {
+				return 2, usage("revoke-code takes the numeric code ID from clamctl agents codes")
+			}
+			if err := client.request(ctx, "DELETE", "/agent-enrollments/"+args[1], nil, nil, "", nil, false); err != nil {
+				return 1, err
+			}
+			return 0, a.output(options, map[string]any{"revoked": args[1]}, []string{"REVOKED"}, [][]string{{args[1]}})
+		}
+	}
 	if len(args) != 1 || args[0] != "list" {
-		return 2, usage("usage: clamctl agents list")
+		return 2, usage(agentsHelp)
 	}
 	var values []agent
 	if err := client.request(ctx, "GET", "/agents", nil, nil, "", &values, false); err != nil {
@@ -208,4 +232,95 @@ func (a *App) schedules(ctx context.Context, options globals, args []string, cli
 	default:
 		return 2, usage(help)
 	}
+}
+
+type enrollment struct {
+	ID        int64      `json:"id"`
+	Prefix    string     `json:"prefix"`
+	UsesTotal int64      `json:"uses_total"`
+	UsesLeft  int64      `json:"uses_left"`
+	ExpiresAt *time.Time `json:"expires_at"`
+	Name      *string    `json:"name"`
+	CreatedBy string     `json:"created_by"`
+	State     string     `json:"state"`
+}
+
+// enrollCode makes a code and writes it to a new file at mode 0600; the code is never printed.
+func (a *App) enrollCode(ctx context.Context, options globals, args []string, client *apiClient) (int, error) {
+	fs := flag.NewFlagSet("agents enroll-code", flag.ContinueOnError)
+	out := fs.String("out", "", "New file to write the code to (mode 0600)")
+	uses := fs.Int64("uses", 1, "How many hosts may enroll with it")
+	ttl := fs.Int64("ttl", 60, "Minutes it stays valid (at most 1440)")
+	name := fs.String("name", "", "Name the enrolled agent gets")
+	allow := fs.String("allow", "", "AGENT_ALLOW to suggest to the host")
+	if err := parseFlags(args, fs); err != nil {
+		return 2, err
+	}
+	if fs.NArg() != 0 || *out == "" || *out == "-" {
+		return 2, usage("enroll-code needs --out FILE: the code is a secret and is never printed")
+	}
+	body := map[string]any{"uses": *uses, "ttl_minutes": *ttl}
+	if *name != "" {
+		body["name"] = *name
+	}
+	if *allow != "" {
+		body["allow"] = *allow
+	}
+	// Refuse an existing file before a code is made, so none is wasted.
+	if _, err := os.Lstat(*out); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return 2, usage("--out must name a new file")
+	}
+	encoded, _ := json.Marshal(body)
+	var made struct {
+		ID        int64      `json:"id"`
+		Code      string     `json:"code"`
+		Prefix    string     `json:"prefix"`
+		ExpiresAt *time.Time `json:"expires_at"`
+		ServerURL string     `json:"server_url"`
+	}
+	if err := client.request(ctx, "POST", "/agent-enrollments", nil, bytes.NewReader(encoded), "application/json", &made, false); err != nil {
+		return 1, err
+	}
+	if err := writeSecretFile(*out, made.Code+"\n"); err != nil {
+		return 1, fmt.Errorf("the code was made (ID %d) but could not be saved: %v; revoke it with clamctl agents revoke-code %d", made.ID, err, made.ID)
+	}
+	server := made.ServerURL
+	if server == "" {
+		server = "https://SERVER:8080"
+	}
+	next := fmt.Sprintf("palisade agent enroll --server %s --code-file %s", server, filepath.Base(*out))
+	result := map[string]any{"id": made.ID, "prefix": made.Prefix, "expiresAt": when(made.ExpiresAt), "file": *out, "next": next}
+	return 0, a.output(options, result, []string{"ID", "PREFIX", "EXPIRES", "FILE", "ON THE AGENT HOST"}, [][]string{{fmt.Sprint(made.ID), made.Prefix + "...", when(made.ExpiresAt), *out, next}})
+}
+
+func writeSecretFile(path, value string) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err = file.WriteString(value); err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(path)
+	}
+	return err
+}
+
+func (a *App) enrollCodes(ctx context.Context, options globals, args []string, client *apiClient) (int, error) {
+	if len(args) != 0 {
+		return 2, usage(agentsHelp)
+	}
+	var values []enrollment
+	if err := client.request(ctx, "GET", "/agent-enrollments", nil, nil, "", &values, false); err != nil {
+		return 1, err
+	}
+	rows := [][]string{}
+	for _, v := range values {
+		rows = append(rows, []string{fmt.Sprint(v.ID), v.Prefix + "...", v.State, fmt.Sprintf("%d/%d", v.UsesTotal-v.UsesLeft, v.UsesTotal), when(v.ExpiresAt), str(v.Name), v.CreatedBy})
+	}
+	return 0, a.output(options, values, []string{"ID", "PREFIX", "STATE", "USED", "EXPIRES", "NAME", "BY"}, rows)
 }

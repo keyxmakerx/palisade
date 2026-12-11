@@ -6,7 +6,7 @@ use sqlx::any::AnyRow;
 use super::{Db, DbError, now_ms};
 use crate::auth::token::{hash_secret, random_secret};
 
-pub const SCOPES: [&str; 8] = [
+pub const SCOPES: [&str; 9] = [
     "scan:upload",
     "scan:path",
     "jobs:read",
@@ -15,6 +15,7 @@ pub const SCOPES: [&str; 8] = [
     "audit:read",
     "schedules:read",
     "schedules:write",
+    "agents:enroll",
 ];
 
 /// Every secret starts with this, so leaked tokens are easy to spot and grep.

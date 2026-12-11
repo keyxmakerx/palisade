@@ -118,6 +118,43 @@ impl Db {
         Ok((from_row(&row)?, secret))
     }
 
+    /// The agent that enrolled from this host (the stable id it sent), if any.
+    pub async fn agent_by_host(&self, host_id: &str) -> Result<Option<Agent>, DbError> {
+        let row = sqlx::query(self.sql(select!("WHERE host_id = ?")))
+            .bind(host_id)
+            .fetch_optional(self.pool())
+            .await?;
+        row.as_ref().map(from_row).transpose()
+    }
+
+    /// Create an agent for a host that enrolled with a code. Fails if the name or host id is taken.
+    pub async fn create_enrolled_agent(
+        &self,
+        name: &str,
+        created_by: &str,
+        host_id: &str,
+    ) -> Result<(Agent, String), DbError> {
+        let secret = format!("{SECRET_PREFIX}{}", random_secret());
+        let prefix: String = secret.chars().take(SECRET_PREFIX.len() + 4).collect();
+        sqlx::query(self.sql(
+            "INSERT INTO agents (name, token_hash, prefix, enabled, created_at, created_by, slots, online, host_id) \
+             VALUES (?, ?, ?, 1, ?, ?, 0, 0, ?)",
+        ))
+        .bind(name)
+        .bind(hash_secret(&secret))
+        .bind(&prefix)
+        .bind(now_ms())
+        .bind(created_by)
+        .bind(host_id)
+        .execute(self.pool())
+        .await?;
+        let row = sqlx::query(self.sql(select!("WHERE name = ?")))
+            .bind(name)
+            .fetch_one(self.pool())
+            .await?;
+        Ok((from_row(&row)?, secret))
+    }
+
     /// Replace an agent's secret; the old one stops working at once.
     pub async fn rotate_agent_secret(&self, id: i64) -> Result<Option<String>, DbError> {
         let secret = format!("{SECRET_PREFIX}{}", random_secret());

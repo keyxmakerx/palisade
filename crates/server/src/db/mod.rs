@@ -9,6 +9,7 @@ pub mod alerts;
 pub mod audit;
 pub mod canaries;
 pub mod endpoints;
+pub mod enrollments;
 pub mod falco;
 pub mod firewall;
 pub mod health;

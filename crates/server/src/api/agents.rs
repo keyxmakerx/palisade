@@ -8,11 +8,11 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Principal, Who, bad, err, forbidden, ok, unavailable, visible_job};
+use super::{Principal, Via, Who, bad, err, forbidden, ok, unavailable, visible_job};
 use crate::app::AppState;
 use crate::cron::Cron;
 use crate::db::agents::Agent;
@@ -566,4 +566,166 @@ pub async fn delete_schedule(
     p.audit(&st, "SCHEDULE_DELETE", None, Some(s.name.clone()))
         .await;
     axum::response::IntoResponse::into_response(StatusCode::NO_CONTENT)
+}
+
+// ---- enrollment codes ----
+
+/// Tokens need `agents:enroll` and no endpoint or path limits; a browser session must have
+/// confirmed it is its user in the last few minutes (step-up); Basic proves the password itself.
+fn may_enroll(st: &AppState, p: &Principal) -> Result<(), Response> {
+    p.require("agents:enroll")?;
+    if !reaches_agents(p) {
+        return Err(forbidden());
+    }
+    if matches!(p.via, Via::Cookie)
+        && !p
+            .session
+            .as_ref()
+            .is_some_and(|s| crate::web::mfa::is_confirmed(st, s))
+    {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "confirmation_required",
+            "Confirm it's you under Admin > Agents first; it lasts a few minutes.",
+        ));
+    }
+    Ok(())
+}
+
+fn enrollment_json(e: &crate::db::enrollments::Enrollment, now: i64) -> Value {
+    json!({
+        "id": e.id,
+        "prefix": e.prefix,
+        "uses_total": e.uses_total,
+        "uses_left": e.uses_left,
+        "expires_at": rfc3339(e.expires_at),
+        "name": e.name,
+        "allow": e.allow_hint,
+        "created_by": e.created_by,
+        "created_at": rfc3339(e.created_at),
+        "last_used_at": e.last_used_at.map(rfc3339),
+        "state": e.state(now),
+    })
+}
+
+#[derive(Deserialize)]
+pub struct EnrollmentRequest {
+    uses: Option<i64>,
+    ttl_minutes: Option<i64>,
+    name: Option<String>,
+    allow: Option<String>,
+}
+
+/// `POST /api/v1/agent-enrollments`: the code is in this answer only.
+pub async fn create_enrollment(
+    State(st): State<Arc<AppState>>,
+    p: Principal,
+    headers: HeaderMap,
+    body: Result<Json<EnrollmentRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Err(r) = may_enroll(&st, &p).and_then(|()| p.check_csrf(&headers)) {
+        return r;
+    }
+    let Ok(Json(req)) = body else {
+        return bad("Send JSON like {\"uses\": 1, \"ttl_minutes\": 60}.");
+    };
+    let creator_id = match &p.who {
+        Who::User(u) => Some(u.id.clone()),
+        Who::Token(t) => match t.created_by.as_deref() {
+            Some(n) => st.db.user_by_username(n).await.ok().flatten().map(|u| u.id),
+            None => None,
+        },
+    };
+    let by = p.name();
+    let made = crate::agent::enroll::create_code(
+        &st,
+        crate::agent::enroll::CodeRequest {
+            uses: req.uses,
+            ttl_minutes: req.ttl_minutes,
+            name: req.name.as_deref(),
+            allow: req.allow.as_deref(),
+            created_by: &by,
+            created_by_id: creator_id.as_deref(),
+        },
+    )
+    .await;
+    match made {
+        Ok((code, e)) => {
+            p.audit(
+                &st,
+                "AGENT_ENROLL_CODE_CREATE",
+                None,
+                Some(format!(
+                    "{}… ({} uses, until {})",
+                    e.prefix,
+                    e.uses_total,
+                    rfc3339(e.expires_at)
+                )),
+            )
+            .await;
+            let mut body = json!({
+                "id": e.id,
+                "code": code,
+                "expires_at": rfc3339(e.expires_at),
+                "prefix": e.prefix,
+                "uses": e.uses_total,
+            });
+            if let Some(u) = crate::agent::enroll::configured_url(&st.cfg) {
+                body["server_url"] = json!(u.as_str().trim_end_matches('/'));
+            }
+            ok(StatusCode::CREATED, body)
+        }
+        Err(m) if m == "Service unavailable." => unavailable(),
+        Err(m) => bad(&m),
+    }
+}
+
+/// `GET /api/v1/agent-enrollments`: codes from the last week, never the secrets.
+pub async fn list_enrollments(State(st): State<Arc<AppState>>, p: Principal) -> Response {
+    if let Err(r) = may_enroll(&st, &p) {
+        return r;
+    }
+    let Ok(list) = st.db.list_enrollments().await else {
+        return unavailable();
+    };
+    let now = now_ms();
+    ok(
+        StatusCode::OK,
+        Value::Array(list.iter().map(|e| enrollment_json(e, now)).collect()),
+    )
+}
+
+/// `DELETE /api/v1/agent-enrollments/{id}`: the code stops working at once.
+pub async fn revoke_enrollment(
+    State(st): State<Arc<AppState>>,
+    p: Principal,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = may_enroll(&st, &p).and_then(|()| p.check_csrf(&headers)) {
+        return r;
+    }
+    let not_found = || err(StatusCode::NOT_FOUND, "not_found", "No such open code.");
+    let Ok(id) = id.parse::<i64>() else {
+        return not_found();
+    };
+    let prefix = match st.db.enrollment(id).await {
+        Ok(Some(e)) => e.prefix,
+        Ok(None) => return not_found(),
+        Err(_) => return unavailable(),
+    };
+    match st.db.revoke_enrollment(id).await {
+        Ok(true) => {
+            p.audit(
+                &st,
+                "AGENT_ENROLL_CODE_REVOKE",
+                None,
+                Some(format!("{prefix}…")),
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => not_found(),
+        Err(_) => unavailable(),
+    }
 }

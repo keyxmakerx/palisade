@@ -59,6 +59,14 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/v1/jobs/{id}/cancel", post(agents::cancel))
         .route("/api/v1/agents", get(agents::list))
         .route(
+            "/api/v1/agent-enrollments",
+            get(agents::list_enrollments).post(agents::create_enrollment),
+        )
+        .route(
+            "/api/v1/agent-enrollments/{id}",
+            delete(agents::revoke_enrollment),
+        )
+        .route(
             "/api/v1/schedules",
             get(agents::list_schedules).post(agents::create_schedule),
         )
@@ -185,7 +193,9 @@ fn role_allows(role: Role, scope: &str) -> bool {
     match scope {
         "health:read" | "endpoints:read" => true,
         "jobs:read" | "scan:upload" | "scan:path" => role.allows(Role::Operator),
-        "audit:read" | "schedules:read" | "schedules:write" => role.allows(Role::Admin),
+        "audit:read" | "schedules:read" | "schedules:write" | "agents:enroll" => {
+            role.allows(Role::Admin)
+        }
         _ => false,
     }
 }

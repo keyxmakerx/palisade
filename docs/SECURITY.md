@@ -67,6 +67,15 @@ What counts as confirmation: a current authenticator code (if you have one), els
 - The 90 s rollback protects only this server, where the confirmation comes from your browser. On an agent's host it does not: the agent confirms over its own outgoing connection, which inbound rules never block. Instead the agent refuses any plan that closes its real SSH port (read from its `sshd_config`) to everyone, or touches a port in `AGENT_FIREWALL_PROTECT`.
 - "Protect this server" and "Protect this host" are admin-only form posts with the form token, and each press is audited (`PROTECT_SERVER`, `PROTECT_HOST`). They only add schedules and a watched folder inside `SCAN_ROOTS`. The watched folder is only the one the page offered; any other posted path is ignored.
 
+## Agent enrollment
+
+- An enrollment code is `pal_enroll_` plus 256 random bits. Only its SHA-256 is stored; the page and the API show it once. It works for a set number of hosts (default 1, at most 100) and a set time (default 60 minutes, at most 24 hours), and can be revoked.
+- When the server has its own TLS certificate, the code ends in `.` and that certificate's SHA-256. The agent checks the server against it during the TLS handshake, before it sends the code, so nothing is trusted on first use.
+- Making a code needs an admin who confirmed it is them in the last few minutes, an admin over HTTP Basic, or an API token with the `agents:enroll` scope and no endpoint or path limits.
+- `POST /agent/v1/enroll` needs no login: the code is the credential. It allows 10 attempts a minute per address and 60 overall, answers the same for wrong, expired, used-up and revoked codes, and audits each outcome without the code or the token. A use is spent by one conditional database update, so two hosts can never share the last use.
+- Enrolling the same host again finds its agent. Only `--force` gives it a new token, and only while that agent is offline, so a copied host id cannot take over a running host.
+- The agent writes its token to a file with mode 0600, through a temporary file, and prints nothing secret. Commands on the page read the code from a file, never from the command line.
+
 ## HTTP and host names
 
 - With `PUBLIC_URL` set, requests for any other host name get 421, which shuts out DNS rebinding. `localhost`, `127.0.0.1` and `[::1]` are always accepted; add other names (say the mesh IP your CLI uses) to `ALLOWED_HOSTS`. Health, metrics and agent routes are exempt.

@@ -1228,3 +1228,46 @@ async fn large_results_store_on_every_backend() {
         db.close().await;
     }
 }
+
+#[tokio::test]
+async fn enrollment_uses_are_spent_once_on_every_backend() {
+    use palisade::db::enrollments::NewEnrollment;
+    for db in databases().await {
+        let kind = db.kind();
+        let (secret, e) = db
+            .create_enrollment(NewEnrollment {
+                uses: 2,
+                ttl_minutes: 5,
+                name: Some("edge"),
+                allow_hint: None,
+                created_by: "admin",
+                created_by_id: None,
+            })
+            .await
+            .expect("create");
+        assert!(db.take_enrollment_use(e.id).await.expect("1"), "{kind:?}");
+        assert!(db.take_enrollment_use(e.id).await.expect("2"), "{kind:?}");
+        assert!(!db.take_enrollment_use(e.id).await.expect("3"), "{kind:?}");
+        db.refund_enrollment_use(e.id).await.expect("refund");
+        let got = db.enrollment_by_code(&secret).await.expect("q").expect("e");
+        assert_eq!(got.uses_left, 1, "{kind:?}");
+        assert!(db.revoke_enrollment(e.id).await.expect("revoke"));
+        assert!(!db.take_enrollment_use(e.id).await.expect("4"), "{kind:?}");
+        let host = new_id().replace('-', "");
+        let (a, _) = db
+            .create_enrolled_agent(&format!("e-{}", &host[..8]), "admin", &host)
+            .await
+            .expect("agent");
+        assert_eq!(
+            db.agent_by_host(&host).await.expect("q").map(|x| x.id),
+            Some(a.id)
+        );
+        assert!(
+            db.create_enrolled_agent(&format!("f-{}", &host[..8]), "admin", &host)
+                .await
+                .is_err(),
+            "one agent per host id, {kind:?}"
+        );
+        db.close().await;
+    }
+}

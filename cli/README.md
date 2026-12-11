@@ -115,6 +115,8 @@ clamctl jobs get JOB_ID
 clamctl jobs watch JOB_ID --interval 2s --timeout 30m
 clamctl jobs cancel JOB_ID
 clamctl agents list
+clamctl agents enroll-code --out ./enroll-code --uses 1 --ttl 60
+clamctl agents codes
 clamctl scan path /data/media --agent nas --wait
 clamctl schedules list
 clamctl schedules add nightly --cron '0 3 * * *' --path /data --agent nas --eicar
