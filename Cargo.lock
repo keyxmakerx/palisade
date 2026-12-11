@@ -483,51 +483,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "palisade"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "argon2",
- "askama",
- "axum",
- "axum-server",
- "base64 0.22.1",
- "bcrypt",
- "ciborium",
- "clamd",
- "palisade",
- "clap",
- "futures-core",
- "http-body-util",
- "inotify",
- "jiff",
- "ldap3",
- "qrcode",
- "rand 0.9.5",
- "rcgen",
- "regex",
- "reqwest",
- "ring",
- "rust-embed",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sqlx",
- "subtle",
- "thiserror",
- "tokio",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
- "webpki-roots",
- "zbus",
-]
-
-[[package]]
 name = "clap"
 version = "4.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1801,6 +1756,51 @@ checksum = "9aa2b01e1d916879f73a53d01d1d6cee68adbb31d6d9177a8cfce093cced1d50"
 dependencies = [
  "futures-core",
  "pin-project-lite",
+]
+
+[[package]]
+name = "palisade"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "argon2",
+ "askama",
+ "axum",
+ "axum-server",
+ "base64 0.22.1",
+ "bcrypt",
+ "ciborium",
+ "clamd",
+ "clap",
+ "futures-core",
+ "http-body-util",
+ "inotify",
+ "jiff",
+ "ldap3",
+ "palisade",
+ "qrcode",
+ "rand 0.9.5",
+ "rcgen",
+ "regex",
+ "reqwest",
+ "ring",
+ "rust-embed",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "webpki-roots",
+ "zbus",
 ]
 
 [[package]]
