@@ -840,7 +840,9 @@ mod tests {
     #[tokio::test]
     async fn refused_and_silent_close_are_transient() {
         // A port that was just free: nothing listens there.
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let port = l.local_addr().expect("addr").port();
         drop(l);
         let c = Client::new(
@@ -854,7 +856,9 @@ mod tests {
         assert_eq!(e.fault(), Fault::Refused, "{e}");
 
         // Accepts, reads the command, closes without a word.
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let port = l.local_addr().expect("addr").port();
         tokio::spawn(async move {
             while let Ok((mut s, _)) = l.accept().await {
