@@ -98,6 +98,8 @@ pub const ALLOW_CHOICES: [(&str, &str, bool); 7] = [
     ("quarantine", "Move infected files into quarantine", false),
 ];
 
+const CONFIRM_FIRST: &str = "Confirm it's you first (at the top of this page), then try again.";
+
 /// The folder an agent scans unless the form names another.
 const DEFAULT_FOLDER: &str = "/data";
 
@@ -115,6 +117,8 @@ struct AgentsPage {
     no_https: bool,
     allow_choices: &'static [(&'static str, &'static str, bool)],
     default_folder: &'static str,
+    /// "Confirm it's you": adding an agent or a new token needs it (step-up).
+    confirm: super::mfa::ConfirmView,
 }
 
 async fn page(State(st): State<Arc<AppState>>, auth: Auth, headers: HeaderMap) -> Response {
@@ -122,10 +126,17 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth, headers: HeaderMap) -
         Ok(x) => x,
         Err(r) => return r,
     };
-    show(&st, &headers, Nav::new("agents", &s, &u), None).await
+    let confirm = super::mfa::confirm_view(&st, &s, &u, "/admin/agents").await;
+    show(&st, &headers, Nav::new("agents", &s, &u), None, confirm).await
 }
 
-async fn show(st: &AppState, h: &HeaderMap, nav: Nav, enroll: Option<Enroll>) -> Response {
+async fn show(
+    st: &AppState,
+    h: &HeaderMap,
+    nav: Nav,
+    enroll: Option<Enroll>,
+    confirm: super::mfa::ConfirmView,
+) -> Response {
     let Ok(list) = st.db.list_agents().await else {
         return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
     };
@@ -198,6 +209,7 @@ async fn show(st: &AppState, h: &HeaderMap, nav: Nav, enroll: Option<Enroll>) ->
             server,
             allow_choices: &ALLOW_CHOICES,
             default_folder: DEFAULT_FOLDER,
+            confirm,
         },
     )
 }
@@ -217,7 +229,8 @@ async fn result(
     let mut nav = Nav::new("agents", s, me);
     nav.error = error;
     nav.success = success;
-    show(st, h, nav, Some(enroll)).await
+    let confirm = super::mfa::confirm_view(st, s, me, "/admin/agents").await;
+    show(st, h, nav, Some(enroll), confirm).await
 }
 
 /// A server address that drops into the agent's compose file as is: http(s),
@@ -507,6 +520,9 @@ async fn create(
         Ok(x) => x,
         Err(r) => return r,
     };
+    if !super::mfa::is_confirmed(&st, &s) {
+        return result(&st, &s, &me, Some(CONFIRM_FIRST.into()), None, None).await;
+    }
     let (name, choices) = match parse_create(&st, &headers, &f) {
         Ok(x) => x,
         Err(m) => return result(&st, &s, &me, Some(m), None, None).await,
@@ -623,6 +639,9 @@ async fn rotate(
     }) else {
         return result(&st, &s, &me, Some("Unknown agent.".into()), None, None).await;
     };
+    if !super::mfa::is_confirmed(&st, &s) {
+        return result(&st, &s, &me, Some(CONFIRM_FIRST.into()), None, None).await;
+    }
     match st.db.rotate_agent_secret(a.id).await {
         Ok(Some(secret)) => {
             audit(&st, &me, &info, "AGENT_ROTATE", a.name.clone()).await;

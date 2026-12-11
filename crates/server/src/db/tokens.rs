@@ -31,6 +31,8 @@ pub struct ApiToken {
     /// None: every SCAN_ROOT.
     pub path_roots: Option<Vec<String>>,
     pub created_by: Option<String>,
+    /// The creator's user id; None for an old token whose creator could not be tied to a user (refused).
+    pub created_by_user_id: Option<String>,
     pub created_at: i64,
     pub expires_at: Option<i64>,
     pub revoked_at: Option<i64>,
@@ -52,6 +54,7 @@ pub struct NewToken<'a> {
     pub scopes: &'a [String],
     pub endpoint_ids: Option<&'a [i64]>,
     pub path_roots: Option<&'a [String]>,
+    /// The creating user's name; the token also stores that user's id, looked up now.
     pub created_by: &'a str,
     pub expires_at: Option<i64>,
 }
@@ -74,6 +77,7 @@ fn from_row(r: &AnyRow) -> Result<ApiToken, DbError> {
         endpoint_ids: eps.map(|s| serde_json::from_str(&s).unwrap_or_default()),
         path_roots: roots.map(|s| serde_json::from_str(&s).unwrap_or_default()),
         created_by: r.try_get("created_by")?,
+        created_by_user_id: r.try_get("created_by_user_id")?,
         created_at: r.try_get("created_at")?,
         expires_at: r.try_get("expires_at")?,
         revoked_at: r.try_get("revoked_at")?,
@@ -95,7 +99,8 @@ impl Db {
             .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".into()));
         sqlx::query(self.sql(
             "INSERT INTO api_tokens (label, token_hash, prefix, scopes, endpoint_ids, path_roots, created_by, \
-             created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             created_by_user_id, created_at, expires_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT id FROM users WHERE username = ?), ?, ?)",
         ))
         .bind(t.label)
         .bind(&hash)
@@ -104,13 +109,14 @@ impl Db {
         .bind(eps)
         .bind(roots)
         .bind(t.created_by)
+        .bind(t.created_by)
         .bind(now_ms())
         .bind(t.expires_at)
         .execute(self.pool())
         .await?;
         let row = sqlx::query(self.sql(
-            "SELECT id, label, prefix, scopes, endpoint_ids, path_roots, created_by, created_at, \
-             expires_at, revoked_at, last_used_at FROM api_tokens WHERE token_hash = ?",
+            "SELECT id, label, prefix, scopes, endpoint_ids, path_roots, created_by, created_by_user_id, \
+             created_at, expires_at, revoked_at, last_used_at FROM api_tokens WHERE token_hash = ?",
         ))
         .bind(&hash)
         .fetch_one(self.pool())
@@ -124,8 +130,8 @@ impl Db {
             return Ok(None);
         }
         let row = sqlx::query(self.sql(
-            "SELECT id, label, prefix, scopes, endpoint_ids, path_roots, created_by, created_at, \
-             expires_at, revoked_at, last_used_at FROM api_tokens WHERE token_hash = ?",
+            "SELECT id, label, prefix, scopes, endpoint_ids, path_roots, created_by, created_by_user_id, \
+             created_at, expires_at, revoked_at, last_used_at FROM api_tokens WHERE token_hash = ?",
         ))
         .bind(hash_secret(secret))
         .fetch_optional(self.pool())
@@ -149,8 +155,8 @@ impl Db {
 
     pub async fn list_tokens(&self) -> Result<Vec<ApiToken>, DbError> {
         let rows = sqlx::query(self.sql(
-            "SELECT id, label, prefix, scopes, endpoint_ids, path_roots, created_by, created_at, \
-             expires_at, revoked_at, last_used_at FROM api_tokens ORDER BY id DESC",
+            "SELECT id, label, prefix, scopes, endpoint_ids, path_roots, created_by, created_by_user_id, \
+             created_at, expires_at, revoked_at, last_used_at FROM api_tokens ORDER BY id DESC",
         ))
         .fetch_all(self.pool())
         .await?;

@@ -557,10 +557,48 @@ async fn endpoints_are_validated_and_allowlisted() {
     assert!(html.contains("unreachable") && html.contains("no response"));
 }
 
+/// "Confirm it's you" with the admin's password, as the step-up box on the page does.
+async fn confirm_admin(app: &Router, c: &str, t: &str, next: &str) {
+    let res = app
+        .clone()
+        .oneshot(form(
+            "/account/confirm",
+            &format!("_csrf={t}&next={next}&proof={}", urlencode(pw())),
+            Some(c),
+        ))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(res.headers()[header::LOCATION], next);
+}
+
 #[tokio::test]
 async fn admin_issues_and_revokes_tokens() {
     let (app, st) = app().await;
     let (c, t) = admin_cookie(&st).await;
+    // A new credential needs a fresh "Confirm it's you" first (step-up).
+    let html = body(
+        app.clone()
+            .oneshot(get("/admin/api-tokens", Some(&c)))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(html.contains("Confirm it") && html.contains("issuing an API token"));
+    let res = send(
+        app.clone(),
+        form(
+            "/admin/api-tokens",
+            &format!("_csrf={t}&label=ci&scope=jobs%3Aread"),
+            Some(&c),
+        ),
+    )
+    .await
+    .expect("res");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(body(res).await.contains("s you first"));
+    assert!(st.db.list_tokens().await.expect("list").is_empty());
+    confirm_admin(&app, &c, &t, "/admin/api-tokens").await;
     let res = send(
         app.clone(),
         form(
@@ -619,6 +657,13 @@ async fn admin_adds_an_agent_and_targets_it() {
         let c = c.clone();
         async move { send(app, form(&uri, &b, Some(&c))).await.expect("res") }
     };
+    // Adding an agent creates a credential: refused until "Confirm it's you" (step-up).
+    let res = post("/admin/agents".into(), format!("_csrf={t}&name=nas-2")).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let html = body(res).await;
+    assert!(html.contains("s you first") && html.contains("adding an agent"));
+    assert!(st.db.list_agents().await.expect("list").is_empty());
+    confirm_admin(&app, &c, &t, "/admin/agents").await;
     let res = post("/admin/agents".into(), format!("_csrf={t}&name=bad%20name")).await;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     let res = post("/admin/agents".into(), format!("_csrf={t}&name=nas-2")).await;
@@ -713,6 +758,26 @@ async fn admin_adds_an_agent_and_targets_it() {
         "EICAR control goes to the agent"
     );
 
+    // A new token is a new credential too: another session that has not confirmed is refused.
+    let (c2, t2) = admin_cookie(&st).await;
+    let before = st.db.agent(a.id).await.expect("q").expect("agent").prefix;
+    let res = send(
+        app.clone(),
+        form(
+            &format!("/admin/agents/{}/rotate", a.id),
+            &format!("_csrf={t2}"),
+            Some(&c2),
+        ),
+    )
+    .await
+    .expect("res");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(body(res).await.contains("s you first"));
+    assert_eq!(
+        st.db.agent(a.id).await.expect("q").expect("agent").prefix,
+        before,
+        "token unchanged"
+    );
     let res = post(
         format!("/admin/agents/{}/rotate", a.id),
         format!("_csrf={t}"),
@@ -763,6 +828,7 @@ async fn agent_setup_uses_public_url_https_and_the_ticked_permissions() {
     );
     assert!(!html.contains("Agents need HTTPS."));
     assert!(html.contains("name=\"allow\" value=\"firewall\""));
+    confirm_admin(&app, &c, &t, "/admin/agents").await;
 
     let res = app
         .clone()

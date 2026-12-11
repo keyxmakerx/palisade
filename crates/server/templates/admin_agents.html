@@ -32,6 +32,7 @@
 </details>
 {% endif %}
 </div></section>{% endif %}
+{% include "_confirm.html" %}
 <details class="card add-panel mt-3" id="add-agent"{% if rows.is_empty() || nav.error.is_some() %} open{% endif %}>
 <summary class="card-head"><h2 class="card-title"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Add agent") }}</h2><span class="card-sub">{{ nav.t("You get a one-time token and a ready compose file for the agent host.") }}</span><i class="fas fa-chevron-down add-panel-chevron" aria-hidden="true"></i></summary>
 <div class="card-body">

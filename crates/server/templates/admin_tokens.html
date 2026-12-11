@@ -12,7 +12,9 @@
 <details class="card add-panel mt-3" id="issue-token"{% if tokens.is_empty() || nav.error.is_some() %} open{% endif %}>
 <summary class="card-head"><h2 class="card-title"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Issue token") }}</h2><span class="card-sub">{{ nav.t("The secret is shown once, right after you issue it.") }}</span><i class="fas fa-chevron-down add-panel-chevron" aria-hidden="true"></i></summary>
 <div class="card-body">
-<form method="post" action="/admin/api-tokens" class="form-stack">
+<p class="small text-muted">{{ nav.t("A token stops working once the admin who issued it is deleted, disabled or no longer an admin. Tokens from SSO and LDAP admins also stop after this many days without a sign-in there:") }} {{ idle_days }}.</p>
+{% include "_confirm.html" %}
+<form method="post" action="/admin/api-tokens" class="form-stack mt-3">
 <input type="hidden" name="_csrf" value="{{ nav.csrf }}">
 <div class="form-grid">
 <div class="field"><label class="form-label" for="tl">{{ nav.t("Label") }}</label><input class="form-control" id="tl" name="label" required maxlength="100" autocomplete="off" placeholder="{{ nav.t("nas-backup-check") }}"></div>
@@ -39,13 +41,13 @@
 <tbody>
 {% for t in tokens %}<tr>
 <td><strong>{{ t.label }}</strong> <code class="small">{{ t.prefix }}…</code>
-{% if t.state == "active" %}<span class="badge badge-ok">{{ nav.t("active") }}</span>{% else %}<span class="badge badge-muted">{{ t.state }}</span>{% endif %}
+{% if t.state == "active" %}<span class="badge badge-ok">{{ nav.t("active") }}</span>{% else if t.state == "inactive" %}<span class="badge badge-warn">{{ nav.t("inactive") }}</span> <span class="small text-muted">{% if t.why == "creator deleted" %}{{ nav.t("the admin who issued it was deleted") }}{% else if t.why == "creator disabled" %}{{ nav.t("the admin who issued it is disabled") }}{% else if t.why == "creator no longer admin" %}{{ nav.t("the admin who issued it is no longer an admin") }}{% else if t.why == "creator unknown" %}{{ nav.t("issued before the upgrade by an account that no longer exists") }}{% else if t.why == "unavailable" %}{{ nav.t("could not be checked") }}{% else %}{{ nav.t("the admin who issued it has not signed in at the provider recently") }}{% endif %}</span>{% else %}<span class="badge badge-muted">{{ t.state }}</span>{% endif %}
 {% if !t.limits.is_empty() %}<div class="small text-muted">{{ t.limits }}</div>{% endif %}</td>
 <td class="small"><div class="scope-list">{% for sc in t.scopes.split_whitespace() %}<code class="scope">{{ sc }}</code>{% endfor %}</div></td>
 <td class="small text-nowrap tabular">{{ t.created }}</td>
 <td class="small text-nowrap tabular">{{ t.expires }}</td>
 <td class="small text-nowrap tabular">{{ t.last_used }}</td>
-<td>{% if t.state == "active" %}<div class="row-actions"><details class="confirm"><summary class="btn btn-sm btn-outline-danger">{{ nav.t("Revoke") }}</summary><div class="confirm-box"><p>{{ nav.t("Revoke") }} {{ t.label }}{{ nav.t("? Anything using it stops working at once. This can't be undone.") }}</p><form method="post" action="/admin/api-tokens/{{ t.id }}/revoke"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-danger" type="submit">{{ nav.t("Revoke token") }}</button></form></div></details></div>{% endif %}</td>
+<td>{% if t.state == "active" || t.state == "inactive" %}<div class="row-actions"><details class="confirm"><summary class="btn btn-sm btn-outline-danger">{{ nav.t("Revoke") }}</summary><div class="confirm-box"><p>{{ nav.t("Revoke") }} {{ t.label }}{{ nav.t("? Anything using it stops working at once. This can't be undone.") }}</p><form method="post" action="/admin/api-tokens/{{ t.id }}/revoke"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-danger" type="submit">{{ nav.t("Revoke token") }}</button></form></div></details></div>{% endif %}</td>
 </tr>{% else %}<tr><td colspan="6"><div class="empty-state empty-inline"><i class="fas fa-key empty-state-icon" aria-hidden="true"></i><p class="empty-state-title">{{ nav.t("No tokens yet.") }}</p><p class="empty-state-text">{{ nav.t("Issue one below for each script or tool, with only the scopes it needs.") }}</p></div></td></tr>{% endfor %}
 </tbody></table>
 </div></section>

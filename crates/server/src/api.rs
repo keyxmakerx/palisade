@@ -92,15 +92,46 @@ pub fn err(status: StatusCode, code: &str, message: &str) -> Response {
         .into_response()
 }
 
-/// A token works only while the admin who made it still exists and is enabled (sa4).
-async fn creator_active(st: &AppState, t: &ApiToken) -> bool {
-    let Some(name) = t.created_by.as_deref() else {
-        return false;
+/// A token works only while the admin who made it still is one (sa4, A2): the
+/// creator is found by user id, never by name, so a deleted and recreated
+/// username does not revive it. A creator who signs in through SSO or LDAP must
+/// also have signed in there within SSO_TOKEN_IDLE_DAYS, since Palisade cannot
+/// ask the provider whether the account still exists.
+pub async fn creator_active(st: &AppState, t: &ApiToken) -> bool {
+    creator_problem(st, t).await.is_none()
+}
+
+/// The database could not answer; the request fails without judging the token.
+const UNAVAILABLE: &str = "unavailable";
+
+/// Why a token's creator no longer vouches for it, or None while it does.
+pub async fn creator_problem(st: &AppState, t: &ApiToken) -> Option<&'static str> {
+    // Old tokens the upgrade could not tie to an existing user stay refused.
+    let Some(id) = t.created_by_user_id.as_deref() else {
+        return Some("creator unknown");
     };
-    matches!(
-        st.db.user_by_username(name).await,
-        Ok(Some(u)) if u.enabled && u.role == Role::Admin
-    )
+    let u = match st.db.user_by_id(id).await {
+        Ok(Some(u)) => u,
+        Ok(None) => return Some("creator deleted"),
+        Err(_) => return Some(UNAVAILABLE),
+    };
+    if !u.enabled {
+        return Some("creator disabled");
+    }
+    if u.role != Role::Admin {
+        return Some("creator no longer admin");
+    }
+    let seen = match st.db.identity_last_seen(&u.id).await {
+        Ok(s) => s,
+        Err(_) => return Some(UNAVAILABLE),
+    };
+    if seen.is_some() || u.is_external() {
+        let window = i64::from(st.cfg.sso_token_idle_days) * 86_400_000;
+        if seen.is_none_or(|at| now_ms() - at > window) {
+            return Some("creator has not signed in at the provider recently");
+        }
+    }
+    None
 }
 
 fn ok(status: StatusCode, body: Value) -> Response {
@@ -263,8 +294,19 @@ impl FromRequestParts<Arc<AppState>> for Principal {
         let (who, via) = match authz {
             Some(a) if a.len() > 7 && a[..7].eq_ignore_ascii_case("bearer ") => {
                 match st.db.token_by_secret(a[7..].trim()).await {
-                    Ok(Some(t)) if creator_active(st, &t).await => (Who::Token(t), Via::Bearer),
-                    Ok(_) => {
+                    Ok(Some(t)) => match creator_problem(st, &t).await {
+                        None => (Who::Token(t), Via::Bearer),
+                        Some(UNAVAILABLE) => return Err(unavailable()),
+                        Some(why) => {
+                            tracing::warn!(event = "auth.token_creator_inactive", ip = %ip, token_id = t.id, reason = why, "API token refused: its creator no longer vouches for it");
+                            return Err(err(
+                                StatusCode::UNAUTHORIZED,
+                                "invalid_token",
+                                "Missing, invalid or expired bearer token.",
+                            ));
+                        }
+                    },
+                    Ok(None) => {
                         tracing::warn!(event = "auth.failed", ip = %ip, transport = "API_TOKEN", "invalid, expired or revoked API token");
                         return Err(err(
                             StatusCode::UNAUTHORIZED,
@@ -1072,6 +1114,21 @@ fn admin_session(p: &Principal) -> Result<&User, Response> {
     }
 }
 
+/// A new credential needs the same fresh proof as other sensitive admin changes
+/// (step-up): a browser session must have used "Confirm it's you" in the last few
+/// minutes. HTTP Basic carries the password on this very request, which is that proof.
+fn fresh_proof(st: &AppState, p: &Principal) -> Result<(), Response> {
+    match (&p.via, &p.session) {
+        (Via::Basic, _) => Ok(()),
+        (Via::Cookie, Some(s)) if crate::web::mfa::is_confirmed(st, s) => Ok(()),
+        _ => Err(err(
+            StatusCode::FORBIDDEN,
+            "confirmation_required",
+            "Confirm it's you first (Admin > API tokens), then try again within a few minutes.",
+        )),
+    }
+}
+
 async fn list_tokens(State(st): State<Arc<AppState>>, p: Principal) -> Response {
     if let Err(r) = admin_session(&p) {
         return r;
@@ -1165,6 +1222,9 @@ async fn create_token(
         Err(r) => return r,
     };
     if let Err(r) = p.check_csrf(&headers) {
+        return r;
+    }
+    if let Err(r) = fresh_proof(&st, &p) {
         return r;
     }
     let Ok(Json(req)) = body else {

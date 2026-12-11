@@ -544,6 +544,16 @@ pub struct Config {
     #[arg(long, env = "SSO_SESSION_MINUTES", default_value_t = 60, global = true)]
     pub sso_session_minutes: u32,
 
+    /// API tokens made by an SSO or LDAP user stop working this many days after that user's last sign-in.
+    #[arg(
+        long,
+        env = "SSO_TOKEN_IDLE_DAYS",
+        default_value_t = 30,
+        value_parser = clap::value_parser!(u32).range(1..=365),
+        global = true
+    )]
+    pub sso_token_idle_days: u32,
+
     /// Admins with a local password must set up an authenticator app or passkey before using the app.
     #[arg(
         long,

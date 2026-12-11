@@ -20,6 +20,8 @@ use crate::db::sessions::Session;
 use crate::db::tokens::{NewToken, SCOPES};
 use crate::db::users::User;
 
+const CONFIRM_FIRST: &str = "Confirm it's you first, then issue the token.";
+
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/admin/api-tokens", get(page).post(create))
@@ -36,6 +38,8 @@ pub struct TokenRow {
     expires: String,
     last_used: String,
     state: &'static str,
+    /// Why an unexpired token is refused (its creator), or empty.
+    why: &'static str,
 }
 
 #[derive(Template)]
@@ -47,6 +51,8 @@ struct TokensPage {
     scopes: [&'static str; 8],
     roots: String,
     secret: Option<String>,
+    confirm: super::mfa::ConfirmView,
+    idle_days: u32,
 }
 
 async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
@@ -54,10 +60,10 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
         Ok(x) => x,
         Err(r) => return r,
     };
-    show(&st, Nav::new("tokens", &s, &u), None).await
+    show(&st, &s, &u, Nav::new("tokens", &s, &u), None).await
 }
 
-async fn show(st: &AppState, nav: Nav, secret: Option<String>) -> Response {
+async fn show(st: &AppState, s: &Session, u: &User, nav: Nav, secret: Option<String>) -> Response {
     let (Ok(list), Ok(endpoints)) = (st.db.list_tokens().await, st.db.list_endpoints().await)
     else {
         return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
@@ -74,9 +80,15 @@ async fn show(st: &AppState, nav: Nav, secret: Option<String>) -> Response {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let tokens = list
-        .iter()
-        .map(|t| {
+    let mut tokens = Vec::with_capacity(list.len());
+    for t in &list {
+        // A live token whose creator no longer vouches for it is refused; say why.
+        let stale = if t.active(now) {
+            crate::api::creator_problem(st, t).await
+        } else {
+            None
+        };
+        tokens.push({
             let mut limits = Vec::new();
             if let Some(ids) = &t.endpoint_ids {
                 limits.push(format!("endpoints: {}", names(ids)));
@@ -99,14 +111,17 @@ async fn show(st: &AppState, nav: Nav, secret: Option<String>) -> Response {
                 last_used: t.last_used_at.map_or_else(|| "never".into(), fmt_ts),
                 state: if t.revoked_at.is_some() {
                     "revoked"
-                } else if t.active(now) {
-                    "active"
-                } else {
+                } else if !t.active(now) {
                     "expired"
+                } else if stale.is_some() {
+                    "inactive"
+                } else {
+                    "active"
                 },
+                why: stale.unwrap_or_default(),
             }
-        })
-        .collect();
+        });
+    }
     let status = if nav.error.is_some() {
         StatusCode::BAD_REQUEST
     } else {
@@ -127,6 +142,8 @@ async fn show(st: &AppState, nav: Nav, secret: Option<String>) -> Response {
                 .collect::<Vec<_>>()
                 .join(", "),
             secret,
+            confirm: super::mfa::confirm_view(st, s, u, "/admin/api-tokens").await,
+            idle_days: st.cfg.sso_token_idle_days,
         },
     )
 }
@@ -146,7 +163,7 @@ async fn result(
     let mut nav = Nav::new("tokens", s, me);
     nav.error = error;
     nav.success = success;
-    show(st, nav, secret).await
+    show(st, s, me, nav, secret).await
 }
 
 async fn create(
@@ -161,6 +178,10 @@ async fn create(
         Ok(x) => x,
         Err(r) => return r,
     };
+    // A new credential needs a fresh "Confirm it's you" (step-up).
+    if !super::mfa::is_confirmed(&st, &s) {
+        return result(&st, &s, &me, Some(CONFIRM_FIRST.into()), None, None).await;
+    }
     let label = get1("label").unwrap_or_default();
     let scopes: Vec<String> = f
         .iter()
