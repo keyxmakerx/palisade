@@ -379,7 +379,7 @@ enum Target {
 }
 
 /// Queue the EICAR control for an agent, next to the run's path jobs.
-async fn queue_control(st: &AppState, s: &Schedule, agent_id: i64) {
+pub async fn queue_control(st: &AppState, s: &Schedule, agent_id: i64) {
     let by = format!("schedule:{}", s.name);
     if let Err(e) = st
         .db
@@ -406,6 +406,7 @@ pub async fn control_done(
     ep: &str,
     result: Option<Result<clamd::ScanReport, clamd::Error>>,
 ) -> bool {
+    let answered = matches!(result, Some(Ok(_)));
     let (ok, outcome) = match result {
         Some(Ok(r)) if r.detections.iter().any(|d| !d.is_limit_exceeded()) => (
             true,
@@ -454,10 +455,9 @@ pub async fn control_done(
         );
     }
     st.metrics.record(job, &outcome, None);
-    if !ok {
-        st.notifier
-            .notify(scan::event("eicar.control_failed", job, ep, &outcome));
-    }
+    // Alerts once when a host starts failing and once when it passes again.
+    let failed = scan::event("eicar.control_failed", job, ep, &outcome);
+    crate::health::eicar_result(st, job, ep, ok, answered, failed).await;
     ok
 }
 

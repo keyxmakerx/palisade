@@ -20,6 +20,7 @@ pub mod db;
 pub mod falco;
 pub mod firewall;
 pub mod fsevents;
+pub mod health;
 pub mod healthcheck;
 pub mod hostchecks;
 pub mod hostsetup;

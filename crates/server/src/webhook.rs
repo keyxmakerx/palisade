@@ -481,6 +481,13 @@ fn severity(e: &Event) -> u8 {
         ("falco.alert", _) if matches!(e.kind.as_str(), "CRITICAL" | "ALERT" | "EMERGENCY") => 5,
         ("falco.alert" | "crowdsec.lapi_down", _) => 4,
         ("crowdsec.lapi_up", _) => 2,
+        (h, _) if h.starts_with("health.") => {
+            if crate::health::is_problem(h) {
+                4
+            } else {
+                2
+            }
+        }
         ("eicar.control_failed" | "integrity.findings", _) | (_, jobs::VIRUS_FOUND) => 4,
         ("test", _) | (_, jobs::ERROR) => 3,
         _ if e.file_errors > 0 => 3,
@@ -516,6 +523,7 @@ fn title(e: &Event) -> String {
         ("incident.correlated", _) => format!("Incident on {}", e.endpoint),
         ("crowdsec.lapi_down", _) => "CrowdSec LAPI unreachable".to_owned(),
         ("crowdsec.lapi_up", _) => "CrowdSec LAPI reachable again".to_owned(),
+        (h, _) if h.starts_with("health.") => crate::health::title(e),
         ("integrity.findings", _) => format!(
             "{} found changes on {}",
             e.kind.to_ascii_lowercase(),
@@ -581,6 +589,11 @@ fn discord_text(e: &Event) -> String {
             "**CrowdSec LAPI reachable again** at `{}`.",
             clean(&e.target)
         ),
+        (h, _) if h.starts_with("health.") => format!(
+            "**{}**\n{}",
+            clean(&crate::health::title(e)),
+            clean(e.error.as_deref().unwrap_or(""))
+        ),
         ("falco.alert", _) => format!(
             "**Falco {}** on `{}`: {}",
             e.kind.to_ascii_lowercase(),
@@ -635,7 +648,10 @@ fn discord_text(e: &Event) -> String {
         Some(m) if e.event == "integrity.findings" => {
             lines.extend(m.lines().map(|f| format!("- `{}`", clean(f))));
         }
-        Some(m) if !matches!(e.event, "canary.tripped" | "crowdsec.lapi_down") => {
+        Some(m)
+            if !matches!(e.event, "canary.tripped" | "crowdsec.lapi_down")
+                && !e.event.starts_with("health.") =>
+        {
             lines.push(format!("Reason: {}", clean(m)))
         }
         _ => {}
