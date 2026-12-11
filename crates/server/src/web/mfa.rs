@@ -269,6 +269,7 @@ pub(crate) async fn confirm_view(
 pub(crate) fn confirm_next(raw: &str) -> &'static str {
     match raw {
         "/admin/users" => "/admin/users",
+        "/admin/integrations" => "/admin/integrations",
         _ => "/account/security",
     }
 }

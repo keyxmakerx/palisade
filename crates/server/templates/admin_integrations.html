@@ -3,26 +3,83 @@
 {% block content %}
 <div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Integrations") }}</h1>
 <p class="page-sub">{{ nav.t("Where alerts go, and how Prometheus and Grafana read Palisade's metrics.") }}</p></div>
-{% if !targets.is_empty() %}<div class="page-actions"><form method="post" action="/admin/integrations/webhook/test"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-primary" type="submit"><i class="fas fa-paper-plane" aria-hidden="true"></i> {{ nav.t("Send test message") }}</button></form></div>{% endif %}</div>
+{% if self.any() %}<div class="page-actions"><form method="post" action="/admin/integrations/webhook/test"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-primary" type="submit"><i class="fas fa-paper-plane" aria-hidden="true"></i> {{ nav.t("Send test message") }}</button></form></div>{% endif %}</div>
+{% if env_set && !ui.is_empty() %}<div class="callout callout-warn mt-3" role="status"><i class="fas fa-lock callout-icon" aria-hidden="true"></i><div class="callout-body"><code>WEBHOOK_URL</code> {{ nav.t("is set in the environment, so the destinations added here are not used. Remove it to use them.") }}</div></div>{% endif %}
+{% if !env_set || !ui.is_empty() %}{% include "_confirm.html" %}{% endif %}
+{% if !env_set %}<details class="card add-panel mt-3" id="add-alert"{% if !self.any() || nav.error.is_some() %} open{% endif %}>
+<summary class="card-head"><h2 class="card-title"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Add alert destination") }}</h2><span class="card-sub">{{ nav.t("Webhook, Discord, Slack, Mattermost, ntfy or Gotify; up to") }} {{ max }}.</span><i class="fas fa-chevron-down add-panel-chevron" aria-hidden="true"></i></summary>
+<div class="card-body">
+{% if can_add %}<form method="post" action="/admin/integrations/alerts" class="form-stack">
+<input type="hidden" name="_csrf" value="{{ nav.csrf }}">
+<div class="form-grid">
+<div class="field"><label class="form-label" for="an">{{ nav.t("Name") }}</label><input class="form-control" id="an" name="name" required maxlength="64" placeholder="{{ nav.t("Phone") }}" autocomplete="off"></div>
+<div class="field"><label class="form-label" for="ak">{{ nav.t("Kind") }}</label><select class="form-select" id="ak" name="format">{% for f in formats %}<option value="{{ f.0 }}">{{ f.1 }}</option>{% endfor %}</select></div>
+<div class="field field-wide"><label class="form-label" for="au">{{ nav.t("URL") }}</label><input class="form-control" id="au" name="url" required maxlength="2048" placeholder="https://ntfy.sh/my-topic" autocomplete="off" spellcheck="false" aria-describedby="au-help">
+<div class="form-text" id="au-help">{{ nav.t("Stored encrypted and never shown again. An ntfy URL ends with the topic; a Gotify URL needs ?token= or the token below. A receiver on your network also needs WEBHOOK_ALLOWED_CIDRS.") }}</div></div>
+<div class="field field-wide"><label class="form-label" for="at">{{ nav.t("Token (optional)") }}</label><input class="form-control" id="at" name="token" type="password" maxlength="1024" autocomplete="new-password" spellcheck="false" aria-describedby="at-help">
+<div class="form-text" id="at-help">{{ nav.t("Sent as a bearer token, for JSON, ntfy or Gotify receivers that ask for one. Stored encrypted.") }}</div></div>
+</div>
+<fieldset class="form-section"><legend class="form-section-title">{{ nav.t("Sends") }}</legend>
+<div class="check-grid">
+<label class="form-check"><input class="form-check-input" type="checkbox" name="scans" value="1" checked> {{ nav.t("Detections, failed scans and unscannable files") }}</label>
+<label class="form-check"><input class="form-check-input" type="checkbox" name="clean" value="1"{% if all %} checked{% endif %}> {{ nav.t("Clean scans too") }}</label>
+<label class="form-check"><input class="form-check-input" type="checkbox" name="intrusion" value="1" checked> {{ nav.t("Canary hits, Falco, incidents and file-integrity changes") }}</label>
+<label class="form-check"><input class="form-check-input" type="checkbox" name="health" value="1" checked> {{ nav.t("Service health (EICAR check, CrowdSec, clamd and agents)") }}</label>
+</div>
+<p class="form-text">{{ nav.t("New kinds of alerts count as service health.") }}</p>
+</fieldset>
+<label class="form-check"><input class="form-check-input" type="checkbox" name="enabled" value="1" checked> {{ nav.t("enabled") }}</label>
+<div class="form-actions"><button class="btn btn-primary" type="submit"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Add destination") }}</button></div>
+</form>
+{% else %}<p class="text-muted mb-0">{{ nav.t("The limit is reached; remove one to add another.") }}</p>{% endif %}
+</div></details>{% endif %}
 <section class="card mt-3">
-<div class="card-head"><h2 class="card-title"><i class="fas fa-bell" aria-hidden="true"></i> {{ nav.t("Alerts") }}</h2>{% if !targets.is_empty() %}<p class="card-sub">{{ nav.t("Full URLs are kept secret.") }}</p>{% endif %}</div>
-{% if !targets.is_empty() %}
+<div class="card-head"><h2 class="card-title"><i class="fas fa-bell" aria-hidden="true"></i> {{ nav.t("Alerts") }}</h2>{% if self.any() %}<p class="card-sub">{{ nav.t("Full URLs and tokens are kept secret.") }}</p>{% endif %}</div>
+{% if self.any() %}
 <div class="table-responsive"><table class="table table-sm align-middle">
-<thead><tr><th>{{ nav.t("Destination") }}</th><th>{{ nav.t("Kind") }}</th><th>{{ nav.t("Last delivery") }}</th></tr></thead>
+<thead><tr><th>{{ nav.t("Destination") }}</th><th>{{ nav.t("Kind") }}</th><th>{{ nav.t("Sends") }}</th><th>{{ nav.t("Last delivery") }}</th><th><span class="visually-hidden">{{ nav.t("Actions") }}</span></th></tr></thead>
 <tbody>
-{% for t in targets %}<tr><td><code>{{ t.0 }}</code></td><td><span class="badge badge-muted">{{ t.1 }}</span></td><td class="small">{% if let Some(l) = t.2 %}<span class="tabular">{{ l.0 }}</span> · {% if l.1 %}<span class="badge badge-ok">{{ nav.t("delivered") }}</span>{% else %}<span class="badge badge-danger">{{ nav.t("failed:") }}</span> <span class="text-danger">{{ l.2 }}</span>{% endif %}{% else %}<span class="text-muted">{{ nav.t("none since start") }}</span>{% endif %}</td></tr>
+{% for d in env.iter().chain(ui.iter()) %}<tr>
+<td><strong>{{ d.name }}</strong> <code>{{ d.host }}</code>
+{% if d.env %}<span class="badge badge-muted"><i class="fas fa-lock" aria-hidden="true"></i> {{ nav.t("set by environment") }}</span>{% else if let Some(p) = d.problem %}<span class="badge badge-danger">{{ nav.t("cannot be used") }}</span> <span class="text-danger small">{{ p }}</span>{% else if !d.enabled %}<span class="badge badge-muted">{{ nav.t("off") }}</span>{% else if !d.in_use %}<span class="badge badge-warn">{{ nav.t("not used while WEBHOOK_URL is set") }}</span>{% endif %}
+{% if d.has_token %}<span class="badge badge-info">{{ nav.t("token set") }}</span>{% endif %}</td>
+<td><span class="badge badge-muted">{{ d.kind }}</span></td>
+<td class="small">{% if d.env %}{% if all %}{{ nav.t("every finished scan") }}{% else %}{{ nav.t("detections, failed scans, unscannable files, failed EICAR checks and canary hits") }}{% endif %}{% else %}{% if d.scans %}{{ nav.t("detections") }}{% if d.clean %} {{ nav.t("and clean scans") }}{% endif %}{% if d.intrusion || d.health %} · {% endif %}{% endif %}{% if d.intrusion %}{{ nav.t("intrusion signals") }}{% if d.health %} · {% endif %}{% endif %}{% if d.health %}{{ nav.t("service health") }}{% endif %}{% if !d.scans && !d.intrusion && !d.health %}<span class="text-muted">{{ nav.t("nothing") }}</span>{% endif %}{% endif %}</td>
+<td class="small">{% if let Some(l) = d.last %}<span class="tabular">{{ l.0 }}</span> · {% if l.1 %}<span class="badge badge-ok">{{ nav.t("delivered") }}</span> <span class="text-muted">{{ l.2 }}</span>{% else %}<span class="badge badge-danger">{{ nav.t("failed:") }}</span> <span class="text-danger">{{ l.2 }}</span>{% endif %}{% else %}<span class="text-muted">{{ nav.t("none since start") }}</span>{% endif %}</td>
+<td><div class="row-actions">
+{% if d.problem.is_none() %}<form method="post" action="/admin/integrations/alerts/{{ d.id }}/test"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-outline-secondary" type="submit" title="{{ nav.t("Sends one clearly marked test message now and shows the answer") }}"><i class="fas fa-paper-plane" aria-hidden="true"></i> {{ nav.t("Send test") }}</button></form>{% endif %}
+{% if !d.env %}{% if !env_set %}<details class="edit"><summary class="btn btn-sm btn-outline-secondary">{{ nav.t("Edit") }}</summary>
+<form method="post" action="/admin/integrations/alerts/{{ d.id }}" class="edit-form">
+<input type="hidden" name="_csrf" value="{{ nav.csrf }}">
+<label class="form-label" for="an-{{ d.id }}">{{ nav.t("Name") }}</label><input class="form-control form-control-sm" id="an-{{ d.id }}" name="name" required maxlength="64" value="{{ d.name }}" autocomplete="off">
+<label class="form-label mt-2" for="ak-{{ d.id }}">{{ nav.t("Kind") }}</label><select class="form-select form-select-sm" id="ak-{{ d.id }}" name="format">{% for f in formats %}<option value="{{ f.0 }}"{% if f.0 == d.format %} selected{% endif %}>{{ f.1 }}</option>{% endfor %}</select>
+<label class="form-label mt-2" for="au-{{ d.id }}">{{ nav.t("URL") }} <span class="badge badge-ok">{{ nav.t("set") }}</span></label><input class="form-control form-control-sm" id="au-{{ d.id }}" name="url" maxlength="2048" placeholder="{{ nav.t("Leave empty to keep it") }}" autocomplete="off" spellcheck="false">
+<label class="form-label mt-2" for="at-{{ d.id }}">{{ nav.t("Token") }} {% if d.has_token %}<span class="badge badge-ok">{{ nav.t("set") }}</span>{% else %}<span class="badge badge-muted">{{ nav.t("not set") }}</span>{% endif %}</label><input class="form-control form-control-sm" id="at-{{ d.id }}" name="token" type="password" maxlength="1024" placeholder="{{ nav.t("Leave empty to keep it") }}" autocomplete="new-password" spellcheck="false">
+{% if d.has_token %}<label class="form-check small"><input class="form-check-input" type="checkbox" name="clear_token" value="1"> {{ nav.t("remove the token") }}</label>{% endif %}
+<div class="check-grid mt-2">
+<label class="form-check small"><input class="form-check-input" type="checkbox" name="scans" value="1"{% if d.scans %} checked{% endif %}> {{ nav.t("detections") }}</label>
+<label class="form-check small"><input class="form-check-input" type="checkbox" name="clean" value="1"{% if d.clean %} checked{% endif %}> {{ nav.t("Clean scans too") }}</label>
+<label class="form-check small"><input class="form-check-input" type="checkbox" name="intrusion" value="1"{% if d.intrusion %} checked{% endif %}> {{ nav.t("intrusion signals") }}</label>
+<label class="form-check small"><input class="form-check-input" type="checkbox" name="health" value="1"{% if d.health %} checked{% endif %}> {{ nav.t("service health") }}</label>
+<label class="form-check small"><input class="form-check-input" type="checkbox" name="enabled" value="1"{% if d.enabled %} checked{% endif %}> {{ nav.t("enabled") }}</label>
+</div>
+<div class="edit-actions"><button class="btn btn-sm btn-primary" type="submit">{{ nav.t("Save") }}</button></div>
+</form></details>{% endif %}
+<details class="confirm"><summary class="btn btn-sm btn-outline-danger"><i class="fas fa-trash-alt" aria-hidden="true"></i> {{ nav.t("Delete") }}</summary><div class="confirm-box"><p>{{ nav.t("Delete") }} {{ d.name }}{{ nav.t("? Alerts stop going there. This can't be undone.") }}</p><form method="post" action="/admin/integrations/alerts/{{ d.id }}/delete"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-danger" type="submit">{{ nav.t("Delete destination") }}</button></form></div></details>{% endif %}
+</div></td>
+</tr>
 {% endfor %}</tbody></table></div>
 <div class="card-body">
 <dl class="kv">
-<dt>{{ nav.t("Sends") }}</dt><dd>{% if all %}{{ nav.t("every finished scan") }}{% else %}{{ nav.t("detections, failed scans, unscannable files, failed EICAR checks and canary hits") }}{% endif %}</dd>
 <dt>{{ nav.t("Never notifies") }}</dt><dd>{% if ignored.is_empty() %}<span class="text-muted">{{ nav.t("nothing muted") }}</span>{% else %}<code>{{ ignored }}</code> <span class="text-muted small">{{ nav.t("(still logged and listed)") }}</span>{% endif %}</dd>
 </dl>
+<p class="text-muted small mb-0">{{ nav.t("Muted signatures, which addresses alerts may reach and what environment destinations send are set in") }} <a href="/admin/settings">{{ nav.t("Settings") }}</a>.</p>
 </div>
 {% else %}
 <div class="card-body"><p class="text-muted mb-0">{{ nav.t("No alert destination yet, so detections only show up here.") }}</p></div>
 {% endif %}
 </section>
-{% if targets.is_empty() %}{% let g = crate::web::setup::guide("alerts") %}{% include "_empty.html" %}{% endif %}
+{% if !self.any() %}{% let g = crate::web::setup::guide("alerts") %}{% include "_empty.html" %}{% endif %}
 <section class="card mt-3">
 <div class="card-head"><h2 class="card-title"><i class="fas fa-chart-line" aria-hidden="true"></i> {{ nav.t("Prometheus and Grafana") }}</h2>{% if metrics %}<span class="badge badge-ok">{{ nav.t("on") }}</span>{% else %}<span class="badge badge-muted">{{ nav.t("off") }}</span>{% endif %}</div>
 <div class="card-body">
