@@ -267,6 +267,7 @@ pub fn router(state: Arc<AppState>, cfg: &Config) -> Router {
 /// `reset-admin` subcommand: open the database and reset the admin account.
 pub async fn reset_admin(cfg: &Config) -> anyhow::Result<std::path::PathBuf> {
     prepare_data_dir(&cfg.data_dir)?;
+    adopt_legacy_database(cfg)?;
     let url = cfg.database_url()?;
     let db = Db::open(&url, 1)
         .await
@@ -328,6 +329,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     if let Some(w) = crate::quarantine::prepare_dir(cfg.quarantine_dir.as_deref()) {
         tracing::warn!(event = "config.warning", "{w}");
     }
+    adopt_legacy_database(&cfg)?;
     let url = cfg.database_url()?;
     let db = Db::open(&url, cfg.database_max_connections)
         .await
@@ -447,6 +449,21 @@ fn listen_error(addr: std::net::SocketAddr, e: &std::io::Error) -> anyhow::Error
 }
 
 /// Create DATA_DIR and make it private: it holds the database and secrets.
+/// Adopt the database an install from before the rename left in DATA_DIR (A5).
+fn adopt_legacy_database(cfg: &Config) -> anyhow::Result<()> {
+    match cfg.adopt_legacy_database() {
+        Ok(true) => {
+            tracing::warn!(event = "db.adopted", data_dir = %cfg.data_dir.display(), "found clamv-webui.db from before the rename to Palisade and renamed it to palisade.db; your data is kept");
+            Ok(())
+        }
+        Ok(false) => Ok(()),
+        Err(e) => anyhow::bail!(
+            "DATA_DIR {} holds clamv-webui.db from before the rename, but renaming it to palisade.db failed ({e}); rename it by hand, with any -wal and -shm files, while Palisade is stopped",
+            cfg.data_dir.display()
+        ),
+    }
+}
+
 pub fn prepare_data_dir(dir: &std::path::Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir).map_err(|e| {
         anyhow::anyhow!(

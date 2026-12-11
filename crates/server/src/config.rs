@@ -655,6 +655,30 @@ pub struct Config {
     pub agent_queue_dir: Option<std::path::PathBuf>,
 }
 
+/// The default SQLite file in DATA_DIR, and its name before the rename to Palisade.
+const DB_FILE: &str = "palisade.db";
+const LEGACY_DB_FILE: &str = "clamv-webui.db";
+
+/// Rename `clamv-webui.db` (and its -wal and -shm files) to `palisade.db` in `dir`
+/// when only the old database exists. The sidecars move first and the main file
+/// last, each with an atomic rename, so an interrupted start retries cleanly: the
+/// old main file, the one that decides, stays until everything else has moved.
+pub fn adopt_legacy_db(dir: &std::path::Path) -> std::io::Result<bool> {
+    let new = dir.join(DB_FILE);
+    let old = dir.join(LEGACY_DB_FILE);
+    if new.symlink_metadata().is_ok() || !old.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Ok(false);
+    }
+    for ext in ["-wal", "-shm"] {
+        let from = dir.join(format!("{LEGACY_DB_FILE}{ext}"));
+        if from.symlink_metadata().is_ok() {
+            std::fs::rename(&from, dir.join(format!("{DB_FILE}{ext}")))?;
+        }
+    }
+    std::fs::rename(&old, &new)?;
+    Ok(true)
+}
+
 impl Config {
     /// Resolve the database URL without ever logging it.
     pub fn database_url(&self) -> anyhow::Result<String> {
@@ -667,8 +691,18 @@ impl Config {
         }
         Ok(format!(
             "sqlite://{}",
-            self.data_dir.join("palisade.db").display()
+            self.data_dir.join(DB_FILE).display()
         ))
+    }
+
+    /// Upgrades from before the rename: with the default database, adopt
+    /// DATA_DIR/clamv-webui.db as palisade.db when only the old file is there.
+    /// Returns true when it did. Never touches an existing palisade.db.
+    pub fn adopt_legacy_database(&self) -> std::io::Result<bool> {
+        if self.database_url.is_some() || self.database_url_file.is_some() {
+            return Ok(false);
+        }
+        adopt_legacy_db(&self.data_dir)
     }
 
     /// The scrape token, if one is configured and non-empty.
@@ -794,6 +828,39 @@ mod tests {
 
     fn temp(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("palisade-cfg-{name}-{}", crate::db::new_id()))
+    }
+
+    #[test]
+    fn the_pre_rename_database_is_adopted_once() {
+        let d = temp("adopt");
+        std::fs::create_dir_all(&d).expect("dir");
+        let c = cfg(&["--data-dir", d.to_str().expect("utf8")]);
+        assert!(!c.adopt_legacy_database().expect("nothing there"));
+        std::fs::write(d.join("clamv-webui.db"), b"old").expect("db");
+        std::fs::write(d.join("clamv-webui.db-wal"), b"wal").expect("wal");
+        assert!(c.adopt_legacy_database().expect("adopt"));
+        assert_eq!(std::fs::read(d.join("palisade.db")).expect("db"), b"old");
+        assert_eq!(
+            std::fs::read(d.join("palisade.db-wal")).expect("wal"),
+            b"wal"
+        );
+        assert!(!d.join("clamv-webui.db").exists() && !d.join("palisade.db-shm").exists());
+        // An existing palisade.db always wins; the old file is left alone.
+        std::fs::write(d.join("clamv-webui.db"), b"stale").expect("db");
+        assert!(!c.adopt_legacy_database().expect("kept"));
+        assert_eq!(std::fs::read(d.join("palisade.db")).expect("db"), b"old");
+        assert!(d.join("clamv-webui.db").exists());
+        // A configured DATABASE_URL is never second-guessed.
+        std::fs::remove_file(d.join("palisade.db")).expect("rm");
+        let other = cfg(&[
+            "--data-dir",
+            d.to_str().expect("utf8"),
+            "--database-url",
+            "sqlite::memory:",
+        ]);
+        assert!(!other.adopt_legacy_database().expect("explicit url"));
+        assert!(d.join("clamv-webui.db").exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
