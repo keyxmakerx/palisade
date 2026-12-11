@@ -36,10 +36,10 @@ pub const PRESETS: [(&str, &str); 5] = [
 ];
 
 /// The preset a fresh form starts on.
-const DEFAULT_PRESET: &str = "0 2 * * *";
+pub(crate) const DEFAULT_PRESET: &str = "0 2 * * *";
 
 /// A plain-words name for a cron line, or empty when it has none.
-fn cron_label(cron: &str) -> &'static str {
+pub(crate) fn cron_label(cron: &str) -> &'static str {
     match cron.trim() {
         "@hourly" => "Every hour",
         "@daily" => "Daily at 00:00",

@@ -656,6 +656,11 @@ impl FsFacts {
         }
     }
 
+    /// FALCO_EVENTS exists and can be read, so Falco is set up on this server.
+    pub fn falco_readable(&self) -> bool {
+        self.falco.0 == Health::Ok
+    }
+
     /// Read everything once. Blocking: call it from a thread or `spawn_blocking`.
     pub fn gather(cfg: &Config) -> Self {
         let boot = crate::auth::bootstrap::file(&cfg.data_dir);
@@ -1684,6 +1689,8 @@ struct SetupPage {
     attention: usize,
     ok: usize,
     off: usize,
+    /// While nothing is scheduled or watched: what "Protect this server" would add.
+    protect: Option<super::protect::Plan>,
 }
 
 impl SetupPage {
@@ -1733,6 +1740,11 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth, headers: HeaderMap) -
         .iter()
         .filter(|r| r.health == Health::Off)
         .count();
+    let protect = if crate::health::protects_anything(&st).await {
+        None
+    } else {
+        Some(super::protect::plan_server(&st).await)
+    };
     render(
         StatusCode::OK,
         &SetupPage {
@@ -1741,6 +1753,7 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth, headers: HeaderMap) -
             attention,
             ok,
             off,
+            protect,
         },
     )
 }

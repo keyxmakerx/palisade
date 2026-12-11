@@ -1,0 +1,7 @@
+{% extends "shell.html" %}
+{% block title %}{{ nav.t("Protect · Palisade") }}{% endblock %}
+{% block content %}
+<div class="page-head"><div class="page-head-text"><h1 class="page-title">{% if plan.agent_id.is_some() %}{{ nav.t("Protect this host") }}: {{ plan.host }}{% else %}{{ nav.t("Protect this server") }}{% endif %}</h1>
+<p class="page-sub">{{ nav.t("A nightly scan of every folder, the EICAR control on each run, and real-time watching of a downloads folder if there is one.") }}</p></div></div>
+<section class="card mt-3" id="protect"><div class="card-body">{% include "_protect.html" %}</div></section>
+{% endblock %}
