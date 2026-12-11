@@ -52,6 +52,7 @@ What counts as confirmation: a current authenticator code (if you have one), els
 
 - `REQUIRE_ADMIN_2FA=true` (also on the Settings page) sends an admin with a local password and no second factor to Account until they add one. SSO and LDAP admins are exempt: their provider's policy applies.
 - API tokens stop working when the admin who made them is deleted, disabled, demoted or changes their password.
+- "Protect this server" and "Protect this host" are admin-only form posts with the form token, and each press is audited (`PROTECT_SERVER`, `PROTECT_HOST`). They only add schedules and a watched folder inside `SCAN_ROOTS`. The watched folder is only the one the page offered; any other posted path is ignored.
 
 ## HTTP and host names
 

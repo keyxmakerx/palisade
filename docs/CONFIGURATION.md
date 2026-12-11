@@ -91,9 +91,16 @@ To have alerts name who touched a canary, add the auditd rule the page shows (`-
 | `WEBHOOK_EVENTS` | `alerts` | `alerts` (detections, failures, clamd down, stale signatures) or `all` |
 | `WEBHOOK_ALLOWED_CIDRS` | empty | Private ranges the receiver may resolve to, e.g. `100.82.0.0/16` |
 | `WEBHOOK_ALLOW_PRIVATE` | `false` | Allow any private address (cloud metadata stays blocked) |
+| `HEALTH_ALERT_DELAY_SECS` | `300` | How long clamd down, stale signatures, an offline agent or a version mismatch must last before it alerts; `0` alerts at once |
 
 Destinations: a plain `https://…` URL gets the JSON event, and Discord webhook URLs get a chat message. Put a prefix in front for the others:
 `ntfy+https://ntfy.sh/<topic>` (add `?auth=…` for a protected topic), `gotify+https://gotify.example/?token=<app token>`, `slack+https://…` (Slack or Mattermost incoming webhook). Canary hits are sent at the highest priority, malware and failed EICAR checks at high.
+
+Health alerts go to the same destinations when a state changes: `health.clamd_down` / `health.clamd_up`, `health.signatures_stale` / `health.signatures_fresh`, `health.agent_offline` / `health.agent_online`, `health.agent_version_mismatch` / `health.agent_version_ok`, and `eicar.control_failed` / `health.eicar_passing`.
+- A problem alerts once it has lasted `HEALTH_ALERT_DELAY_SECS`. Its recovery alerts at once. The same state never alerts twice, also not after a restart.
+- An EICAR failure alerts on the first failed run for that host, not on every run.
+- While clamd is down, failed scans on it are held back: one `health.clamd_down` says how many jobs wait, and the recovery says how many failure alerts were held.
+- Each change is also logged once, with the event name in the `event` field.
 
 ## CrowdSec
 
