@@ -84,9 +84,13 @@ pub struct Config {
     #[arg(long, env = "DATA_DIR", default_value = "./data", global = true)]
     pub data_dir: std::path::PathBuf,
 
-    /// Key that encrypts stored secrets (2FA seeds); created in DATA_DIR/secret.key when unset.
+    /// Key that encrypts stored secrets (2FA seeds, alert URLs); made in DATA_DIR/secret.key only for a fresh database.
     #[arg(long, env = "SECRET_KEY_FILE", global = true)]
     pub secret_key_file: Option<std::path::PathBuf>,
+
+    /// Lost secret key: make a new one and delete every sealed value. Remove after one start.
+    #[arg(long, env = "SEALED_KEY_RESET", default_value_t = false, global = true)]
+    pub sealed_key_reset: bool,
 
     /// Address users open, e.g. https://clamav.example.com; passkeys are bound to its host name.
     #[arg(long, env = "PUBLIC_URL", global = true)]

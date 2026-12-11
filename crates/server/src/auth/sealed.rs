@@ -1,6 +1,10 @@
-//! Encrypts small secrets kept in the database (TOTP seeds) with AES-256-GCM.
-//! The key lives in a file next to the database, or in `SECRET_KEY_FILE`, so a
-//! stolen database alone does not reveal the seeds.
+//! Encrypts small secrets kept in the database (TOTP seeds, alert destination
+//! URLs and tokens) with AES-256-GCM. The key lives in a file next to the
+//! database, or in `SECRET_KEY_FILE`, so a stolen database alone reveals nothing.
+//!
+//! [`Sealer::prepare`] runs once at start: it makes a key only for a database
+//! that holds no sealed values yet, and refuses to start when the key is
+//! missing, unreadable or not the one the stored values were sealed with.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -9,12 +13,99 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD_NO_PAD as B64;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::rand::{SecureRandom, SystemRandom};
+use sqlx::Row;
+
+use crate::db::Db;
 
 const PREFIX: &str = "v1:";
+
+/// The env switch that deletes sealed values when their key is lost for good.
+pub const RESET_ENV: &str = "SEALED_KEY_RESET";
 
 pub struct Sealer {
     path: PathBuf,
     key: OnceLock<Result<[u8; 32], String>>,
+}
+
+/// A sealed value found in the database.
+#[derive(Debug)]
+pub struct SealedValue {
+    /// What it is, for messages: "2FA seed" or "alert destination".
+    pub what: &'static str,
+    /// The row it belongs to (a user or destination id).
+    pub owner: String,
+    /// The context it was sealed with, when known.
+    pub context: Option<String>,
+    pub value: String,
+}
+
+/// Every sealed value in the database. A new sealed column must be added here,
+/// so a lost key is caught at start instead of breaking that feature later.
+pub async fn sealed_values(db: &Db) -> Result<Vec<SealedValue>, crate::db::DbError> {
+    let mut out = Vec::new();
+    for r in sqlx::query(db.sql("SELECT user_id, secret FROM user_totp"))
+        .fetch_all(db.pool())
+        .await?
+    {
+        let user: String = r.try_get("user_id")?;
+        out.push(SealedValue {
+            what: "2FA seed",
+            context: Some(format!("totp:{user}")),
+            owner: user,
+            value: r.try_get("secret")?,
+        });
+    }
+    for r in sqlx::query(db.sql("SELECT id, url_sealed, token_sealed FROM alert_destinations"))
+        .fetch_all(db.pool())
+        .await?
+    {
+        let id: String = r.try_get("id")?;
+        out.push(SealedValue {
+            what: "alert destination",
+            context: Some(crate::db::alerts::url_context(&id)),
+            owner: id.clone(),
+            value: r.try_get("url_sealed")?,
+        });
+        if let Some(t) = r.try_get::<Option<String>, _>("token_sealed")? {
+            out.push(SealedValue {
+                what: "alert destination",
+                context: Some(crate::db::alerts::token_context(&id)),
+                owner: id,
+                value: t,
+            });
+        }
+    }
+    for r in sqlx::query(db.sql(
+        "SELECT provider, encrypted_secret FROM auth_provider_settings \
+         WHERE encrypted_secret IS NOT NULL AND encrypted_secret <> ''",
+    ))
+    .fetch_all(db.pool())
+    .await?
+    {
+        out.push(SealedValue {
+            what: "sign-in provider secret",
+            owner: r.try_get("provider")?,
+            context: None,
+            value: r.try_get("encrypted_secret")?,
+        });
+    }
+    Ok(out)
+}
+
+/// "3 2FA seed(s), 1 alert destination(s)".
+fn summary(values: &[SealedValue]) -> String {
+    let mut kinds: Vec<(&str, usize)> = Vec::new();
+    for v in values {
+        match kinds.iter_mut().find(|(w, _)| *w == v.what) {
+            Some((_, n)) => *n += 1,
+            None => kinds.push((v.what, 1)),
+        }
+    }
+    kinds
+        .iter()
+        .map(|(w, n)| format!("{n} {w}(s)"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 impl Sealer {
@@ -25,72 +116,248 @@ impl Sealer {
         }
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     fn key(&self) -> Result<LessSafeKey, String> {
+        // Never creates a key: only `prepare` may, after checking the database.
         let k = self
             .key
-            .get_or_init(|| load_or_create(&self.path))
+            .get_or_init(|| match read_key(&self.path) {
+                Ok(Some(k)) => Ok(k),
+                Ok(None) => Err(format!("{} is missing", self.path.display())),
+                Err(e) => Err(e),
+            })
             .clone()?;
         let unbound = UnboundKey::new(&AES_256_GCM, &k).map_err(|_| "bad key".to_owned())?;
         Ok(LessSafeKey::new(unbound))
     }
 
+    /// Load the key, or make one for a database without sealed values. Refuses
+    /// (with the file, `data_dir` and the fix) when stored values cannot be opened.
+    /// With `reset`, a missing key is replaced and every sealed value deleted.
+    pub async fn prepare(&self, db: &Db, data_dir: &Path, reset: bool) -> anyhow::Result<()> {
+        let values = sealed_values(db)
+            .await
+            .map_err(|e| anyhow::anyhow!("cannot check the database for sealed values: {e}"))?;
+        let path = self.path.display();
+        let dir = data_dir.display();
+        let key = match read_key(&self.path) {
+            Ok(Some(k)) => {
+                check_key(&k, &values).map_err(|n| {
+                    anyhow::anyhow!(
+                        "the secret key {path} does not open the {n} sealed value(s) in the database ({}); \
+                         it is not the key they were sealed with. Put back the matching key from your backup \
+                         of DATA_DIR ({dir}) or point SECRET_KEY_FILE at it. If that key is lost for good, \
+                         move {path} away and start once with {RESET_ENV}=1 (see docs/SECURITY.md)",
+                        summary(&values)
+                    )
+                })?;
+                if reset {
+                    tracing::warn!(
+                        event = "secret_key.reset_ignored",
+                        "{RESET_ENV} is set but the secret key is present, so nothing was deleted; remove {RESET_ENV}"
+                    );
+                }
+                k
+            }
+            Ok(None) if values.is_empty() => create_key(&self.path)?,
+            Ok(None) if reset => {
+                wipe(db, &values).await?;
+                let k = create_key(&self.path)?;
+                tracing::error!(
+                    event = "secret_key.reset",
+                    path = %path,
+                    deleted = %summary(&values),
+                    "{RESET_ENV} is set and the secret key was missing: made a new key and deleted every sealed value; \
+                     affected users must set up their authenticator app again and alert destinations added in the UI \
+                     must be added again. Remove {RESET_ENV} now"
+                );
+                k
+            }
+            Ok(None) => anyhow::bail!(
+                "the secret key {path} is missing, but the database holds {} sealed with it. \
+                 Restore {path} from your backup of DATA_DIR ({dir}), or point SECRET_KEY_FILE at the key. \
+                 Palisade does not make a new key here because that would lock those values away for good. \
+                 If the key is lost for good, start once with {RESET_ENV}=1 to delete them (see docs/SECURITY.md)",
+                summary(&values)
+            ),
+            Err(e) => anyhow::bail!(
+                "{e}. Restore the key from your backup of DATA_DIR ({dir}); never replace it with a new one \
+                 while the database holds sealed values"
+            ),
+        };
+        match self.key.get() {
+            Some(Ok(k)) if *k != key => anyhow::bail!("the secret key changed while starting"),
+            Some(_) => {}
+            None => {
+                let _ = self.key.set(Ok(key));
+            }
+        }
+        Ok(())
+    }
+
     /// Encrypt `plain`; `context` binds the result to its use (e.g. the user id).
     pub fn seal(&self, plain: &[u8], context: &str) -> Result<String, String> {
-        let key = self.key()?;
-        let mut nonce = [0u8; NONCE_LEN];
-        SystemRandom::new()
-            .fill(&mut nonce)
-            .map_err(|_| "no randomness".to_owned())?;
-        let mut buf = plain.to_vec();
-        key.seal_in_place_append_tag(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::from(context.as_bytes()),
-            &mut buf,
-        )
-        .map_err(|_| "seal failed".to_owned())?;
-        let mut out = nonce.to_vec();
-        out.extend_from_slice(&buf);
-        Ok(format!("{PREFIX}{}", B64.encode(out)))
+        seal_with(&self.key()?, plain, context)
     }
 
     pub fn open(&self, sealed: &str, context: &str) -> Result<Vec<u8>, String> {
-        let key = self.key()?;
-        let raw = sealed
-            .strip_prefix(PREFIX)
-            .and_then(|s| B64.decode(s).ok())
-            .filter(|r| r.len() > NONCE_LEN)
-            .ok_or_else(|| "not a sealed value".to_owned())?;
-        let (n, ct) = raw.split_at(NONCE_LEN);
-        let nonce = Nonce::try_assume_unique_for_key(n).map_err(|_| "bad nonce".to_owned())?;
-        let mut buf = ct.to_vec();
-        let plain = key
-            .open_in_place(nonce, Aad::from(context.as_bytes()), &mut buf)
-            .map_err(|_| "cannot decrypt (wrong key or altered)".to_owned())?;
-        Ok(plain.to_vec())
+        open_with(&self.key()?, sealed, context)
     }
 }
 
-fn load_or_create(path: &Path) -> Result<[u8; 32], String> {
+fn less_safe(k: &[u8; 32]) -> Result<LessSafeKey, String> {
+    UnboundKey::new(&AES_256_GCM, k)
+        .map(LessSafeKey::new)
+        .map_err(|_| "bad key".to_owned())
+}
+
+fn seal_with(key: &LessSafeKey, plain: &[u8], context: &str) -> Result<String, String> {
+    let mut nonce = [0u8; NONCE_LEN];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| "no randomness".to_owned())?;
+    let mut buf = plain.to_vec();
+    key.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce),
+        Aad::from(context.as_bytes()),
+        &mut buf,
+    )
+    .map_err(|_| "seal failed".to_owned())?;
+    let mut out = nonce.to_vec();
+    out.extend_from_slice(&buf);
+    Ok(format!("{PREFIX}{}", B64.encode(out)))
+}
+
+fn open_with(key: &LessSafeKey, sealed: &str, context: &str) -> Result<Vec<u8>, String> {
+    let raw = sealed
+        .strip_prefix(PREFIX)
+        .and_then(|s| B64.decode(s).ok())
+        .filter(|r| r.len() > NONCE_LEN)
+        .ok_or_else(|| "not a sealed value".to_owned())?;
+    let (n, ct) = raw.split_at(NONCE_LEN);
+    let nonce = Nonce::try_assume_unique_for_key(n).map_err(|_| "bad nonce".to_owned())?;
+    let mut buf = ct.to_vec();
+    let plain = key
+        .open_in_place(nonce, Aad::from(context.as_bytes()), &mut buf)
+        .map_err(|_| "cannot decrypt (wrong key or altered)".to_owned())?;
+    Ok(plain.to_vec())
+}
+
+/// Ok when the key opens the stored values, else how many could be checked.
+/// One value that fails among good ones is logged, not fatal: the key is right.
+fn check_key(k: &[u8; 32], values: &[SealedValue]) -> Result<(), usize> {
+    let Ok(key) = less_safe(k) else {
+        return Err(values.len());
+    };
+    let checkable: Vec<&SealedValue> = values.iter().filter(|v| v.context.is_some()).collect();
+    let bad: Vec<&&SealedValue> = checkable
+        .iter()
+        .filter(|v| open_with(&key, &v.value, v.context.as_deref().unwrap_or("")).is_err())
+        .collect();
+    if !checkable.is_empty() && bad.len() == checkable.len() {
+        return Err(checkable.len());
+    }
+    for v in bad {
+        tracing::error!(event = "secret_key.value_unreadable", what = v.what, owner = %v.owner, "a sealed value cannot be decrypted with the current key (altered in the database?)");
+    }
+    Ok(())
+}
+
+/// Delete every sealed value (the escape hatch after a lost key).
+async fn wipe(db: &Db, values: &[SealedValue]) -> anyhow::Result<()> {
+    let mut users: Vec<&str> = values
+        .iter()
+        .filter(|v| v.what == "2FA seed")
+        .map(|v| v.owner.as_str())
+        .collect();
+    users.dedup();
+    for u in users {
+        db.disable_totp(u).await?;
+        let name = db
+            .user_by_id(u)
+            .await
+            .ok()
+            .flatten()
+            .map_or_else(|| u.to_owned(), |x| x.username);
+        tracing::warn!(event = "secret_key.reset_totp", user = %name, "authenticator-app 2FA removed because its key was lost; the user must set it up again");
+        db.audit(crate::db::audit::AuditEntry {
+            username: Some(name),
+            action: "MFA_RESET_KEY_LOST",
+            outcome: "OK",
+            details: Some(format!("{RESET_ENV}: authenticator app removed")),
+            transport: Some("SYSTEM"),
+            ..Default::default()
+        })
+        .await;
+    }
+    sqlx::query(db.sql("DELETE FROM alert_destinations"))
+        .execute(db.pool())
+        .await?;
+    sqlx::query(db.sql(
+        "UPDATE auth_provider_settings SET encrypted_secret = NULL WHERE encrypted_secret IS NOT NULL",
+    ))
+    .execute(db.pool())
+    .await?;
+    db.audit(crate::db::audit::AuditEntry {
+        action: "SECRET_KEY_RESET",
+        outcome: "OK",
+        details: Some(format!("deleted {}", summary(values))),
+        transport: Some("SYSTEM"),
+        ..Default::default()
+    })
+    .await;
+    Ok(())
+}
+
+/// The key in `path`; None when the file does not exist.
+fn read_key(path: &Path) -> Result<Option<[u8; 32]>, String> {
     match std::fs::read(path) {
         Ok(b) => {
             let s = String::from_utf8_lossy(&b);
-            let k = B64
-                .decode(s.trim().trim_end_matches('='))
-                .map_err(|_| format!("{} is not a valid key file", path.display()))?;
+            let k = B64.decode(s.trim().trim_end_matches('=')).map_err(|_| {
+                format!(
+                    "{} is not a valid key file (it must hold a base64 32-byte key)",
+                    path.display()
+                )
+            })?;
             <[u8; 32]>::try_from(k.as_slice())
+                .map(Some)
                 .map_err(|_| format!("{} must hold a 32-byte key", path.display()))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let mut k = [0u8; 32];
-            SystemRandom::new()
-                .fill(&mut k)
-                .map_err(|_| "no randomness".to_owned())?;
-            write_new(path, &B64.encode(k))
-                .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(format!(
+            "cannot read the secret key {} ({e}); on the host run: sudo chown {} <file> (keep it chmod 600)",
+            path.display(),
+            crate::config::run_as()
+        )),
+        Err(e) => Err(format!(
+            "cannot read the secret key {} ({e})",
+            path.display()
+        )),
+    }
+}
+
+/// Make a new key file (0600). Another instance may win the race: then use its key.
+fn create_key(path: &Path) -> anyhow::Result<[u8; 32]> {
+    let mut k = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut k)
+        .map_err(|_| anyhow::anyhow!("no randomness"))?;
+    match write_new(path, &B64.encode(k)) {
+        Ok(()) => {
             tracing::info!(event = "secret_key.created", path = %path.display(), "created the key that encrypts stored secrets; back it up with the database");
             Ok(k)
         }
-        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_key(path)
+            .map_err(|e| anyhow::anyhow!(e))?
+            .ok_or_else(|| anyhow::anyhow!("{} vanished while starting", path.display())),
+        Err(e) => Err(anyhow::anyhow!(
+            "cannot create the secret key {} ({e}); DATA_DIR must be writable, or set SECRET_KEY_FILE to an existing key",
+            path.display()
+        )),
     }
 }
 
@@ -112,10 +379,21 @@ fn write_new(path: &Path, content: &str) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn round_trip_and_context_binding() {
-        let p = std::env::temp_dir().join(format!("palisade-key-{}", crate::db::new_id()));
+    fn temp_key() -> PathBuf {
+        std::env::temp_dir().join(format!("palisade-key-{}", crate::db::new_id()))
+    }
+
+    async fn db() -> Db {
+        Db::open("sqlite::memory:", 1).await.expect("db")
+    }
+
+    #[tokio::test]
+    async fn round_trip_and_context_binding() {
+        let p = temp_key();
         let s = Sealer::new(p.clone());
+        s.prepare(&db().await, Path::new("/data"), false)
+            .await
+            .expect("fresh database makes a key");
         let c = s.seal(b"seed", "user-1").expect("seal");
         assert!(c.starts_with("v1:"));
         assert_eq!(s.open(&c, "user-1").expect("open"), b"seed");
@@ -123,6 +401,169 @@ mod tests {
         // A new process reads the same key back.
         let again = Sealer::new(p.clone());
         assert_eq!(again.open(&c, "user-1").expect("open"), b"seed");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn never_creates_a_key_outside_prepare() {
+        let p = temp_key();
+        let s = Sealer::new(p.clone());
+        assert!(s.seal(b"x", "c").is_err());
+        assert!(!p.exists());
+    }
+
+    /// A database with one user's 2FA seed sealed under the key in `p`.
+    async fn with_seed(p: &Path) -> (Db, String, String) {
+        let db = db().await;
+        let s = Sealer::new(p.to_path_buf());
+        s.prepare(&db, Path::new("/data"), false)
+            .await
+            .expect("fresh");
+        let u = db
+            .create_user("alice", "x", crate::auth::Role::Viewer, false)
+            .await
+            .expect("user");
+        let sealed = s.seal(b"seed", &format!("totp:{}", u.id)).expect("seal");
+        db.enable_totp(&u.id, &sealed, 0, &[]).await.expect("totp");
+        (db, u.id, sealed)
+    }
+
+    #[tokio::test]
+    async fn fresh_database_gets_a_private_key() {
+        let p = temp_key();
+        Sealer::new(p.clone())
+            .prepare(&db().await, Path::new("/data"), false)
+            .await
+            .expect("prepare");
+        let k = read_key(&p).expect("read").expect("made");
+        assert_eq!(k.len(), 32);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p).expect("meta").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[tokio::test]
+    async fn missing_key_with_sealed_rows_refuses_to_start() {
+        let p = temp_key();
+        let (db, user, sealed) = with_seed(&p).await;
+        let original = std::fs::read(&p).expect("key");
+        std::fs::remove_file(&p).expect("lose the key");
+        let err = Sealer::new(p.clone())
+            .prepare(&db, Path::new("/srv/palisade-data"), false)
+            .await
+            .expect_err("refuses")
+            .to_string();
+        assert!(err.contains(&p.display().to_string()), "{err}");
+        assert!(err.contains("/srv/palisade-data"), "{err}");
+        assert!(err.contains("1 2FA seed(s)"), "{err}");
+        assert!(err.contains(RESET_ENV), "{err}");
+        assert!(!p.exists(), "no new key was made");
+        // The right key, put back, works.
+        std::fs::write(&p, &original).expect("restore");
+        let s = Sealer::new(p.clone());
+        s.prepare(&db, Path::new("/data"), false).await.expect("ok");
+        assert_eq!(
+            s.open(&sealed, &format!("totp:{user}")).expect("open"),
+            b"seed"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[tokio::test]
+    async fn wrong_or_broken_key_refuses_to_start() {
+        let p = temp_key();
+        let (db, _, _) = with_seed(&p).await;
+        std::fs::remove_file(&p).expect("rm");
+        write_new(&p, &B64.encode([7u8; 32])).expect("other key");
+        let err = Sealer::new(p.clone())
+            .prepare(&db, Path::new("/data"), false)
+            .await
+            .expect_err("wrong key")
+            .to_string();
+        assert!(err.contains("does not open"), "{err}");
+        // Even with the reset switch: a key that is present is never replaced.
+        assert!(
+            Sealer::new(p.clone())
+                .prepare(&db, Path::new("/data"), true)
+                .await
+                .is_err()
+        );
+        std::fs::write(&p, "short").expect("garbage");
+        let err = Sealer::new(p.clone())
+            .prepare(&db, Path::new("/data"), false)
+            .await
+            .expect_err("broken")
+            .to_string();
+        assert!(
+            err.contains("not a valid key file") || err.contains("32-byte"),
+            "{err}"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[tokio::test]
+    async fn alert_destinations_count_as_sealed_data() {
+        let p = temp_key();
+        let db = db().await;
+        let s = Sealer::new(p.clone());
+        s.prepare(&db, Path::new("/data"), false)
+            .await
+            .expect("fresh");
+        let id = crate::db::new_id();
+        db.create_alert_dest(&crate::db::alerts::AlertDest {
+            id: id.clone(),
+            name: "n".into(),
+            format: "json".into(),
+            host: "h.example".into(),
+            url_sealed: s
+                .seal(b"https://h.example/x", &crate::db::alerts::url_context(&id))
+                .expect("seal"),
+            token_sealed: None,
+            send_scans: true,
+            send_clean: false,
+            send_intrusion: true,
+            send_health: true,
+            enabled: true,
+            created_at: 0,
+            updated_at: 0,
+            updated_by: None,
+        })
+        .await
+        .expect("insert");
+        std::fs::remove_file(&p).expect("rm");
+        let err = Sealer::new(p.clone())
+            .prepare(&db, Path::new("/data"), false)
+            .await
+            .expect_err("refuses")
+            .to_string();
+        assert!(err.contains("1 alert destination(s)"), "{err}");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[tokio::test]
+    async fn reset_deletes_sealed_values_and_makes_a_new_key() {
+        let p = temp_key();
+        let (db, user, _) = with_seed(&p).await;
+        std::fs::remove_file(&p).expect("rm");
+        let s = Sealer::new(p.clone());
+        s.prepare(&db, Path::new("/data"), true)
+            .await
+            .expect("reset");
+        assert!(p.exists());
+        assert!(db.totp(&user).await.expect("q").is_none(), "seed removed");
+        assert!(sealed_values(&db).await.expect("q").is_empty());
+        let audit = db.recent_audit(10).await.expect("audit");
+        assert!(audit.iter().any(|a| a.action == "SECRET_KEY_RESET"));
+        assert!(audit.iter().any(|a| a.action == "MFA_RESET_KEY_LOST"));
+        // The next start is normal.
+        Sealer::new(p.clone())
+            .prepare(&db, Path::new("/data"), false)
+            .await
+            .expect("normal start");
         let _ = std::fs::remove_file(&p);
     }
 }
