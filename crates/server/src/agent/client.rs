@@ -704,26 +704,17 @@ async fn firewall_job(a: &Arc<Agent>, j: &Assignment) -> ResultRequest {
             }
             Err(e) => Err(e),
         },
-        crate::firewall::Op::Apply { rules } => match crate::firewall::apply(&dir, rules).await {
-            Ok(h) => {
-                tracing::warn!(event = "firewall.applying", hash = %h, "firewall plan loading; confirming once a new connection reaches the server");
-                if let Ok(mut g) = a.firewall_pending.lock() {
-                    *g = Some((h, std::time::Instant::now()));
-                }
-                let a2 = a.clone();
-                tokio::spawn(async move {
-                    for _ in 0..28 {
-                        tokio::time::sleep(Duration::from_secs(3)).await;
-                        confirm_firewall(&a2).await;
-                        if a2.firewall_pending.lock().map_or(true, |g| g.is_none()) {
-                            break;
-                        }
-                    }
-                });
-                Ok(())
+        crate::firewall::Op::Apply { rules } => {
+            // The server's checks are not enough: refuse here what would cut this host off.
+            let ssh = crate::firewall::sshd_ports(std::path::Path::new("/etc/ssh"));
+            if let Err(why) =
+                crate::firewall::agent_guard(&rules, &ssh, &a.cfg.agent_firewall_protect)
+            {
+                tracing::warn!(event = "firewall.refused", reason = %why, "firewall plan refused on this host");
+                return fail(crate::firewall::PROTECTED);
             }
-            Err(e) => Err(e),
-        },
+            apply_firewall(a, &dir, rules).await
+        }
         crate::firewall::Op::Remove => crate::firewall::remove().await,
     };
     if let Err(e) = r {
@@ -736,6 +727,34 @@ async fn firewall_job(a: &Arc<Agent>, j: &Assignment) -> ResultRequest {
         firewall_snapshot(&a2).await;
     });
     ok(Report::default())
+}
+
+/// Load a checked plan and confirm it once a new connection reaches the server.
+async fn apply_firewall(
+    a: &Arc<Agent>,
+    dir: &std::path::Path,
+    rules: Vec<crate::firewall::Rule>,
+) -> Result<(), crate::hostchecks::RunError> {
+    match crate::firewall::apply(dir, rules).await {
+        Ok(h) => {
+            tracing::warn!(event = "firewall.applying", hash = %h, "firewall plan loading; confirming once a new connection reaches the server");
+            if let Ok(mut g) = a.firewall_pending.lock() {
+                *g = Some((h, std::time::Instant::now()));
+            }
+            let a2 = a.clone();
+            tokio::spawn(async move {
+                for _ in 0..28 {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    confirm_firewall(&a2).await;
+                    if a2.firewall_pending.lock().map_or(true, |g| g.is_none()) {
+                        break;
+                    }
+                }
+            });
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 async fn firewall_snapshot(a: &Agent) {

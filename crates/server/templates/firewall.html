@@ -2,7 +2,9 @@
 {% block title %}{{ nav.t("Firewall · Palisade") }}{% endblock %}
 {% block content %}
 <div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Firewall") }}</h1>
-<p class="page-sub">{{ nav.t("Palisade writes only its own rules: through ufw or firewalld when the host uses one, otherwise its own nftables table,") }} <code>inet palisade</code>{{ nav.t(". Rules anything else made, Docker's and CrowdSec's included, are shown here read-only and never touched. Applying or removing needs your passkey, and an apply rolls back on the host after 90 s unless Palisade confirms it can still reach it.") }}</p></div></div>
+<p class="page-sub">{{ nav.t("Palisade writes only its own rules: through ufw or firewalld when the host uses one, otherwise its own nftables table,") }} <code>inet palisade</code>{{ nav.t(". Rules anything else made, Docker's and CrowdSec's included, are shown here read-only and never touched. Applying or removing needs your passkey.") }}</p>
+<p class="page-sub">{{ nav.t("On this server an apply rolls back after 90 s unless this page can still reach it. On an agent's host nothing protects you that way: the agent confirms over its own outgoing connection, which inbound rules never block, so a plan that locks you out of SSH stays until you remove it.") }}</p></div></div>
+{% if !advanced %}<div class="callout callout-info mb-3" role="status"><i class="fas fa-lock callout-icon" aria-hidden="true"></i><div class="callout-body">{{ nav.t("Firewall changes are an Advanced feature and are off, so this page is read-only. To plan and apply rules, turn on Advanced features under") }} <a href="/admin/settings">{{ nav.t("Settings") }}</a>.</div></div>{% endif %}
 {% if chips.len() > 1 %}<nav class="filter-chips host-chips mb-3" aria-label="{{ nav.t("Host") }}">{% for c in chips %}<a class="chip{% if c.active %} active{% endif %}" href="/admin/firewall{% if !c.value.is_empty() %}?host={{ c.value }}{% endif %}"{% if c.active %} aria-current="page"{% endif %}>{{ c.label }}</a>{% endfor %}</nav>{% endif %}
 <div id="passkey-error" class="alert alert-danger d-none" role="alert"></div>
 <div id="stepup-ok" class="alert alert-success d-none" role="status"></div>
@@ -67,24 +69,24 @@
 {% for r in rules %}<tr>
 <td class="small text-nowrap tabular"><strong>{{ r.port }}</strong>/{{ r.proto }}</td>
 <td class="small text-break">{{ r.allow }}</td>
-<td class="text-end"><form class="d-inline" method="post" action="/admin/firewall/rules/delete"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><input type="hidden" name="host" value="{{ host }}"><input type="hidden" name="port" value="{{ r.port }}"><input type="hidden" name="proto" value="{{ r.proto }}"><button class="btn btn-sm btn-ghost" type="submit" title="{{ nav.t("Remove from the plan; nothing changes on the host until you apply") }}"><i class="fas fa-times" aria-hidden="true"></i> {{ nav.t("remove") }}</button></form></td>
+<td class="text-end">{% if advanced %}<form class="d-inline" method="post" action="/admin/firewall/rules/delete"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><input type="hidden" name="host" value="{{ host }}"><input type="hidden" name="port" value="{{ r.port }}"><input type="hidden" name="proto" value="{{ r.proto }}"><button class="btn btn-sm btn-ghost" type="submit" title="{{ nav.t("Remove from the plan; nothing changes on the host until you apply") }}"><i class="fas fa-times" aria-hidden="true"></i> {{ nav.t("remove") }}</button></form>{% endif %}</td>
 </tr>{% else %}<tr><td colspan="3" class="text-muted">{{ nav.t("No rules yet.") }}</td></tr>{% endfor %}
 </tbody></table></div>
 <div class="card-body">
-<form class="form-grid fw-add" method="post" action="/admin/firewall/rules">
+{% if advanced %}<form class="form-grid fw-add" method="post" action="/admin/firewall/rules">
 <input type="hidden" name="_csrf" value="{{ nav.csrf }}"><input type="hidden" name="host" value="{{ host }}">
 <div class="field"><label class="form-label" for="fw-port">{{ nav.t("Port") }}</label><input class="form-control" id="fw-port" name="port" inputmode="numeric" required></div>
 <div class="field"><label class="form-label" for="fw-proto">{{ nav.t("Protocol") }}</label><select class="form-select" id="fw-proto" name="proto"><option value="tcp">{{ nav.t("tcp") }}</option><option value="udp">{{ nav.t("udp") }}</option></select></div>
 <div class="field field-wide"><label class="form-label" for="fw-allow">{{ nav.t("Allowed from (CIDRs, comma separated)") }}</label><input class="form-control" id="fw-allow" name="allow" placeholder="100.82.0.0/16, 192.168.1.0/24" aria-describedby="fw-allow-help"><div class="form-text" id="fw-allow-help">{{ nav.t("Empty closes the port to everyone.") }}</div></div>
 <div class="form-actions"><button class="btn btn-outline-primary" type="submit"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Add to plan") }}</button></div>
-</form>
+</form>{% endif %}
 <details class="disclosure mt-3"><summary>{{ nav.t("What gets loaded") }}</summary><div class="code-block mt-2"><pre id="fw-preview"><code>{{ preview }}</code></pre><button type="button" class="btn btn-sm code-copy" data-copy="fw-preview"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div></details>
 </div>
-<div class="card-foot action-bar">
+{% if advanced %}<div class="card-foot action-bar">
 <button class="btn btn-warning" type="button" data-stepup="firewall.apply" data-host="{{ host }}" data-csrf="{{ nav.csrf }}"{% if rules.is_empty() %} disabled{% endif %}><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Apply with passkey") }}</button>
-<span class="small text-muted action-bar-note">{{ nav.t("Rolls back on its own after 90 s unless this page can still reach the server.") }}</span>
+<span class="small text-muted action-bar-note">{% if host.is_empty() %}{{ nav.t("Rolls back on its own after 90 s unless this page can still reach the server.") }}{% else %}{{ nav.t("Nothing rolls back on an agent's host: check you can still reach it over SSH before you leave.") }}{% endif %}</span>
 <details class="confirm"><summary class="btn btn-outline-danger"><i class="fas fa-trash-alt" aria-hidden="true"></i> {{ nav.t("Remove Palisade's table") }}</summary><div class="confirm-box"><p>{{ nav.t("Remove every rule Palisade loaded on this host? Rules owned by others stay.") }}</p><button class="btn btn-sm btn-danger" type="button" data-stepup="firewall.remove" data-host="{{ host }}" data-csrf="{{ nav.csrf }}"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Remove with passkey") }}</button></div></details>
-</div>
+</div>{% endif %}
 </section>
 <script defer src="/js/passkey.js?v={{ crate::web::asset_v() }}"></script>
 {% endblock %}

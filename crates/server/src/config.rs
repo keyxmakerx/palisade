@@ -563,6 +563,15 @@ pub struct Config {
     )]
     pub require_admin_2fa: bool,
 
+    /// Show and allow firewall writes and CrowdSec ban editing (off: those pages are read-only).
+    #[arg(
+        long,
+        env = "ADVANCED_FEATURES",
+        default_value_t = false,
+        global = true
+    )]
+    pub advanced_features: bool,
+
     /// Refuse HTTP Basic API sign-in over plain HTTP (the Java app always did).
     #[arg(
         long,
@@ -627,6 +636,15 @@ pub struct Config {
         global = true
     )]
     pub agent_allow: Vec<String>,
+
+    /// Agent mode: ports a firewall plan may never restrict, besides the SSH port read from sshd_config.
+    #[arg(
+        long,
+        env = "AGENT_FIREWALL_PROTECT",
+        value_delimiter = ',',
+        global = true
+    )]
+    pub agent_firewall_protect: Vec<u16>,
 
     /// Agent mode: a file with the same list as AGENT_ALLOW; wins over it.
     #[arg(long, env = "AGENT_ALLOW_FILE", global = true)]

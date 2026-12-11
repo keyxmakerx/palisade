@@ -19,6 +19,7 @@ services:
       # CANARY_FILES: /srv/secrets/passwords.kdbx  # decoy; any access alerts (mount it read-only)
       # CANARY_DIRS: /srv/secrets  # folders where the server may write decoys; elsewhere it can only watch
       # AGENT_ALLOW: scan,canaries,checks  # what this host lets the server ask for; add firewall, baseline, timers, quarantine
+      # AGENT_FIREWALL_PROTECT: "8443"  # ports a firewall plan may never restrict here (the SSH port is always guarded)
       # QUARANTINE_DIR: /quarantine  # opt-in; needs a writable volume and read-write scan roots
       LOG_FORMAT: json  # one JSON object per line for log shippers
     secrets:
@@ -39,6 +40,8 @@ services:
       # - /var/log/falco:/var/log/falco:ro  # Falco JSON alerts (json_output + file_output)
       # - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket:ro  # managed AIDE/rkhunter and firewall (after host-setup)
       # - /var/lib/palisade/firewall:/var/lib/palisade/firewall  # firewall snapshots and plans (after host-setup)
+      # - /etc/ssh/sshd_config:/etc/ssh/sshd_config:ro  # lets the agent find the host's real SSH port before a firewall plan
+      # - /etc/ssh/sshd_config.d:/etc/ssh/sshd_config.d:ro  # the same, for Port lines in drop-ins
       # - /var/lib/palisade/timers:/var/lib/palisade/timers  # AIDE/rkhunter timer times (after host-setup)
 
 secrets:

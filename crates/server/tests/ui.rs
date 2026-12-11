@@ -321,6 +321,9 @@ async fn assets_and_404() {
 async fn route_table_by_role() {
     use palisade::auth::{Role, password};
     let (app, st) = app().await;
+    // Role gates only; the Advanced switch has its own tests.
+    st.advanced
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let pages: &[(&str, Role)] = &[
         ("/dashboard", Role::Viewer),
         ("/clamd", Role::Viewer),
@@ -958,6 +961,25 @@ async fn settings_are_reviewed_then_saved() {
     .await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(st.db.list_settings().await.expect("list").len(), 1);
+    // "Advanced features" applies at once, without a restart.
+    assert!(!st.advanced());
+    let rev = palisade::db::settings::revision(&st.db.list_settings().await.expect("list"));
+    let res = post(
+        "/admin/settings/apply",
+        format!("_csrf={t}&_revision={rev}&ADVANCED_FEATURES=true"),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(body(res).await.contains("It applies now."));
+    assert!(st.advanced());
+    let rev = palisade::db::settings::revision(&st.db.list_settings().await.expect("list"));
+    let res = post(
+        "/admin/settings/apply",
+        format!("_csrf={t}&_revision={rev}&ADVANCED_FEATURES="),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(!st.advanced(), "back to the default: off");
 }
 
 #[tokio::test]
@@ -1193,6 +1215,53 @@ async fn firewall_plan_is_checked_and_previewed() {
         let c = c.clone();
         async move { send(app, form(uri, &body, Some(&c))).await.expect("res") }
     };
+    // Off by default: the page is read-only and writes are refused with where to turn them on.
+    let html = body(
+        app.clone()
+            .oneshot(get("/admin/firewall", Some(&c)))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(html.contains("this page is read-only") && html.contains("/admin/settings"));
+    assert!(!html.contains("Add to plan") && !html.contains("data-stepup=\"firewall.apply\""));
+    assert!(html.contains("Read now"), "reading stays");
+    assert!(
+        html.contains("which inbound rules never block"),
+        "honest rollback text"
+    );
+    for (uri, b) in [
+        ("/admin/firewall/rules", "port=2049&proto=tcp&allow="),
+        ("/admin/firewall/rules/delete", "port=2049&proto=tcp"),
+    ] {
+        let res = post(uri, format!("_csrf={t}&host=&{b}")).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{uri}");
+        assert!(body(res).await.contains("Advanced features"));
+    }
+    let res = app
+        .clone()
+        .oneshot(
+            Request::post("/integrity/confirm/options")
+                .header(header::COOKIE, &c)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    "{{\"csrf\":\"{t}\",\"host\":\"\",\"action\":\"firewall.apply\"}}"
+                )))
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::FORBIDDEN, "apply refused too");
+    assert!(
+        st.db
+            .firewall_plan(None)
+            .await
+            .expect("plan")
+            .rules
+            .is_empty()
+    );
+    st.advanced
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let res = post(
         "/admin/firewall/rules",
         format!("_csrf={t}&host=&port=2049&proto=tcp&allow=100.82.0.0%2F16%2C+10.0.0.0%2F8"),
@@ -1545,13 +1614,12 @@ async fn session_as(st: &AppState, role: palisade::auth::Role) -> (String, Strin
 async fn setup_page_shows_what_works_and_how_to_fix_the_rest() {
     let metrics = palisade::auth::token::random_secret();
     let watcher = palisade::auth::token::random_secret();
+    // `--flag=value`: a random secret may start with '-'.
     let (app, st) = app_with(&[
-        "--metrics-token",
-        &metrics,
+        &format!("--metrics-token={metrics}"),
         "--crowdsec-lapi-url",
         "http://127.0.0.1:1",
-        "--crowdsec-password",
-        &watcher,
+        &format!("--crowdsec-password={watcher}"),
         "--scan-roots",
         "/nonexistent-palisade-root",
     ])

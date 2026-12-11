@@ -530,6 +530,10 @@ fn failure_outcome(f: &Failure) -> jobs::Outcome {
         hc::NOT_INSTALLED => scan::failure(hc::NOT_INSTALLED, hc::message(hc::NOT_INSTALLED)),
         hc::FAILED => scan::failure(hc::FAILED, hc::message(hc::FAILED)),
         scan::POLICY_REJECTED => scan::failure(scan::POLICY_REJECTED, scan::PATH_REJECTED),
+        crate::firewall::PROTECTED => scan::failure(
+            crate::firewall::PROTECTED,
+            "The agent refused the plan: it would close the host's SSH port (from its sshd_config) to everyone or restrict a port in AGENT_FIREWALL_PROTECT. Nothing changed.",
+        ),
         proto::UNSUPPORTED => scan::failure(
             proto::UNSUPPORTED,
             "This agent is too old for this job type: update the agent.",

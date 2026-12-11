@@ -38,7 +38,11 @@ A stolen session cookie alone cannot add its own sign-in method or make a new ad
 - turning on an authenticator app,
 - adding or removing a passkey,
 - creating an admin, raising someone's role or re-enabling them,
-- resetting someone's password or second factors.
+- resetting someone's password or second factors,
+- issuing an API token (in the UI, or `POST /api/v1/tokens` from a browser session),
+- adding an agent or giving one a new token.
+
+`POST /api/v1/tokens` with HTTP Basic needs no separate confirmation: the password on that request is the proof, and Basic is refused for accounts with a second factor anyway.
 
 What counts as confirmation: a current authenticator code (if you have one), else your password, else your directory password (LDAP). SSO users sign in again at the provider, which is asked for a fresh login (`prompt=login`, `max_age=0`) and must return a recent `auth_time`. Confirmations are kept in memory, so a restart forgets them.
 
@@ -52,6 +56,14 @@ What counts as confirmation: a current authenticator code (if you have one), els
 
 - `REQUIRE_ADMIN_2FA=true` (also on the Settings page) sends an admin with a local password and no second factor to Account until they add one. SSO and LDAP admins are exempt: their provider's policy applies.
 - API tokens stop working when the admin who made them is deleted, disabled, demoted or changes their password.
+- A token remembers its creator's user id, not just the name, so deleting `bob` and making a new `bob` does not bring `bob`'s old tokens back. Each request checks that this user still exists, is enabled and is an admin.
+- Palisade cannot see an account removed at an SSO provider or LDAP directory. A token made by an SSO or LDAP admin therefore works only while that admin has signed in there within `SSO_TOKEN_IDLE_DAYS` (default 30). Disable the user in Palisade to stop their tokens at once.
+- Tokens from before this rule (migration 0003) are tied to their creator only if that account already existed when the token was made. Any other old token stays refused; issue a new one. Admin > API tokens marks refused tokens as inactive and says why.
+
+## Firewall and CrowdSec bans
+
+- Changing the firewall plan, applying it, removing Palisade's table and adding or removing CrowdSec decisions are Advanced features, off by default (`ADVANCED_FEATURES` or Admin > Settings). With them off, those actions are hidden and refused with HTTP 403; the read-only views stay.
+- The 90 s rollback protects only this server, where the confirmation comes from your browser. On an agent's host it does not: the agent confirms over its own outgoing connection, which inbound rules never block. Instead the agent refuses any plan that closes its real SSH port (read from its `sshd_config`) to everyone, or touches a port in `AGENT_FIREWALL_PROTECT`.
 
 ## HTTP and host names
 

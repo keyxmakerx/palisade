@@ -2,7 +2,10 @@
 //! shows who owns them (Docker, CrowdSec, ufw, firewalld...), and writes only
 //! its own nftables table, `inet palisade`, through a fixed apply unit that checks
 //! the plan in an empty network namespace and rolls back unless Palisade confirms
-//! it can still reach the host. See examples/host-checks.
+//! it can still reach the host. On an agent that confirmation goes out over a new
+//! outgoing connection, which inbound rules never block, so the rollback does not
+//! guard agent hosts; the agent refuses plans that close its SSH port instead
+//! (`agent_guard`). See examples/host-checks.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -461,6 +464,85 @@ pub async fn refresh_here(st: &AppState) -> Result<(), crate::hostchecks::RunErr
     Ok(())
 }
 
+/// Failure code when an agent refuses a plan that would restrict a protected port.
+pub const PROTECTED: &str = "FIREWALL_PROTECTED";
+
+/// The ports sshd listens on, from `Port` and `ListenAddress` lines in
+/// `<etc_ssh>/sshd_config` and `<etc_ssh>/sshd_config.d/*.conf`; 22 when none
+/// is readable or set (an agent in a container sees its own /etc/ssh, if any).
+pub fn sshd_ports(etc_ssh: &Path) -> Vec<u16> {
+    let mut files = vec![etc_ssh.join("sshd_config")];
+    if let Ok(rd) = std::fs::read_dir(etc_ssh.join("sshd_config.d")) {
+        let mut extra: Vec<_> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "conf"))
+            .collect();
+        extra.sort();
+        files.extend(extra);
+    }
+    let mut ports = Vec::new();
+    for f in files {
+        use std::io::Read;
+        let Ok(file) = std::fs::File::open(&f) else {
+            continue;
+        };
+        let mut text = String::new();
+        if file.take(256 * 1024).read_to_string(&mut text).is_err() {
+            continue;
+        }
+        for line in text.lines() {
+            let mut w = line.split_whitespace();
+            let (Some(key), Some(value)) = (w.next(), w.next()) else {
+                continue;
+            };
+            let port = if key.eq_ignore_ascii_case("Port") {
+                value.parse::<u16>().ok()
+            } else if key.eq_ignore_ascii_case("ListenAddress") {
+                // host:port or [v6]:port; a bare address uses the Port lines.
+                value
+                    .rsplit_once(':')
+                    .filter(|(h, _)| !h.contains(':') || h.ends_with(']'))
+                    .and_then(|(_, p)| p.parse::<u16>().ok())
+            } else {
+                None
+            };
+            if let Some(p) = port.filter(|p| *p != 0)
+                && !ports.contains(&p)
+            {
+                ports.push(p);
+            }
+        }
+    }
+    if ports.is_empty() {
+        ports.push(22);
+    }
+    ports
+}
+
+/// The agent's own last check before it loads a plan: never close a port sshd
+/// listens on to everyone, and never restrict a port in AGENT_FIREWALL_PROTECT
+/// at all. The server checks too, but a plan reaches the agent from the server,
+/// so this check must not depend on it.
+pub fn agent_guard(rules: &[Rule], ssh: &[u16], protect: &[u16]) -> Result<(), String> {
+    for r in rules {
+        if protect.contains(&r.port) {
+            return Err(format!(
+                "{}/{} is in AGENT_FIREWALL_PROTECT on this host; Palisade may not restrict it",
+                r.port,
+                r.proto.as_str()
+            ));
+        }
+        if r.proto == Proto::Tcp && r.allow.is_empty() && ssh.contains(&r.port) {
+            return Err(format!(
+                "the plan closes {}/tcp, where this host's sshd listens, to everyone",
+                r.port
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Every 15 minutes, read this server's firewall when the folder is mounted.
 pub fn spawn(st: Arc<AppState>) {
     tokio::spawn(async move {
@@ -478,6 +560,42 @@ pub fn spawn(st: Arc<AppState>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn agents_refuse_plans_that_close_ssh_or_touch_protected_ports() {
+        use super::{Proto, Rule, agent_guard, sshd_ports};
+        let d = std::env::temp_dir().join(format!("palisade-sshd-{}", crate::db::new_id()));
+        std::fs::create_dir_all(d.join("sshd_config.d")).expect("dir");
+        assert_eq!(sshd_ports(&d), vec![22], "nothing readable: the default");
+        std::fs::write(
+            d.join("sshd_config"),
+            "# Port 2200\nInclude /etc/ssh/sshd_config.d/*.conf\nport 2222\nListenAddress 10.0.0.5\n",
+        )
+        .expect("main");
+        std::fs::write(
+            d.join("sshd_config.d/10-extra.conf"),
+            "ListenAddress [::1]:2223\nListenAddress 0.0.0.0:2224\n",
+        )
+        .expect("drop-in");
+        std::fs::write(d.join("sshd_config.d/ignored.txt"), "Port 9999\n").expect("other");
+        let ssh = sshd_ports(&d);
+        assert_eq!(ssh, vec![2222, 2223, 2224]);
+        let rule = |port, proto, allow: &[&str]| Rule {
+            port,
+            proto,
+            allow: allow.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        // Closing the real SSH port to everyone is refused; narrowing it is the admin's call.
+        assert!(agent_guard(&[rule(2222, Proto::Tcp, &[])], &ssh, &[]).is_err());
+        assert!(agent_guard(&[rule(2222, Proto::Tcp, &["10.0.0.0/8"])], &ssh, &[]).is_ok());
+        assert!(agent_guard(&[rule(2222, Proto::Udp, &[])], &ssh, &[]).is_ok());
+        assert!(agent_guard(&[rule(22, Proto::Tcp, &[])], &[22], &[]).is_err());
+        // Protected ports may not appear in a plan at all.
+        assert!(agent_guard(&[rule(8443, Proto::Tcp, &["10.0.0.0/8"])], &ssh, &[8443]).is_err());
+        assert!(agent_guard(&[rule(8443, Proto::Udp, &[])], &ssh, &[8443]).is_err());
+        assert!(agent_guard(&[rule(80, Proto::Tcp, &[])], &ssh, &[8443]).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     use super::*;
 
     const RAW: &str = "### nft

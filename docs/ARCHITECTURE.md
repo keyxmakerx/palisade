@@ -134,7 +134,7 @@ These read what the host already produces and feed the Timeline, Coverage page a
 - **Integrity**: AIDE and rkhunter report files, mounted read-only. Every new run is stored and a run with findings alerts. With `host-setup`, Palisade can also start the fixed check units and switch their timers through polkit, still unprivileged.
 - **Falco**: follows the JSON alert file; Error and worse notify, throttled per rule and host.
 - **CrowdSec**: signs in to a Local API as a watcher and keeps alerts and decisions in memory (nothing in the database). Admins add or remove bans; very wide ranges and their own address are refused.
-- **Firewall**: reads each host's nftables through a snapshot unit and writes only its own table through an apply unit. The unit tests the plan in an empty network namespace and rolls back after 90 s unless Palisade reconnects.
+- **Firewall**: reads each host's nftables through a snapshot unit and writes only its own table through an apply unit. The unit tests the plan in an empty network namespace and rolls back after 90 s unless Palisade reconnects. On agents that reconnect is the agent's own outgoing connection, which inbound rules never block, so the agent checks plans against its SSH port and `AGENT_FIREWALL_PROTECT` instead. Firewall writes need Advanced features on.
 - **Timeline**: merges all of the above with detections. Two different sensors on one host within an hour make an incident, logged and notified once.
 
 ## Alerts and observability

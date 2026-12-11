@@ -18,7 +18,7 @@ Problems that do not stop Palisade are logged once at start as `config.warning`,
 
 ## Data volume and backups
 
-`DATA_DIR` (`/app/data`, the `palisade-data` volume in the compose files) holds the SQLite database, `secret.key`, the self-signed certificate in `tls/`, the quarantine folder if you use the suggested path, and a one-time `bootstrap-admin-password` until `admin` sets its own password. A fresh named volume starts owned by UID 10001, so it needs no `chown`. To back it up, stop Palisade and run `docker compose cp palisade:/app/data ./palisade-backup`. Keep the copy private: `secret.key` decrypts stored 2FA secrets. An external database needs its own backup.
+`DATA_DIR` (`/app/data`, the `palisade-data` volume in the compose files) holds the SQLite database, `secret.key`, the self-signed certificate in `tls/`, the quarantine folder if you use the suggested path, and a one-time `bootstrap-admin-password` until `admin` sets its own password. A fresh named volume starts owned by UID 10001, so it needs no `chown`. Before the rename to Palisade the database was `clamv-webui.db`; on start, if `palisade.db` is missing and the old file is there, Palisade renames it (with its `-wal` and `-shm` files) and logs `db.adopted` once. It never touches an existing `palisade.db`. To back it up, stop Palisade and run `docker compose cp palisade:/app/data ./palisade-backup`. Keep the copy private: `secret.key` decrypts stored 2FA secrets. An external database needs its own backup.
 
 ## Core
 
@@ -72,6 +72,8 @@ To have alerts name who touched a canary, add the auditd rule the page shows (`-
 | `COOKIE_SECURE` | `false` | Always on with TLS; leave off only on plain HTTP over a private network |
 | `SESSION_IDLE_MINUTES` / `SESSION_MAX_HOURS` | `30` / `12` | Session lifetime |
 | `SSO_SESSION_MINUTES` | `60` | SSO and LDAP sessions end sooner, so role changes at the provider apply |
+| `SSO_TOKEN_IDLE_DAYS` | `30` | API tokens made by an SSO or LDAP admin stop working once that admin has not signed in there for this many days (1 to 365) |
+| `ADVANCED_FEATURES` | `false` | Firewall changes and CrowdSec ban editing; see [below](#advanced-features). Can also be switched under Admin > Settings, which applies at once |
 | `REQUIRE_ADMIN_2FA` | `false` | Admins with a local password must add an authenticator app or passkey first |
 | `API_BASIC_HTTPS_ONLY` | `false` | Refuse HTTP Basic on the API over plain HTTP (tokens still work) |
 | `REQUEST_TIMEOUT_SECS` | `60` | Per-request timeout for UI and API calls |
@@ -104,12 +106,12 @@ Destinations: a plain `https://…` URL gets the JSON event, and Discord webhook
 | `CROWDSEC_PASSWORD(_FILE)` | unset | That watcher's password |
 | `CROWDSEC_CA_FILE` | unset | Extra CA for an https LAPI |
 | `CROWDSEC_INCLUDE_CAPI` | `false` | Also show the community blocklist (large) |
-| `CROWDSEC_READ_ONLY` | `false` | Hide the ban and unban buttons |
+| `CROWDSEC_READ_ONLY` | `false` | Hide the ban and unban buttons, even with Advanced features on |
 | `CROWDSEC_LOOKBACK_HOURS` | `168` | Hours of alerts kept in memory (nothing is stored in the database) |
 
 `docker-compose.full.yml` sets this up for you: a one-shot `secrets-init` service writes a random password into a volume, and the CrowdSec container registers the watcher `palisade` with it on every start (its `AGENT_USERNAME` and `AGENT_PASSWORD` variables). For a CrowdSec you already run, make a password file with `openssl rand -hex 24 > crowdsec_password`, mount it into your CrowdSec container and set `AGENT_USERNAME=palisade` and `AGENT_PASSWORD` from it there (see the `crowdsec` service in `docker-compose.full.yml`), or on a host install run `sudo cscli machines add palisade --password "$(cat crowdsec_password)" -f /dev/null` once (`-f /dev/null` keeps cscli from printing or overwriting credentials), then `sudo chown 10001 crowdsec_password` and point `CROWDSEC_PASSWORD_FILE` at it.
 
-Palisade refreshes every minute and re-reads the whole window hourly. Bans are sent the way `cscli decisions add` sends them, so every bouncer applies them. Deleting alerts needs CrowdSec's `trusted_ips`, so Palisade doesn't offer it. A LAPI that stops answering is logged (`crowdsec.lapi_down`) and notified, and so is its recovery.
+Adding and removing decisions is an [Advanced feature](#advanced-features); with it off, the CrowdSec pages are read-only. Palisade refreshes every minute and re-reads the whole window hourly. Bans are sent the way `cscli decisions add` sends them, so every bouncer applies them. Deleting alerts needs CrowdSec's `trusted_ips`, so Palisade doesn't offer it. A LAPI that stops answering is logged (`crowdsec.lapi_down`) and notified, and so is its recovery.
 
 ## Managed host checks and firewall
 
@@ -119,11 +121,17 @@ Docker alone covers scans, canaries, CrowdSec and reading reports. Managed AIDE 
 docker run --rm --user 0 -v /:/host ghcr.io/keyxmakerx/palisade:latest host-setup
 ```
 
-It adds a `palisade` user with the containers' uid (10001, or `--uid`), the units `palisade-aide-check`, `palisade-aide-accept`, `palisade-rkhunter-check`, `palisade-rkhunter-propupd`, `palisade-firewall-snapshot`, `palisade-firewall-apply`, `palisade-firewall-remove` and `palisade-timer-set` (each one fixed script, read-only system, no network, few capabilities), daily timers, `/var/lib/palisade/firewall` and `/var/lib/palisade/timers`, and a polkit rule that lets `palisade` start those units and switch the two timers, and nothing else. It refuses hosts with polkit older than 0.106, which then stay on report reading, and ends with a note for anything else the host lacks (AIDE, rkhunter, nftables). Hosts set up before this release need `host-setup` again. `host-setup --remove` takes it away again. Without Docker, `sudo examples/host-checks/install.sh` does the same. AIDE and rkhunter themselves are host packages.
+It adds a `palisade` user with the containers' uid (10001, or `--uid`), the units `palisade-aide-check`, `palisade-aide-accept`, `palisade-rkhunter-check`, `palisade-rkhunter-propupd`, `palisade-firewall-snapshot`, `palisade-firewall-apply`, `palisade-firewall-remove` and `palisade-timer-set` (each one fixed script, read-only system, no network, few capabilities), daily timers, `/var/lib/palisade/firewall` and `/var/lib/palisade/timers`, and a polkit rule that lets `palisade` start those units and switch the two timers, and nothing else. It refuses hosts with polkit older than 0.106, which then stay on report reading, and ends with a note for anything else the host lacks (AIDE, rkhunter, nftables). Hosts set up before this release need `host-setup` again. On hosts set up before the rename to Palisade, it first removes the old `clamv-*` units, timers, scripts and polkit rule, runs the old `clamv-firewall-remove` unit (which removes the old `inet clamv` table and the old project's ufw and firewalld rules), and renames the old `clamv` user to `palisade` with the same uid. It touches only files that still carry the old project's header. If you used the firewall then, apply your plan again afterwards; `/var/lib/clamv` is left for you to remove. `host-setup --remove` takes it away again. Without Docker, `sudo examples/host-checks/install.sh` does the same. AIDE and rkhunter themselves are host packages.
 
 Then mount `/run/dbus/system_bus_socket` read-only and `/var/lib/palisade/firewall` and `/var/lib/palisade/timers` read-write into the Palisade or agent container. The Integrity page then sets each timer's daily time (HH:MM, or empty for a random time). Reports still reach Palisade through `AIDE_LOG` and `RKHUNTER_LOG`.
 
 The firewall plan only narrows: each rule lets the listed networks reach a port and drops everyone else. On a host running ufw, Palisade adds rules commented `palisade` above the host's own; with firewalld, rich rules in the default zone, saved once confirmed; otherwise its own `inet palisade` table at priority -5, after established traffic and loopback. It removes only what it added. Ports published by Docker go through Docker's own chains first and are best limited in compose. Palisade refuses a plan that closes SSH to everyone or blocks its own port for your address, and iptables-legacy rules, which nftables cannot override, are flagged.
+
+On this server, an apply rolls back after 90 s unless your browser can still reach Palisade over a new connection. On an agent's host that rollback does not protect you: the agent confirms over its own outgoing connection, which inbound rules never block, so a plan that locks you out of SSH stays until you remove it. The agent therefore checks each plan itself. It refuses a plan that closes, to everyone, a port its sshd listens on (from `Port` and `ListenAddress` in `/etc/ssh/sshd_config` and `sshd_config.d/*.conf`, else 22), and any plan that touches a port in `AGENT_FIREWALL_PROTECT`. An agent in a container sees only its own `/etc/ssh`: mount the host's `sshd_config` and `sshd_config.d` read-only (the commented lines in `docker-compose.agent.yml`; not the whole folder, which holds host keys), or list the port in `AGENT_FIREWALL_PROTECT`.
+
+### Advanced features
+
+Changing the firewall plan, applying it and removing Palisade's table, on this server and on agents, need **Advanced features** (`ADVANCED_FEATURES`, or Admin > Settings). It is off by default. With it off, the Firewall page still shows each host's rules and the saved plan, read-only, and those actions are refused (HTTP 403 naming the switch). Rules already loaded on a host stay as they are; a plan waiting to be confirmed still gets its confirmation. If you already use the firewall, turn the switch on after upgrading.
 
 ## Quarantine
 
@@ -144,6 +152,7 @@ Set these on the agent host. Setup steps are in the [README](../README.md#agents
 | `CANARY_DIRS` | Folders where the server may have the agent write decoys; elsewhere a canary is only watched |
 | `REALTIME_PATHS` | Folders inside `SCAN_ROOTS` scanned as soon as files are written; results show up as watch jobs on the server |
 | `AGENT_ALLOW(_FILE)` | What this host lets the server ask for: `scan`, `canaries`, `checks`, `timers`, `baseline`, `firewall`, `quarantine` or `all` (default `scan,canaries,checks`); set only on the agent host |
+| `AGENT_FIREWALL_PROTECT` | Comma-separated ports a firewall plan may never restrict on this host, besides the SSH port read from `sshd_config`; a plan that does fails with `FIREWALL_PROTECTED` |
 
 The agent writes its own JSON line for every job it runs (`agent.action`) or refuses (`agent.action_refused`), and limits each kind per hour (scans 600, canaries and checks 60, timers 20, firewall 6, baseline 4, quarantine 120); a refused or limited job fails with `AGENT_REFUSED` or `AGENT_RATE_LIMITED`. Firewall applies and baseline accepts stay off until that host enables them.
 
@@ -176,7 +185,7 @@ The agent writes its own JSON line for every job it runs (`agent.action`) or ref
 
 ## Settings page
 
-The Settings page (Admin) can change the scan, retention, watch, webhook-policy and session tunables at runtime. A value set by an environment variable or flag is locked there. Changes are audited.
+The Settings page (Admin) can change the scan, retention, watch, webhook-policy and session tunables at runtime; they apply after a restart, except Advanced features, which applies at once. A value set by an environment variable or flag is locked there. Changes are audited.
 
 ## Languages
 

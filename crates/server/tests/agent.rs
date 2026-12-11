@@ -757,6 +757,37 @@ async fn firewall_jobs_go_through_the_fixed_units_only() {
     let j = wait_done(&srv.st, &bad.id).await;
     assert_eq!(j.error_code.as_deref(), Some("HOSTCHECK_FAILED"));
     handle.abort();
+    // The agent itself refuses a plan that restricts a port in AGENT_FIREWALL_PROTECT,
+    // before any unit runs, whatever the server allowed.
+    let guarded = queue(
+        &srv.st,
+        "FIREWALL",
+        r#"{"op":"apply","rules":[{"port":8443,"proto":"tcp","allow":["10.0.0.0/8"]}]}"#,
+        agent.id,
+    )
+    .await;
+    let cli = agent_cli_with(
+        &srv.url,
+        &token,
+        clamd,
+        &root_s,
+        &[
+            "--agent-allow",
+            "scan,checks,firewall",
+            "--agent-firewall-protect",
+            "8443,9000",
+        ],
+    );
+    let handle = tokio::spawn(palisade::agent::client::run(cli.config));
+    let j = wait_done(&srv.st, &guarded.id).await;
+    assert_eq!(j.error_code.as_deref(), Some("FIREWALL_PROTECTED"), "{j:?}");
+    assert!(
+        j.error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("AGENT_FIREWALL_PROTECT")
+    );
+    handle.abort();
     // A snapshot an agent sends is kept for that agent.
     let call = |uri: &'static str, body: String| {
         Request::post(uri)

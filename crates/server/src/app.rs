@@ -56,6 +56,8 @@ pub struct AppState {
     pub stepups: std::sync::Mutex<std::collections::HashMap<String, Stepup>>,
     /// File-system facts for the Setup page and the sign-in hint.
     pub setup_fs: crate::web::setup::FsCache,
+    /// "Advanced features" (firewall writes, CrowdSec ban editing); changes live from Settings.
+    pub advanced: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +114,7 @@ impl AppState {
                 .filter_map(|c| crate::webhook::Cidr::parse(c).ok())
                 .collect(),
             setup_fs: crate::web::setup::FsCache::new(&cfg),
+            advanced: std::sync::atomic::AtomicBool::new(cfg.advanced_features),
             sealer: crate::auth::sealed::Sealer::new(
                 cfg.secret_key_file
                     .clone()
@@ -145,6 +148,11 @@ impl AppState {
             firewalls: crate::firewall::Snapshots::default(),
             stepups: std::sync::Mutex::default(),
         }
+    }
+
+    /// Whether "Advanced features" is on right now.
+    pub fn advanced(&self) -> bool {
+        self.advanced.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// True if the mounted clamd.conf excludes `path` (ExcludePath).

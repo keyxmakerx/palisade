@@ -628,7 +628,7 @@ async fn alerts(State(st): State<Arc<AppState>>, auth: Auth, Query(q): Query<Q>)
         .map(|a| alert_row(a, now))
         .collect();
     let nav = Nav::new("crowdsec", &s, &u);
-    let writable = nav.is_admin && !st.cfg.crowdsec_read_only;
+    let writable = nav.is_admin && !st.cfg.crowdsec_read_only && st.advanced();
     render(
         StatusCode::OK,
         &AlertsPage {
@@ -659,6 +659,8 @@ struct DecisionsPage {
     rows: Vec<DecisionRow>,
     total: usize,
     writable: bool,
+    /// An admin could edit bans here if "Advanced features" were on.
+    editing_off: bool,
     durations: Vec<(&'static str, &'static str)>,
 }
 
@@ -697,7 +699,8 @@ fn show_decisions(st: &AppState, nav: Nav, q: &Q) -> Response {
             break;
         }
     }
-    let writable = nav.is_admin && !st.cfg.crowdsec_read_only && c.configured();
+    let editable = nav.is_admin && !st.cfg.crowdsec_read_only && c.configured();
+    let writable = editable && st.advanced();
     let status = if nav.error.is_some() {
         StatusCode::BAD_REQUEST
     } else {
@@ -714,6 +717,7 @@ fn show_decisions(st: &AppState, nav: Nav, q: &Q) -> Response {
             total: rows.len(),
             rows,
             writable,
+            editing_off: editable && !writable,
             durations: vec![
                 ("1h", "1 hour"),
                 ("4h", "4 hours"),
@@ -763,6 +767,9 @@ async fn add(
         Ok(x) => x,
         Err(r) => return r,
     };
+    if let Some(r) = super::settings::advanced_refusal(&st) {
+        return r;
+    }
     let duration = if f.custom.trim().is_empty() {
         f.duration.as_str()
     } else {
@@ -820,6 +827,9 @@ async fn delete(
         Ok(x) => x,
         Err(r) => return r,
     };
+    if let Some(r) = super::settings::advanced_refusal(&st) {
+        return r;
+    }
     let what = st
         .crowdsec
         .active()
@@ -850,6 +860,9 @@ async fn remove_value(
         Ok(x) => x,
         Err(r) => return r,
     };
+    if let Some(r) = super::settings::advanced_refusal(&st) {
+        return r;
+    }
     let value = f.value.trim().to_owned();
     match st.crowdsec.unban_value(&value).await {
         Ok(n) => {
