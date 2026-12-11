@@ -64,7 +64,13 @@ pub async fn probe(st: &AppState, e: &Endpoint) -> Status {
     })
     .await;
     match r {
-        Ok(Ok(v)) => Status::Up(v),
+        Ok(Ok(v)) => {
+            // Paused scans for it need not wait for the next backoff probe.
+            if st.runner.health.answered(e.id).is_some() {
+                st.runner.poke();
+            }
+            Status::Up(v)
+        }
         Ok(Err(err)) => {
             tracing::warn!(event = "clamd.unreachable", endpoint = %e.name, error = %err, "clamd probe failed");
             Status::Down(err.to_string())

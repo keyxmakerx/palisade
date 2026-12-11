@@ -1803,3 +1803,42 @@ async fn missing_paths_are_named_only_inside_the_roots() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn a_successful_endpoint_test_resumes_waiting_scans() {
+    let base = std::env::temp_dir().join(format!("palisade-resume-{}", palisade::db::new_id()));
+    let root = base.join("media");
+    std::fs::create_dir_all(root.join("tv")).expect("mkdir");
+    let roots = root.to_str().expect("utf8").to_owned();
+    let port = common::free_port().await;
+    let (app, st, c, t) = app_on(port, &["--scan-roots", &roots]).await;
+    // A long backoff: only the admin's test can bring the queue back soon.
+    st.runner
+        .health
+        .set_timing(Duration::from_secs(60), Duration::from_secs(60));
+    palisade::scan::start(st.clone()).await;
+    let ep = st
+        .db
+        .default_endpoint()
+        .await
+        .expect("q")
+        .expect("default")
+        .id;
+    let id = queue_scan(&app, &c, &t, &format!("{}/tv", root.display())).await;
+    wait_job(&st, &id, |j| j.status == "QUEUED" && j.error_code.is_some()).await;
+    common::fake_clamd_on(port).await;
+    let res = app
+        .clone()
+        .oneshot(form(
+            &format!("/admin/endpoints/{ep}/test"),
+            &format!("_csrf={t}"),
+            &c,
+        ))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    let j = wait_finished(&st, &id).await;
+    assert_eq!(j.verdict.as_deref(), Some("VIRUS_FOUND"));
+    assert!(!st.runner.health.is_down(ep));
+    let _ = std::fs::remove_dir_all(&base);
+}
