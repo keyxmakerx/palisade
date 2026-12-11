@@ -39,15 +39,31 @@ pub async fn cancel(st: &AppState, j: &Job, who: &str) -> Result<(), &'static st
         )),
         ..Outcome::default()
     };
-    match st.db.finish_job_if(&j.id, &j.status, &o).await {
-        Ok(true) => {}
-        Ok(false) => return Err("This job has already finished."),
-        Err(e) => {
-            tracing::error!(job_id = %j.id, error = %e, "could not cancel job");
-            return Err("Service unavailable.");
+    let mut status = j.status.clone();
+    let mut done = false;
+    // A running scan that could not reach clamd may just have gone back to the queue.
+    for _ in 0..3 {
+        match st.db.finish_job_if(&j.id, &status, &o).await {
+            Ok(true) => {
+                done = true;
+                break;
+            }
+            Ok(false) => match st.db.job(&j.id).await {
+                Ok(Some(now)) if now.status != status && now.status != jobs::FINISHED => {
+                    status = now.status;
+                }
+                _ => break,
+            },
+            Err(e) => {
+                tracing::error!(job_id = %j.id, error = %e, "could not cancel job");
+                return Err("Service unavailable.");
+            }
         }
     }
-    let was_running = j.status == jobs::RUNNING;
+    if !done {
+        return Err("This job has already finished.");
+    }
+    let was_running = status == jobs::RUNNING;
     if was_running {
         match j.agent_id {
             Some(_) => st.agents.poke(),

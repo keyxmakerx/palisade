@@ -409,6 +409,10 @@ async fn result(
         .await;
     }
     let o = match (req.report, req.failure) {
+        // A permission problem on every file is named as such.
+        (Some(r), _) if job.kind == scan::KIND_PATH => {
+            scan::path_outcome(r.into_report(), &job.target)
+        }
         (Some(r), _) => scan::outcome(r.into_report()),
         (None, Some(f)) => failure_outcome(&f),
         (None, None) => scan::failure(scan::SCAN_FAILED, "The agent sent an empty result."),
@@ -437,7 +441,7 @@ fn note_refusal(st: &AppState, a: &Agent, job: &Job, code: &str) {
 fn stored_reply(stored: scan::Stored) -> Response {
     match stored {
         scan::Stored::Failed => reply(StatusCode::SERVICE_UNAVAILABLE, "result not stored; retry"),
-        scan::Stored::Saved | scan::Stored::AlreadyFinished => {
+        scan::Stored::Saved | scan::Stored::AlreadyFinished | scan::Stored::Requeued => {
             StatusCode::NO_CONTENT.into_response()
         }
     }
@@ -530,6 +534,32 @@ fn failure_outcome(f: &Failure) -> jobs::Outcome {
         hc::NOT_INSTALLED => scan::failure(hc::NOT_INSTALLED, hc::message(hc::NOT_INSTALLED)),
         hc::FAILED => scan::failure(hc::FAILED, hc::message(hc::FAILED)),
         scan::POLICY_REJECTED => scan::failure(scan::POLICY_REJECTED, scan::PATH_REJECTED),
+        // The agent checks the path against its own roots, so "missing" is only said inside them.
+        scan::PATH_MISSING => scan::failure(scan::PATH_MISSING, scan::PATH_MISSING_TEXT),
+        // The agent waited out CLAMD_RETRY_MAX_MINUTES itself; this is the last reason.
+        c @ (scan::CLAMD_REFUSED
+        | scan::CLAMD_UNREACHABLE
+        | scan::CLAMD_TIMEOUT
+        | scan::CLAMD_DISCONNECTED
+        | scan::CLAMD_LOADING
+        | scan::CLAMD_PATH_HIDDEN
+        | scan::CLAMD_DENIED
+        | scan::CLAMD_BAD_REPLY) => {
+            let c = [
+                scan::CLAMD_REFUSED,
+                scan::CLAMD_UNREACHABLE,
+                scan::CLAMD_TIMEOUT,
+                scan::CLAMD_DISCONNECTED,
+                scan::CLAMD_LOADING,
+                scan::CLAMD_PATH_HIDDEN,
+                scan::CLAMD_DENIED,
+                scan::CLAMD_BAD_REPLY,
+            ]
+            .into_iter()
+            .find(|k| *k == c)
+            .unwrap_or(scan::SCAN_FAILED);
+            scan::failure(c, scan::reason_text(c))
+        }
         proto::UNSUPPORTED => scan::failure(
             proto::UNSUPPORTED,
             "This agent is too old for this job type: update the agent.",

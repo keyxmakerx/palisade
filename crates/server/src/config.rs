@@ -136,6 +136,26 @@ pub struct Config {
     )]
     pub clamd_max_stream_mb: u64,
 
+    /// Longest wait for clamd's verdict on one scan, in minutes; a hung clamd holds a scan slot this long.
+    #[arg(
+        long,
+        env = "CLAMD_SCAN_TIMEOUT_MINUTES",
+        default_value_t = 1440,
+        value_parser = clap::value_parser!(u64).range(1..=10080),
+        global = true
+    )]
+    pub clamd_scan_timeout_minutes: u64,
+
+    /// How long a queued scan waits for an unreachable clamd before it fails, in minutes.
+    #[arg(
+        long,
+        env = "CLAMD_RETRY_MAX_MINUTES",
+        default_value_t = 360,
+        value_parser = clap::value_parser!(u64).range(0..=10080),
+        global = true
+    )]
+    pub clamd_retry_max_minutes: u64,
+
     /// Comma-separated directories path scans may target. Empty disables path scans.
     #[arg(long, env = "SCAN_ROOTS", value_delimiter = ',', global = true)]
     pub scan_roots: Vec<std::path::PathBuf>,
@@ -659,6 +679,16 @@ impl Config {
             "sqlite://{}",
             self.data_dir.join("palisade.db").display()
         ))
+    }
+
+    /// The clamd scan timeout as a duration.
+    pub fn clamd_scan_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.clamd_scan_timeout_minutes.saturating_mul(60))
+    }
+
+    /// How long scans wait for an unreachable clamd before failing.
+    pub fn clamd_retry_max(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.clamd_retry_max_minutes.saturating_mul(60))
     }
 
     /// The scrape token, if one is configured and non-empty.

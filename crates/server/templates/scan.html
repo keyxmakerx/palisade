@@ -4,6 +4,7 @@
 <div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Scan") }}</h1>
 <p class="page-sub">{{ nav.t("Check uploaded files right away, or queue a scan of a folder on this server or an agent.") }}</p></div>
 <div class="page-actions"><a class="btn btn-outline-secondary" href="/jobs"><i class="fas fa-tasks" aria-hidden="true"></i> {{ nav.t("Jobs") }}</a></div></div>
+{% for d in down %}<div class="callout callout-warn" role="status"><i class="fas fa-plug callout-icon" aria-hidden="true"></i><div class="callout-body"><strong>{{ nav.t("clamd at") }} {{ d.name }} {{ nav.t("is not answering.") }}</strong> {% let rc = d.reason.as_str() %}{% let rm = d.reason.as_str() %}{% include "_reason.html" %} {{ nav.t("You can still queue path scans: they wait and start once clamd answers. Uploads fail until then.") }}{% if !d.since.is_empty() %} <span class="small muted">{{ nav.t("Down since") }} {{ d.since }} · {{ d.waiting }} {{ nav.t("scan(s) waiting") }}</span>{% endif %}</div></div>{% endfor %}
 <div class="ops-grid-2 scan-grid">
 <section class="card">
 <div class="card-head"><h2 class="card-title"><i class="fas fa-file-upload" aria-hidden="true"></i> {{ nav.t("Upload files") }}</h2>

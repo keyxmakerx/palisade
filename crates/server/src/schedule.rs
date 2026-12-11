@@ -422,6 +422,10 @@ pub async fn control_done(
                 "clamd did not detect the EICAR test file.",
             ),
         ),
+        Some(Err(e)) if e.is_transient() => (false, {
+            let code = scan::reason_of(&e);
+            scan::failure(code, scan::reason_text(code))
+        }),
         _ => (
             false,
             scan::failure(scan::SCAN_FAILED, "clamd did not answer the EICAR check."),

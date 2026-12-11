@@ -333,12 +333,14 @@ components:
         durationMillis: {type: integer, format: int64, nullable: true, description: Execution duration from startedAt to finishedAt; queue time is excluded}
         quarantineStatus: {type: string, enum: [PENDING, RECORDED, NOT_RECORDED, NOT_APPLICABLE, UNKNOWN], description: Recorded quarantine evidence only; no live filesystem check. PATH/WATCH history without a recorded location is UNKNOWN.}
         error: {$ref: '#/components/schemas/JobError'}
+        waiting: {allOf: [{$ref: '#/components/schemas/JobError'}], description: 'Set on a QUEUED job that already tried: clamd was unreachable (it waits and runs once clamd answers) or a restart interrupted it'}
     JobError:
       type: object
       nullable: true
       required: [code, message]
       properties:
         code: {type: string, description: 'Includes POLICY_REJECTED, NO_ELIGIBLE_FILES, CONFIGURATION_UNAVAILABLE, LIMIT_EXCEEDED, SCAN_FAILED, CANCELLED, AGENT_LOST, AGENT_UNSUPPORTED, AGENT_REFUSED, AGENT_RATE_LIMITED'}
+        reason: {type: string, description: 'The exact cause. Equals code, or one of CLAMD_REFUSED, CLAMD_UNREACHABLE, CLAMD_TIMEOUT, CLAMD_DISCONNECTED, CLAMD_LOADING, CLAMD_GAVE_UP, CLAMD_PATH_HIDDEN, CLAMD_DENIED, CLAMD_BAD_REPLY, INTERRUPTED (code SCAN_FAILED) or PATH_MISSING (code POLICY_REJECTED)'}
         message: {type: string, description: Fixed public summary; raw daemon and exception messages are never returned}
     Agent:
       type: object

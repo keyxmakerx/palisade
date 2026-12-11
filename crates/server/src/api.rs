@@ -641,10 +641,16 @@ async fn endpoints(State(st): State<Arc<AppState>>, p: Principal) -> Response {
 // ---- jobs ----
 
 fn job_json(j: &Job) -> Value {
-    let error = j
+    // `code` stays one of the documented codes; `reason` names the exact cause.
+    let reason = |c: &String| json!({"code": scan::api_code(c), "reason": c, "message": j.error_message.clone().unwrap_or_default()});
+    let finished = j.status == crate::db::jobs::FINISHED;
+    let error = j.error_code.as_ref().filter(|_| finished).map(reason);
+    // A queued job that already tried: why it waits (clamd down, or a restart).
+    let waiting = j
         .error_code
         .as_ref()
-        .map(|c| json!({"code": c, "message": j.error_message.clone().unwrap_or_default()}));
+        .filter(|_| j.status == crate::db::jobs::QUEUED)
+        .map(reason);
     json!({
         "id": j.id,
         "type": j.kind,
@@ -662,6 +668,7 @@ fn job_json(j: &Job) -> Value {
         "durationMillis": j.duration_ms(),
         "quarantineStatus": if j.kind == scan::KIND_UPLOAD { "NOT_APPLICABLE" } else { "UNKNOWN" },
         "error": error,
+        "waiting": waiting,
     })
 }
 
@@ -866,7 +873,9 @@ async fn scan_path(
         Ok(r) => r,
         Err(m) => {
             tracing::warn!(event = "scan.path_rejected", principal = %p.name(), ip = %p.ip, path = %body.path, "path outside SCAN_ROOTS or missing");
-            return bad(m);
+            // A token narrowed to some roots learns nothing about the rest of SCAN_ROOTS.
+            let narrowed = matches!(&p.who, Who::Token(t) if t.path_roots.is_some());
+            return bad(if narrowed { scan::PATH_REJECTED } else { m });
         }
     };
     // A token may be narrowed to some roots; each must itself sit inside SCAN_ROOTS.

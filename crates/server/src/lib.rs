@@ -27,6 +27,7 @@ pub mod i18n;
 pub mod integrity;
 pub mod logging;
 pub mod metrics;
+pub mod outage;
 pub mod quarantine;
 pub mod scan;
 pub mod schedule;
