@@ -708,7 +708,7 @@ async fn firewall_job(a: &Arc<Agent>, j: &Assignment) -> ResultRequest {
             // The server's checks are not enough: refuse here what would cut this host off.
             let ssh = crate::firewall::sshd_ports(std::path::Path::new("/etc/ssh"));
             if let Err(why) =
-                crate::firewall::agent_guard(&rules, &ssh, &a.cfg.agent_firewall_protect)
+                crate::firewall::agent_guard(&rules, &ssh, &a.cfg.agent_firewall_protect.0)
             {
                 tracing::warn!(event = "firewall.refused", reason = %why, "firewall plan refused on this host");
                 return fail(crate::firewall::PROTECTED);

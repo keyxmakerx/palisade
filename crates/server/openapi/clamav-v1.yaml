@@ -253,7 +253,7 @@ paths:
         '200': {description: Token metadata}
     post:
       tags: [Administration]
-      summary: Admin browser session + CSRF required; secret shown exactly once
+      summary: Admin session + CSRF required; a browser session must have confirmed it's you within 5 minutes (HTTP Basic counts as that); secret shown exactly once
       requestBody:
         required: true
         content:
@@ -269,7 +269,7 @@ paths:
                 expiresAt: {type: string, format: date-time}
       responses:
         '201': {description: One-time secret and public token metadata}
-        '403': {description: Only administrators may issue credentials}
+        '403': {description: Only administrators may issue credentials, or confirmation_required (confirm it's you first)}
   /tokens/{id}:
     delete:
       tags: [Administration]

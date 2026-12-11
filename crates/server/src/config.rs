@@ -641,10 +641,11 @@ pub struct Config {
     #[arg(
         long,
         env = "AGENT_FIREWALL_PROTECT",
-        value_delimiter = ',',
+        value_parser = parse_ports,
+        default_value = "",
         global = true
     )]
-    pub agent_firewall_protect: Vec<u16>,
+    pub agent_firewall_protect: Ports,
 
     /// Agent mode: a file with the same list as AGENT_ALLOW; wins over it.
     #[arg(long, env = "AGENT_ALLOW_FILE", global = true)]
@@ -671,6 +672,22 @@ pub struct Config {
     /// Agent mode: folder that keeps unsent results across agent restarts; without it they are held in memory.
     #[arg(long, env = "AGENT_QUEUE_DIR", global = true)]
     pub agent_queue_dir: Option<std::path::PathBuf>,
+}
+
+/// A comma-separated list of TCP/UDP ports; empty is an empty list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ports(pub Vec<u16>);
+
+/// Parse `22, 2222`; a word or 0 is an error, so a typo fails the start instead of protecting nothing.
+pub fn parse_ports(s: &str) -> Result<Ports, String> {
+    let mut v = Vec::new();
+    for p in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        match p.parse::<u16>() {
+            Ok(n) if n > 0 => v.push(n),
+            _ => return Err(format!("{p:?} is not a port (1 to 65535)")),
+        }
+    }
+    Ok(Ports(v))
 }
 
 /// The default SQLite file in DATA_DIR, and its name before the rename to Palisade.
@@ -846,6 +863,17 @@ mod tests {
 
     fn temp(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("palisade-cfg-{name}-{}", crate::db::new_id()))
+    }
+
+    #[test]
+    fn protected_ports_parse_strictly() {
+        assert_eq!(cfg(&[]).agent_firewall_protect, Ports::default());
+        assert_eq!(
+            cfg(&["--agent-firewall-protect", " 8443, 2222 ,"]).agent_firewall_protect,
+            Ports(vec![8443, 2222])
+        );
+        assert!(Cli::try_parse_from(["palisade", "--agent-firewall-protect", "ssh"]).is_err());
+        assert!(Cli::try_parse_from(["palisade", "--agent-firewall-protect", "0"]).is_err());
     }
 
     #[test]
