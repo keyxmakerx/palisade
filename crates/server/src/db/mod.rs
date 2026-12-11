@@ -10,6 +10,7 @@ pub mod canaries;
 pub mod endpoints;
 pub mod falco;
 pub mod firewall;
+pub mod health;
 pub mod identities;
 pub mod integrity;
 pub mod jobs;
