@@ -41,6 +41,8 @@ Problems that do not stop Palisade are logged once at start as `config.warning`,
 | `CLAMD_ENDPOINT` | `tcp://clamav:3310` | Default endpoint (`tcp://host:port` or `unix:///path`), created on first start only; change it later under **Admin > clamd Endpoints** |
 | `CLAMD_HOST_ALLOWLIST` | empty | Hosts admins may add endpoints for; empty allows only the host of `CLAMD_ENDPOINT` |
 | `CLAMD_MAX_STREAM_MB` | `1024` | Upload size limit; raise clamd's `StreamMaxLength` to match (see below) |
+| `CLAMD_SCAN_TIMEOUT_MINUTES` | `1440` | Longest wait for clamd's verdict on one scan (1 to 10080). A hung clamd holds a scan slot this long |
+| `CLAMD_RETRY_MAX_MINUTES` | `360` | How long a queued scan waits for an unreachable clamd before it fails; `0` fails at once (see below) |
 | `SCAN_ROOTS` | empty | Comma-separated paths that path scans, schedules and watches may use; clamd must see them at the same paths. A missing folder is logged at start, not fatal |
 | `SCAN_CONCURRENCY` | `2` | Path scans running at once |
 | `SCHEDULE_TZ` | `TZ`, else `UTC` | Default time zone for schedules (IANA name, e.g. `Europe/Berlin`); each schedule can set its own |
@@ -51,6 +53,8 @@ Problems that do not stop Palisade are logged once at start as `config.warning`,
 | `JOB_RETENTION_DAYS` | `90` | `0` keeps jobs forever |
 | `AUDIT_RETENTION_DAYS` | `365` | `0` keeps audit events forever |
 | `DETECTION_RETENTION_DAYS` | `365` | Jobs that found malware are kept at least this long; `0` keeps them forever |
+
+When clamd cannot be reached (refused, timed out, closed the connection, or still loading signatures), a path, scheduled or watched-file scan is not failed. It goes back to the queue, its endpoint is paused so other scans for it wait too, and Palisade PINGs clamd after 15 s, then 30 s, doubling up to 10 minutes. Scans resume once clamd answers. A scan gives up after `CLAMD_RETRY_MAX_MINUTES` of waiting, or after 10 tries if clamd keeps dropping out. Uploads cannot wait, so they fail at once with the reason. The scan page warns when clamd is down. Errors clamd actually reports (it can't see the path, permission denied, size limit) fail at once. After a restart, a path scan that was running is queued again once.
 
 clamd refuses streams over its `StreamMaxLength` (100 MB in the official image, 25 MB in older releases), so set it to at least `CLAMD_MAX_STREAM_MB` in clamd.conf, e.g. `StreamMaxLength 1024M`, and keep `MaxFileSize` and `MaxScanSize` at or above it. The official image takes these as `CLAMD_CONF_StreamMaxLength` and so on, which the bundled compose file sets to 1024M. Files with names that are not UTF-8 in watched folders are streamed to clamd, so they are scanned too.
 
@@ -147,7 +151,7 @@ Set these on the agent host. Setup steps are in the [README](../README.md#agents
 
 The agent writes its own JSON line for every job it runs (`agent.action`) or refuses (`agent.action_refused`), and limits each kind per hour (scans 600, canaries and checks 60, timers 20, firewall 6, baseline 4, quarantine 120); a refused or limited job fails with `AGENT_REFUSED` or `AGENT_RATE_LIMITED`. Firewall applies and baseline accepts stay off until that host enables them.
 
-`CLAMD_ENDPOINT`, `SCAN_ROOTS`, `SCAN_CONCURRENCY`, `CLAMD_MAX_STREAM_MB`, `CLAMD_CONF_FILE` (its `ExcludePath` rules), `CANARY_FILES`, `QUARANTINE_DIR`, `WATCH_REALTIME` and `LOG_*` apply to the agent as they do to the server. Changing `TLS_SELF_SIGNED_NAMES` makes a new certificate; the server logs `tls.cert_replaced` and Admin > Agents shows the new fingerprint every agent needs. Prometheus gets `clamav_agent_up`, `clamav_agent_last_seen_timestamp`, `clamav_agent_jobs_queued` and friends, one series per agent.
+`CLAMD_ENDPOINT`, `SCAN_ROOTS`, `SCAN_CONCURRENCY`, `CLAMD_MAX_STREAM_MB`, `CLAMD_SCAN_TIMEOUT_MINUTES`, `CLAMD_RETRY_MAX_MINUTES` (the agent waits for its own clamd inside the job), `CLAMD_CONF_FILE` (its `ExcludePath` rules), `CANARY_FILES`, `QUARANTINE_DIR`, `WATCH_REALTIME` and `LOG_*` apply to the agent as they do to the server. Changing `TLS_SELF_SIGNED_NAMES` makes a new certificate; the server logs `tls.cert_replaced` and Admin > Agents shows the new fingerprint every agent needs. Prometheus gets `clamav_agent_up`, `clamav_agent_last_seen_timestamp`, `clamav_agent_jobs_queued` and friends, one series per agent.
 
 ## Metrics
 

@@ -143,7 +143,9 @@ It continues to omit server paths, raw detection JSON and raw exception text.
 
 `error` is present for verdict `ERROR` and contains fixed `code`/`message` values.
 Codes are `POLICY_REJECTED`, `NO_ELIGIBLE_FILES`, `CONFIGURATION_UNAVAILABLE`,
-`LIMIT_EXCEEDED`, or the fallback `SCAN_FAILED`. An administrator can use the job
+`LIMIT_EXCEEDED`, or the fallback `SCAN_FAILED`; `reason` names the exact cause,
+such as `CLAMD_REFUSED` or `CLAMD_PATH_HIDDEN`. A queued job that waits for an
+unreachable clamd carries the same fields under `waiting`. An administrator can use the job
 ID to investigate private diagnostic details in server logs. The bridge does not
 make historical quarantine state more certain than the server record allows.
 
