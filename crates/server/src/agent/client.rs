@@ -33,6 +33,8 @@ struct Agent {
     base: Url,
     token: String,
     clamd: clamd::Client,
+    /// Whether this host's clamd is down, so scans wait for it together (A1).
+    health: crate::outage::ClamdHealth,
     slots: Arc<Semaphore>,
     freed: Notify,
     running: Mutex<HashSet<String>>,
@@ -136,6 +138,7 @@ fn build(cfg: Config) -> anyhow::Result<Agent> {
         .build()?;
     let limits = clamd::Limits {
         max_stream_bytes: cfg.clamd_max_stream_mb.saturating_mul(1024 * 1024),
+        scan_timeout: cfg.clamd_scan_timeout(),
         ..clamd::Limits::default()
     };
     Ok(Agent {
@@ -145,6 +148,7 @@ fn build(cfg: Config) -> anyhow::Result<Agent> {
         base,
         token,
         clamd: clamd::Client::new(cfg.clamd_endpoint.clone(), limits),
+        health: crate::outage::ClamdHealth::default(),
         slots: Arc::new(Semaphore::new(cfg.scan_concurrency.max(1))),
         freed: Notify::new(),
         running: Mutex::new(HashSet::new()),
@@ -856,17 +860,42 @@ async fn quarantine_job(a: &Agent, j: &Assignment) -> ResultRequest {
     }
 }
 
+/// The failure code an agent reports for a scan that got no report.
+fn failed_code(f: &crate::outage::Failed) -> &'static str {
+    match f {
+        crate::outage::Failed::GaveUp(reason) => reason,
+        crate::outage::Failed::Final(e) => scan::reason_of(e),
+    }
+}
+
 async fn scan_path(a: &Agent, j: &Assignment) -> ResultRequest {
     // The agent is the authority on its own roots.
     let path = match scan::resolve_path(&a.cfg.scan_roots, &j.target).await {
         Ok(p) => p,
-        Err(_) => {
+        Err(m) => {
             tracing::warn!(event = "scan.rejected", job_id = %j.id, scan_target = %j.target, "path outside this agent's SCAN_ROOTS or missing");
-            return fail(scan::POLICY_REJECTED);
+            return fail(if m == scan::PATH_MISSING_TEXT {
+                scan::PATH_MISSING
+            } else {
+                scan::POLICY_REJECTED
+            });
         }
     };
     tracing::info!(event = "agent.scan_started", job_id = %j.id, scan_target = %j.target, "scan started");
-    match a.clamd.multiscan(&path).await {
+    // A clamd that is down or still loading is waited for, up to CLAMD_RETRY_MAX_MINUTES.
+    let r = crate::outage::with_retry(&a.health, 0, a.cfg.clamd_retry_max(), || {
+        a.clamd.multiscan(&path)
+    })
+    .await;
+    match r {
+        Ok(rep)
+            if path.to_str().is_some_and(|base| {
+                scan::path_outcome(rep.clone(), base).error_code == Some(scan::CLAMD_PATH_HIDDEN)
+            }) =>
+        {
+            tracing::warn!(event = "scan.failed", job_id = %j.id, scan_target = %j.target, "clamd cannot see this path: it does not share this host's mount");
+            fail(scan::CLAMD_PATH_HIDDEN)
+        }
         Ok(rep) => {
             for d in &rep.detections {
                 if !d.is_limit_exceeded() {
@@ -876,9 +905,10 @@ async fn scan_path(a: &Agent, j: &Assignment) -> ResultRequest {
             tracing::info!(event = "agent.scan_finished", job_id = %j.id, scan_target = %j.target, files = rep.ok, detections = rep.detections.len(), errors = rep.errors.len(), "scan finished");
             ok(Report::from_clamd(rep))
         }
-        Err(e) => {
-            tracing::warn!(event = "scan.failed", job_id = %j.id, error = %e, "clamd path scan failed");
-            fail(scan::SCAN_FAILED)
+        Err(f) => {
+            let code = failed_code(&f);
+            tracing::warn!(event = "scan.failed", job_id = %j.id, reason = code, error = ?f, "clamd path scan failed");
+            fail(code)
         }
     }
 }
@@ -1043,27 +1073,31 @@ async fn spawn_realtime(a: Arc<Agent>) {
 }
 
 async fn realtime_scan(a: &Agent, p: &std::path::Path) -> AgentEvent {
+    let max = a.cfg.clamd_retry_max();
     let (key, result) = match p.to_str() {
-        Some(s) => (s.to_owned(), a.clamd.multiscan(p).await),
+        Some(s) => (
+            s.to_owned(),
+            crate::outage::with_retry(&a.health, 0, max, || a.clamd.multiscan(p)).await,
+        ),
         None => {
             // clamd names files as text; stream it so the name never matters.
             let key = crate::watch::raw_key(p);
-            let r = match tokio::fs::File::open(p).await {
-                Ok(f) => a
-                    .clamd
-                    .instream(tokio::io::BufReader::new(f))
+            let r = crate::outage::with_retry(&a.health, 0, max, || async {
+                let f = tokio::fs::File::open(p)
                     .await
-                    .map(|mut r| {
-                        for d in &mut r.detections {
-                            d.path.clone_from(&key);
-                        }
-                        for e in &mut r.errors {
-                            e.path.clone_from(&key);
-                        }
-                        r
-                    }),
-                Err(e) => Err(clamd::Error::Io(e)),
-            };
+                    .map_err(clamd::Error::Input)?;
+                a.clamd.instream(tokio::io::BufReader::new(f)).await
+            })
+            .await
+            .map(|mut r| {
+                for d in &mut r.detections {
+                    d.path.clone_from(&key);
+                }
+                for e in &mut r.errors {
+                    e.path.clone_from(&key);
+                }
+                r
+            });
             (key, r)
         }
     };
@@ -1076,18 +1110,19 @@ async fn realtime_scan(a: &Agent, p: &std::path::Path) -> AgentEvent {
             }
             (Some(Report::from_clamd(rep)), None)
         }
-        Err(clamd::Error::StreamTooLarge(_)) => (
+        Err(crate::outage::Failed::Final(clamd::Error::StreamTooLarge(_))) => (
             None,
             Some(Failure {
                 code: scan::LIMIT_EXCEEDED.to_owned(),
             }),
         ),
-        Err(e) => {
-            tracing::warn!(event = "scan.failed", path = %key, error = %e, "clamd real-time scan failed");
+        Err(f) => {
+            let code = failed_code(&f);
+            tracing::warn!(event = "scan.failed", path = %key, reason = code, error = ?f, "clamd real-time scan failed");
             (
                 None,
                 Some(Failure {
-                    code: scan::SCAN_FAILED.to_owned(),
+                    code: code.to_owned(),
                 }),
             )
         }

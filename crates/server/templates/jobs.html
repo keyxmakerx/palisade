@@ -34,7 +34,7 @@
 <td class="small muted">{{ r.submitted_by }}</td>
 <td>{% if r.verdict.is_empty() %}<span class="badge badge-muted">{% if r.status == "RUNNING" %}<span class="live-dot" aria-hidden="true"></span>{% endif %}{{ r.status }}</span>{% else %}<span class="badge {{ self.badge(r.verdict) }}">{{ r.verdict }}</span>{% endif %}
 {% if !r.signatures.is_empty() %}<div class="small sig-text">{{ r.signatures }}</div>{% endif %}
-{% if r.problems > 0 %}<div class="small muted">{{ r.problems }} {{ nav.t("file(s) not fully scanned") }}</div>{% endif %}</td>
+{% if r.problems > 0 %}<div class="small muted">{{ r.problems }} {{ nav.t("file(s) not fully scanned") }}</div>{% else if !r.code.is_empty() && (r.verdict == "ERROR" || r.status == "QUEUED") %}<div class="small muted">{% if r.status == "QUEUED" %}{{ nav.t("Waiting to run again:") }} {% endif %}{% let rc = r.code.as_str() %}{% let rm = r.message.as_str() %}{% include "_reason.html" %}</div>{% endif %}</td>
 <td class="small text-nowrap text-end num">{{ r.duration }}</td>
 </tr>{% else %}<tr><td colspan="7"><div class="empty-state empty-state-sm"><i class="fas fa-inbox empty-state-icon" aria-hidden="true"></i><p class="empty-state-text">{{ nav.t("No jobs match.") }}</p></div></td></tr>{% endfor %}
 </tbody></table></div>

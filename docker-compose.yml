@@ -9,7 +9,7 @@ services:
     mem_limit: 512m  # caps memory if sign-ins or scans spike
     depends_on:
       clamav:
-        condition: service_started  # not service_healthy: Palisade starts at once and shows clamd as starting while signatures load
+        condition: service_started  # not service_healthy: Palisade starts at once; scans queued before clamd is ready wait and then run
     environment:
       SCAN_ROOTS: /scan  # path scans, schedules and watched folders stay inside these folders
     ports:
@@ -33,6 +33,12 @@ services:
       CLAMD_CONF_StreamMaxLength: 1024M  # matches Palisade's default 1 GB upload limit (CLAMD_MAX_STREAM_MB)
       CLAMD_CONF_MaxScanSize: 1024M  # keep at or above StreamMaxLength
       CLAMD_CONF_MaxFileSize: 1024M  # keep at or above StreamMaxLength
+    healthcheck:
+      test: ["CMD", "clamdcheck.sh"]  # the image's own check: clamd answers PING with PONG
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 10m  # the first signature download can take several minutes
     volumes:
       - clamav-db:/var/lib/clamav  # signatures survive restarts
       - ./scan:/scan:ro  # clamd reads files at the same paths Palisade sees

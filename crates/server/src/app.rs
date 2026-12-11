@@ -167,6 +167,7 @@ impl AppState {
     pub fn clamd(&self, ep: clamd::Endpoint) -> clamd::Client {
         let limits = clamd::Limits {
             max_stream_bytes: self.cfg.clamd_max_stream_mb.saturating_mul(1024 * 1024),
+            scan_timeout: self.cfg.clamd_scan_timeout(),
             ..clamd::Limits::default()
         };
         clamd::Client::new(ep, limits)

@@ -70,3 +70,10 @@ What counts as confirmation: a current authenticator code (if you have one), els
 - With `PUBLIC_URL` set, requests for any other host name get 421, which shuts out DNS rebinding. `localhost`, `127.0.0.1` and `[::1]` are always accepted; add other names (say the mesh IP your CLI uses) to `ALLOWED_HOSTS`. Health, metrics and agent routes are exempt.
 - HTTP Basic is accepted over plain HTTP by default, so it works on a private mesh. `API_BASIC_HTTPS_ONLY=true` refuses it unless the request came over HTTPS (directly or from a trusted proxy). Bearer tokens are unaffected.
 - The sign-in page no longer says whether `admin` still has its one-time password. It is in `DATA_DIR/bootstrap-admin-password` on first start.
+
+## Path scan answers
+
+- A path outside `SCAN_ROOTS`, or one that does not resolve inside them, gets one answer: "That path is not allowed or does not exist." So nothing outside the roots can be probed.
+- "That path does not exist inside the allowed folders." is said only when the path is missing and its nearest existing folder, symlinks resolved, is inside a root. A path with `..` or `.` parts always gets the generic answer.
+- An API token narrowed to some roots always gets the generic answer for a missing path.
+- Job reasons are fixed texts chosen by code ("clamd refused the connection", "clamd can't see this path"); clamd's raw reply is never stored as the reason.

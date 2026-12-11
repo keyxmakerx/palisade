@@ -155,6 +155,10 @@ async fn agent_runs_jobs_and_reports_back() {
     let out = queue(&srv.st, "PATH", "/etc", agent.id).await;
     let j = wait_done(&srv.st, &out.id).await;
     assert_eq!(j.error_code.as_deref(), Some("POLICY_REJECTED"));
+    // Inside its roots, a missing path is named as such.
+    let gone = queue(&srv.st, "PATH", &format!("{root_s}/gone"), agent.id).await;
+    let j = wait_done(&srv.st, &gone.id).await;
+    assert_eq!(j.error_code.as_deref(), Some("PATH_MISSING"));
 
     // Removing the agent fails its queued work; nothing else runs it.
     handle.abort();
