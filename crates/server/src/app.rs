@@ -54,6 +54,8 @@ pub struct AppState {
     pub firewalls: crate::firewall::Snapshots,
     /// Passkey confirmations in flight: challenge handle to (user, host, action, expiry).
     pub stepups: std::sync::Mutex<std::collections::HashMap<String, Stepup>>,
+    /// One-time host install scripts, in memory only.
+    pub installs: crate::install::Pending,
 }
 
 #[derive(Debug, Clone)]
@@ -141,6 +143,7 @@ impl AppState {
             host_units: crate::hostchecks::States::default(),
             firewalls: crate::firewall::Snapshots::default(),
             stepups: std::sync::Mutex::default(),
+            installs: crate::install::Pending::default(),
         }
     }
 

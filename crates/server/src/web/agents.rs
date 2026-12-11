@@ -5,7 +5,7 @@ use std::sync::Arc;
 use askama::Template;
 use axum::Router;
 use axum::extract::{Form, Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::Response;
 use axum::routing::{get, post};
 use serde::Deserialize;
@@ -19,7 +19,7 @@ use crate::db::now_ms;
 use crate::db::sessions::Session;
 use crate::db::users::User;
 
-const MAX_AGENTS: usize = 100;
+pub(super) const MAX_AGENTS: usize = 100;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -159,8 +159,14 @@ async fn result(
     show(st, nav, enroll).await
 }
 
-/// The address agents should use: what the browser used to reach us.
-fn server_url(st: &AppState, h: &HeaderMap) -> String {
+/// The address agents should use: `PUBLIC_URL`, else what the browser used to reach us
+/// (the Host header, or the URI's authority over HTTP/2).
+pub(super) fn server_url(st: &AppState, h: &HeaderMap, uri: &Uri) -> String {
+    if let Some(u) = &st.cfg.public_url
+        && let Ok(s) = crate::install::server_url(&u.origin().ascii_serialization())
+    {
+        return s;
+    }
     let scheme = if st.cfg.tls_enabled() {
         "https"
     } else {
@@ -169,6 +175,7 @@ fn server_url(st: &AppState, h: &HeaderMap) -> String {
     let host = h
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
+        .or_else(|| uri.authority().map(|a| a.as_str()))
         .filter(|v| {
             !v.is_empty()
                 && v.chars()
@@ -178,7 +185,7 @@ fn server_url(st: &AppState, h: &HeaderMap) -> String {
     format!("{scheme}://{host}")
 }
 
-fn enroll(st: &AppState, h: &HeaderMap, name: String, secret: String) -> Enroll {
+fn enroll(st: &AppState, h: &HeaderMap, uri: &Uri, name: String, secret: String) -> Enroll {
     let fingerprint = if st.cfg.tls_enabled() {
         crate::tls::files(&st.cfg)
             .ok()
@@ -189,7 +196,7 @@ fn enroll(st: &AppState, h: &HeaderMap, name: String, secret: String) -> Enroll 
     Enroll {
         name,
         secret,
-        server: server_url(st, h),
+        server: server_url(st, h, uri),
         fingerprint,
     }
 }
@@ -207,6 +214,7 @@ async fn create(
     auth: Auth,
     info: RequestInfo,
     headers: HeaderMap,
+    uri: Uri,
     Form(f): Form<CreateForm>,
 ) -> Response {
     let (s, me) = match admin_post(auth, f.csrf.as_deref()) {
@@ -240,7 +248,7 @@ async fn create(
         Ok((a, secret)) => {
             audit(&st, &me, &info, "AGENT_CREATE", a.name.clone()).await;
             tracing::info!(event = "agent.created", agent = %a.name, by = %me.username, "agent added");
-            let e = enroll(&st, &headers, a.name.clone(), secret);
+            let e = enroll(&st, &headers, &uri, a.name.clone(), secret);
             result(
                 &st,
                 &s,
@@ -318,6 +326,7 @@ async fn rotate(
     auth: Auth,
     info: RequestInfo,
     headers: HeaderMap,
+    uri: Uri,
     Path(id): Path<String>,
     Form(f): Form<ActionForm>,
 ) -> Response {
@@ -334,7 +343,7 @@ async fn rotate(
     match st.db.rotate_agent_secret(a.id).await {
         Ok(Some(secret)) => {
             audit(&st, &me, &info, "AGENT_ROTATE", a.name.clone()).await;
-            let e = enroll(&st, &headers, a.name.clone(), secret);
+            let e = enroll(&st, &headers, &uri, a.name.clone(), secret);
             result(
                 &st,
                 &s,

@@ -24,6 +24,7 @@ pub mod healthcheck;
 pub mod hostchecks;
 pub mod hostsetup;
 pub mod i18n;
+pub mod install;
 pub mod integrity;
 pub mod logging;
 pub mod metrics;

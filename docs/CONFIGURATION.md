@@ -116,6 +116,8 @@ Off until `QUARANTINE_DIR` is set (on the server, or on an agent that also allow
 
 Set these on the agent host. Setup steps are in the [README](../README.md#agents).
 
+**Set up a host** (Admin > Agents) builds these settings and the compose file for you, inside a script that also installs the extras ticked. The script is kept in memory only, works once through `/install/<code>` or the admin's download, and expires after 30 minutes. Each fetch is audited as `AGENT_INSTALL_FETCH`. It writes to `/opt/palisade-agent` and is safe to run again; ticking *replace its token* re-issues the token for an existing agent.
+
 | Variable | Purpose |
 |---|---|
 | `AGENT_SERVER_URL` | The server, as the agent host reaches it; must be `https://` |

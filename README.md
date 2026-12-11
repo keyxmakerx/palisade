@@ -50,6 +50,10 @@ Lost the admin password? Run `docker compose exec palisade /app/palisade reset-a
 
 ## Agents
 
+The quickest way: **Admin > Agents > Set up a host**. Tick what the host should run (ClamAV, AIDE, rkhunter, auditd, Falco, CrowdSec, the firewall page, canary folders) and Palisade makes one script that installs it, enrolls the host and starts the agent. Run it with the one-time `curl … | sudo bash` command the page shows, which pins this server's key, or download it. The script writes the token to a file and never prints it. Hosts need Linux on x86_64, and apt, dnf or yum for the extras.
+
+By hand:
+
 1. Turn on HTTPS on the server (`TLS_SELF_SIGNED=true` is enough), then add an agent under **Admin > Agents**. The page shows its token once, plus a ready-made compose file.
 2. On the other host, save the token as `./agent_token` (owner `10001`, mode `600`) and start `docker-compose.agent.yml` next to a clamd. The agent logs `agent.connected` once it reaches the server.
 3. Choose the agent under **Run on** when you scan a path or add a schedule.

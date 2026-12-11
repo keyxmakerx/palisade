@@ -339,6 +339,7 @@ async fn route_table_by_role() {
         ("/admin/integrations", Role::Admin),
         ("/admin/settings", Role::Admin),
         ("/admin/agents", Role::Admin),
+        ("/admin/agents/install", Role::Admin),
         ("/admin/clamd-config", Role::Admin),
         ("/admin/firewall", Role::Admin),
         ("/admin/quarantine", Role::Admin),
@@ -382,6 +383,7 @@ async fn route_table_by_role() {
         ("/admin/agents/x/enabled", Role::Admin),
         ("/admin/agents/x/rotate", Role::Admin),
         ("/admin/agents/x/delete", Role::Admin),
+        ("/admin/agents/install", Role::Admin),
     ];
     for role in [Role::Viewer, Role::Operator, Role::Admin] {
         let h = password::hash(&palisade::auth::token::random_secret()).expect("hash");
@@ -1321,4 +1323,100 @@ async fn audit_log_filters_pages_and_exports() {
     assert!(csv.starts_with("at,user,action,outcome,details,job_id,ip\n"));
     assert_eq!(csv.matches("TEST_EVEN").count(), 30);
     assert!(csv.contains("\"'=item 0\""), "cells cannot become formulas");
+}
+
+#[tokio::test]
+async fn installer_page_makes_a_one_time_script() {
+    let (app, st) = app().await;
+    let (c, t) = admin_cookie(&st).await;
+    let post = |b: String| {
+        let app = app.clone();
+        let c = c.clone();
+        async move {
+            send(app, form("/admin/agents/install", &b, Some(&c)))
+                .await
+                .expect("res")
+        }
+    };
+    let res = app
+        .clone()
+        .oneshot(get("/admin/agents/install", Some(&c)))
+        .await
+        .expect("res");
+    let html = body(res).await;
+    assert!(html.contains("Set up a host") && html.contains("name=\"falco\""));
+    let base = format!(
+        "_csrf={t}&name=edge-1&server=http%3A%2F%2F10.0.0.5%3A8080&docker=1&clamav=1&scan_roots=%2Fsrv%2Fmedia&queue=1&aide=1"
+    );
+
+    // Bad input is refused and nothing is created.
+    let res = post(format!(
+        "_csrf={t}&name=edge-1&server=http%3A%2F%2Fx&clamav=1&scan_roots=%2Fdata%3Bid&action=create"
+    ))
+    .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(st.db.list_agents().await.expect("list").is_empty());
+
+    // A preview creates nothing and holds no token.
+    let html = body(post(format!("{base}&action=preview")).await).await;
+    assert!(html.contains("Script preview") && html.contains("aideinit"));
+    assert!(!html.contains("pal_agent_"));
+    assert!(st.db.list_agents().await.expect("list").is_empty());
+
+    // Creating makes the agent; the page links the script but never shows the token.
+    let html = body(post(format!("{base}&action=create")).await).await;
+    assert!(!html.contains("pal_agent_"), "token stays off the page");
+    assert!(
+        html.contains("no one-line command"),
+        "plain HTTP gets no curl | bash"
+    );
+    let agents = st.db.list_agents().await.expect("list");
+    assert_eq!(agents[0].name, "edge-1");
+    let start = html.find("/admin/agents/install/").expect("download link");
+    let link = &html[start..html[start..].find('"').expect("end") + start];
+    let code = link
+        .trim_start_matches("/admin/agents/install/")
+        .trim_end_matches("/script");
+
+    // The host fetches it once, without a session.
+    let res = app
+        .clone()
+        .oneshot(get(&format!("/install/{code}"), None))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let script = body(res).await;
+    assert!(script.starts_with("#!/usr/bin/env bash"));
+    assert!(
+        script.contains("TOKEN='pal_agent_") && script.contains("\"/srv/media:/srv/media:ro\"")
+    );
+    let res = app
+        .clone()
+        .oneshot(get(&format!("/install/{code}"), None))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert!(body(res).await.contains("exit 1"));
+    let res = app.clone().oneshot(get(link, Some(&c))).await.expect("res");
+    assert_eq!(
+        res.status(),
+        StatusCode::NOT_FOUND,
+        "the download shares the one use"
+    );
+
+    // Running it again for the same host needs an explicit token swap.
+    let res = post(format!("{base}&action=create")).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let html = body(post(format!("{base}&action=create&replace=1")).await).await;
+    assert!(html.contains("is ready to install"));
+    let start = html.find("/admin/agents/install/").expect("download link");
+    let link = &html[start..html[start..].find('"').expect("end") + start];
+    let res = app.clone().oneshot(get(link, Some(&c))).await.expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        res.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .expect("str")
+            .contains("palisade-install-edge-1.sh")
+    );
 }

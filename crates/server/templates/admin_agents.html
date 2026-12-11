@@ -1,7 +1,7 @@
 {% extends "shell.html" %}
 {% block title %}{{ nav.t("Agents · Palisade") }}{% endblock %}
 {% block content %}
-<h1 class="h3">{{ nav.t("Agents") }}</h1>
+<div class="d-flex justify-content-between align-items-center flex-wrap gap-2"><h1 class="h3 mb-0">{{ nav.t("Agents") }}</h1><a class="btn btn-primary" href="/admin/agents/install"><i class="fas fa-terminal" aria-hidden="true"></i> {{ nav.t("Set up a host") }}</a></div>
 <p class="muted">{{ nav.t("An agent runs on another host next to its own clamd and scans that host's folders. It connects out to this server, so it needs no open port. Pick it under") }} <em>{{ nav.t("Run on") }}</em> {{ nav.t("when scanning a path or adding a schedule.") }}</p>
 {% if let Some(c) = cert_changed %}<div class="alert alert-warning" role="alert"><strong>{{ nav.t("This server's certificate changed on") }} {{ c.when }}.</strong> {{ nav.t("Agents pinned to the old one cannot connect until their") }} <code>AGENT_SERVER_FINGERPRINT</code> {{ nav.t("is set to") }} <code class="text-break user-select-all">{{ c.fingerprint }}</code>.</div>{% endif %}
 {% if let Some(e) = enroll %}<div class="alert alert-warning" role="alert"><strong>{{ nav.t("Token for") }} {{ e.name }}:</strong>
@@ -34,6 +34,7 @@ secrets:
     file: ./agent_token</code></pre></div>{% endif %}
 <section class="card mt-3"><div class="card-body">
 <h2 class="h5">{{ nav.t("Add agent") }}</h2>
+<p class="small muted">{{ nav.t("Only makes a token and a compose file. To install everything on a host with one script, use") }} <a href="/admin/agents/install">{{ nav.t("Set up a host") }}</a>.</p>
 <form method="post" action="/admin/agents" class="row g-2 align-items-end">
 <input type="hidden" name="_csrf" value="{{ nav.csrf }}">
 <div class="col-md-6"><label class="form-label" for="an">{{ nav.t("Name") }}</label><input class="form-control" id="an" name="name" required maxlength="64" pattern="[A-Za-z0-9._-]+" placeholder="{{ nav.t("backup-nas") }}" autocomplete="off"></div>
