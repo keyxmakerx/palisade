@@ -5,6 +5,7 @@
 //! booleans are 0/1 integers, so every column decodes the same on every backend.
 
 pub mod agents;
+pub mod alerts;
 pub mod audit;
 pub mod canaries;
 pub mod endpoints;

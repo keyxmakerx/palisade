@@ -344,6 +344,10 @@ pub const GUIDES: &[Guide] = &[
         ],
         steps: &[
             (
+                "Or skip the file: add the destination in Admin > Integrations (stored encrypted, applies at once).",
+                "",
+            ),
+            (
                 "Put the URL in that file (readable by UID 10001). Discord is detected; prefix ntfy+, gotify+ or slack+ for those.",
                 "./secrets/webhook_url",
             ),

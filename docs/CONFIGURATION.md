@@ -13,12 +13,13 @@ Back to the [README](../README.md). How the parts fit together: [ARCHITECTURE.md
 - `DATA_DIR /app/data is not writable`: use the named volume from `docker-compose.yml`, or run `sudo chown -R 10001:10001 <data folder>` on the host.
 - `cannot read METRICS_TOKEN_FILE ...`: the file is not mounted at that path, or UID 10001 cannot read it.
 - `cannot listen on 0.0.0.0:8080`: another program has the port; free it or set `LISTEN_ADDR`.
+- `the secret key ... is missing, but the database holds ...`: restore `secret.key` from your `DATA_DIR` backup (or point `SECRET_KEY_FILE` at it). Lost for good: see [SECURITY.md](SECURITY.md#lost-secret-key).
 
 Problems that do not stop Palisade are logged once at start as `config.warning`, such as a `SCAN_ROOTS` folder that is not mounted. A browser that gets "Palisade does not answer to this host name" is using a name outside `PUBLIC_URL`; open that address or add the name to `ALLOWED_HOSTS`.
 
 ## Data volume and backups
 
-`DATA_DIR` (`/app/data`, the `palisade-data` volume in the compose files) holds the SQLite database, `secret.key`, the self-signed certificate in `tls/`, the quarantine folder if you use the suggested path, and a one-time `bootstrap-admin-password` until `admin` sets its own password. A fresh named volume starts owned by UID 10001, so it needs no `chown`. Before the rename to Palisade the database was `clamv-webui.db`; on start, if `palisade.db` is missing and the old file is there, Palisade renames it (with its `-wal` and `-shm` files) and logs `db.adopted` once. It never touches an existing `palisade.db`. To back it up, stop Palisade and run `docker compose cp palisade:/app/data ./palisade-backup`. Keep the copy private: `secret.key` decrypts stored 2FA secrets. An external database needs its own backup.
+`DATA_DIR` (`/app/data`, the `palisade-data` volume in the compose files) holds the SQLite database, `secret.key`, the self-signed certificate in `tls/`, the quarantine folder if you use the suggested path, and a one-time `bootstrap-admin-password` until `admin` sets its own password. A fresh named volume starts owned by UID 10001, so it needs no `chown`. Before the rename to Palisade the database was `clamv-webui.db`; on start, if `palisade.db` is missing and the old file is there, Palisade renames it (with its `-wal` and `-shm` files) and logs `db.adopted` once. It never touches an existing `palisade.db`. To back it up, stop Palisade and run `docker compose cp palisade:/app/data ./palisade-backup`. Keep the copy private: `secret.key` decrypts stored 2FA secrets and alert destination URLs. An external database needs its own backup, and `secret.key` must be backed up with it: Palisade refuses to start with a database whose sealed values its key cannot open.
 
 ## Core
 
@@ -86,13 +87,14 @@ To have alerts name who touched a canary, add the auditd rule the page shows (`-
 | `TRUSTED_PROXIES` | empty | Reverse proxies (CIDRs) whose `X-Forwarded-For`/`-Proto` are believed; see [REVERSE_PROXY.md](REVERSE_PROXY.md) |
 | `PUBLIC_URL` | unset | The address users open, e.g. `https://clamav.example.com`; passkeys are tied to its host name, and other host names are refused |
 | `ALLOWED_HOSTS` | empty | Extra host names accepted when `PUBLIC_URL` is set (localhost always is) |
-| `SECRET_KEY_FILE` | `DATA_DIR/secret.key` | Key that encrypts stored 2FA secrets; created on first use. Back it up with the database |
+| `SECRET_KEY_FILE` | `DATA_DIR/secret.key` | Key that encrypts stored 2FA secrets and alert destinations (works as a Docker secret). Made only for a database without encrypted values. Back it up with the database |
+| `SEALED_KEY_RESET` | `false` | Only after the key is lost for good: start once with a new key and delete the encrypted values, then remove it. See [SECURITY.md](SECURITY.md#lost-secret-key) |
 
 ## Alerts (webhook, ntfy, Gotify, Slack, Discord)
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `WEBHOOK_URL(_FILE)` | unset | Up to 5 comma-separated destinations, see below |
+| `WEBHOOK_URL(_FILE)` | unset | Up to 5 comma-separated destinations, see below. When set, it replaces the destinations added in the UI |
 | `WEBHOOK_IGNORE_SIGNATURES` | empty | Signature prefixes that never notify on their own, e.g. `PUA.` (still logged and listed) |
 | `WEBHOOK_EVENTS` | `alerts` | `alerts` (detections, failures, clamd down, stale signatures) or `all` |
 | `WEBHOOK_ALLOWED_CIDRS` | empty | Private ranges the receiver may resolve to, e.g. `100.82.0.0/16` |
@@ -100,6 +102,10 @@ To have alerts name who touched a canary, add the auditd rule the page shows (`-
 
 Destinations: a plain `https://…` URL gets the JSON event, and Discord webhook URLs get a chat message. Put a prefix in front for the others:
 `ntfy+https://ntfy.sh/<topic>` (add `?auth=…` for a protected topic), `gotify+https://gotify.example/?token=<app token>`, `slack+https://…` (Slack or Mattermost incoming webhook). Canary hits are sent at the highest priority, malware and failed EICAR checks at high.
+
+Destinations can also be added in **Admin > Integrations** (up to 5): pick the kind, paste the URL, optionally a bearer token (JSON, ntfy, Gotify), and choose what each one gets (detections, clean scans, intrusion signals, service health; new kinds of alerts count as service health). The URL and token are stored encrypted with `SECRET_KEY_FILE` and never shown again. Changes apply at once, without a restart. Each destination has a **Send test** button that sends one marked test message and shows the answer (HTTP status or error), at most 5 a minute. Adding, changing or removing one needs "Confirm it's you" and is audited without the URL or token.
+
+Precedence: if `WEBHOOK_URL` or `WEBHOOK_URL_FILE` is set, only those destinations are used. They show as "set by environment" and cannot be edited in the UI, and destinations added in the UI are kept but not used (and cannot be added or edited) until the variable is removed. `WEBHOOK_EVENTS` applies to environment destinations. `WEBHOOK_IGNORE_SIGNATURES`, `WEBHOOK_ALLOWED_CIDRS` and `WEBHOOK_ALLOW_PRIVATE` apply to all of them. The address checks run when a destination is saved and again on every send.
 
 ## CrowdSec
 

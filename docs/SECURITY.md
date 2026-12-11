@@ -10,7 +10,7 @@ A read-only audit of `main` at `5715cd5` covered every file under `auth/` and th
 - Form sign-in, HTTP Basic and password change go through one throttled check. Basic is refused for accounts with a second factor.
 - CSP without inline script or style, `frame-ancestors 'none'`, cookies `HttpOnly; SameSite=Strict`.
 - Every signed-in state-changing UI handler checks the session CSRF token, on top of a same-origin check on every unsafe request.
-- Session ids, API tokens, agent tokens and recovery codes are stored as SHA-256 only. TOTP seeds are AES-256-GCM sealed and bound to their user. No log line carries a secret.
+- Session ids, API tokens, agent tokens and recovery codes are stored as SHA-256 only. TOTP seeds and the URLs and tokens of alert destinations added in the UI are AES-256-GCM sealed with `SECRET_KEY_FILE` and bound to their row ([details](#sealed-secrets-and-the-secret-key)). No log line carries a secret.
 - Passkey and OIDC checks: single-use challenges, origin, RP hash, user verification, counter, PKCE, state bound to the browser, nonce, issuer, audience, algorithm list.
 - API tokens act only within the scopes they were given when created, and are stored as SHA-256 only.
 
@@ -43,6 +43,7 @@ A stolen session cookie alone cannot add its own sign-in method or make a new ad
 - adding an agent or giving one a new token.
 
 `POST /api/v1/tokens` with HTTP Basic needs no separate confirmation: the password on that request is the proof, and Basic is refused for accounts with a second factor anyway.
+- adding, changing or removing an alert destination (it receives detection details).
 
 What counts as confirmation: a current authenticator code (if you have one), else your password, else your directory password (LDAP). SSO users sign in again at the provider, which is asked for a fresh login (`prompt=login`, `max_age=0`) and must return a recent `auth_time`. Confirmations are kept in memory, so a restart forgets them.
 
@@ -77,3 +78,14 @@ What counts as confirmation: a current authenticator code (if you have one), els
 - "That path does not exist inside the allowed folders." is said only when the path is missing and its nearest existing folder, symlinks resolved, is inside a root. A path with `..` or `.` parts always gets the generic answer.
 - An API token narrowed to some roots always gets the generic answer for a missing path.
 - Job reasons are fixed texts chosen by code ("clamd refused the connection", "clamd can't see this path"); clamd's raw reply is never stored as the reason.
+## Sealed secrets and the secret key
+
+- Secrets Palisade must read back (TOTP seeds, alert destination URLs and tokens) are sealed with AES-256-GCM. The key is `DATA_DIR/secret.key` or the file in `SECRET_KEY_FILE` (a Docker secret works), mode 600. A stolen database alone reveals none of them.
+- Each sealed value is bound to its row (a user or destination id), so it cannot be copied to another row.
+- Sealed values are never rendered in a page, logged or written to the audit log. The Integrations page shows "set" and a field to replace the value.
+- Palisade makes a key only when the database holds no sealed values. If the key is missing, unreadable, not a valid key or not the key the stored values were sealed with, it refuses to start. The message names the key file, `DATA_DIR` and the fix. It never makes a new key that would silently lock those values away.
+
+### Lost secret key
+
+1. Restore `secret.key` from the backup of `DATA_DIR` (or point `SECRET_KEY_FILE` at it) and start again. Nothing is lost.
+2. Only if the key is gone for good: move any wrong key file away, start once with `SEALED_KEY_RESET=1`, then remove the variable. Palisade makes a new key and deletes every sealed value: users with an authenticator app lose it (passkeys stay) and must set it up again, and alert destinations added in the UI must be added again. Each affected user and the reset are logged and audited. The variable does nothing while a key file is present.

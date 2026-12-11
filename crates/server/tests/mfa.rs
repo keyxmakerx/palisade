@@ -45,6 +45,10 @@ async fn app(extra: &[&str]) -> (Router, Arc<AppState>) {
         .await
         .expect("clear");
     let st = Arc::new(AppState::new(cli.config.clone(), db));
+    st.sealer
+        .prepare(&st.db, &std::env::temp_dir(), false)
+        .await
+        .expect("key");
     (router(st.clone(), &cli.config), st)
 }
 

@@ -374,6 +374,11 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     bootstrap_file_cleanup(&db, &cfg.data_dir, true).await;
     seed_endpoint(&db, &cfg).await?;
     let state = Arc::new(AppState::new(cfg.clone(), db.clone()));
+    state
+        .sealer
+        .prepare(&state.db, &cfg.data_dir, cfg.sealed_key_reset)
+        .await?;
+    crate::webhook::reload(&state).await;
     spawn_housekeeping(state.clone());
     crate::scan::start(state.clone()).await;
     crate::schedule::spawn(state.clone());
