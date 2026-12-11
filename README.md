@@ -94,9 +94,11 @@ With `DATABASE_URL` pointing at PostgreSQL, MySQL or MariaDB, back up that datab
 
 ## Agents
 
-1. Turn on HTTPS on the server (`TLS_SELF_SIGNED=true` is enough), then add an agent under **Admin > Agents**. The page shows its token once, plus a ready-made compose file.
-2. On the other host, save the token as `./agent_token` (owner `10001`, mode `600`) and start `docker-compose.agent.yml` next to a clamd. The agent logs `agent.connected` once it reaches the server.
+1. Turn on HTTPS on the server (`TLS_SELF_SIGNED=true` is enough), then make an enrollment code under **Admin > Agents** (or add an agent there and copy its token). The page shows it once, with ready commands.
+2. On the other host, save the code in a file and either start the compose file the page gives (it brings its own clamd), or run `sudo palisade agent install --server https://SERVER:8080 --code-file enroll-code --roots /data` on a host without Docker (systemd, OpenRC or any supervisor). The agent swaps the code for its own token and logs `agent.connected` once it reaches the server.
 3. Choose the agent under **Run on** when you scan a path or add a schedule.
+
+[Agents](docs/AGENTS.md) covers each way in detail, with notes for Debian, Ubuntu, Fedora, RHEL, Alpine, Arch and NixOS.
 
 Each agent scans only its own `SCAN_ROOTS`, and does only what its host allows in `AGENT_ALLOW`. The server cannot widen either. Every agent setting is listed in [Configuration](docs/CONFIGURATION.md#agents).
 
@@ -105,6 +107,7 @@ Each agent scans only its own `SCAN_ROOTS`, and does only what its host allows i
 | | |
 |---|---|
 | [Configuration](docs/CONFIGURATION.md) | Every setting, plus clamd limits, alerts, CrowdSec, host checks, quarantine, SSO, metrics and the security model |
+| [Agents](docs/AGENTS.md) | Enrollment codes, Docker and bare-metal agents (systemd, OpenRC, no init), distro notes |
 | [Architecture](docs/ARCHITECTURE.md) | How the server, agents, jobs and database fit together |
 | [Security](docs/SECURITY.md) | Sign-in hardening, step-up confirmation and what to do when locked out |
 | [Reverse proxy](docs/REVERSE_PROXY.md) | Running behind Caddy, nginx or Traefik |

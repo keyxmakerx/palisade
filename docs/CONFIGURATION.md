@@ -80,6 +80,7 @@ To have alerts name who touched a canary, add the auditd rule the page shows (`-
 | `TRUSTED_PROXIES` | empty | Reverse proxies (CIDRs) whose `X-Forwarded-For`/`-Proto` are believed; see [REVERSE_PROXY.md](REVERSE_PROXY.md) |
 | `PUBLIC_URL` | unset | The address users open, e.g. `https://clamav.example.com`; passkeys are tied to its host name, and other host names are refused |
 | `ALLOWED_HOSTS` | empty | Extra host names accepted when `PUBLIC_URL` is set (localhost always is) |
+| `AGENT_PUBLIC_URL` | unset | The address agents use to reach this server when it differs from `PUBLIC_URL` (say a VPN address); used in the Admin > Agents commands and the enrollment API |
 | `SECRET_KEY_FILE` | `DATA_DIR/secret.key` | Key that encrypts stored 2FA secrets; created on first use. Back it up with the database |
 
 ## Alerts (webhook, ntfy, Gotify, Slack, Discord)
@@ -131,14 +132,17 @@ Off until `QUARANTINE_DIR` is set (on the server, or on an agent that also allow
 
 ## Agents
 
-Set these on the agent host. Setup steps are in the [README](../README.md#agents).
+Set these on the agent host. Setup steps, including enrollment codes and hosts without Docker, are in [Agents](AGENTS.md).
 
 | Variable | Purpose |
 |---|---|
 | `AGENT_SERVER_URL` | The server, as the agent host reaches it; must be `https://` |
 | `AGENT_TOKEN(_FILE)` | The agent's token |
 | `AGENT_SERVER_FINGERPRINT` | SHA-256 of the server certificate (logged at server start); trust exactly that certificate |
+| `AGENT_SERVER_FINGERPRINT_FILE` | A file holding that SHA-256 instead; wins over `AGENT_SERVER_FINGERPRINT`. Enrollment writes it. A missing file counts as unset |
 | `AGENT_CA_FILE` | Or: a PEM CA bundle for the server certificate |
+| `AGENT_ENROLL_CODE_FILE` | A file with an enrollment code. When `AGENT_TOKEN_FILE` is missing or empty, the agent enrolls on start and writes its token there (mode 0600) |
+| `AGENT_NAME` | The name asked for when enrolling (default: the code's name, else the host name) |
 | `AGENT_ALLOW_PLAINTEXT` | `true` accepts an `http://` server URL (token and results unencrypted); only for a private VPN or mesh |
 | `AGENT_QUEUE_DIR` | Writable folder that keeps unsent results across agent restarts (default: memory; up to 5,000 items or 64 MB) |
 | `CANARY_DIRS` | Folders where the server may have the agent write decoys; elsewhere a canary is only watched |
