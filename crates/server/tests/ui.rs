@@ -1479,13 +1479,16 @@ async fn session_as(st: &AppState, role: palisade::auth::Role) -> (String, Strin
 async fn setup_page_shows_what_works_and_how_to_fix_the_rest() {
     let metrics = palisade::auth::token::random_secret();
     let watcher = palisade::auth::token::random_secret();
+    // `=` form: a random secret may start with "-", which would read as a flag.
+    let (m_arg, w_arg) = (
+        format!("--metrics-token={metrics}"),
+        format!("--crowdsec-password={watcher}"),
+    );
     let (app, st) = app_with(&[
-        "--metrics-token",
-        &metrics,
+        &m_arg,
         "--crowdsec-lapi-url",
         "http://127.0.0.1:1",
-        "--crowdsec-password",
-        &watcher,
+        &w_arg,
         "--scan-roots",
         "/nonexistent-palisade-root",
     ])

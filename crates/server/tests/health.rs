@@ -514,13 +514,12 @@ async fn eicar_failures_alert_once_and_recoveries_once() {
 
 #[tokio::test]
 async fn coverage_cells_link_their_fix_and_quiet_sensors_are_grey() {
-    let (app, st) = app_with(&[
-        "--crowdsec-lapi-url",
-        "http://127.0.0.1:1",
-        "--crowdsec-password",
-        &palisade::auth::token::random_secret(),
-    ])
-    .await;
+    // `=` form: a random secret may start with "-".
+    let pw = format!(
+        "--crowdsec-password={}",
+        palisade::auth::token::random_secret()
+    );
+    let (app, st) = app_with(&["--crowdsec-lapi-url", "http://127.0.0.1:1", &pw]).await;
     let (c, _) = session_as(&st, palisade::auth::Role::Admin).await;
     let (a, _) = st.db.create_agent("nas", "admin").await.expect("agent");
     st.db
@@ -548,4 +547,57 @@ async fn coverage_cells_link_their_fix_and_quiet_sensors_are_grey() {
     let (vc, _) = session_as(&st, palisade::auth::Role::Viewer).await;
     let html = page(&app, "/coverage", &vc).await;
     assert!(!html.contains("cov-fix"));
+}
+
+#[tokio::test]
+async fn the_monitor_reads_agents_and_their_clamd() {
+    let (_, st) = app_with(&["--health-alert-delay-secs", "0"]).await;
+    let (a, _) = st.db.create_agent("nas", "admin").await.expect("agent");
+    let beat = |clamd: Option<String>| {
+        let st = st.clone();
+        async move {
+            st.db
+                .heartbeat_agent(
+                    a.id,
+                    &palisade::db::agents::Heartbeat {
+                        ip: "10.0.0.5",
+                        version: palisade::VERSION,
+                        clamd_version: clamd.as_deref(),
+                        roots: &["/data".to_owned()],
+                        slots: 2,
+                    },
+                )
+                .await
+                .expect("heartbeat");
+        }
+    };
+    // Never connected: nothing to say yet.
+    palisade::health::tick_at(&st, palisade::db::now_ms()).await;
+    assert!(events(&st).is_empty());
+    // Online, but its clamd does not answer it.
+    beat(None).await;
+    palisade::health::tick_at(&st, palisade::db::now_ms()).await;
+    assert_eq!(events(&st), vec!["health.clamd_down"]);
+    assert_eq!(st.health.recent()[0].subject, "nas");
+    // Gone quiet for ten minutes: offline, once.
+    for m in [10, 20] {
+        palisade::health::tick_at(&st, palisade::db::now_ms() + m * MIN).await;
+    }
+    assert_eq!(
+        events(&st),
+        vec!["health.clamd_down", "health.agent_offline"]
+    );
+    // Back, with a working clamd: both recover.
+    let fresh = jiff::Timestamp::now()
+        .strftime("ClamAV 1.4.0/27000/%a %b %e %H:%M:%S %Y")
+        .to_string();
+    beat(Some(fresh)).await;
+    palisade::health::tick_at(&st, palisade::db::now_ms()).await;
+    let ev = events(&st);
+    assert_eq!(ev.len(), 4, "{ev:?}");
+    assert!(ev.contains(&"health.agent_online") && ev.contains(&"health.clamd_up"));
+    // Disabled agents are dropped without an alert.
+    st.db.set_agent_enabled(a.id, false).await.expect("disable");
+    palisade::health::tick_at(&st, palisade::db::now_ms()).await;
+    assert_eq!(events(&st).len(), 4);
 }

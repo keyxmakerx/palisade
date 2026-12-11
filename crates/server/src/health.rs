@@ -236,6 +236,12 @@ pub fn clamd_reachability(st: &AppState) -> Vec<Sample> {
     st.metrics.samples()
 }
 
+/// When the signatures in a clamd VERSION reply were built (unix ms).
+fn built_ms(version: &str) -> Option<i64> {
+    let (_, _, time) = crate::api::split_version(version);
+    time.as_deref().and_then(crate::timefmt::parse_clamd_date)
+}
+
 fn signatures_stale(built_ms: i64, now: i64) -> bool {
     now - built_ms > crate::metrics::STALE_SIGNATURE_SECS * 1000
 }
@@ -391,46 +397,55 @@ fn clamd_checks(i: &Inputs, now: i64, out: &mut Vec<Check>) {
         let Some(s) = e.sample.as_ref().filter(|s| s.available) else {
             continue;
         };
-        let key = format!("signatures:{}", e.name);
-        let c = match s.signatures_ms {
-            None => Check::new(
-                key,
-                "signatures",
-                &e.name,
-                Level::Unknown,
-                "clamd did not say how old its signatures are.",
-            ),
-            Some(t) if signatures_stale(t, now) => Check::new(
-                key,
-                "signatures",
-                &e.name,
-                Level::Fail,
-                format!(
-                    "Signatures are {} old: freshclam is not updating them.",
-                    ago(now, t)
-                ),
-            )
-            .since(Some(t + crate::metrics::STALE_SIGNATURE_SECS * 1000)),
-            Some(t) if now - t > SIGNATURES_WARN_MS => Check::new(
-                key,
-                "signatures",
-                &e.name,
-                Level::Warn,
-                format!(
-                    "Signatures are {} old; freshclam should update them daily.",
-                    ago(now, t)
-                ),
-            ),
-            Some(t) => Check::new(
-                key,
-                "signatures",
-                &e.name,
-                Level::Ok,
-                format!("Signatures are {} old.", ago(now, t)),
-            ),
-        };
-        out.push(c.fix("/admin/setup#signatures"));
+        out.push(signatures_check(
+            format!("signatures:{}", e.name),
+            &e.name,
+            s.signatures_ms,
+            now,
+        ));
     }
+}
+
+/// Signature age: fine for two days, a look after that, failing after a week.
+fn signatures_check(key: String, subject: &str, built: Option<i64>, now: i64) -> Check {
+    let c = match built {
+        None => Check::new(
+            key,
+            "signatures",
+            subject,
+            Level::Unknown,
+            "clamd did not say how old its signatures are.",
+        ),
+        Some(t) if signatures_stale(t, now) => Check::new(
+            key,
+            "signatures",
+            subject,
+            Level::Fail,
+            format!(
+                "Signatures are {} old: freshclam is not updating them.",
+                ago(now, t)
+            ),
+        )
+        .since(Some(t + crate::metrics::STALE_SIGNATURE_SECS * 1000)),
+        Some(t) if now - t > SIGNATURES_WARN_MS => Check::new(
+            key,
+            "signatures",
+            subject,
+            Level::Warn,
+            format!(
+                "Signatures are {} old; freshclam should update them daily.",
+                ago(now, t)
+            ),
+        ),
+        Some(t) => Check::new(
+            key,
+            "signatures",
+            subject,
+            Level::Ok,
+            format!("Signatures are {} old.", ago(now, t)),
+        ),
+    };
+    c.fix("/admin/setup#signatures")
 }
 
 fn coverage_checks(i: &Inputs, out: &mut Vec<Check>) {
@@ -610,6 +625,39 @@ fn agent_checks(i: &Inputs, now: i64, out: &mut Vec<Check>) {
             Some(_) => Check::new(key, "agent", &a.name, Level::Ok, "Online."),
         };
         out.push(c.fix("/admin/agents"));
+        // The agent's own clamd, from its last heartbeat (it asks clamd once a minute).
+        if online && o.version_hint.is_none() {
+            match a.clamd_version.as_deref() {
+                None => out.push(
+                    Check::new(
+                        format!("agent_clamd:{}", a.id),
+                        "clamd",
+                        &a.name,
+                        Level::Fail,
+                        "This host's clamd does not answer the agent, so its scans fail.",
+                    )
+                    .fix("/admin/agents"),
+                ),
+                Some(v) => {
+                    out.push(
+                        Check::new(
+                            format!("agent_clamd:{}", a.id),
+                            "clamd",
+                            &a.name,
+                            Level::Ok,
+                            "This host's clamd answers.",
+                        )
+                        .fix("/admin/agents"),
+                    );
+                    out.push(signatures_check(
+                        format!("agent_signatures:{}", a.id),
+                        &a.name,
+                        built_ms(v),
+                        now,
+                    ));
+                }
+            }
+        }
         if online
             && o.version_hint.is_none()
             && let Some(v) = a.version.as_deref()
@@ -920,8 +968,8 @@ const BAD: &str = "bad";
 /// The webhook and log names for a check key's problem and recovery.
 fn events_for(key: &str) -> (&'static str, &'static str) {
     match key.split(':').next().unwrap_or("") {
-        "clamd" => ("health.clamd_down", "health.clamd_up"),
-        "signatures" => ("health.signatures_stale", "health.signatures_fresh"),
+        "clamd" | "agent_clamd" => ("health.clamd_down", "health.clamd_up"),
+        "signatures" | "agent_signatures" => ("health.signatures_stale", "health.signatures_fresh"),
         "agent" => ("health.agent_offline", "health.agent_online"),
         "agent_version" => ("health.agent_version_mismatch", "health.agent_version_ok"),
         _ => ("eicar.control_failed", "health.eicar_passing"),
@@ -1083,6 +1131,40 @@ pub async fn observe(st: &AppState, now: i64) -> Option<Observed> {
                     .unwrap_or_default()
             ),
             recovery: format!("Agent {} is back online.", a.name),
+        });
+        // The agent's own clamd and signatures, while it reports.
+        let (ck, sk) = (
+            format!("agent_clamd:{}", a.id),
+            format!("agent_signatures:{}", a.id),
+        );
+        o.known.insert(ck.clone());
+        o.known.insert(sk.clone());
+        let reporting = online && st.agents.version_hint(a.id).is_none();
+        o.items.push(Observation {
+            key: ck,
+            bad: reporting.then_some(a.clamd_version.is_none()),
+            subject: a.name.clone(),
+            problem: format!(
+                "clamd on agent {} does not answer, so its scans fail.",
+                a.name
+            ),
+            recovery: format!("clamd on agent {} answers again.", a.name),
+        });
+        let built = a
+            .clamd_version
+            .as_deref()
+            .filter(|_| reporting)
+            .and_then(built_ms);
+        o.items.push(Observation {
+            key: sk,
+            bad: built.map(|t| signatures_stale(t, now)),
+            subject: a.name.clone(),
+            problem: format!(
+                "Signatures on agent {} are {} old: freshclam is not updating them.",
+                a.name,
+                built.map(|t| ago(now, t)).unwrap_or_default()
+            ),
+            recovery: format!("Signatures on agent {} are up to date again.", a.name),
         });
         let hint = st.agents.version_hint(a.id);
         o.items.push(Observation {
@@ -1531,6 +1613,25 @@ mod tests {
         i.schedules.push(sched("b", &["/data"], Some(1), true));
         i.controls.push((Some(1), jobs::OK.into(), NOW));
         i.agents = vec![agent(1, Some(NOW - 10_000), "1.0.0")];
+        // An online agent whose clamd does not answer it fails.
+        assert_eq!(level(&compute(&i, NOW), "agent_clamd:1"), Level::Fail);
+        assert_eq!(head(&i), Headline::Problem);
+        i.agents[0].agent.clamd_version =
+            Some("ClamAV 1.4.0/27000/Sat Nov  1 09:00:00 2026".into());
+        let built = built_ms("ClamAV 1.4.0/27000/Sat Nov  1 09:00:00 2026").expect("date");
+        let c = compute(&i, built + DAY);
+        assert_eq!(level(&c, "agent_clamd:1"), Level::Ok);
+        assert_eq!(level(&c, "agent_signatures:1"), Level::Ok);
+        assert_eq!(
+            level(&compute(&i, built + 8 * DAY), "agent_signatures:1"),
+            Level::Fail
+        );
+        i.agents[0].agent.clamd_version = Some(format!(
+            "ClamAV 1.4.0/27000/{}",
+            jiff::Timestamp::from_millisecond(NOW - DAY)
+                .expect("ts")
+                .strftime("%a %b %e %H:%M:%S %Y")
+        ));
         assert_eq!(head(&i), Headline::Protected);
         i.agents[0].agent.version = Some("0.9.0".into());
         assert_eq!(level(&compute(&i, NOW), "agent_version:1"), Level::Warn);
@@ -1644,6 +1745,11 @@ mod tests {
         assert!(!is_problem("health.clamd_up"));
         assert!(!is_problem("health.eicar_passing"));
         assert_eq!(events_for("signatures:a").0, "health.signatures_stale");
+        assert_eq!(events_for("agent_clamd:3").0, "health.clamd_down");
+        assert_eq!(
+            events_for("agent_signatures:3").1,
+            "health.signatures_fresh"
+        );
         assert_eq!(events_for("eicar:agent:1").1, "health.eicar_passing");
         let e = health_event("health.agent_offline", "nas", "x");
         assert_eq!(title(&e), "Agent nas offline");
