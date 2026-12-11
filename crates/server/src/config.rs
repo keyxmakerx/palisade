@@ -206,6 +206,15 @@ pub struct Config {
     #[arg(long, env = "WEBHOOK_EVENTS", value_enum, default_value_t = WebhookEvents::Alerts, global = true)]
     pub webhook_events: WebhookEvents,
 
+    /// Seconds a health problem (clamd down, stale signatures, agent offline) must last before it alerts; recoveries alert at once.
+    #[arg(
+        long,
+        env = "HEALTH_ALERT_DELAY_SECS",
+        default_value_t = 300,
+        global = true
+    )]
+    pub health_alert_delay_secs: u64,
+
     /// AIDE --check output on this host (mounted read-only); new runs are read every 5 minutes.
     #[arg(
         long,

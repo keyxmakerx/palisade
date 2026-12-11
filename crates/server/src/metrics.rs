@@ -27,7 +27,8 @@ const BUCKETS: [f64; 14] = [
 const MAX_SIGNATURES: usize = 500;
 const SAMPLE_SECS: u64 = 30;
 const STALE_SAMPLE_SECS: i64 = 120;
-const STALE_SIGNATURE_SECS: i64 = 7 * 24 * 3600;
+/// Signatures older than this are stale (also the health check's alert threshold).
+pub const STALE_SIGNATURE_SECS: i64 = 7 * 24 * 3600;
 
 #[derive(Default, Clone)]
 struct Hist {
@@ -78,6 +79,17 @@ pub struct ClamdStatus {
     pub database: String,
     pub database_age: String,
     pub stale: bool,
+}
+
+/// One endpoint's latest sample, raw, for the protection-status checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sample {
+    pub name: String,
+    pub available: bool,
+    /// Last time it answered (unix ms); None if never since start.
+    pub last_success_ms: Option<i64>,
+    /// When its signatures were built (unix ms), from the last answer.
+    pub signatures_ms: Option<i64>,
 }
 
 pub struct Metrics {
@@ -170,6 +182,19 @@ impl Metrics {
 
     fn slot_snapshot(&self) -> Vec<Slot> {
         self.slots.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// The latest clamd samples, raw.
+    pub fn samples(&self) -> Vec<Sample> {
+        self.slot_snapshot()
+            .into_iter()
+            .map(|s| Sample {
+                name: s.name,
+                available: s.available,
+                last_success_ms: (s.last_success > 0).then(|| s.last_success * 1000),
+                signatures_ms: s.db_time.map(|t| t * 1000),
+            })
+            .collect()
     }
 
     /// The latest clamd samples for the status page.
@@ -654,28 +679,35 @@ pub fn spawn(st: Arc<AppState>) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(SAMPLE_SECS));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut prev: BTreeMap<String, Slot> = BTreeMap::new();
         loop {
             tick.tick().await;
-            let Ok(mut eps) = st.db.list_endpoints().await else {
-                continue;
-            };
-            eps.retain(|e| e.enabled);
-            eps.sort_by_key(|e| e.id);
-            eps.truncate(MAX_SLOTS);
-            let mut slots = Vec::with_capacity(eps.len());
-            let mut next = BTreeMap::new();
-            for ep in &eps {
-                let old = prev.get(&ep.name);
-                let s = sample(&st, ep, old).await;
-                transitions(old, &s);
-                next.insert(ep.name.clone(), s.clone());
-                slots.push(s);
-            }
-            st.metrics.set_slots(slots);
-            prev = next;
+            sample_once(&st).await;
         }
     });
+}
+
+/// Sample every enabled endpoint once and keep the result.
+pub async fn sample_once(st: &AppState) {
+    let Ok(mut eps) = st.db.list_endpoints().await else {
+        return;
+    };
+    let prev: BTreeMap<String, Slot> = st
+        .metrics
+        .slot_snapshot()
+        .into_iter()
+        .map(|s| (s.name.clone(), s))
+        .collect();
+    eps.retain(|e| e.enabled);
+    eps.sort_by_key(|e| e.id);
+    eps.truncate(MAX_SLOTS);
+    let mut slots = Vec::with_capacity(eps.len());
+    for ep in &eps {
+        let old = prev.get(&ep.name);
+        let s = sample(st, ep, old).await;
+        transitions(old, &s);
+        slots.push(s);
+    }
+    st.metrics.set_slots(slots);
 }
 
 fn transitions(old: Option<&Slot>, s: &Slot) {

@@ -48,6 +48,8 @@ pub struct AgentRow {
     hint: String,
     /// The latest problem seen with it (when, then what to do), or empty.
     problem: String,
+    /// Connected, but nothing is scheduled on it yet: offer "Protect this host".
+    protect: bool,
 }
 
 /// Shown once after creating an agent or rotating its token.
@@ -141,8 +143,10 @@ async fn show(
         return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
     };
     let now = now_ms();
+    let schedules = st.db.list_schedules().await.unwrap_or_default();
     let mut rows = Vec::with_capacity(list.len());
     for a in list {
+        let protect = super::protect::offer_for_agent(&a, &schedules);
         let queued = st
             .db
             .agent_jobs(a.id, crate::db::jobs::QUEUED)
@@ -185,6 +189,7 @@ async fn show(
             queued,
             running,
             hint,
+            protect,
         });
     }
     let status = if nav.error.is_some() {

@@ -240,7 +240,8 @@ pub struct NewScheduleBody {
     endpoint_id: Option<i64>,
     agent_id: Option<i64>,
     agent: Option<String>,
-    #[serde(default)]
+    /// On unless the request turns it off.
+    #[serde(default = "eicar_default")]
     eicar_check: bool,
     /// IANA zone for the cron fields and the window; empty means the server default.
     time_zone: Option<String>,
@@ -248,6 +249,10 @@ pub struct NewScheduleBody {
     window: Option<WindowBody>,
     #[serde(default)]
     exclusions: Vec<String>,
+}
+
+fn eicar_default() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
