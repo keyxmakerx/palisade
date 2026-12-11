@@ -25,8 +25,6 @@ pub struct Agent {
     pub slots: i64,
     /// Last known state, used to log transitions once.
     pub online: bool,
-    /// Stable id the agent host sent when it enrolled with a code; None for agents added by hand.
-    pub host_id: Option<String>,
 }
 
 /// What an agent reports on each poll.
@@ -56,7 +54,6 @@ fn from_row(r: &AnyRow) -> Result<Agent, DbError> {
             .unwrap_or_default(),
         slots: r.try_get("slots")?,
         online: r.try_get::<i64, _>("online")? != 0,
-        host_id: r.try_get("host_id")?,
     })
 }
 
@@ -64,7 +61,7 @@ macro_rules! select {
     ($tail:literal) => {
         concat!(
             "SELECT id, name, prefix, enabled, created_at, created_by, last_seen_at, last_ip, version, ",
-            "clamd_version, roots_json, slots, online, host_id FROM agents ",
+            "clamd_version, roots_json, slots, online FROM agents ",
             $tail
         )
     };
@@ -121,7 +118,7 @@ impl Db {
         Ok((from_row(&row)?, secret))
     }
 
-    /// The agent that enrolled from this host, if any.
+    /// The agent that enrolled from this host (the stable id it sent), if any.
     pub async fn agent_by_host(&self, host_id: &str) -> Result<Option<Agent>, DbError> {
         let row = sqlx::query(self.sql(select!("WHERE host_id = ?")))
             .bind(host_id)

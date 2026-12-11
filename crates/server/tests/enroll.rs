@@ -150,7 +150,13 @@ async fn codes_are_hashed_expire_and_count_uses() {
             .await
             .expect("q")
             .expect("agent");
-    assert_eq!(agent.host_id.as_deref(), Some(host(1).as_str()));
+    let by_host =
+        t.st.db
+            .agent_by_host(&host(1))
+            .await
+            .expect("q")
+            .expect("by host");
+    assert_eq!(by_host.id, agent.id);
     assert!(
         agent
             .created_by
@@ -260,6 +266,20 @@ async fn codes_are_hashed_expire_and_count_uses() {
             .iter()
             .any(|r| r.ip == "10.0.0.1" && r.what.contains("Enrollment codes"))
     );
+}
+
+#[tokio::test]
+async fn oversized_enrollment_bodies_are_not_read() {
+    let t = setup().await;
+    let big = json!({"code": "x".repeat(64 * 1024), "host_id": host(1)});
+    let (s, _) = call(&t.app, enroll_req("10.6.0.1", &big)).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    let mut r = Request::post("/agent/v1/enroll")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("not json"))
+        .expect("req");
+    r.extensions_mut().insert(from("10.6.0.1"));
+    assert_eq!(call(&t.app, r).await.0, StatusCode::BAD_REQUEST);
 }
 
 /// Many hosts racing for a one-use code: exactly one gets an agent.
@@ -983,7 +1003,13 @@ async fn container_enrolls_itself_on_first_start() {
     let a = seen.expect("enrolled and connected");
     assert_eq!(a.name, "container-1");
     let host_id = std::fs::read_to_string(data.join("host_id")).expect("host id kept");
-    assert_eq!(a.host_id.as_deref(), Some(host_id.trim()));
+    let by_host =
+        t.st.db
+            .agent_by_host(host_id.trim())
+            .await
+            .expect("q")
+            .expect("by host");
+    assert_eq!(by_host.id, a.id);
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(
         std::fs::metadata(&token_file)

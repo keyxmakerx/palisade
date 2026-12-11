@@ -7,8 +7,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::State;
-use axum::http::request::Parts;
+use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
@@ -65,11 +64,11 @@ async fn audit(st: &AppState, ip: &str, outcome: &'static str, details: String, 
         .await;
 }
 
-pub async fn enroll(
-    State(st): State<Arc<AppState>>,
-    parts: Parts,
-    body: Result<Json<EnrollRequest>, axum::extract::rejection::JsonRejection>,
-) -> Response {
+/// Largest enrollment request read; the body is only read after the rate limits pass.
+const MAX_BODY: usize = 8 * 1024;
+
+pub async fn enroll(State(st): State<Arc<AppState>>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
     let ip = crate::web::session::client_ip(&parts.extensions).to_string();
     // Per address first, so one noisy host does not use up the shared budget.
     if !st.agents.enroll_per_ip.allow(&ip) || !st.agents.enroll_all.allow("all") {
@@ -83,7 +82,10 @@ pub async fn enroll(
             "too many enrollment attempts",
         );
     }
-    let Ok(Json(req)) = body else {
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_BODY).await else {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "request too large");
+    };
+    let Ok(req) = serde_json::from_slice::<EnrollRequest>(&bytes) else {
         return error(StatusCode::BAD_REQUEST, "send JSON with code and host_id");
     };
     if let Some(p) = req.protocol

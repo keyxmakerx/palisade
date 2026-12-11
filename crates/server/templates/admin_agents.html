@@ -43,16 +43,16 @@
 <li>{{ nav.t("On the agent host, save the code in a file: run") }} <code class="user-select-all">(umask 077; cat &gt; enroll-code)</code>{{ nav.t(", paste the code, press Enter, then Ctrl-D. This keeps it out of your shell history.") }}</li>
 <li>{{ nav.t("Then pick one of the ways below. The agent swaps the code for its own token and shows up here.") }}</li>
 </ol>
-{% if k.https %}<h3 class="h6 mt-3">{{ nav.t("Docker") }}</h3>
+{% if k.https %}<h3 class="sub-title mt-3">{{ nav.t("Docker") }}</h3>
 <p class="small mb-1">{{ nav.t("Let the agent read the code:") }} <code class="user-select-all">sudo chown 10001 enroll-code</code>{{ nav.t(", save this as") }} <code>compose.yaml</code> {{ nav.t("next to it and run") }} <code class="user-select-all">docker compose up -d</code></p>
 <div class="code-block"><pre><code id="code-compose">{{ k.compose }}</code></pre><button class="btn btn-sm code-copy" type="button" data-copy="code-compose"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div>
 {% else %}<details class="disclosure"><summary>{{ nav.t("Private VPN or mesh only: compose for plain HTTP") }}</summary>
 <div class="code-block"><pre><code id="code-compose">{{ k.compose }}</code></pre><button class="btn btn-sm code-copy" type="button" data-copy="code-compose"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div>
 </details>{% endif %}
-<h3 class="h6 mt-3">{{ nav.t("Without Docker (systemd, OpenRC or any supervisor)") }}</h3>
+<h3 class="sub-title mt-3">{{ nav.t("Without Docker (systemd, OpenRC or any supervisor)") }}</h3>
 <div class="code-block"><pre><code id="code-install">{{ k.install }}</code></pre><button class="btn btn-sm code-copy" type="button" data-copy="code-install"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div>
 <p class="small text-muted">{{ nav.t("It writes /etc/palisade-agent and a service for this host, then prints the commands that start it. clamd on that host must be able to read the same folders.") }}</p>
-<h3 class="h6 mt-3">{{ nav.t("Only the token") }}</h3>
+<h3 class="sub-title mt-3">{{ nav.t("Only the token") }}</h3>
 <div class="code-block"><pre><code id="code-enroll">{{ k.enroll }}</code></pre><button class="btn btn-sm code-copy" type="button" data-copy="code-enroll"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div>
 <p class="small text-muted mb-0">{{ nav.t("Writes the token to a file with mode 0600 and prints nothing secret. Server address in these commands:") }} <code>{{ k.server }}</code></p>
 </div></section>{% endif %}

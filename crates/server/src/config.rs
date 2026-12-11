@@ -14,6 +14,8 @@ pub struct Cli {
     pub config: Config,
 }
 
+// Parsed once at start, so the size of the largest variant does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// Run the web server (default).

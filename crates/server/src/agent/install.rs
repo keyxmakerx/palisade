@@ -247,7 +247,8 @@ impl Plan {
             None => default_clamd(distro).to_owned(),
         };
         let clamd = plain("--clamd", &clamd)?;
-        super::policy::parse(&[a.allow.clone()]).map_err(|e| anyhow::anyhow!("--allow: {e}"))?;
+        super::policy::parse(std::slice::from_ref(&a.allow))
+            .map_err(|e| anyhow::anyhow!("--allow: {e}"))?;
         let allow = plain("--allow", a.allow.trim())?;
         let bin = match &a.bin {
             Some(b) => b.clone(),
