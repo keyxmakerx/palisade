@@ -125,7 +125,7 @@ Health alerts go to the same destinations when a state changes: `health.clamd_do
 
 Turn it on in **Admin > Integrations > Weekly digest** (off by default) and pick the day, hour and time zone. A `DIGEST_*` variable wins over the form and locks its field. The digest goes to every destination that sends service health. JSON destinations get the digest as JSON (`"event": "digest.weekly"`, with a `text` field); chat, ntfy and Gotify get text. It covers the last 7 days:
 
-- scans, files scanned, detections by host and top signatures;
+- scans, files scanned, detections by host and by app (shared clamd) and top signatures;
 - agents that are offline, never connected, refused or on another version;
 - signature age per clamd endpoint and agent;
 - protection checks that fail or need a look, failed jobs by reason;
