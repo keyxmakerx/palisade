@@ -132,10 +132,15 @@ pub struct UpdView {
 /// Packages listed on a host card.
 const SHOW_PACKAGES: usize = 50;
 
-fn upd_view(u: &crate::db::updates::Stored, now: i64) -> UpdView {
+/// `packages`: list package names and versions (operators and admins); viewers
+/// get the counts only.
+fn upd_view(u: &crate::db::updates::Stored, now: i64, packages: bool) -> UpdView {
     let s = &u.snapshot;
-    let packages: Vec<crate::updates::Pkg> =
-        s.packages.iter().take(SHOW_PACKAGES).cloned().collect();
+    let packages: Vec<crate::updates::Pkg> = if packages {
+        s.packages.iter().take(SHOW_PACKAGES).cloned().collect()
+    } else {
+        Vec::new()
+    };
     UpdView {
         state: s.state.clone(),
         manager: s.manager.clone(),
@@ -468,6 +473,8 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
     let updates = st.db.list_updates().await.unwrap_or_default();
     let warn_days = st.cfg.updates_security_warn_days;
     let upd = |agent: Option<i64>| updates.iter().find(|u| u.agent_id == agent);
+    // Package names and versions tell an attacker what is unpatched: not for viewers.
+    let show_packages = u.role >= Role::Operator;
     let mut cs_hosts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for a in st.crowdsec.alerts(now - WEEK, |_| true) {
         *cs_hosts.entry(a.machine.to_lowercase()).or_default() += 1;
@@ -574,7 +581,7 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
             .join(", "),
         cells,
     )];
-    hosts[0].updates = upd(None).map(|u| upd_view(u, now));
+    hosts[0].updates = upd(None).map(|u| upd_view(u, now, show_packages));
 
     // Every agent, from what it last reported.
     for a in &agents {
@@ -629,7 +636,7 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
             cells,
         ));
         if let Some(h) = hosts.last_mut() {
-            h.updates = upd(id).map(|u| upd_view(u, now));
+            h.updates = upd(id).map(|u| upd_view(u, now, show_packages));
         }
     }
 

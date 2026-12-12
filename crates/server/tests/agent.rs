@@ -1033,43 +1033,48 @@ async fn pending_updates_ride_on_the_heartbeat_without_breaking_old_peers() {
         serde_json::from_str(r#"{"jobs":[],"canaries":null,"cancel":[]}"#).expect("old reply");
     assert!(old.features.is_empty());
 
-    // The Coverage page shows the host's updates to a signed-in user.
-    let page = srv
-        .app
-        .clone()
-        .oneshot({
+    // The Coverage page shows each host's update counts to every signed-in
+    // user, and the package names and versions to operators and admins only.
+    let coverage = |name: &'static str, role: palisade::auth::Role| {
+        let app = srv.app.clone();
+        let db = srv.st.db.clone();
+        async move {
             let h = palisade::auth::password::hash(&palisade::auth::token::random_secret())
                 .expect("hash");
-            let u = srv
-                .st
-                .db
-                .create_user("viewer", &h, palisade::auth::Role::Viewer, false)
-                .await
-                .expect("user");
-            let (raw, _) = srv
-                .st
-                .db
+            let u = db.create_user(name, &h, role, false).await.expect("user");
+            let (raw, _) = db
                 .create_session(&u.id, 3_600_000, None, None)
                 .await
                 .expect("session");
-            Request::get("/coverage")
-                .header(header::COOKIE, format!("palisade_session={raw}"))
-                .body(Body::empty())
-                .expect("req")
-        })
-        .await
-        .expect("res");
-    assert_eq!(page.status(), StatusCode::OK);
-    let html = String::from_utf8(
-        axum::body::to_bytes(page.into_body(), 4 << 20)
-            .await
-            .expect("body")
-            .to_vec(),
-    )
-    .expect("utf8");
+            let page = app
+                .oneshot(
+                    Request::get("/coverage")
+                        .header(header::COOKIE, format!("palisade_session={raw}"))
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("res");
+            assert_eq!(page.status(), StatusCode::OK);
+            String::from_utf8(
+                axum::body::to_bytes(page.into_body(), 4 << 20)
+                    .await
+                    .expect("body")
+                    .to_vec(),
+            )
+            .expect("utf8")
+        }
+    };
+    let html = coverage("viewer", palisade::auth::Role::Viewer).await;
     assert!(html.contains("id=\"updates\""), "threat row anchor");
-    assert!(html.contains("openssl"), "package listed on the host card");
     assert!(html.contains("2 waiting, 1 for security"), "Coverage cell");
+    assert!(
+        !html.contains("openssl") && !html.contains("3.0.13-1~deb12u1"),
+        "viewers see counts, not package names or versions"
+    );
+    let html = coverage("operator", palisade::auth::Role::Operator).await;
+    assert!(html.contains("openssl"), "package listed on the host card");
+    assert!(html.contains("3.0.13-1~deb12u1"), "with its version");
 
     // Deleting the agent drops its snapshot.
     srv.st.db.delete_agent(agent.id).await.expect("delete");
