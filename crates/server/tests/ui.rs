@@ -11,6 +11,8 @@ use palisade::config::Cli;
 use palisade::db::Db;
 use tower::ServiceExt;
 
+mod common;
+
 /// Generated per run so no credential literal lives in the source.
 fn pw() -> &'static str {
     static PW: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -246,7 +248,8 @@ async fn first_login_forces_password_change_then_works() {
         ))
         .await
         .expect("res");
-    assert_eq!(res.headers()[header::LOCATION], "/dashboard");
+    // Setup is not done (clamd is unreachable), so the admin lands there first.
+    assert_eq!(res.headers()[header::LOCATION], "/admin/setup");
     let c = session_cookie(&res);
     let res = app
         .clone()
@@ -302,7 +305,7 @@ async fn assets_and_404() {
     let (app, _) = app().await;
     let res = app
         .clone()
-        .oneshot(get("/css/bootstrap.min.css", None))
+        .oneshot(get("/css/all.css", None))
         .await
         .expect("res");
     assert_eq!(res.status(), StatusCode::OK);
@@ -318,6 +321,9 @@ async fn assets_and_404() {
 async fn route_table_by_role() {
     use palisade::auth::{Role, password};
     let (app, st) = app().await;
+    // Role gates only; the Advanced switch has its own tests.
+    st.advanced
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let pages: &[(&str, Role)] = &[
         ("/dashboard", Role::Viewer),
         ("/clamd", Role::Viewer),
@@ -343,6 +349,7 @@ async fn route_table_by_role() {
         ("/admin/clamd-config", Role::Admin),
         ("/admin/firewall", Role::Admin),
         ("/admin/quarantine", Role::Admin),
+        ("/admin/setup", Role::Admin),
     ];
     let posts: &[(&str, Role)] = &[
         ("/admin/users", Role::Admin),
@@ -376,14 +383,21 @@ async fn route_table_by_role() {
         ("/admin/canaries/x/delete", Role::Admin),
         ("/admin/watch/x/enabled", Role::Admin),
         ("/admin/watch/x/delete", Role::Admin),
+        ("/admin/watch/x/scan", Role::Admin),
         ("/admin/integrations/webhook/test", Role::Admin),
+        ("/admin/integrations/alerts", Role::Admin),
+        ("/admin/integrations/alerts/x", Role::Admin),
+        ("/admin/integrations/alerts/x/delete", Role::Admin),
+        ("/admin/integrations/alerts/x/test", Role::Admin),
         ("/admin/settings/review", Role::Admin),
         ("/admin/settings/apply", Role::Admin),
         ("/admin/agents", Role::Admin),
+        ("/admin/agents/install", Role::Admin),
         ("/admin/agents/x/enabled", Role::Admin),
         ("/admin/agents/x/rotate", Role::Admin),
         ("/admin/agents/x/delete", Role::Admin),
-        ("/admin/agents/install", Role::Admin),
+        ("/admin/agents/x/relay", Role::Admin),
+        ("/admin/setup/dismiss", Role::Admin),
     ];
     for role in [Role::Viewer, Role::Operator, Role::Admin] {
         let h = password::hash(&palisade::auth::token::random_secret()).expect("hash");
@@ -553,10 +567,48 @@ async fn endpoints_are_validated_and_allowlisted() {
     assert!(html.contains("unreachable") && html.contains("no response"));
 }
 
+/// "Confirm it's you" with the admin's password, as the step-up box on the page does.
+async fn confirm_admin(app: &Router, c: &str, t: &str, next: &str) {
+    let res = app
+        .clone()
+        .oneshot(form(
+            "/account/confirm",
+            &format!("_csrf={t}&next={next}&proof={}", urlencode(pw())),
+            Some(c),
+        ))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(res.headers()[header::LOCATION], next);
+}
+
 #[tokio::test]
 async fn admin_issues_and_revokes_tokens() {
     let (app, st) = app().await;
     let (c, t) = admin_cookie(&st).await;
+    // A new credential needs a fresh "Confirm it's you" first (step-up).
+    let html = body(
+        app.clone()
+            .oneshot(get("/admin/api-tokens", Some(&c)))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(html.contains("Confirm it") && html.contains("issuing an API token"));
+    let res = send(
+        app.clone(),
+        form(
+            "/admin/api-tokens",
+            &format!("_csrf={t}&label=ci&scope=jobs%3Aread"),
+            Some(&c),
+        ),
+    )
+    .await
+    .expect("res");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(body(res).await.contains("s you first"));
+    assert!(st.db.list_tokens().await.expect("list").is_empty());
+    confirm_admin(&app, &c, &t, "/admin/api-tokens").await;
     let res = send(
         app.clone(),
         form(
@@ -615,12 +667,26 @@ async fn admin_adds_an_agent_and_targets_it() {
         let c = c.clone();
         async move { send(app, form(&uri, &b, Some(&c))).await.expect("res") }
     };
+    // Adding an agent creates a credential: refused until "Confirm it's you" (step-up).
+    let res = post("/admin/agents".into(), format!("_csrf={t}&name=nas-2")).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let html = body(res).await;
+    assert!(html.contains("s you first") && html.contains("adding an agent"));
+    assert!(st.db.list_agents().await.expect("list").is_empty());
+    confirm_admin(&app, &c, &t, "/admin/agents").await;
     let res = post("/admin/agents".into(), format!("_csrf={t}&name=bad%20name")).await;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     let res = post("/admin/agents".into(), format!("_csrf={t}&name=nas-2")).await;
     let html = body(res).await;
-    assert!(html.contains("Token for nas-2") && html.contains("pal_agent_"));
+    assert!(html.contains("Set up nas-2 on its host") && html.contains("pal_agent_"));
     assert!(html.contains("AGENT_TOKEN_FILE") && html.contains("command: agent"));
+    // Plain HTTP: say agents need HTTPS; the http:// compose is only the opt-in VPN variant.
+    assert!(html.contains("Agents need HTTPS.") && html.contains("TLS_SELF_SIGNED"));
+    assert!(html.contains("AGENT_SERVER_URL: http://nas:8080"));
+    assert!(html.contains("AGENT_ALLOW_PLAINTEXT: "));
+    assert!(html.contains("AGENT_ALLOW: scan,canaries,checks "));
+    // The token goes into a file by pasting, never into a command line.
+    assert!(html.contains("cat &gt; agent_token") && !html.contains("echo pal_agent_"));
     let a = st.db.list_agents().await.expect("list").remove(0);
     let res = app
         .clone()
@@ -628,8 +694,24 @@ async fn admin_adds_an_agent_and_targets_it() {
         .await
         .expect("res");
     let html = body(res).await;
-    assert!(!html.contains("Token for"), "token shown once");
-    assert!(html.contains("never connected"));
+    assert!(
+        !html.contains("Set up nas-2") && !html.contains("enroll-token"),
+        "token shown once"
+    );
+    assert!(
+        html.contains("never connected") && html.contains("docker compose logs palisade-agent")
+    );
+    // A refusal by the agent's own AGENT_ALLOW shows on the page with what to add.
+    st.agents.note_problem(
+        a.id,
+        "Refused a FIREWALL job: add firewall to AGENT_ALLOW on that host if you want to allow it.",
+    );
+    let res = app
+        .clone()
+        .oneshot(get("/admin/agents", Some(&c)))
+        .await
+        .expect("res");
+    assert!(body(res).await.contains("Last problem"));
 
     // Not offered as a target until it has connected and reported its roots.
     let res = post(
@@ -686,6 +768,26 @@ async fn admin_adds_an_agent_and_targets_it() {
         "EICAR control goes to the agent"
     );
 
+    // A new token is a new credential too: another session that has not confirmed is refused.
+    let (c2, t2) = admin_cookie(&st).await;
+    let before = st.db.agent(a.id).await.expect("q").expect("agent").prefix;
+    let res = send(
+        app.clone(),
+        form(
+            &format!("/admin/agents/{}/rotate", a.id),
+            &format!("_csrf={t2}"),
+            Some(&c2),
+        ),
+    )
+    .await
+    .expect("res");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(body(res).await.contains("s you first"));
+    assert_eq!(
+        st.db.agent(a.id).await.expect("q").expect("agent").prefix,
+        before,
+        "token unchanged"
+    );
     let res = post(
         format!("/admin/agents/{}/rotate", a.id),
         format!("_csrf={t}"),
@@ -705,6 +807,85 @@ async fn admin_adds_an_agent_and_targets_it() {
             .expect("jobs")
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn agent_setup_uses_public_url_https_and_the_ticked_permissions() {
+    let dir = std::env::temp_dir().join(format!("palisade-ui-tls-{}", palisade::db::new_id()));
+    let data = dir.to_str().expect("utf8").to_owned();
+    let (app, st) = app_with(&[
+        "--public-url",
+        "https://palisade.example.com",
+        "--allowed-hosts",
+        "nas",
+        "--tls-self-signed",
+        "--data-dir",
+        &data,
+    ])
+    .await;
+    let (c, t) = admin_cookie(&st).await;
+    let page = || {
+        Request::get("/admin/agents")
+            .header(header::HOST, "nas:8080")
+            .header(header::COOKIE, &c)
+            .body(Body::empty())
+            .expect("req")
+    };
+    let html = body(app.clone().oneshot(page()).await.expect("res")).await;
+    assert!(
+        html.contains("value=\"https://palisade.example.com\""),
+        "PUBLIC_URL prefilled"
+    );
+    assert!(!html.contains("Agents need HTTPS."));
+    assert!(html.contains("name=\"allow\" value=\"firewall\""));
+    confirm_admin(&app, &c, &t, "/admin/agents").await;
+
+    let res = app
+        .clone()
+        .oneshot(form(
+            "/admin/agents",
+            &format!("_csrf={t}&choices=1&name=edge&server=&folder=%2Fsrv%2Fmedia&allow=scan&allow=quarantine"),
+            Some(&c),
+        ))
+        .await
+        .expect("res");
+    let html = body(res).await;
+    assert!(
+        html.contains("AGENT_SERVER_URL: https://palisade.example.com "),
+        "{html}"
+    );
+    assert!(html.contains("AGENT_SERVER_FINGERPRINT: "));
+    assert!(html.contains("AGENT_ALLOW: scan,quarantine "));
+    assert!(html.contains("SCAN_ROOTS: /srv/media "));
+    assert!(html.contains("QUARANTINE_DIR: /quarantine"));
+    assert!(!html.contains("AGENT_ALLOW_PLAINTEXT"));
+    assert!(html.contains("data-copy=\"enroll-compose\""));
+
+    // Bad input is refused with what to do, and nothing is created.
+    for (body_s, says) in [
+        ("name=x1&choices=1&allow=root", "Unknown permission."),
+        ("name=x2&choices=1", "Tick at least one"),
+        (
+            "name=x3&allow=scan&server=https%3A%2F%2Fu%3Ap%40h",
+            "Server address",
+        ),
+        ("name=x4&allow=scan&folder=%2Fa%20b", "Folder to scan"),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(form(
+                "/admin/agents",
+                &format!("_csrf={t}&{body_s}"),
+                Some(&c),
+            ))
+            .await
+            .expect("res");
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let html = body(app.clone().oneshot(page()).await.expect("res")).await;
+        assert!(html.contains(says), "{says}");
+        assert_eq!(st.db.list_agents().await.expect("list").len(), 1, "{says}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -787,6 +968,25 @@ async fn settings_are_reviewed_then_saved() {
     .await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(st.db.list_settings().await.expect("list").len(), 1);
+    // "Advanced features" applies at once, without a restart.
+    assert!(!st.advanced());
+    let rev = palisade::db::settings::revision(&st.db.list_settings().await.expect("list"));
+    let res = post(
+        "/admin/settings/apply",
+        format!("_csrf={t}&_revision={rev}&ADVANCED_FEATURES=true"),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(body(res).await.contains("It applies now."));
+    assert!(st.advanced());
+    let rev = palisade::db::settings::revision(&st.db.list_settings().await.expect("list"));
+    let res = post(
+        "/admin/settings/apply",
+        format!("_csrf={t}&_revision={rev}&ADVANCED_FEATURES="),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(!st.advanced(), "back to the default: off");
 }
 
 #[tokio::test]
@@ -853,7 +1053,7 @@ async fn static_assets_are_versioned_compressed_and_revalidated() {
     let res = app
         .clone()
         .oneshot(
-            Request::get(format!("/css/bootstrap.min.css?v={v}"))
+            Request::get(format!("/css/all.css?v={v}"))
                 .header(header::ACCEPT_ENCODING, "gzip")
                 .body(Body::empty())
                 .expect("req"),
@@ -871,7 +1071,7 @@ async fn static_assets_are_versioned_compressed_and_revalidated() {
     let res = app
         .clone()
         .oneshot(
-            Request::get("/css/bootstrap.min.css")
+            Request::get("/css/all.css")
                 .header(header::IF_NONE_MATCH, etag)
                 .body(Body::empty())
                 .expect("req"),
@@ -891,7 +1091,7 @@ async fn static_assets_are_versioned_compressed_and_revalidated() {
             .to_vec(),
     )
     .expect("utf8");
-    assert!(html.contains(&format!("/css/ui.css?v={v}")));
+    assert!(html.contains(&format!("/css/app.css?v={v}")));
 }
 
 #[tokio::test]
@@ -1009,7 +1209,7 @@ async fn this_servers_aide_report_is_read_and_shown() {
     );
     let cov = body(app.oneshot(get("/coverage", Some(&c))).await.expect("res")).await;
     assert!(cov.contains("aide: 1 added"));
-    assert!(cov.contains("no Falco alerts in 30 days"));
+    assert!(cov.contains("no Falco reports from this host"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1022,6 +1222,53 @@ async fn firewall_plan_is_checked_and_previewed() {
         let c = c.clone();
         async move { send(app, form(uri, &body, Some(&c))).await.expect("res") }
     };
+    // Off by default: the page is read-only and writes are refused with where to turn them on.
+    let html = body(
+        app.clone()
+            .oneshot(get("/admin/firewall", Some(&c)))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(html.contains("this page is read-only") && html.contains("/admin/settings"));
+    assert!(!html.contains("Add to plan") && !html.contains("data-stepup=\"firewall.apply\""));
+    assert!(html.contains("Read now"), "reading stays");
+    assert!(
+        html.contains("which inbound rules never block"),
+        "honest rollback text"
+    );
+    for (uri, b) in [
+        ("/admin/firewall/rules", "port=2049&proto=tcp&allow="),
+        ("/admin/firewall/rules/delete", "port=2049&proto=tcp"),
+    ] {
+        let res = post(uri, format!("_csrf={t}&host=&{b}")).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{uri}");
+        assert!(body(res).await.contains("Advanced features"));
+    }
+    let res = app
+        .clone()
+        .oneshot(
+            Request::post("/integrity/confirm/options")
+                .header(header::COOKIE, &c)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    "{{\"csrf\":\"{t}\",\"host\":\"\",\"action\":\"firewall.apply\"}}"
+                )))
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::FORBIDDEN, "apply refused too");
+    assert!(
+        st.db
+            .firewall_plan(None)
+            .await
+            .expect("plan")
+            .rules
+            .is_empty()
+    );
+    st.advanced
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let res = post(
         "/admin/firewall/rules",
         format!("_csrf={t}&host=&port=2049&proto=tcp&allow=100.82.0.0%2F16%2C+10.0.0.0%2F8"),
@@ -1115,6 +1362,35 @@ async fn quarantine_is_off_until_configured_and_needs_a_real_detection() {
         .expect("res");
         assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{d}");
     }
+    // Held files are counted with their total size.
+    for (p, size) in [("/scan/a.exe", 2048), ("/scan/b.exe", 1024)] {
+        let i = st
+            .db
+            .create_quarantine(None, p, "Eicar", "admin")
+            .await
+            .expect("create")
+            .expect("new");
+        st.db
+            .set_quarantine_state(
+                &i.id,
+                palisade::db::quarantine::HELD,
+                None,
+                Some(("ab", size)),
+                "admin",
+            )
+            .await
+            .expect("held");
+    }
+    let res = app
+        .clone()
+        .oneshot(get("/admin/quarantine", Some(&c)))
+        .await
+        .expect("res");
+    let html = body(res).await;
+    assert!(
+        html.contains("<strong>2</strong> file(s) in quarantine, <strong>3.0 KiB</strong>"),
+        "{html}"
+    );
 }
 
 #[tokio::test]
@@ -1325,6 +1601,431 @@ async fn audit_log_filters_pages_and_exports() {
     assert!(csv.contains("\"'=item 0\""), "cells cannot become formulas");
 }
 
+/// A signed-in user with `role`: (cookie, CSRF token).
+async fn session_as(st: &AppState, role: palisade::auth::Role) -> (String, String) {
+    let h = palisade::auth::password::hash(&palisade::auth::token::random_secret()).expect("hash");
+    let u = st
+        .db
+        .create_user(&format!("u-{role}"), &h, role, false)
+        .await
+        .expect("user");
+    let (raw, s) = st
+        .db
+        .create_session(&u.id, 3_600_000, None, None)
+        .await
+        .expect("session");
+    (format!("palisade_session={raw}"), s.csrf_token)
+}
+
+#[tokio::test]
+async fn setup_page_shows_what_works_and_how_to_fix_the_rest() {
+    let metrics = palisade::auth::token::random_secret();
+    let watcher = palisade::auth::token::random_secret();
+    // `--flag=value`: a random secret may start with '-'.
+    let (app, st) = app_with(&[
+        &format!("--metrics-token={metrics}"),
+        "--crowdsec-lapi-url",
+        "http://127.0.0.1:1",
+        &format!("--crowdsec-password={watcher}"),
+        "--scan-roots",
+        "/nonexistent-palisade-root",
+    ])
+    .await;
+    let (c, _) = admin_cookie(&st).await;
+    let res = app
+        .clone()
+        .oneshot(get("/admin/setup", Some(&c)))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let html = body(res).await;
+    // clamd never answered since start: the friendly first-start state, not "broken".
+    assert!(html.contains("still downloading signatures"), "{html}");
+    assert!(html.contains(">in progress<"));
+    assert!(html.contains("/nonexistent-palisade-root does not exist in the container"));
+    assert!(html.contains(">broken<"));
+    assert!(html.contains(">needs attention<"));
+    assert!(html.contains(">not set up (optional)<"));
+    assert!(html.contains("This page came over plain HTTP"));
+    assert!(html.contains("No scheduled scans yet"));
+    assert!(html.contains("/metrics is on"));
+    assert!(html.contains("Connecting to http://127.0.0.1:1"));
+    // Exact compose lines, each with a one-line comment, and a docs link.
+    assert!(
+        html.contains("      CROWDSEC_LAPI_URL: http://crowdsec:8080  # your CrowdSec Local API")
+    );
+    assert!(
+        html.contains("      - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket:ro  # ")
+    );
+    assert!(html.contains("id=\"clamd\"") && html.contains("docs/CONFIGURATION.md#crowdsec"));
+    // Secret values never show, only that they are set.
+    assert!(!html.contains(&metrics) && !html.contains(&watcher));
+    // Nobody else may see it.
+    for role in [palisade::auth::Role::Viewer, palisade::auth::Role::Operator] {
+        let (c, _) = session_as(&st, role).await;
+        let res = app
+            .clone()
+            .oneshot(get("/admin/setup", Some(&c)))
+            .await
+            .expect("res");
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+}
+
+#[tokio::test]
+async fn setup_sees_a_working_clamd() {
+    let port = common::fake_clamd().await;
+    let ep = format!("tcp://127.0.0.1:{port}");
+    let cli = Cli::parse_from(["palisade", "--clamd-endpoint", &ep]);
+    let db = Db::open("sqlite::memory:", 1).await.expect("db");
+    palisade::auth::bootstrap::ensure_admin(&db, &std::env::temp_dir(), Some(pw()))
+        .await
+        .expect("bootstrap");
+    palisade::app::seed_endpoint(&db, &cli.config)
+        .await
+        .expect("seed");
+    let st = Arc::new(AppState::new(cli.config.clone(), db));
+    let app = router(st.clone(), &cli.config);
+    let (c, _) = admin_cookie(&st).await;
+    let html = body(
+        app.oneshot(get("/admin/setup", Some(&c)))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(html.contains(&format!("clamd at {ep} answers: ClamAV 1.4.0.")));
+    assert!(html.contains("(database 27000)"));
+    assert!(!html.contains("still downloading signatures"));
+}
+
+#[tokio::test]
+async fn admins_see_a_setup_banner_until_they_hide_it() {
+    let (app, st) = app().await;
+    let (c, t) = admin_cookie(&st).await;
+    let html = body(
+        app.clone()
+            .oneshot(get("/dashboard", Some(&c)))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(html.contains("things need attention") && html.contains("href=\"/admin/setup\""));
+
+    // Viewers and operators see nothing new.
+    for role in [palisade::auth::Role::Viewer, palisade::auth::Role::Operator] {
+        let (vc, _) = session_as(&st, role).await;
+        let html = body(
+            app.clone()
+                .oneshot(get("/dashboard", Some(&vc)))
+                .await
+                .expect("res"),
+        )
+        .await;
+        assert!(!html.contains("need attention") && !html.contains("/admin/setup"));
+    }
+
+    // Hiding needs the form token, then lasts until something new comes up.
+    let res = app
+        .clone()
+        .oneshot(form("/admin/setup/dismiss", "", Some(&c)))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let res = send(
+        app.clone(),
+        form("/admin/setup/dismiss", &format!("_csrf={t}"), Some(&c)),
+    )
+    .await
+    .expect("res");
+    let html = body(res).await;
+    assert!(html.contains("Hidden until something new needs attention"));
+    assert!(!html.contains("things need attention"));
+    // The Setup page still lists everything.
+    let html = body(
+        app.clone()
+            .oneshot(get("/admin/setup", Some(&c)))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(html.contains(">needs attention<"));
+    // Hiding is per admin.
+    let (c2, _) = session_as(&st, palisade::auth::Role::Admin).await;
+    let html = body(
+        app.oneshot(get("/dashboard", Some(&c2)))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(html.contains("things need attention"));
+}
+
+#[tokio::test]
+async fn first_admin_sign_in_explains_the_password_file_and_lands_on_setup() {
+    let dir = std::env::temp_dir().join(format!("palisade-first-{}", palisade::db::new_id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let (app, st) = app_with(&["--data-dir", dir.to_str().expect("utf8")]).await;
+    let file = palisade::auth::bootstrap::reset_admin(&st.db, &dir)
+        .await
+        .expect("reset");
+    // The server notices the file within 15 s; a test asks at once.
+    palisade::web::setup::refresh_fs(&st).await;
+    let one_time = std::fs::read_to_string(&file)
+        .expect("file")
+        .trim()
+        .to_owned();
+
+    let html = body(app.clone().oneshot(get("/login", None)).await.expect("res")).await;
+    assert!(html.contains("First sign-in?"));
+    assert!(html.contains(&file.display().to_string()));
+    assert!(html.contains("BOOTSTRAP_ADMIN_PASSWORD"));
+    assert!(
+        !html.contains(&one_time),
+        "the password itself is never shown"
+    );
+    assert!(!html.contains("cat "), "no command that prints it either");
+
+    let res = app
+        .clone()
+        .oneshot(form(
+            "/login",
+            &format!("username=admin&password={}", urlencode(&one_time)),
+            None,
+        ))
+        .await
+        .expect("res");
+    assert_eq!(res.headers()[header::LOCATION], "/account/password");
+    let c = session_cookie(&res);
+    let page = body(
+        app.clone()
+            .oneshot(get("/account/password", Some(&c)))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(page.contains("one-time password from <code>bootstrap-admin-password</code>"));
+    let csrf = csrf_from(&page);
+    let res = app
+        .clone()
+        .oneshot(form(
+            "/account/password",
+            &format!(
+                "_csrf={csrf}&current={}&new={n}&confirm={n}",
+                urlencode(&one_time),
+                n = new_pw()
+            ),
+            Some(&c),
+        ))
+        .await
+        .expect("res");
+    assert_eq!(res.headers()[header::LOCATION], "/login?changed");
+    assert!(!file.exists(), "the used one-time password file is removed");
+    let html = body(app.clone().oneshot(get("/login", None)).await.expect("res")).await;
+    assert!(!html.contains("First sign-in?"));
+
+    // Setup is not done, so the admin lands there instead of an empty dashboard...
+    let login = || {
+        form(
+            "/login",
+            &format!("username=admin&password={}", new_pw()),
+            None,
+        )
+    };
+    let res = app.clone().oneshot(login()).await.expect("res");
+    assert_eq!(res.headers()[header::LOCATION], "/admin/setup");
+    let c = session_cookie(&res);
+    let page = body(
+        app.clone()
+            .oneshot(get("/admin/setup", Some(&c)))
+            .await
+            .expect("res"),
+    )
+    .await;
+    let res = app
+        .clone()
+        .oneshot(form(
+            "/admin/setup/dismiss",
+            &format!("_csrf={}&next=setup", csrf_from(&page)),
+            Some(&c),
+        ))
+        .await
+        .expect("res");
+    assert_eq!(res.headers()[header::LOCATION], "/admin/setup");
+    // ...until they hide it.
+    let res = app.oneshot(login()).await.expect("res");
+    assert_eq!(res.headers()[header::LOCATION], "/dashboard");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn unconfigured_features_explain_how_to_turn_them_on() {
+    let (app, st) = app().await;
+    let (c, _) = admin_cookie(&st).await;
+    for (path, title, line) in [
+        (
+            "/crowdsec",
+            "Not set up yet: CrowdSec",
+            "CROWDSEC_LAPI_URL: http://crowdsec:8080",
+        ),
+        (
+            "/admin/quarantine",
+            "Not set up yet: Quarantine",
+            "QUARANTINE_DIR: /app/data/quarantine",
+        ),
+        (
+            "/admin/integrations",
+            "Not set up yet: Alerts",
+            "WEBHOOK_URL_FILE: /run/secrets/webhook_url",
+        ),
+        (
+            "/admin/integrations",
+            "Not set up yet: Prometheus metrics",
+            "METRICS_TOKEN_FILE: /run/secrets/metrics_token",
+        ),
+        (
+            "/admin/agents",
+            "Not set up yet: Remote agents",
+            "/admin/setup#agents",
+        ),
+        (
+            "/admin/canaries",
+            "Not set up yet: Canary files",
+            "/admin/setup#canaries",
+        ),
+        (
+            "/admin/watch",
+            "Not set up yet: Folders to scan",
+            "SCAN_ROOTS: /scan",
+        ),
+        (
+            "/integrity",
+            "Not set up yet: AIDE and rkhunter reports",
+            "/var/log/aide:/var/log/aide:ro",
+        ),
+        (
+            "/admin/firewall",
+            "Not set up yet: Managed host checks and firewall",
+            "host-setup",
+        ),
+    ] {
+        let res = app.clone().oneshot(get(path, Some(&c))).await.expect("res");
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        let html = body(res).await;
+        assert!(html.contains(title), "{path}: {title}");
+        assert!(html.contains(line), "{path}: {line}");
+    }
+    let html = body(
+        app.clone()
+            .oneshot(get("/coverage", Some(&c)))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(html.contains("href=\"/admin/setup#crowdsec\""));
+
+    // An operator learns what it is, but not the deployment's config.
+    let (oc, _) = session_as(&st, palisade::auth::Role::Operator).await;
+    let html = body(app.oneshot(get("/crowdsec", Some(&oc))).await.expect("res")).await;
+    assert!(
+        html.contains("Not set up yet: CrowdSec") && html.contains("An admin can turn this on")
+    );
+    assert!(!html.contains("CROWDSEC_LAPI_URL: http") && !html.contains("/admin/setup"));
+}
+
+#[tokio::test]
+async fn relay_is_labelled_and_allowing_it_needs_step_up() {
+    let (app, st) = app().await;
+    let (c, t) = admin_cookie(&st).await;
+    let (a, _) = st.db.create_agent("pi", "admin").await.expect("agent");
+    let page = || async {
+        body(
+            app.clone()
+                .oneshot(get("/admin/agents", Some(&c)))
+                .await
+                .expect("res"),
+        )
+        .await
+    };
+    // A host that does not relay shows no relay controls.
+    assert!(!page().await.contains("Allow relay"));
+    st.db.set_agent_relay_mode(a.id, true).await.expect("relay");
+    let html = page().await;
+    assert!(
+        html.contains(&format!("id=\"agent-{}-relay\"", a.id)),
+        "relay label"
+    );
+    assert!(html.contains("relay is off, so its scans are refused"));
+    assert!(html.contains("Allow relay") && html.contains("in memory only"));
+    // Allowing it lets file contents through this server: refused until "Confirm it's you".
+    let relay = |b: String| {
+        let app = app.clone();
+        let c = c.clone();
+        let uri = format!("/admin/agents/{}/relay", a.id);
+        async move { send(app, form(&uri, &b, Some(&c))).await.expect("res") }
+    };
+    let res = relay(format!("_csrf={t}&allowed=1")).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(body(res).await.contains("s you first"));
+    assert!(
+        !st.db
+            .agent(a.id)
+            .await
+            .expect("q")
+            .expect("a")
+            .relay_allowed
+    );
+    confirm_admin(&app, &c, &t, "/admin/agents").await;
+    let res = relay(format!("_csrf={t}&allowed=1")).await;
+    assert!(body(res).await.contains("may now send its files"));
+    assert!(
+        st.db
+            .agent(a.id)
+            .await
+            .expect("q")
+            .expect("a")
+            .relay_allowed
+    );
+    let html = page().await;
+    assert!(html.contains("Turn relay off") && html.contains("scanned by this server"));
+    let res = relay(format!("_csrf={t}")).await;
+    assert!(body(res).await.contains("may no longer send"));
+    assert!(
+        !st.db
+            .agent(a.id)
+            .await
+            .expect("q")
+            .expect("a")
+            .relay_allowed
+    );
+    let (rows, _) = st.db.audit_page(0, 20).await.expect("audit");
+    assert_eq!(
+        rows.iter().filter(|r| r.action == "AGENT_RELAY").count(),
+        2,
+        "both changes audited"
+    );
+    // Another session that has not confirmed cannot change it either.
+    let (c2, t2) = admin_cookie(&st).await;
+    let res = send(
+        app.clone(),
+        form(
+            &format!("/admin/agents/{}/relay", a.id),
+            &format!("_csrf={t2}&allowed=1"),
+            Some(&c2),
+        ),
+    )
+    .await
+    .expect("res");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        !st.db
+            .agent(a.id)
+            .await
+            .expect("q")
+            .expect("a")
+            .relay_allowed
+    );
+}
+
 #[tokio::test]
 async fn installer_page_makes_a_one_time_script() {
     let (app, st) = app().await;
@@ -1355,44 +2056,67 @@ async fn installer_page_makes_a_one_time_script() {
     ))
     .await;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-    assert!(st.db.list_agents().await.expect("list").is_empty());
 
-    // A preview creates nothing and holds no token.
+    // A preview creates nothing and holds no credential.
     let html = body(post(format!("{base}&action=preview")).await).await;
     assert!(html.contains("Script preview") && html.contains("aideinit"));
-    assert!(!html.contains("pal_agent_"));
-    assert!(st.db.list_agents().await.expect("list").is_empty());
+    assert!(!html.contains("pal_enroll_") && !html.contains("pal_agent_"));
+    assert!(st.db.list_enrollments().await.expect("list").is_empty());
 
-    // Creating makes the agent; the page links the script but never shows the token.
+    // A new agent's code needs a fresh confirmation.
+    let res = post(format!("{base}&action=create")).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(st.db.list_enrollments().await.expect("list").is_empty());
+    confirm_admin(&app, &c, &t, "/admin/agents/install").await;
+
+    // Creating makes a one-use code; the page links the script but never shows it.
     let html = body(post(format!("{base}&action=create")).await).await;
-    assert!(!html.contains("pal_agent_"), "token stays off the page");
+    assert!(!html.contains("pal_enroll_"), "code stays off the page");
     assert!(
         html.contains("no one-line command"),
         "plain HTTP gets no curl | bash"
     );
-    let agents = st.db.list_agents().await.expect("list");
-    assert_eq!(agents[0].name, "edge-1");
+    let codes = st.db.list_enrollments().await.expect("list");
+    assert_eq!((codes.len(), codes[0].uses_total), (1, 1));
+    assert_eq!(codes[0].name.as_deref(), Some("edge-1"));
     let start = html.find("/admin/agents/install/").expect("download link");
     let link = &html[start..html[start..].find('"').expect("end") + start];
     let code = link
         .trim_start_matches("/admin/agents/install/")
         .trim_end_matches("/script");
 
-    // The host fetches it once, without a session.
+    // A link previewer's GET does not use it up.
     let res = app
         .clone()
         .oneshot(get(&format!("/install/{code}"), None))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    // The host fetches it once, without a session.
+    let res = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/install/{code}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
         .await
         .expect("res");
     assert_eq!(res.status(), StatusCode::OK);
     let script = body(res).await;
     assert!(script.starts_with("#!/usr/bin/env bash"));
     assert!(
-        script.contains("TOKEN='pal_agent_") && script.contains("\"/srv/media:/srv/media:ro\"")
+        script.contains("CODE='pal_enroll_") && script.contains("\"/srv/media:/srv/media:ro\"")
     );
+    assert!(!script.contains("pal_agent_"), "no token, only the code");
     let res = app
         .clone()
-        .oneshot(get(&format!("/install/{code}"), None))
+        .oneshot(
+            Request::post(format!("/install/{code}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
         .await
         .expect("res");
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
@@ -1404,11 +2128,13 @@ async fn installer_page_makes_a_one_time_script() {
         "the download shares the one use"
     );
 
-    // Running it again for the same host needs an explicit token swap.
+    // Updating an existing agent mints nothing.
+    st.db.create_agent("edge-1", "admin").await.expect("agent");
     let res = post(format!("{base}&action=create")).await;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-    let html = body(post(format!("{base}&action=create&replace=1")).await).await;
+    let html = body(post(format!("{base}&action=create&update=1")).await).await;
     assert!(html.contains("is ready to install"));
+    assert_eq!(st.db.list_enrollments().await.expect("list").len(), 1);
     let start = html.find("/admin/agents/install/").expect("download link");
     let link = &html[start..html[start..].find('"').expect("end") + start];
     let res = app.clone().oneshot(get(link, Some(&c))).await.expect("res");
@@ -1419,4 +2145,6 @@ async fn installer_page_makes_a_one_time_script() {
             .expect("str")
             .contains("palisade-install-edge-1.sh")
     );
+    let script = body(res).await;
+    assert!(script.contains("CODE=''") && !script.contains("pal_enroll_"));
 }

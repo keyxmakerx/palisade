@@ -1,0 +1,1975 @@
+//! Protection status (B1) and state-change health alerts (B4).
+//!
+//! [`evaluate`] answers "is this installation protected?" from state that is
+//! already there: the clamd sampler's last word, the schedule, watch, agent
+//! and job tables. It never probes anything, so the dashboard can call it on
+//! every load. Each check has a level (ok, warn, fail, unknown), a reason, a
+//! "since" time and the page that fixes it. The headline is never green while
+//! a check fails, a check is unknown, or nothing is scheduled or watched.
+//!
+//! The monitor ([`spawn`]) turns the same signals into alerts through the
+//! existing webhook path. A problem must last `HEALTH_ALERT_DELAY_SECS`
+//! before it alerts; the recovery of an alerted problem alerts at once; the
+//! same state never alerts twice, and the alerted states live in the database
+//! so a restart does not alert everything again. While clamd is down, failed
+//! scans on it are held back behind one "clamd down" alert.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::app::AppState;
+use crate::db::agents::Agent;
+use crate::db::health::RunSummary;
+use crate::db::jobs::{self, Job};
+use crate::db::now_ms;
+use crate::db::schedules::Schedule;
+use crate::metrics::Sample;
+use crate::webhook::Event;
+
+/// clamd that never answered since start counts as still starting for this long.
+const STARTING_MS: i64 = 20 * 60_000;
+const DAY: i64 = 86_400_000;
+/// Signatures older than this need a look; past `metrics::STALE_SIGNATURE_SECS` they fail.
+const SIGNATURES_WARN_MS: i64 = 2 * DAY;
+/// A passing EICAR check older than this needs a look.
+const EICAR_STALE_MS: i64 = 8 * DAY;
+/// Health alerts kept in memory for the UI and tests.
+const RECENT: usize = 20;
+const TICK: Duration = Duration::from_secs(30);
+
+// ---- protection status ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Fail,
+    Unknown,
+    Warn,
+    Ok,
+}
+
+impl Level {
+    /// Status tone class (`is-…`).
+    pub fn tone(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Warn => "warn",
+            Self::Fail => "danger",
+            Self::Unknown => "muted",
+        }
+    }
+}
+
+/// One protection check.
+#[derive(Debug, Clone)]
+pub struct Check {
+    /// Stable id, e.g. `clamd:default` or `agent:3`.
+    pub key: String,
+    /// clamd, signatures, coverage, eicar, agent, agent_version or last_run.
+    pub kind: &'static str,
+    /// The endpoint, folder, host or schedule it is about.
+    pub subject: String,
+    pub level: Level,
+    /// What was found, one sentence.
+    pub reason: String,
+    /// Since when it is in this state, when known.
+    pub since: Option<i64>,
+    /// The page that fixes it (admins only), or empty.
+    pub fix: String,
+}
+
+impl Check {
+    fn new(
+        key: impl Into<String>,
+        kind: &'static str,
+        subject: impl Into<String>,
+        level: Level,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            kind,
+            subject: subject.into(),
+            level,
+            reason: reason.into(),
+            since: None,
+            fix: String::new(),
+        }
+    }
+
+    fn fix(mut self, href: impl Into<String>) -> Self {
+        self.fix = href.into();
+        self
+    }
+
+    fn since(mut self, at: Option<i64>) -> Self {
+        self.since = at;
+        self
+    }
+
+    pub fn tone(&self) -> &'static str {
+        self.level.tone()
+    }
+
+    /// "since" as shown in the UI, or empty.
+    pub fn since_text(&self) -> String {
+        self.since
+            .map(crate::web::admin::fmt_ts)
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Headline {
+    /// Nothing is scheduled or watched anywhere.
+    NotProtected,
+    /// Something essential fails.
+    Problem,
+    /// Protected, but a check needs a look or is not known yet.
+    Warnings,
+    Protected,
+}
+
+impl Headline {
+    pub fn tone(self) -> &'static str {
+        match self {
+            Self::Protected => "ok",
+            Self::Problem => "danger",
+            Self::NotProtected | Self::Warnings => "warn",
+        }
+    }
+
+    /// not-protected, problem, warnings or protected.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::NotProtected => "not-protected",
+            Self::Problem => "problem",
+            Self::Warnings => "warnings",
+            Self::Protected => "protected",
+        }
+    }
+}
+
+pub struct Report {
+    pub checks: Vec<Check>,
+    pub headline: Headline,
+}
+
+impl Report {
+    /// Checks that are not OK, failures first.
+    pub fn problems(&self) -> Vec<&Check> {
+        let mut v: Vec<&Check> = self
+            .checks
+            .iter()
+            .filter(|c| c.level != Level::Ok)
+            .collect();
+        v.sort_by_key(|c| c.level);
+        v
+    }
+
+    pub fn protected(&self) -> bool {
+        self.headline != Headline::NotProtected
+    }
+}
+
+/// The headline: never "Protected" while nothing protects anything, a check fails,
+/// or a check is not known.
+pub fn headline(checks: &[Check], protects_anything: bool) -> Headline {
+    if !protects_anything {
+        Headline::NotProtected
+    } else if checks.iter().any(|c| c.level == Level::Fail) {
+        Headline::Problem
+    } else if checks.iter().any(|c| c.level != Level::Ok) {
+        Headline::Warnings
+    } else {
+        Headline::Protected
+    }
+}
+
+/// An enabled clamd endpoint and what the sampler last saw.
+#[derive(Debug, Clone)]
+pub struct EndpointObs {
+    pub name: String,
+    pub address: String,
+    pub sample: Option<Sample>,
+    /// Never answered since this server started, and it started recently.
+    pub starting: bool,
+}
+
+/// An agent and what the hub knows about its protocol.
+#[derive(Debug, Clone)]
+pub struct AgentObs {
+    pub agent: Agent,
+    /// Set when the agent was refused for its protocol version.
+    pub version_hint: Option<String>,
+    /// Why relay was last refused for this host as a whole (`RELAY_PLAINTEXT`, `RELAY_NOT_ALLOWED`).
+    pub relay_refused: Option<&'static str>,
+}
+
+impl AgentObs {
+    /// A relay host whose files cannot go to this server now, and why.
+    fn relay_blocked(&self) -> Option<&'static str> {
+        let a = &self.agent;
+        if !a.relay_mode {
+            None
+        } else if !a.relay_allowed {
+            Some(crate::scan::RELAY_NOT_ALLOWED)
+        } else {
+            self.relay_refused
+        }
+    }
+}
+
+/// Why a relay host's scans are refused, in a sentence.
+fn relay_blocked_text(code: &str) -> &'static str {
+    if code == crate::scan::RELAY_PLAINTEXT {
+        "This host has no clamd of its own and its link to this server is not HTTPS, so its files are not sent and its scans are refused: serve HTTPS (TLS_SELF_SIGNED=true) or have the proxy report it (TRUSTED_PROXIES)."
+    } else {
+        "This host has no clamd of its own and relay is off for it, so its scans are refused: allow relay for it in Admin > Agents."
+    }
+}
+
+/// Everything the checks read, gathered once.
+#[derive(Debug, Clone, Default)]
+pub struct Inputs {
+    pub endpoints: Vec<EndpointObs>,
+    /// SCAN_ROOTS as configured.
+    pub roots: Vec<String>,
+    pub schedules: Vec<Schedule>,
+    /// Enabled watched folders on this server.
+    pub watches: Vec<String>,
+    pub agents: Vec<AgentObs>,
+    /// EICAR results, newest first: (host, verdict, at).
+    pub controls: Vec<(Option<i64>, String, i64)>,
+    /// The last run of each enabled schedule that ran.
+    pub runs: Vec<(String, RunSummary)>,
+    pub server_version: String,
+    /// The endpoint relay agents' files go to (RELAY_ENDPOINT or the default), by name.
+    pub relay_endpoint: Option<String>,
+}
+
+impl Inputs {
+    /// Anything scheduled or watched anywhere.
+    pub fn protects_anything(&self) -> bool {
+        self.schedules.iter().any(|s| s.enabled) || !self.watches.is_empty()
+    }
+}
+
+/// clamd reachability as the health checks see it: the metrics sampler's last
+/// word (every 30 s), and an endpoint the scan runner has paused counts as down
+/// at once, even when the sampler last saw it answer.
+pub async fn clamd_reachability(st: &AppState) -> Vec<Sample> {
+    let mut samples = st.metrics.samples();
+    let paused = st.runner.health.paused();
+    if paused.is_empty() {
+        return samples;
+    }
+    let Ok(eps) = st.db.list_endpoints().await else {
+        return samples;
+    };
+    for ep in eps.into_iter().filter(|e| paused.contains(&e.id)) {
+        match samples.iter_mut().find(|s| s.name == ep.name) {
+            Some(s) => s.available = false,
+            None => samples.push(Sample {
+                name: ep.name,
+                available: false,
+                last_success_ms: None,
+                signatures_ms: None,
+            }),
+        }
+    }
+    samples
+}
+
+/// The scan runner has paused endpoint `ep` (by name) because clamd stopped answering.
+async fn runner_down(st: &AppState, ep: &str) -> bool {
+    let paused = st.runner.health.paused();
+    if paused.is_empty() {
+        return false;
+    }
+    st.db
+        .list_endpoints()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|e| e.name == ep && paused.contains(&e.id))
+}
+
+/// When the signatures in a clamd VERSION reply were built (unix ms).
+fn built_ms(version: &str) -> Option<i64> {
+    let (_, _, time) = crate::api::split_version(version);
+    time.as_deref().and_then(crate::timefmt::parse_clamd_date)
+}
+
+fn signatures_stale(built_ms: i64, now: i64) -> bool {
+    now - built_ms > crate::metrics::STALE_SIGNATURE_SECS * 1000
+}
+
+fn ago(now: i64, t: i64) -> String {
+    let m = (now - t).max(0) / 60_000;
+    if m < 60 {
+        format!("{m} min")
+    } else if m < 48 * 60 {
+        format!("{} h", m / 60)
+    } else {
+        format!("{} days", m / 60 / 24)
+    }
+}
+
+/// `inner` is `outer` or lies under it.
+fn covers(outer: &str, inner: &str) -> bool {
+    Path::new(inner.trim_end_matches('/')).starts_with(outer.trim_end_matches('/'))
+}
+
+/// Read what the checks need. Database only: nothing is probed.
+pub async fn gather(st: &AppState, now: i64) -> Inputs {
+    let samples = clamd_reachability(st).await;
+    let started = st.health.started;
+    let endpoints = st
+        .db
+        .list_endpoints()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.enabled)
+        .map(|e| {
+            let sample = samples.iter().find(|s| s.name == e.name).cloned();
+            let answered = sample
+                .as_ref()
+                .is_some_and(|s| s.available || s.last_success_ms.is_some());
+            EndpointObs {
+                starting: !answered && now - started < STARTING_MS,
+                name: e.name,
+                address: e.address,
+                sample,
+            }
+        })
+        .collect();
+    let schedules = st.db.list_schedules().await.unwrap_or_default();
+    let mut runs = Vec::new();
+    for s in schedules.iter().filter(|s| s.enabled) {
+        if let Some(at) = s.last_run_at
+            && let Ok(r) = st.db.schedule_run_summary(&s.id, at).await
+        {
+            runs.push((s.id.clone(), r));
+        }
+    }
+    Inputs {
+        endpoints,
+        roots: st
+            .cfg
+            .scan_roots
+            .iter()
+            .map(|p| p.display().to_string())
+            .filter(|p| !p.is_empty())
+            .collect(),
+        watches: st
+            .db
+            .list_watches()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|w| w.enabled)
+            .map(|w| w.path)
+            .collect(),
+        agents: st
+            .db
+            .list_agents()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| AgentObs {
+                version_hint: st.agents.version_hint(a.id),
+                relay_refused: st.agents.relay.state(a.id),
+                agent: a,
+            })
+            .collect(),
+        controls: st
+            .db
+            .recent_controls(now - 30 * DAY)
+            .await
+            .unwrap_or_default(),
+        runs,
+        schedules,
+        server_version: crate::VERSION.to_owned(),
+        relay_endpoint: match st.cfg.relay_endpoint.as_deref().map(str::trim) {
+            Some(n) if !n.is_empty() => Some(n.to_owned()),
+            _ => st
+                .db
+                .default_endpoint()
+                .await
+                .ok()
+                .flatten()
+                .map(|e| e.name),
+        },
+    }
+}
+
+/// The check of a relay agent's scanner: relay allowed, and the server clamd it uses answers.
+fn relay_check(i: &Inputs, o: &AgentObs) -> Check {
+    let a = &o.agent;
+    let key = format!("agent_clamd:{}", a.id);
+    if let Some(code) = o.relay_blocked() {
+        return Check::new(key, "clamd", &a.name, Level::Fail, relay_blocked_text(code))
+            .fix("/admin/agents");
+    }
+    let ep = i
+        .relay_endpoint
+        .as_deref()
+        .and_then(|n| i.endpoints.iter().find(|e| e.name == n));
+    let c = match ep {
+        None => Check::new(
+            key,
+            "clamd",
+            &a.name,
+            Level::Fail,
+            "Relays its files to this server, but the relay endpoint is missing or disabled.",
+        ),
+        Some(e) if e.sample.as_ref().is_some_and(|s| s.available) => Check::new(
+            key,
+            "clamd",
+            &a.name,
+            Level::Ok,
+            format!(
+                "No clamd on this host: its files are relayed to this server's clamd {}, which answers.",
+                e.name
+            ),
+        ),
+        Some(e) if e.starting || e.sample.is_none() => Check::new(
+            key,
+            "clamd",
+            &a.name,
+            Level::Unknown,
+            format!(
+                "Relays its files to this server's clamd {}, which has not answered yet.",
+                e.name
+            ),
+        ),
+        Some(e) => Check::new(
+            key,
+            "clamd",
+            &a.name,
+            Level::Fail,
+            format!(
+                "Relays its files to this server's clamd {}, which is not answering; this host's scans wait.",
+                e.name
+            ),
+        ),
+    };
+    c.fix("/admin/agents")
+}
+
+fn clamd_checks(i: &Inputs, now: i64, out: &mut Vec<Check>) {
+    if i.endpoints.is_empty() {
+        out.push(
+            Check::new(
+                "clamd:-",
+                "clamd",
+                "",
+                Level::Fail,
+                "No enabled clamd endpoint, so nothing can be scanned.",
+            )
+            .fix("/admin/endpoints"),
+        );
+        return;
+    }
+    for e in &i.endpoints {
+        let key = format!("clamd:{}", e.name);
+        let c = match &e.sample {
+            Some(s) if s.available => Check::new(
+                key,
+                "clamd",
+                &e.name,
+                Level::Ok,
+                format!("{} answers.", e.address),
+            ),
+            _ if e.starting => Check::new(
+                key,
+                "clamd",
+                &e.name,
+                Level::Unknown,
+                format!(
+                    "{} is not answering yet; on a first start clamd loads its signatures, which takes a few minutes.",
+                    e.address
+                ),
+            ),
+            None => Check::new(
+                key,
+                "clamd",
+                &e.name,
+                Level::Unknown,
+                "Not checked yet; the first check runs within 30 seconds of start.",
+            ),
+            Some(s) => Check::new(
+                key,
+                "clamd",
+                &e.name,
+                Level::Fail,
+                match s.last_success_ms {
+                    Some(t) => format!(
+                        "{} stopped answering {} ago; scans cannot run.",
+                        e.address,
+                        ago(now, t)
+                    ),
+                    None => format!("{} is not answering; scans cannot run.", e.address),
+                },
+            )
+            .since(s.last_success_ms),
+        };
+        out.push(c.fix("/admin/setup#clamd"));
+        // Signatures, from the same answer.
+        let Some(s) = e.sample.as_ref().filter(|s| s.available) else {
+            continue;
+        };
+        out.push(signatures_check(
+            format!("signatures:{}", e.name),
+            &e.name,
+            s.signatures_ms,
+            now,
+        ));
+    }
+}
+
+/// Signature age: fine for two days, a look after that, failing after a week.
+fn signatures_check(key: String, subject: &str, built: Option<i64>, now: i64) -> Check {
+    let c = match built {
+        None => Check::new(
+            key,
+            "signatures",
+            subject,
+            Level::Unknown,
+            "clamd did not say how old its signatures are.",
+        ),
+        Some(t) if signatures_stale(t, now) => Check::new(
+            key,
+            "signatures",
+            subject,
+            Level::Fail,
+            format!(
+                "Signatures are {} old: freshclam is not updating them.",
+                ago(now, t)
+            ),
+        )
+        .since(Some(t + crate::metrics::STALE_SIGNATURE_SECS * 1000)),
+        Some(t) if now - t > SIGNATURES_WARN_MS => Check::new(
+            key,
+            "signatures",
+            subject,
+            Level::Warn,
+            format!(
+                "Signatures are {} old; freshclam should update them daily.",
+                ago(now, t)
+            ),
+        ),
+        Some(t) => Check::new(
+            key,
+            "signatures",
+            subject,
+            Level::Ok,
+            format!("Signatures are {} old.", ago(now, t)),
+        ),
+    };
+    c.fix("/admin/setup#signatures")
+}
+
+fn coverage_checks(i: &Inputs, out: &mut Vec<Check>) {
+    let local: Vec<&Schedule> = i
+        .schedules
+        .iter()
+        .filter(|s| s.enabled && s.agent_id.is_none())
+        .collect();
+    if i.roots.is_empty() {
+        if i.agents.is_empty() {
+            out.push(
+                Check::new(
+                    "coverage:server",
+                    "coverage",
+                    "",
+                    Level::Warn,
+                    "SCAN_ROOTS is not set, so this server cannot scan folders on a schedule or watch them.",
+                )
+                .fix("/admin/setup#scan-roots"),
+            );
+        }
+    } else {
+        for root in &i.roots {
+            let key = format!("coverage:root:{root}");
+            let by_schedule = local
+                .iter()
+                .find(|s| s.paths.iter().any(|p| covers(p, root)));
+            let by_watch = i.watches.iter().find(|w| covers(w, root));
+            let partly = local
+                .iter()
+                .flat_map(|s| s.paths.iter())
+                .chain(i.watches.iter())
+                .any(|p| covers(root, p));
+            let c = match (by_schedule, by_watch) {
+                (Some(s), _) => Check::new(
+                    key,
+                    "coverage",
+                    root,
+                    Level::Ok,
+                    format!("Scanned by the schedule {} ({}).", s.name, s.cron),
+                ),
+                (None, Some(_)) => Check::new(
+                    key,
+                    "coverage",
+                    root,
+                    Level::Ok,
+                    "Watched: new files are scanned as they arrive.",
+                ),
+                (None, None) if partly => Check::new(
+                    key,
+                    "coverage",
+                    root,
+                    Level::Warn,
+                    "Only part of this folder is scheduled or watched.",
+                )
+                .fix("/admin/protect"),
+                (None, None) => Check::new(
+                    key,
+                    "coverage",
+                    root,
+                    Level::Warn,
+                    "Not scheduled or watched: files here are only checked by hand.",
+                )
+                .fix("/admin/protect"),
+            };
+            out.push(c);
+        }
+    }
+    for o in i
+        .agents
+        .iter()
+        .filter(|o| o.agent.enabled && o.agent.last_seen_at.is_some())
+    {
+        let a = &o.agent;
+        let key = format!("coverage:agent:{}", a.id);
+        let s = i
+            .schedules
+            .iter()
+            .find(|s| s.enabled && s.agent_id == Some(a.id));
+        if let Some(code) = o.relay_blocked() {
+            out.push(
+                Check::new(
+                    key,
+                    "coverage",
+                    &a.name,
+                    Level::Fail,
+                    if code == crate::scan::RELAY_PLAINTEXT {
+                        "No clamd on this host and its link to this server is not HTTPS, so nothing on it is scanned."
+                    } else {
+                        "No clamd on this host and relay is off for it, so nothing on it is scanned."
+                    },
+                )
+                .fix("/admin/agents"),
+            );
+            continue;
+        }
+        out.push(match s {
+            Some(s) => Check::new(
+                key,
+                "coverage",
+                &a.name,
+                Level::Ok,
+                format!("Scanned by the schedule {} ({}).", s.name, s.cron),
+            ),
+            None => Check::new(
+                key,
+                "coverage",
+                &a.name,
+                Level::Warn,
+                "Nothing is scheduled on this host.",
+            )
+            .fix(format!("/admin/protect?agent={}", a.id)),
+        });
+    }
+}
+
+fn eicar_check(i: &Inputs, host: Option<i64>, subject: &str, now: i64, protect: String) -> Check {
+    let key = match host {
+        Some(id) => format!("eicar:agent:{id}"),
+        None => "eicar:server".to_owned(),
+    };
+    match i.controls.iter().find(|c| c.0 == host) {
+        None => Check::new(
+            key,
+            "eicar",
+            subject,
+            Level::Warn,
+            "No EICAR self-test has run, so nothing proves the scanner detects anything.",
+        )
+        .fix(protect),
+        Some((_, v, at)) if v == jobs::OK && now - at <= EICAR_STALE_MS => Check::new(
+            key,
+            "eicar",
+            subject,
+            Level::Ok,
+            format!("Passed {} ago.", ago(now, *at)),
+        ),
+        Some((_, v, at)) if v == jobs::OK => Check::new(
+            key,
+            "eicar",
+            subject,
+            Level::Warn,
+            format!("Last passed {} ago.", ago(now, *at)),
+        )
+        .fix("/admin/schedules"),
+        Some((_, _, at)) => Check::new(
+            key,
+            "eicar",
+            subject,
+            Level::Fail,
+            "The last EICAR self-test failed: scan results cannot be trusted.",
+        )
+        .since(Some(*at))
+        .fix("/admin/schedules"),
+    }
+}
+
+fn agent_checks(i: &Inputs, now: i64, out: &mut Vec<Check>) {
+    for o in i.agents.iter().filter(|o| o.agent.enabled) {
+        let a = &o.agent;
+        let online = crate::agent::is_online(a, now);
+        let key = format!("agent:{}", a.id);
+        if let Some(hint) = &o.version_hint {
+            out.push(
+                Check::new(
+                    format!("agent_version:{}", a.id),
+                    "agent_version",
+                    &a.name,
+                    Level::Fail,
+                    format!("Refused for its protocol version. {hint}"),
+                )
+                .fix("/admin/agents"),
+            );
+        }
+        let c = match a.last_seen_at {
+            None => Check::new(
+                key,
+                "agent",
+                &a.name,
+                Level::Warn,
+                "Never connected; the agent's log on its host says why.",
+            ),
+            Some(t) if !online => Check::new(
+                key,
+                "agent",
+                &a.name,
+                Level::Fail,
+                format!(
+                    "Offline: last seen {} ago, so this host is not scanned.",
+                    ago(now, t)
+                ),
+            )
+            .since(Some(t)),
+            Some(_) => Check::new(key, "agent", &a.name, Level::Ok, "Online."),
+        };
+        out.push(c.fix("/admin/agents"));
+        // The agent's own clamd, from its last heartbeat (it asks clamd once a minute).
+        // A relay host has none: its files go to this server's clamd.
+        if online && o.version_hint.is_none() && a.relay_mode {
+            out.push(relay_check(i, o));
+        } else if online && o.version_hint.is_none() {
+            match a.clamd_version.as_deref() {
+                None => out.push(
+                    Check::new(
+                        format!("agent_clamd:{}", a.id),
+                        "clamd",
+                        &a.name,
+                        Level::Fail,
+                        "This host's clamd does not answer the agent, so its scans fail.",
+                    )
+                    .fix("/admin/agents"),
+                ),
+                Some(v) => {
+                    out.push(
+                        Check::new(
+                            format!("agent_clamd:{}", a.id),
+                            "clamd",
+                            &a.name,
+                            Level::Ok,
+                            "This host's clamd answers.",
+                        )
+                        .fix("/admin/agents"),
+                    );
+                    out.push(signatures_check(
+                        format!("agent_signatures:{}", a.id),
+                        &a.name,
+                        built_ms(v),
+                        now,
+                    ));
+                }
+            }
+        }
+        if online
+            && o.version_hint.is_none()
+            && let Some(v) = a.version.as_deref()
+            && !v.is_empty()
+            && v != i.server_version
+        {
+            out.push(
+                Check::new(
+                    format!("agent_version:{}", a.id),
+                    "agent_version",
+                    &a.name,
+                    Level::Warn,
+                    format!(
+                        "Runs v{v}, this server v{}; update so both match.",
+                        i.server_version
+                    ),
+                )
+                .fix("/admin/agents"),
+            );
+        }
+        if a.last_seen_at.is_some() {
+            out.push(eicar_check(
+                i,
+                Some(a.id),
+                &a.name,
+                now,
+                format!("/admin/protect?agent={}", a.id),
+            ));
+        }
+    }
+}
+
+fn run_checks(i: &Inputs, out: &mut Vec<Check>) {
+    for (id, r) in &i.runs {
+        let Some(s) = i.schedules.iter().find(|s| &s.id == id) else {
+            continue;
+        };
+        if r.total == 0 {
+            continue;
+        }
+        let key = format!("last_run:{id}");
+        let c = if r.active > 0 {
+            Check::new(key, "last_run", &s.name, Level::Ok, "Running now.")
+        } else if r.failed > 0 {
+            Check::new(
+                key,
+                "last_run",
+                &s.name,
+                Level::Warn,
+                format!(
+                    "{} of {} path(s) failed in the last run.",
+                    r.failed, r.total
+                ),
+            )
+            .since(s.last_run_at)
+            .fix("/admin/schedules")
+        } else {
+            Check::new(
+                key,
+                "last_run",
+                &s.name,
+                Level::Ok,
+                "The last run finished.",
+            )
+        };
+        out.push(c);
+    }
+}
+
+/// Every check, from `Inputs` alone.
+pub fn compute(i: &Inputs, now: i64) -> Vec<Check> {
+    let mut out = Vec::new();
+    clamd_checks(i, now, &mut out);
+    coverage_checks(i, &mut out);
+    // This server's own self-test, when it scans folders (an agent-only setup has none to run).
+    let local = !i.roots.is_empty() || i.schedules.iter().any(|s| s.agent_id.is_none());
+    if !i.endpoints.is_empty() && local {
+        out.push(eicar_check(i, None, "", now, "/admin/protect".to_owned()));
+    }
+    agent_checks(i, now, &mut out);
+    run_checks(i, &mut out);
+    out
+}
+
+/// The protection status, cheap enough for every dashboard load.
+pub async fn evaluate(st: &AppState) -> Report {
+    let now = now_ms();
+    let inputs = gather(st, now).await;
+    let mut checks = compute(&inputs, now);
+    st.health.stamp(&mut checks, now);
+    let headline = headline(&checks, inputs.protects_anything());
+    Report { checks, headline }
+}
+
+/// Anything scheduled or watched anywhere (two small queries).
+pub async fn protects_anything(st: &AppState) -> bool {
+    st.db
+        .list_schedules()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|s| s.enabled)
+        || st
+            .db
+            .list_watches()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|w| w.enabled)
+}
+
+// ---- alert debouncing ----
+
+/// What the monitor knows about one alertable signal.
+#[derive(Debug, Clone, Default)]
+pub struct Track {
+    /// Currently seen as a problem.
+    pub bad: bool,
+    /// When the current state was first seen.
+    pub since: i64,
+    /// A problem alert went out and no recovery alert since.
+    pub alerted: bool,
+    /// Failed-scan alerts held back while this was down.
+    pub held: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transition {
+    Down,
+    Up,
+}
+
+/// The debouncer: pure, time comes from the caller.
+#[derive(Debug, Default)]
+pub struct Alerter {
+    tracks: HashMap<String, Track>,
+    /// The alerted states were read from the database.
+    loaded: bool,
+}
+
+impl Alerter {
+    /// Record one observation. A problem alerts once it has lasted `delay_ms`;
+    /// the recovery of an alerted problem alerts at once; nothing alerts twice.
+    pub fn observe(&mut self, key: &str, bad: bool, now: i64, delay_ms: i64) -> Option<Transition> {
+        let t = self.tracks.entry(key.to_owned()).or_insert(Track {
+            bad,
+            since: now,
+            ..Track::default()
+        });
+        if t.bad != bad {
+            t.bad = bad;
+            t.since = now;
+        }
+        if bad && !t.alerted && now - t.since >= delay_ms {
+            t.alerted = true;
+            return Some(Transition::Down);
+        }
+        if !bad && t.alerted {
+            t.alerted = false;
+            return Some(Transition::Up);
+        }
+        None
+    }
+
+    /// Alert a problem now, without waiting (it proved itself, e.g. scans fail).
+    /// True if this is a new alert.
+    pub fn force_down(&mut self, key: &str, now: i64) -> bool {
+        let t = self.tracks.entry(key.to_owned()).or_insert(Track {
+            bad: true,
+            since: now,
+            ..Track::default()
+        });
+        if !t.bad {
+            t.bad = true;
+            t.since = now;
+        }
+        !std::mem::replace(&mut t.alerted, true)
+    }
+
+    /// A problem alert that went out before a restart.
+    pub fn restore(&mut self, key: &str, since: i64) {
+        self.tracks.insert(
+            key.to_owned(),
+            Track {
+                bad: true,
+                since,
+                alerted: true,
+                held: 0,
+            },
+        );
+    }
+
+    pub fn track(&self, key: &str) -> Option<&Track> {
+        self.tracks.get(key)
+    }
+
+    fn track_mut(&mut self, key: &str) -> Option<&mut Track> {
+        self.tracks.get_mut(key)
+    }
+
+    pub fn is_bad(&self, key: &str) -> bool {
+        self.tracks.get(key).is_some_and(|t| t.bad)
+    }
+
+    pub fn alerted(&self, key: &str) -> bool {
+        self.tracks.get(key).is_some_and(|t| t.alerted)
+    }
+
+    pub fn loaded(&self) -> bool {
+        self.loaded
+    }
+}
+
+/// A health alert that went out.
+#[derive(Debug, Clone)]
+pub struct Sent {
+    pub at: i64,
+    pub event: &'static str,
+    pub subject: String,
+    pub detail: String,
+}
+
+/// Health state kept for the life of the process.
+pub struct State {
+    pub started: i64,
+    delay_ms: i64,
+    /// First time each check was seen in its current level, for "since".
+    seen: std::sync::Mutex<HashMap<String, (Level, i64)>>,
+    alerter: tokio::sync::Mutex<Alerter>,
+    recent: std::sync::Mutex<VecDeque<Sent>>,
+    /// "Protect this server" is reading the scan roots: one look at a time, so a hung
+    /// mount cannot pile up blocked threads.
+    pub fs_busy: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl State {
+    pub fn new(cfg: &crate::config::Config) -> Self {
+        Self {
+            started: now_ms(),
+            delay_ms: i64::try_from(cfg.health_alert_delay_secs.saturating_mul(1000))
+                .unwrap_or(i64::MAX),
+            seen: std::sync::Mutex::default(),
+            alerter: tokio::sync::Mutex::default(),
+            recent: std::sync::Mutex::default(),
+            fs_busy: Arc::default(),
+        }
+    }
+
+    pub fn delay_ms(&self) -> i64 {
+        self.delay_ms
+    }
+
+    /// Fill in "since" from first sight where the data did not say.
+    fn stamp(&self, checks: &mut [Check], now: i64) {
+        let Ok(mut seen) = self.seen.lock() else {
+            return;
+        };
+        let keys: HashSet<&str> = checks.iter().map(|c| c.key.as_str()).collect();
+        seen.retain(|k, _| keys.contains(k.as_str()));
+        for c in checks.iter_mut() {
+            let e = seen.entry(c.key.clone()).or_insert((c.level, now));
+            if e.0 != c.level {
+                *e = (c.level, now);
+            }
+            if c.since.is_none() && c.level != Level::Ok {
+                c.since = Some(e.1);
+            }
+        }
+    }
+
+    /// The latest health alerts, newest first.
+    pub fn recent(&self) -> Vec<Sent> {
+        self.recent
+            .lock()
+            .map(|g| g.iter().rev().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn remember(&self, s: Sent) {
+        if let Ok(mut g) = self.recent.lock() {
+            g.push_back(s);
+            while g.len() > RECENT {
+                g.pop_front();
+            }
+        }
+    }
+
+    /// The debouncer, with the alerted states read from the database once.
+    async fn alerter(&self, db: &crate::db::Db) -> tokio::sync::MutexGuard<'_, Alerter> {
+        let mut g = self.alerter.lock().await;
+        if !g.loaded {
+            match db.list_health_alerts().await {
+                Ok(rows) => {
+                    for r in rows.iter().filter(|r| r.state == BAD) {
+                        g.restore(&r.key, r.since);
+                    }
+                    g.loaded = true;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "health: could not read the alerted states; alerts wait for the database")
+                }
+            }
+        }
+        g
+    }
+}
+
+const BAD: &str = "bad";
+
+/// The webhook and log names for a check key's problem and recovery.
+fn events_for(key: &str) -> (&'static str, &'static str) {
+    match key.split(':').next().unwrap_or("") {
+        "clamd" | "agent_clamd" => ("health.clamd_down", "health.clamd_up"),
+        "signatures" | "agent_signatures" => ("health.signatures_stale", "health.signatures_fresh"),
+        "agent" => ("health.agent_offline", "health.agent_online"),
+        "agent_version" => ("health.agent_version_mismatch", "health.agent_version_ok"),
+        _ => ("eicar.control_failed", "health.eicar_passing"),
+    }
+}
+
+/// True for the problem half of a health event.
+pub fn is_problem(event: &str) -> bool {
+    event == "eicar.control_failed"
+        || ["_down", "_stale", "_offline", "_mismatch"]
+            .iter()
+            .any(|s| event.ends_with(s))
+}
+
+/// A one-line notification title for a `health.*` event.
+pub fn title(e: &Event) -> String {
+    let s = &e.target;
+    match e.event {
+        "health.clamd_down" => format!("clamd unreachable: {s}"),
+        "health.clamd_up" => format!("clamd answers again: {s}"),
+        "health.signatures_stale" => format!("Stale signatures on {s}"),
+        "health.signatures_fresh" => format!("Signatures up to date again on {s}"),
+        "health.agent_offline" => format!("Agent {s} offline"),
+        "health.agent_online" => format!("Agent {s} back online"),
+        "health.agent_version_mismatch" => format!("Agent {s} refused: version mismatch"),
+        "health.agent_version_ok" => format!("Agent {s} connects again"),
+        "health.eicar_passing" => format!("EICAR check passes again on {s}"),
+        other => other.to_owned(),
+    }
+}
+
+fn health_event(name: &'static str, subject: &str, detail: &str) -> Event {
+    Event {
+        event: name,
+        job_id: String::new(),
+        kind: "HEALTH".into(),
+        target: subject.to_owned(),
+        endpoint: subject.to_owned(),
+        submitted_by: None,
+        verdict: String::new(),
+        found_viruses: Vec::new(),
+        detections: BTreeMap::new(),
+        files_scanned: 0,
+        file_errors: 0,
+        error_code: None,
+        error: Some(detail.to_owned()),
+        finished_at: crate::timefmt::rfc3339(now_ms()),
+    }
+}
+
+/// Log one line and send the alert.
+fn emit(st: &AppState, name: &'static str, key: &str, subject: &str, detail: &str, ev: Event) {
+    if is_problem(name) {
+        tracing::warn!(event = name, check = key, subject, detail, "health problem");
+    } else {
+        tracing::info!(
+            event = name,
+            check = key,
+            subject,
+            detail,
+            "health recovered"
+        );
+    }
+    st.notifier.notify(ev);
+    st.health.remember(Sent {
+        at: now_ms(),
+        event: name,
+        subject: subject.to_owned(),
+        detail: detail.to_owned(),
+    });
+}
+
+async fn persist(st: &AppState, key: &str, tr: Transition, since: i64) {
+    let r = match tr {
+        Transition::Down => st.db.set_health_alert(key, BAD, since).await,
+        Transition::Up => st.db.clear_health_alert(key).await,
+    };
+    if let Err(e) = r {
+        tracing::warn!(error = %e, check = key, "health: could not save the alerted state");
+    }
+}
+
+/// One alertable signal as the monitor sees it now.
+#[derive(Debug, Clone)]
+pub struct Observation {
+    pub key: String,
+    /// None: not known now (not sampled yet, never connected); nothing changes.
+    pub bad: Option<bool>,
+    pub subject: String,
+    /// What to say if it goes bad, and if it recovers.
+    pub problem: String,
+    pub recovery: String,
+}
+
+/// The observations and every key whose subject still exists.
+#[derive(Debug, Default)]
+pub struct Observed {
+    pub items: Vec<Observation>,
+    pub known: HashSet<String>,
+}
+
+/// Read the alertable signals now. None if the database did not answer.
+pub async fn observe(st: &AppState, now: i64) -> Option<Observed> {
+    let eps = st.db.list_endpoints().await.ok()?;
+    let agents = st.db.list_agents().await.ok()?;
+    let samples = clamd_reachability(st).await;
+    let mut o = Observed::default();
+    for e in eps.iter().filter(|e| e.enabled) {
+        let (ck, sk) = (
+            format!("clamd:{}", e.name),
+            format!("signatures:{}", e.name),
+        );
+        o.known.insert(ck.clone());
+        o.known.insert(sk.clone());
+        o.known.insert(format!("eicar:ep:{}", e.name));
+        let s = samples.iter().find(|s| s.name == e.name);
+        let bad = match s {
+            None => None,
+            Some(s) if s.available => Some(false),
+            // First start: clamd is still loading signatures.
+            Some(s) if s.last_success_ms.is_none() && now - st.health.started < STARTING_MS => None,
+            Some(_) => Some(true),
+        };
+        o.items.push(Observation {
+            key: ck,
+            bad,
+            subject: e.name.clone(),
+            problem: format!("clamd at {} is not answering.", e.address),
+            recovery: format!("clamd at {} answers again.", e.address),
+        });
+        let built = s.filter(|s| s.available).and_then(|s| s.signatures_ms);
+        o.items.push(Observation {
+            key: sk,
+            bad: built.map(|t| signatures_stale(t, now)),
+            subject: e.name.clone(),
+            problem: format!(
+                "Signatures on {} are {} old: freshclam is not updating them.",
+                e.name,
+                built.map(|t| ago(now, t)).unwrap_or_default()
+            ),
+            recovery: format!("Signatures on {} are up to date again.", e.name),
+        });
+    }
+    for a in agents.iter().filter(|a| a.enabled) {
+        let (ak, vk) = (format!("agent:{}", a.id), format!("agent_version:{}", a.id));
+        o.known.insert(ak.clone());
+        o.known.insert(vk.clone());
+        o.known.insert(format!("eicar:agent:{}", a.id));
+        let online = crate::agent::is_online(a, now);
+        o.items.push(Observation {
+            key: ak,
+            bad: a.last_seen_at.map(|_| !online),
+            subject: a.name.clone(),
+            problem: format!(
+                "Agent {} stopped polling{}; its host is not scanned.",
+                a.name,
+                a.last_seen_at
+                    .map(|t| format!(" (last seen {} ago)", ago(now, t)))
+                    .unwrap_or_default()
+            ),
+            recovery: format!("Agent {} is back online.", a.name),
+        });
+        // The agent's own clamd and signatures, while it reports.
+        let (ck, sk) = (
+            format!("agent_clamd:{}", a.id),
+            format!("agent_signatures:{}", a.id),
+        );
+        o.known.insert(ck.clone());
+        o.known.insert(sk.clone());
+        let reporting = online && st.agents.version_hint(a.id).is_none();
+        // A relay host has no clamd: only a refused relay is its own problem (the server clamd alerts by itself).
+        let relay_refused = st.agents.relay.state(a.id);
+        let own_bad = if a.relay_mode {
+            !a.relay_allowed || relay_refused.is_some()
+        } else {
+            a.clamd_version.is_none()
+        };
+        o.items.push(Observation {
+            key: ck,
+            bad: reporting.then_some(own_bad),
+            subject: a.name.clone(),
+            problem: if a.relay_mode && a.relay_allowed && relay_refused == Some(crate::scan::RELAY_PLAINTEXT) {
+                format!(
+                    "Agent {} has no clamd and its link to this server is not HTTPS, so its scans are refused.",
+                    a.name
+                )
+            } else if a.relay_mode {
+                format!(
+                    "Agent {} has no clamd and relay is off for it, so its scans are refused.",
+                    a.name
+                )
+            } else {
+                format!(
+                    "clamd on agent {} does not answer, so its scans fail.",
+                    a.name
+                )
+            },
+            recovery: if a.relay_mode {
+                format!("Agent {} may relay its files again.", a.name)
+            } else {
+                format!("clamd on agent {} answers again.", a.name)
+            },
+        });
+        let built = a
+            .clamd_version
+            .as_deref()
+            .filter(|_| reporting)
+            .and_then(built_ms);
+        o.items.push(Observation {
+            key: sk,
+            bad: built.map(|t| signatures_stale(t, now)),
+            subject: a.name.clone(),
+            problem: format!(
+                "Signatures on agent {} are {} old: freshclam is not updating them.",
+                a.name,
+                built.map(|t| ago(now, t)).unwrap_or_default()
+            ),
+            recovery: format!("Signatures on agent {} are up to date again.", a.name),
+        });
+        let hint = st.agents.version_hint(a.id);
+        o.items.push(Observation {
+            key: vk,
+            // The hub forgets refusals on restart: only a working poll proves the version is fine.
+            bad: match (&hint, online) {
+                (Some(_), _) => Some(true),
+                (None, true) => Some(false),
+                (None, false) => None,
+            },
+            subject: a.name.clone(),
+            problem: format!(
+                "Agent {} was refused for its protocol version. {}",
+                a.name,
+                hint.unwrap_or_default()
+            ),
+            recovery: format!("Agent {} connects again.", a.name),
+        });
+    }
+    Some(o)
+}
+
+/// Feed observations to the debouncer and send what changed.
+pub async fn apply(st: &AppState, observed: &Observed, now: i64) {
+    let mut g = st.health.alerter(&st.db).await;
+    if !g.loaded {
+        return;
+    }
+    let delay = st.health.delay_ms;
+    for o in &observed.items {
+        let Some(bad) = o.bad else { continue };
+        let Some(tr) = g.observe(&o.key, bad, now, delay) else {
+            continue;
+        };
+        let since = g.track(&o.key).map_or(now, |t| t.since);
+        let held = match (tr, g.track_mut(&o.key)) {
+            (Transition::Up, Some(t)) => std::mem::take(&mut t.held),
+            _ => 0,
+        };
+        persist(st, &o.key, tr, since).await;
+        let (down, up) = events_for(&o.key);
+        let (name, mut detail) = match tr {
+            Transition::Down => (down, o.problem.clone()),
+            Transition::Up => (up, o.recovery.clone()),
+        };
+        if o.key.starts_with("clamd:") {
+            match tr {
+                Transition::Down => detail.push_str(&waiting(st).await),
+                Transition::Up if held > 0 => detail.push_str(&format!(
+                    " {held} failed-scan alert(s) were held back during the outage."
+                )),
+                Transition::Up => {}
+            }
+        }
+        let ev = health_event(name, &o.subject, &detail);
+        emit(st, name, &o.key, &o.subject, &detail, ev);
+    }
+    // Forget alerted states whose endpoint or agent is gone or disabled, without alerting.
+    let gone: Vec<String> = g
+        .tracks
+        .keys()
+        .filter(|k| !observed.known.contains(*k))
+        .cloned()
+        .collect();
+    for k in gone {
+        if g.tracks.remove(&k).is_some_and(|t| t.alerted) {
+            let _ = st.db.clear_health_alert(&k).await;
+            tracing::info!(event = "health.forgotten", check = %k, "endpoint or agent removed or disabled; its alert state is cleared");
+        }
+    }
+}
+
+/// " N job(s) waiting." for a clamd-down alert.
+async fn waiting(st: &AppState) -> String {
+    match st.db.count_active_jobs().await {
+        Ok((q, _)) if q > 0 => format!(" {q} job(s) waiting."),
+        _ => String::new(),
+    }
+}
+
+/// One monitor pass at time `now`.
+pub async fn tick_at(st: &AppState, now: i64) {
+    if let Some(o) = observe(st, now).await {
+        apply(st, &o, now).await;
+    }
+}
+
+/// Watch the health signals every 30 s and alert on changes.
+pub fn spawn(st: Arc<AppState>) {
+    tokio::spawn(async move {
+        let mut t = tokio::time::interval(TICK);
+        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            t.tick().await;
+            tick_at(&st, now_ms()).await;
+        }
+    });
+}
+
+/// What happened to a finished job's alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobAlert {
+    Sent,
+    /// Held back: clamd is down and one clamd-down alert covers it.
+    Held,
+}
+
+/// A whole-job failure that a clamd outage explains.
+fn outage_failure(job: &Job, e: &Event) -> bool {
+    job.agent_id.is_none()
+        && e.verdict == jobs::ERROR
+        && e.found_viruses.is_empty()
+        && e.file_errors == 0
+        && !matches!(
+            e.error_code.as_deref(),
+            Some(crate::scan::POLICY_REJECTED | crate::scan::LIMIT_EXCEEDED)
+        )
+}
+
+/// Send a finished job's alert, unless clamd on its endpoint is down: then the
+/// failure is held back behind one "clamd down" alert (sent now if it was not yet).
+pub async fn notify_job(st: &AppState, job: &Job, ep: &str, e: Event) -> JobAlert {
+    if outage_failure(job, &e) {
+        let key = format!("clamd:{ep}");
+        // The runner's pause is the fresher word; the sampler may not have looked yet.
+        let paused = runner_down(st, ep).await;
+        let mut g = st.health.alerter(&st.db).await;
+        if g.loaded && (g.is_bad(&key) || paused) {
+            if let Some(t) = g.track_mut(&key) {
+                t.held = t.held.saturating_add(1);
+            }
+            tracing::info!(event = "health.job_alert_held", job_id = %job.id, endpoint = ep, "clamd is down; this failure is covered by one clamd-down alert");
+            let now = now_ms();
+            if g.force_down(&key, now) {
+                let since = g.track(&key).map_or(now, |t| t.since);
+                persist(st, &key, Transition::Down, since).await;
+                let address = st
+                    .db
+                    .list_endpoints()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|x| x.name == ep)
+                    .map_or_else(|| ep.to_owned(), |x| x.address);
+                let detail = format!(
+                    "clamd at {address} is not answering and scans fail.{}",
+                    waiting(st).await
+                );
+                let ev = health_event("health.clamd_down", ep, &detail);
+                emit(st, "health.clamd_down", &key, ep, &detail, ev);
+            }
+            return JobAlert::Held;
+        }
+    }
+    st.notifier.notify(e);
+    JobAlert::Sent
+}
+
+/// An EICAR result: alert the first failure for a host, stay quiet while it keeps
+/// failing, and alert once when it passes again. `answered` is false when clamd
+/// gave no answer; a local miss while clamd is known down is left to that alert.
+pub async fn eicar_result(
+    st: &AppState,
+    job: &Job,
+    ep: &str,
+    ok: bool,
+    answered: bool,
+    failed: Event,
+) {
+    let key = match job.agent_id {
+        Some(id) => format!("eicar:agent:{id}"),
+        None => format!("eicar:ep:{ep}"),
+    };
+    let now = now_ms();
+    let mut g = st.health.alerter(&st.db).await;
+    if ok {
+        if g.loaded
+            && let Some(Transition::Up) = g.observe(&key, false, now, 0)
+        {
+            persist(st, &key, Transition::Up, now).await;
+            let detail = format!("clamd on {ep} detects the EICAR test file again.");
+            let ev = health_event("health.eicar_passing", ep, &detail);
+            emit(st, "health.eicar_passing", &key, ep, &detail, ev);
+        }
+        return;
+    }
+    if !answered && job.agent_id.is_none() && g.is_bad(&format!("clamd:{ep}")) {
+        tracing::info!(
+            event = "health.eicar_held",
+            endpoint = ep,
+            "EICAR got no answer while clamd is down; the clamd-down alert covers it"
+        );
+        return;
+    }
+    if g.loaded && g.alerted(&key) {
+        tracing::info!(event = "health.eicar_still_failing", check = %key, endpoint = ep, "EICAR still fails; already alerted");
+        return;
+    }
+    g.force_down(&key, now);
+    persist(st, &key, Transition::Down, now).await;
+    let detail = failed
+        .error
+        .clone()
+        .unwrap_or_else(|| "The EICAR test file was not detected.".into());
+    emit(st, "eicar.control_failed", &key, ep, &detail, failed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000_000;
+    const MIN: i64 = 60_000;
+
+    fn sched(id: &str, paths: &[&str], agent: Option<i64>, enabled: bool) -> Schedule {
+        Schedule {
+            id: id.into(),
+            name: format!("s-{id}"),
+            cron: "0 2 * * *".into(),
+            paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+            endpoint_id: None,
+            agent_id: agent,
+            enabled,
+            eicar_check: true,
+            created_at: 0,
+            last_run_at: None,
+            last_job_id: None,
+            exclusions: Vec::new(),
+            window: None,
+            time_zone: None,
+        }
+    }
+
+    fn agent(id: i64, seen: Option<i64>, version: &str) -> AgentObs {
+        AgentObs {
+            agent: Agent {
+                id,
+                name: format!("host{id}"),
+                prefix: String::new(),
+                enabled: true,
+                created_at: 0,
+                created_by: None,
+                last_seen_at: seen,
+                last_ip: None,
+                version: Some(version.into()),
+                clamd_version: None,
+                roots: vec!["/data".into()],
+                slots: 1,
+                online: seen.is_some(),
+                relay_mode: false,
+                relay_allowed: false,
+            },
+            version_hint: None,
+            relay_refused: None,
+        }
+    }
+
+    fn up(name: &str, sigs_age: i64) -> EndpointObs {
+        EndpointObs {
+            name: name.into(),
+            address: format!("tcp://{name}:3310"),
+            sample: Some(Sample {
+                name: name.into(),
+                available: true,
+                last_success_ms: Some(NOW),
+                signatures_ms: Some(NOW - sigs_age),
+            }),
+            starting: false,
+        }
+    }
+
+    /// clamd up, fresh signatures, one root scheduled nightly, EICAR passed an hour ago.
+    fn healthy() -> Inputs {
+        Inputs {
+            endpoints: vec![up("default", 3_600_000)],
+            roots: vec!["/scan".into()],
+            schedules: vec![sched("a", &["/scan"], None, true)],
+            controls: vec![(None, jobs::OK.into(), NOW - 3_600_000)],
+            server_version: "1.0.0".into(),
+            ..Inputs::default()
+        }
+    }
+
+    fn level(checks: &[Check], key: &str) -> Level {
+        checks
+            .iter()
+            .find(|c| c.key == key)
+            .unwrap_or_else(|| panic!("no {key} in {checks:#?}"))
+            .level
+    }
+
+    fn head(i: &Inputs) -> Headline {
+        headline(&compute(i, NOW), i.protects_anything())
+    }
+
+    #[test]
+    fn a_healthy_install_is_protected() {
+        let i = healthy();
+        let c = compute(&i, NOW);
+        assert!(c.iter().all(|c| c.level == Level::Ok), "{c:#?}");
+        assert_eq!(head(&i), Headline::Protected);
+    }
+
+    #[test]
+    fn a_fresh_install_is_never_green() {
+        // What a first start looks like: clamd still loading, nothing scheduled.
+        let mut i = Inputs {
+            endpoints: vec![EndpointObs {
+                name: "default".into(),
+                address: "tcp://clamav:3310".into(),
+                sample: None,
+                starting: true,
+            }],
+            roots: vec!["/scan".into()],
+            server_version: "1.0.0".into(),
+            ..Inputs::default()
+        };
+        assert_eq!(head(&i), Headline::NotProtected);
+        // Even with every scanner fine, nothing scheduled or watched is not protected.
+        i.endpoints = vec![up("default", 3_600_000)];
+        i.controls = vec![(None, jobs::OK.into(), NOW)];
+        assert_eq!(head(&i), Headline::NotProtected);
+        let c = compute(&i, NOW);
+        assert_eq!(level(&c, "coverage:root:/scan"), Level::Warn);
+        assert_eq!(
+            c.iter()
+                .find(|c| c.key == "coverage:root:/scan")
+                .expect("root")
+                .fix,
+            "/admin/protect"
+        );
+        // A watched folder alone counts as protection.
+        i.watches = vec!["/scan/downloads".into()];
+        assert_ne!(head(&i), Headline::NotProtected);
+        assert_ne!(
+            head(&i),
+            Headline::Protected,
+            "the rest of /scan is uncovered"
+        );
+    }
+
+    #[test]
+    fn clamd_states() {
+        let mut i = healthy();
+        i.endpoints[0].sample = None;
+        assert_eq!(level(&compute(&i, NOW), "clamd:default"), Level::Unknown);
+        assert_eq!(head(&i), Headline::Warnings, "unknown is never green");
+        i.endpoints[0].sample = Some(Sample {
+            name: "default".into(),
+            available: false,
+            last_success_ms: Some(NOW - 10 * MIN),
+            signatures_ms: None,
+        });
+        let c = compute(&i, NOW);
+        let k = c.iter().find(|c| c.key == "clamd:default").expect("clamd");
+        assert_eq!(k.level, Level::Fail);
+        assert_eq!(k.since, Some(NOW - 10 * MIN));
+        assert_eq!(k.fix, "/admin/setup#clamd");
+        assert!(k.reason.contains("10 min"), "{}", k.reason);
+        assert!(!c.iter().any(|c| c.key == "signatures:default"));
+        assert_eq!(head(&i), Headline::Problem);
+        i.endpoints[0].starting = true;
+        i.endpoints[0].sample.as_mut().expect("s").last_success_ms = None;
+        assert_eq!(level(&compute(&i, NOW), "clamd:default"), Level::Unknown);
+        i.endpoints.clear();
+        assert_eq!(level(&compute(&i, NOW), "clamd:-"), Level::Fail);
+        assert_eq!(head(&i), Headline::Problem);
+    }
+
+    #[test]
+    fn signature_age_thresholds() {
+        let mut i = healthy();
+        for (age, want) in [
+            (DAY, Level::Ok),
+            (3 * DAY, Level::Warn),
+            (8 * DAY, Level::Fail),
+        ] {
+            i.endpoints = vec![up("default", age)];
+            assert_eq!(
+                level(&compute(&i, NOW), "signatures:default"),
+                want,
+                "{age}"
+            );
+        }
+        assert_eq!(head(&i), Headline::Problem);
+        i.endpoints[0].sample.as_mut().expect("s").signatures_ms = None;
+        assert_eq!(
+            level(&compute(&i, NOW), "signatures:default"),
+            Level::Unknown
+        );
+    }
+
+    #[test]
+    fn coverage_per_root_and_host() {
+        let mut i = healthy();
+        i.roots = vec!["/scan".into(), "/media".into(), "/srv".into()];
+        i.schedules = vec![sched("a", &["/scan/"], None, true)];
+        i.watches = vec!["/media/tv/downloads".into()];
+        let c = compute(&i, NOW);
+        assert_eq!(level(&c, "coverage:root:/scan"), Level::Ok);
+        assert_eq!(level(&c, "coverage:root:/media"), Level::Warn, "partly");
+        assert_eq!(level(&c, "coverage:root:/srv"), Level::Warn);
+        // A paused schedule protects nothing.
+        i.schedules = vec![sched("a", &["/"], None, false)];
+        i.watches.clear();
+        assert_eq!(head(&i), Headline::NotProtected);
+        // A schedule for an agent covers that host, not this server.
+        i.schedules = vec![sched("b", &["/data"], Some(7), true)];
+        i.agents = vec![agent(7, Some(NOW), "1.0.0"), agent(8, Some(NOW), "1.0.0")];
+        i.controls.push((Some(7), jobs::OK.into(), NOW));
+        i.controls.push((Some(8), jobs::OK.into(), NOW));
+        let c = compute(&i, NOW);
+        assert_eq!(level(&c, "coverage:agent:7"), Level::Ok);
+        assert_eq!(level(&c, "coverage:agent:8"), Level::Warn);
+        let fix = &c
+            .iter()
+            .find(|c| c.key == "coverage:agent:8")
+            .expect("agent")
+            .fix;
+        assert_eq!(fix, "/admin/protect?agent=8");
+        assert_eq!(level(&c, "coverage:root:/scan"), Level::Warn);
+        assert!(c.iter().any(|c| c.key == "eicar:server"));
+        // Agents only: this server has no self-test to run, so none is asked for.
+        i.roots.clear();
+        i.schedules.retain(|s| s.agent_id.is_some());
+        assert!(!compute(&i, NOW).iter().any(|c| c.key == "eicar:server"));
+        // No roots and no agents: say so.
+        let i = Inputs {
+            endpoints: vec![up("default", DAY)],
+            ..Inputs::default()
+        };
+        assert_eq!(level(&compute(&i, NOW), "coverage:server"), Level::Warn);
+    }
+
+    #[test]
+    fn eicar_states() {
+        let mut i = healthy();
+        i.controls.clear();
+        assert_eq!(level(&compute(&i, NOW), "eicar:server"), Level::Warn);
+        i.controls = vec![(None, jobs::ERROR.into(), NOW - MIN)];
+        assert_eq!(level(&compute(&i, NOW), "eicar:server"), Level::Fail);
+        assert_eq!(head(&i), Headline::Problem);
+        i.controls = vec![(None, jobs::OK.into(), NOW - 9 * DAY)];
+        assert_eq!(level(&compute(&i, NOW), "eicar:server"), Level::Warn);
+        // Newest first: a pass after a failure is a pass.
+        i.controls = vec![
+            (None, jobs::OK.into(), NOW - MIN),
+            (None, jobs::ERROR.into(), NOW - DAY),
+        ];
+        assert_eq!(level(&compute(&i, NOW), "eicar:server"), Level::Ok);
+    }
+
+    #[test]
+    fn relay_agents_use_the_server_clamd() {
+        let mut i = healthy();
+        i.schedules.push(sched("b", &["/data"], Some(1), true));
+        i.controls.push((Some(1), jobs::OK.into(), NOW));
+        i.agents = vec![agent(1, Some(NOW - 10_000), "1.0.0")];
+        i.agents[0].agent.relay_mode = true;
+        i.relay_endpoint = Some("default".into());
+        // No clamd version is expected from a relay host; relay off is the problem.
+        let c = compute(&i, NOW);
+        assert_eq!(level(&c, "agent_clamd:1"), Level::Fail);
+        assert_eq!(level(&c, "coverage:agent:1"), Level::Fail);
+        assert!(!c.iter().any(|c| c.key == "agent_signatures:1"));
+        i.agents[0].agent.relay_allowed = true;
+        let c = compute(&i, NOW);
+        assert_eq!(level(&c, "agent_clamd:1"), Level::Ok);
+        assert_eq!(level(&c, "coverage:agent:1"), Level::Ok);
+        assert_eq!(head(&i), Headline::Protected);
+        // The server's clamd down means the relay host's scans wait too.
+        i.endpoints[0].sample.as_mut().expect("sample").available = false;
+        assert_eq!(level(&compute(&i, NOW), "agent_clamd:1"), Level::Fail);
+        i.relay_endpoint = Some("gone".into());
+        assert_eq!(level(&compute(&i, NOW), "agent_clamd:1"), Level::Fail);
+        // Allowed, but the server refuses relay over plain HTTP: never "Protected".
+        i.relay_endpoint = Some("default".into());
+        i.endpoints[0].sample.as_mut().expect("sample").available = true;
+        i.agents[0].relay_refused = Some(crate::scan::RELAY_PLAINTEXT);
+        let c = compute(&i, NOW);
+        assert_eq!(level(&c, "agent_clamd:1"), Level::Fail);
+        assert_eq!(level(&c, "coverage:agent:1"), Level::Fail);
+        assert!(
+            c.iter()
+                .any(|c| c.key == "agent_clamd:1" && c.reason.contains("HTTPS"))
+        );
+        assert_ne!(head(&i), Headline::Protected);
+    }
+
+    #[test]
+    fn agent_states() {
+        let mut i = healthy();
+        i.schedules.push(sched("b", &["/data"], Some(1), true));
+        i.controls.push((Some(1), jobs::OK.into(), NOW));
+        i.agents = vec![agent(1, Some(NOW - 10_000), "1.0.0")];
+        // An online agent whose clamd does not answer it fails.
+        assert_eq!(level(&compute(&i, NOW), "agent_clamd:1"), Level::Fail);
+        assert_eq!(head(&i), Headline::Problem);
+        i.agents[0].agent.clamd_version =
+            Some("ClamAV 1.4.0/27000/Sat Nov  1 09:00:00 2026".into());
+        let built = built_ms("ClamAV 1.4.0/27000/Sat Nov  1 09:00:00 2026").expect("date");
+        let c = compute(&i, built + DAY);
+        assert_eq!(level(&c, "agent_clamd:1"), Level::Ok);
+        assert_eq!(level(&c, "agent_signatures:1"), Level::Ok);
+        assert_eq!(
+            level(&compute(&i, built + 8 * DAY), "agent_signatures:1"),
+            Level::Fail
+        );
+        i.agents[0].agent.clamd_version = Some(format!(
+            "ClamAV 1.4.0/27000/{}",
+            jiff::Timestamp::from_millisecond(NOW - DAY)
+                .expect("ts")
+                .strftime("%a %b %e %H:%M:%S %Y")
+        ));
+        assert_eq!(head(&i), Headline::Protected);
+        i.agents[0].agent.version = Some("0.9.0".into());
+        assert_eq!(level(&compute(&i, NOW), "agent_version:1"), Level::Warn);
+        assert_eq!(head(&i), Headline::Warnings);
+        i.agents[0].version_hint = Some("Agent v0.1 is too old for this server.".into());
+        assert_eq!(level(&compute(&i, NOW), "agent_version:1"), Level::Fail);
+        i.agents[0] = agent(1, Some(NOW - 10 * MIN), "1.0.0");
+        let c = compute(&i, NOW);
+        assert_eq!(level(&c, "agent:1"), Level::Fail);
+        assert_eq!(head(&i), Headline::Problem);
+        i.agents[0] = agent(1, None, "1.0.0");
+        let c = compute(&i, NOW);
+        assert_eq!(level(&c, "agent:1"), Level::Warn);
+        assert!(!c.iter().any(|c| c.key == "eicar:agent:1"));
+        // Disabled agents are not checked.
+        i.agents[0].agent.enabled = false;
+        assert!(!compute(&i, NOW).iter().any(|c| c.key == "agent:1"));
+    }
+
+    #[test]
+    fn last_run_states() {
+        let mut i = healthy();
+        i.schedules[0].last_run_at = Some(NOW - DAY);
+        let run = |total, failed, active| {
+            vec![(
+                "a".to_owned(),
+                RunSummary {
+                    total,
+                    failed,
+                    active,
+                },
+            )]
+        };
+        i.runs = run(2, 0, 0);
+        assert_eq!(level(&compute(&i, NOW), "last_run:a"), Level::Ok);
+        i.runs = run(2, 1, 0);
+        assert_eq!(level(&compute(&i, NOW), "last_run:a"), Level::Warn);
+        assert_eq!(head(&i), Headline::Warnings);
+        i.runs = run(2, 1, 1);
+        assert_eq!(level(&compute(&i, NOW), "last_run:a"), Level::Ok);
+    }
+
+    #[test]
+    fn problems_come_failures_first() {
+        let mut i = healthy();
+        i.controls.clear();
+        i.endpoints = vec![up("default", 8 * DAY)];
+        let r = Report {
+            headline: head(&i),
+            checks: compute(&i, NOW),
+        };
+        let p = r.problems();
+        assert_eq!(p[0].level, Level::Fail);
+        assert!(p.iter().all(|c| c.level != Level::Ok));
+    }
+
+    #[test]
+    fn debounce_waits_then_alerts_once_and_recovers_at_once() {
+        let mut a = Alerter::default();
+        let d = 5 * MIN;
+        assert_eq!(a.observe("clamd:x", false, NOW, d), None);
+        assert_eq!(a.observe("clamd:x", true, NOW + MIN, d), None);
+        assert_eq!(a.observe("clamd:x", true, NOW + 5 * MIN, d), None);
+        assert_eq!(
+            a.observe("clamd:x", true, NOW + 6 * MIN, d),
+            Some(Transition::Down)
+        );
+        // Never the same state twice.
+        assert_eq!(a.observe("clamd:x", true, NOW + 60 * MIN, d), None);
+        // Recovery after an alerted problem: at once.
+        assert_eq!(
+            a.observe("clamd:x", false, NOW + 61 * MIN, d),
+            Some(Transition::Up)
+        );
+        assert_eq!(a.observe("clamd:x", false, NOW + 62 * MIN, d), None);
+        // A blip shorter than the delay alerts nothing, also not its recovery.
+        assert_eq!(a.observe("clamd:x", true, NOW + 70 * MIN, d), None);
+        assert_eq!(a.observe("clamd:x", false, NOW + 72 * MIN, d), None);
+        assert_eq!(a.observe("clamd:x", true, NOW + 73 * MIN, d), None);
+        assert_eq!(
+            a.observe("clamd:x", true, NOW + 77 * MIN, d),
+            None,
+            "clock restarted"
+        );
+        assert_eq!(
+            a.observe("clamd:x", true, NOW + 78 * MIN, d),
+            Some(Transition::Down)
+        );
+        // Zero delay alerts on first sight.
+        assert_eq!(a.observe("new", true, NOW, 0), Some(Transition::Down));
+    }
+
+    #[test]
+    fn restored_states_do_not_alert_again() {
+        let mut a = Alerter::default();
+        a.restore("agent:1", NOW - DAY);
+        assert_eq!(a.observe("agent:1", true, NOW, 0), None);
+        assert_eq!(
+            a.observe("agent:1", false, NOW + 1, 0),
+            Some(Transition::Up)
+        );
+        assert!(a.force_down("clamd:y", NOW));
+        assert!(!a.force_down("clamd:y", NOW + 1), "already alerted");
+        assert_eq!(a.observe("clamd:y", true, NOW + 2, 5 * MIN), None);
+    }
+
+    #[test]
+    fn health_event_names() {
+        assert!(is_problem("health.clamd_down"));
+        assert!(is_problem("eicar.control_failed"));
+        assert!(!is_problem("health.clamd_up"));
+        assert!(!is_problem("health.eicar_passing"));
+        assert_eq!(events_for("signatures:a").0, "health.signatures_stale");
+        assert_eq!(events_for("agent_clamd:3").0, "health.clamd_down");
+        assert_eq!(
+            events_for("agent_signatures:3").1,
+            "health.signatures_fresh"
+        );
+        assert_eq!(events_for("eicar:agent:1").1, "health.eicar_passing");
+        let e = health_event("health.agent_offline", "nas", "x");
+        assert_eq!(title(&e), "Agent nas offline");
+        assert!(e.is_alert());
+    }
+}

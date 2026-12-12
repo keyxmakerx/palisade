@@ -7,9 +7,14 @@
 //! against the roots the agent reported, for a quick answer in the UI.
 
 pub mod client;
+pub mod enroll;
+pub mod install;
 pub mod outbox;
 pub mod policy;
 pub mod proto;
+pub mod relay;
+pub mod relay_client;
+pub mod relay_fs;
 
 use std::path::{Component, Path};
 use std::sync::Arc;
@@ -51,6 +56,38 @@ pub struct Hub {
     tx: watch::Sender<u64>,
     /// Agents refused for their protocol version: id to (their protocol, their version).
     mismatch: std::sync::Mutex<std::collections::HashMap<i64, (u32, String)>>,
+    /// The latest problem seen with each agent, for the Agents page: id to (when, what to do).
+    problems: std::sync::Mutex<std::collections::HashMap<i64, (i64, String)>>,
+    /// Refused connections that name no agent (unknown token, certificate, enrollment), newest first.
+    rejections: std::sync::Mutex<std::collections::VecDeque<Rejection>>,
+    /// Enrollment attempts per address, and from everywhere together.
+    pub enroll_per_ip: crate::auth::ratelimit::RateLimit,
+    pub enroll_all: crate::auth::ratelimit::RateLimit,
+    /// Relay mode caps and counters.
+    pub relay: relay::Relay,
+}
+
+/// A refused agent connection, kept in memory for the Agents page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rejection {
+    pub at: i64,
+    pub ip: String,
+    pub what: String,
+    /// How many times this source was refused for this reason.
+    pub count: u64,
+}
+
+/// Refused connections kept for the Agents page.
+const MAX_REJECTIONS: usize = 20;
+/// Entries one source (an IPv4 address or an IPv6 /64) may hold, so it cannot push the others out.
+const MAX_REJECTIONS_PER_SOURCE: usize = 3;
+
+/// Who a refusal is counted against: an IPv4 address, or the /64 of an IPv6 one.
+fn rejection_source(ip: &str) -> String {
+    ip.parse::<std::net::IpAddr>().map_or_else(
+        |_| ip.to_owned(),
+        |a| crate::auth::lockout::ip_key(a).to_string(),
+    )
 }
 
 impl Default for Hub {
@@ -58,6 +95,17 @@ impl Default for Hub {
         Self {
             tx: watch::channel(0).0,
             mismatch: std::sync::Mutex::default(),
+            problems: std::sync::Mutex::default(),
+            rejections: std::sync::Mutex::default(),
+            enroll_per_ip: crate::auth::ratelimit::RateLimit::new(
+                enroll::PER_IP_PER_MIN,
+                Duration::from_secs(60),
+            ),
+            enroll_all: crate::auth::ratelimit::RateLimit::new(
+                enroll::ALL_PER_MIN,
+                Duration::from_secs(60),
+            ),
+            relay: relay::Relay::default(),
         }
     }
 }
@@ -76,6 +124,64 @@ impl Hub {
         } else {
             format!("Agent v{version} is newer than this server: update the server.")
         })
+    }
+
+    /// Remember the latest problem with an agent; it stays until replaced or cleared.
+    pub fn note_problem(&self, agent_id: i64, what: impl Into<String>) {
+        if let Ok(mut g) = self.problems.lock() {
+            g.insert(agent_id, (now_ms(), what.into()));
+        }
+    }
+
+    pub fn clear_problem(&self, agent_id: i64) {
+        if let Ok(mut g) = self.problems.lock() {
+            g.remove(&agent_id);
+        }
+    }
+
+    /// (when, what to do) for the latest problem with this agent.
+    pub fn last_problem(&self, agent_id: i64) -> Option<(i64, String)> {
+        self.problems.lock().ok()?.get(&agent_id).cloned()
+    }
+
+    /// Remember a refused connection.
+    /// The same source and reason is counted and moves to the top; one source keeps a few entries at most.
+    pub fn note_rejection(&self, ip: impl Into<String>, what: impl Into<String>) {
+        let (ip, what) = (ip.into(), what.into());
+        let source = rejection_source(&ip);
+        if let Ok(mut g) = self.rejections.lock() {
+            let mut count = 1;
+            if let Some(i) = g
+                .iter()
+                .position(|r| r.what == what && rejection_source(&r.ip) == source)
+            {
+                count = g.remove(i).map_or(1, |r| r.count.saturating_add(1));
+            } else {
+                let mine: Vec<usize> = (0..g.len())
+                    .filter(|&i| rejection_source(&g[i].ip) == source)
+                    .collect();
+                if mine.len() >= MAX_REJECTIONS_PER_SOURCE
+                    && let Some(&oldest) = mine.last()
+                {
+                    g.remove(oldest);
+                }
+            }
+            g.push_front(Rejection {
+                at: now_ms(),
+                ip,
+                what,
+                count,
+            });
+            g.truncate(MAX_REJECTIONS);
+        }
+    }
+
+    /// Refused connections, newest first.
+    pub fn rejections(&self) -> Vec<Rejection> {
+        self.rejections
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     fn set_mismatch(&self, agent_id: i64, v: Option<(u32, String)>) {
@@ -118,6 +224,9 @@ pub fn refuse(a: &Agent, path: &str) -> Option<&'static str> {
     if !path_in_roots(&a.roots, path) {
         return Some(scan::PATH_REJECTED);
     }
+    if a.relay_mode && !a.relay_allowed {
+        return Some(scan::reason_text(scan::RELAY_NOT_ALLOWED));
+    }
     None
 }
 
@@ -126,6 +235,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/agent/v1/poll", post(poll))
         .route("/agent/v1/jobs/{id}/result", post(result))
         .route("/agent/v1/events", post(events))
+        .route("/agent/v1/enroll", post(enroll::enroll))
 }
 
 fn reply(status: StatusCode, msg: &'static str) -> Response {
@@ -163,15 +273,35 @@ impl FromRequestParts<Arc<AppState>> for Caller {
             Ok(Some(agent)) if agent.enabled => Ok(Self { agent, ip }),
             Ok(Some(agent)) => {
                 tracing::warn!(event = "agent.disabled", agent = %agent.name, ip = %ip, "disabled agent tried to connect");
+                st.agents.note_problem(
+                    agent.id,
+                    format!("Tried to connect from {ip} while disabled: enable it, or stop the agent on that host."),
+                );
                 Err(reply(StatusCode::FORBIDDEN, "agent disabled"))
             }
             Ok(None) => {
                 tracing::warn!(event = "agent.auth_failed", ip = %ip, "unknown agent token");
+                st.agents.note_rejection(
+                    ip.to_string(),
+                    format!(
+                        "Refused an unknown agent token ({}…): it was replaced with New token, or its agent was removed. Put the current token in AGENT_TOKEN_FILE on that host.",
+                        token_prefix(secret)
+                    ),
+                );
                 Err(reply(StatusCode::UNAUTHORIZED, "invalid agent token"))
             }
             Err(_) => Err(reply(StatusCode::SERVICE_UNAVAILABLE, "unavailable")),
         }
     }
+}
+
+/// The first characters of a presented token, as the Agents page shows them; never the whole token.
+fn token_prefix(secret: &str) -> String {
+    secret
+        .chars()
+        .take(crate::db::agents::SECRET_PREFIX.len() + 4)
+        .filter(|c| c.is_ascii_alphanumeric() || "_-".contains(*c))
+        .collect()
 }
 
 fn clip(s: &str, n: usize) -> String {
@@ -181,6 +311,7 @@ fn clip(s: &str, n: usize) -> String {
 async fn poll(
     State(st): State<Arc<AppState>>,
     c: Caller,
+    headers: axum::http::HeaderMap,
     Json(req): Json<PollRequest>,
 ) -> Response {
     if !(proto::MIN_PROTOCOL..=proto::PROTOCOL).contains(&req.protocol) {
@@ -222,6 +353,23 @@ async fn poll(
     {
         tracing::info!(event = "agent.online", agent = %c.agent.name, ip = %ip, version = %version, clamd = clamd_version.as_deref().unwrap_or("-"), "agent connected");
     }
+    if st
+        .db
+        .set_agent_relay_mode(c.agent.id, req.relay)
+        .await
+        .unwrap_or(false)
+    {
+        tracing::info!(event = "agent.relay_mode", agent = %c.agent.name, relay = req.relay, allowed = c.agent.relay_allowed, "agent changed relay mode (its AGENT_RELAY)");
+        // Opting in is not sticky: a host that stops relaying needs an admin to allow it again.
+        if !req.relay && c.agent.relay_allowed {
+            let _ = st.db.set_agent_relay_allowed(c.agent.id, false).await;
+            st.agents.relay.stop(c.agent.id);
+            tracing::warn!(event = "agent.relay_changed", agent = %c.agent.name, allowed = false, by = "agent", "the host stopped relaying; relay stays off for it until an admin allows it again");
+        }
+    }
+    // Relay hosts hear whether they may send files; refused relay work fails here with the reason.
+    let secure = relay::secure(&st, &headers);
+    let (mut grant, mut blocked) = relay_state(&st, &c.agent, req.relay, secure);
     reconcile(&st, &c.agent, &req.running).await;
     if let Some(u) = req.host_checks.clone() {
         st.host_units.set(Some(c.agent.id), u.cleaned());
@@ -253,10 +401,16 @@ async fn poll(
     let free = req.free.min(MAX_BATCH);
     let mut jobs = Vec::new();
     if free > 0 {
-        jobs = claim(&st, &c.agent, free, &kinds).await;
+        jobs = claim(&st, &c.agent, free, &kinds, blocked).await;
         if jobs.is_empty() && req.wait && current {
             let _ = tokio::time::timeout(POLL_HOLD, rx.changed()).await;
-            jobs = claim(&st, &c.agent, free, &kinds).await;
+            // An admin may have changed relay while we waited.
+            if req.relay
+                && let Ok(Some(a)) = st.db.agent(c.agent.id).await
+            {
+                (grant, blocked) = relay_state(&st, &a, true, secure);
+            }
+            jobs = claim(&st, &c.agent, free, &kinds, blocked).await;
             // Canaries may have changed while we waited.
             canaries = st.db.host_canaries(Some(c.agent.id)).await.ok().map(specs);
         }
@@ -268,9 +422,29 @@ async fn poll(
             jobs,
             canaries,
             cancel,
+            relay: grant,
         }),
     )
         .into_response()
+}
+
+/// The relay grant for a relay host, and the reason its clamd work is refused, if it is.
+fn relay_state(
+    st: &AppState,
+    a: &Agent,
+    relays: bool,
+    secure: bool,
+) -> (Option<proto::RelayGrant>, Option<&'static str>) {
+    if !relays {
+        return (None, None);
+    }
+    let g = relay::grant(st, a, secure);
+    let blocked = match g.code.as_deref() {
+        None => None,
+        Some(scan::RELAY_PLAINTEXT) => Some(scan::RELAY_PLAINTEXT),
+        Some(_) => Some(scan::RELAY_NOT_ALLOWED),
+    };
+    (Some(g), blocked)
 }
 
 /// Jobs the agent runs that were cancelled here; it stops them.
@@ -288,7 +462,26 @@ async fn cancelled(st: &AppState, a: &Agent, running: &[String]) -> Vec<String> 
     out
 }
 
-async fn claim(st: &AppState, a: &Agent, n: u32, kinds: &[String]) -> Vec<Assignment> {
+/// Jobs that need clamd, so a relay agent cannot run them while relay is refused.
+/// Of quarantine steps only a move scans (to check the file is still infected).
+fn needs_clamd(kind: &str, target: &str) -> bool {
+    match kind {
+        scan::KIND_PATH | crate::schedule::KIND_CONTROL => true,
+        crate::quarantine::KIND => !matches!(
+            serde_json::from_str::<crate::quarantine::Op>(target),
+            Ok(crate::quarantine::Op::Restore { .. } | crate::quarantine::Op::Delete { .. })
+        ),
+        _ => false,
+    }
+}
+
+async fn claim(
+    st: &AppState,
+    a: &Agent,
+    n: u32,
+    kinds: &[String],
+    relay_blocked: Option<&'static str>,
+) -> Vec<Assignment> {
     let list = match st.db.claim_agent_jobs(a.id, i64::from(n)).await {
         Ok(l) => l,
         Err(e) => {
@@ -304,6 +497,17 @@ async fn claim(st: &AppState, a: &Agent, n: u32, kinds: &[String]) -> Vec<Assign
                 "This agent is too old for this job type: update the agent.",
             );
             scan::finish(st, &j, &a.name, o).await;
+            continue;
+        }
+        if let Some(code) = relay_blocked.filter(|_| needs_clamd(&j.kind, &j.target)) {
+            tracing::warn!(event = "relay.refused", agent = %a.name, job_id = %j.id, code, "job not sent: this relay agent may not relay files now");
+            scan::finish(
+                st,
+                &j,
+                &a.name,
+                scan::failure(code, scan::reason_text(code)),
+            )
+            .await;
             continue;
         }
         tracing::info!(event = "agent.job_assigned", agent = %a.name, job_id = %j.id, kind = %j.kind, scan_target = %j.target, "job sent to agent");
@@ -370,6 +574,9 @@ async fn result(
         crate::schedule::control_done(&st, &job, &c.agent.name, report).await;
         return StatusCode::NO_CONTENT.into_response();
     }
+    if let Some(f) = &req.failure {
+        note_refusal(&st, &c.agent, &job, &f.code);
+    }
     if job.kind == crate::quarantine::KIND {
         crate::quarantine::agent_result(
             &st,
@@ -381,18 +588,47 @@ async fn result(
         .await;
     }
     let o = match (req.report, req.failure) {
+        // A permission problem on every file is named as such.
+        (Some(r), f) if job.kind == scan::KIND_PATH => {
+            let mut o =
+                relay_client::name_too_large(scan::path_outcome(r.into_report(), &job.target));
+            // A relayed walk that stopped early: what it found counts, the reason names the job.
+            if let Some(f) = f.filter(|_| o.verdict == jobs::ERROR) {
+                let why = failure_outcome(&f, c.agent.relay_mode);
+                o.error_code = why.error_code;
+                o.error_message = why.error_message;
+            }
+            o
+        }
         (Some(r), _) => scan::outcome(r.into_report()),
-        (None, Some(f)) => failure_outcome(&f),
+        (None, Some(f)) => failure_outcome(&f, c.agent.relay_mode),
         (None, None) => scan::failure(scan::SCAN_FAILED, "The agent sent an empty result."),
     };
     stored_reply(scan::finish(&st, &job, &c.agent.name, o).await)
+}
+
+/// Keep a refusal by the agent's own AGENT_ALLOW for the Agents page, naming what to add.
+fn note_refusal(st: &AppState, a: &Agent, job: &Job, code: &str) {
+    let perm = policy::classify(&job.kind, &job.target).map_or("it", policy::Perm::name);
+    let what = match code {
+        policy::REFUSED => format!(
+            "Refused a {} job: add {perm} to AGENT_ALLOW on that host if you want to allow it.",
+            job.kind
+        ),
+        policy::RATE_LIMITED => format!(
+            "Refused a {} job: too many {perm} actions in the last hour; it allows more later.",
+            job.kind
+        ),
+        _ => return,
+    };
+    st.agents.note_problem(a.id, what);
 }
 
 /// 503 when the result could not be stored, so the agent keeps it queued and sends it again.
 fn stored_reply(stored: scan::Stored) -> Response {
     match stored {
         scan::Stored::Failed => reply(StatusCode::SERVICE_UNAVAILABLE, "result not stored; retry"),
-        scan::Stored::Saved | scan::Stored::AlreadyFinished => {
+        scan::Stored::Saved | scan::Stored::AlreadyFinished | scan::Stored::Requeued => {
             StatusCode::NO_CONTENT.into_response()
         }
     }
@@ -468,7 +704,7 @@ async fn events(
                     scan::LIMIT_EXCEEDED,
                     "The file is larger than the agent's CLAMD_MAX_STREAM_MB.",
                 ),
-                (None, Some(f)) => failure_outcome(&f),
+                (None, Some(f)) => failure_outcome(&f, c.agent.relay_mode),
                 (None, None) => scan::failure(scan::SCAN_FAILED, "The agent sent an empty result."),
             };
             return stored_reply(scan::finish(&st, &job, &c.agent.name, o).await);
@@ -477,7 +713,8 @@ async fn events(
     StatusCode::NO_CONTENT.into_response()
 }
 
-fn failure_outcome(f: &Failure) -> jobs::Outcome {
+/// The outcome for a failure code an agent sent; `relay` when the host relays to this server.
+fn failure_outcome(f: &Failure, relay: bool) -> jobs::Outcome {
     use crate::hostchecks as hc;
     match f.code.as_str() {
         hc::NO_BUS => scan::failure(hc::NO_BUS, hc::message(hc::NO_BUS)),
@@ -485,10 +722,65 @@ fn failure_outcome(f: &Failure) -> jobs::Outcome {
         hc::NOT_INSTALLED => scan::failure(hc::NOT_INSTALLED, hc::message(hc::NOT_INSTALLED)),
         hc::FAILED => scan::failure(hc::FAILED, hc::message(hc::FAILED)),
         scan::POLICY_REJECTED => scan::failure(scan::POLICY_REJECTED, scan::PATH_REJECTED),
+        crate::firewall::PROTECTED => scan::failure(
+            crate::firewall::PROTECTED,
+            "The agent refused the plan: it would close the host's SSH port (from its sshd_config) to everyone or restrict a port in AGENT_FIREWALL_PROTECT. Nothing changed.",
+        ),
+        crate::firewall::NO_SSHD => scan::failure(
+            crate::firewall::NO_SSHD,
+            "The agent refused the plan: it cannot read its host's sshd_config, so it cannot tell which port SSH uses. Mount /etc/ssh/sshd_config and /etc/ssh/sshd_config.d into the agent read-only, or set AGENT_FIREWALL_PROTECT. Nothing changed.",
+        ),
+        // The agent checks the path against its own roots, so "missing" is only said inside them.
+        scan::PATH_MISSING => scan::failure(scan::PATH_MISSING, scan::PATH_MISSING_TEXT),
+        // The agent waited out CLAMD_RETRY_MAX_MINUTES itself; this is the last reason.
+        c @ (scan::CLAMD_REFUSED
+        | scan::CLAMD_UNREACHABLE
+        | scan::CLAMD_TIMEOUT
+        | scan::CLAMD_DISCONNECTED
+        | scan::CLAMD_LOADING
+        | scan::CLAMD_PATH_HIDDEN
+        | scan::CLAMD_DENIED
+        | scan::CLAMD_BAD_REPLY
+        | scan::CLAMD_CRASHED) => {
+            let c = [
+                scan::CLAMD_REFUSED,
+                scan::CLAMD_UNREACHABLE,
+                scan::CLAMD_TIMEOUT,
+                scan::CLAMD_DISCONNECTED,
+                scan::CLAMD_LOADING,
+                scan::CLAMD_PATH_HIDDEN,
+                scan::CLAMD_DENIED,
+                scan::CLAMD_BAD_REPLY,
+                scan::CLAMD_CRASHED,
+            ]
+            .into_iter()
+            .find(|k| *k == c)
+            .unwrap_or(scan::SCAN_FAILED);
+            scan::failure(c, scan::reason_text(c))
+        }
         proto::UNSUPPORTED => scan::failure(
             proto::UNSUPPORTED,
             "This agent is too old for this job type: update the agent.",
         ),
+        c @ (scan::RELAY_NOT_ALLOWED
+        | scan::RELAY_PLAINTEXT
+        | scan::RELAY_TOO_LARGE
+        | scan::RELAY_UNSUPPORTED
+        | scan::RELAY_BUSY
+        | scan::CLAMD_GAVE_UP) => {
+            let c = [
+                scan::RELAY_NOT_ALLOWED,
+                scan::RELAY_PLAINTEXT,
+                scan::RELAY_TOO_LARGE,
+                scan::RELAY_UNSUPPORTED,
+                scan::RELAY_BUSY,
+                scan::CLAMD_GAVE_UP,
+            ]
+            .into_iter()
+            .find(|k| *k == c)
+            .unwrap_or(scan::SCAN_FAILED);
+            scan::failure(c, scan::reason_text(c))
+        }
         c if c.starts_with("QUARANTINE_") => {
             use crate::quarantine as q;
             let code = [
@@ -510,6 +802,11 @@ fn failure_outcome(f: &Failure) -> jobs::Outcome {
         super::agent::policy::RATE_LIMITED => scan::failure(
             super::agent::policy::RATE_LIMITED,
             "This agent refused: too many actions of that kind in the last hour.",
+        ),
+        // A relay host has no clamd: the endpoint missing is this server's.
+        scan::CONFIGURATION_UNAVAILABLE if relay => scan::failure(
+            scan::CONFIGURATION_UNAVAILABLE,
+            "This server has no usable clamd endpoint for relayed files: check RELAY_ENDPOINT, or the default endpoint in Admin > Endpoints.",
         ),
         scan::CONFIGURATION_UNAVAILABLE => scan::failure(
             scan::CONFIGURATION_UNAVAILABLE,
@@ -610,6 +907,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_quarantine_move_needs_clamd() {
+        use crate::quarantine::{KIND, Op};
+        let t = |op: Op| serde_json::to_string(&op).expect("json");
+        let (id, path) = ("ab12".to_owned(), "/data/x".to_owned());
+        assert!(needs_clamd(
+            KIND,
+            &t(Op::Move {
+                id: id.clone(),
+                path: path.clone()
+            })
+        ));
+        assert!(!needs_clamd(
+            KIND,
+            &t(Op::Restore {
+                id: id.clone(),
+                path
+            })
+        ));
+        assert!(!needs_clamd(KIND, &t(Op::Delete { id })));
+        assert!(needs_clamd(KIND, "not json"), "unknown steps are held back");
+        assert!(needs_clamd(scan::KIND_PATH, "/data"));
+        assert!(!needs_clamd(crate::hostchecks::KIND, ""));
+    }
+
+    #[test]
+    fn a_relay_hosts_missing_endpoint_is_the_servers() {
+        let f = Failure {
+            code: scan::CONFIGURATION_UNAVAILABLE.into(),
+        };
+        let relay = failure_outcome(&f, true).error_message.unwrap_or_default();
+        assert!(relay.contains("RELAY_ENDPOINT"), "{relay}");
+        let own = failure_outcome(&f, false).error_message.unwrap_or_default();
+        assert!(own.contains("agent's clamd"), "{own}");
+    }
+
+    #[test]
     fn roots_are_checked_lexically() {
         let roots = vec!["/data".to_owned(), "/srv/media".to_owned()];
         assert!(path_in_roots(&roots, "/data"));
@@ -621,5 +954,36 @@ mod tests {
         assert!(!path_in_roots(&roots, "/data/x\n"));
         assert!(!path_in_roots(&["rel".to_owned()], "rel/x"));
         assert!(!path_in_roots(&[], "/data"));
+    }
+
+    #[test]
+    fn one_source_cannot_push_other_refusals_out() {
+        let hub = Hub::default();
+        hub.note_rejection("192.0.2.7", "unknown token");
+        hub.note_rejection("192.0.2.7", "unknown token");
+        assert_eq!(hub.rejections().len(), 1);
+        assert_eq!(hub.rejections()[0].count, 2);
+        hub.note_rejection("198.51.100.1", "bad certificate");
+        // Many addresses in one IPv6 /64, each with its own reason.
+        for i in 0..100 {
+            hub.note_rejection(format!("2001:db8:1:2::{i:x}"), format!("reason {i}"));
+            hub.note_rejection("2001:db8:1:2::ffff", "too many enrollment attempts");
+        }
+        let list = hub.rejections();
+        let flood = list
+            .iter()
+            .filter(|r| r.ip.starts_with("2001:db8:1:2:"))
+            .count();
+        assert_eq!(flood, MAX_REJECTIONS_PER_SOURCE, "{list:?}");
+        assert!(list.iter().any(|r| r.ip == "192.0.2.7" && r.count == 2));
+        assert!(list.iter().any(|r| r.ip == "198.51.100.1"));
+        let merged = list
+            .iter()
+            .find(|r| r.what == "too many enrollment attempts")
+            .expect("merged entry");
+        assert_eq!(merged.count, 100);
+        // Another /64 is another source.
+        hub.note_rejection("2001:db8:1:3::1", "unknown token");
+        assert!(hub.rejections().iter().any(|r| r.ip == "2001:db8:1:3::1"));
     }
 }

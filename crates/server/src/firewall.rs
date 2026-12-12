@@ -2,7 +2,10 @@
 //! shows who owns them (Docker, CrowdSec, ufw, firewalld...), and writes only
 //! its own nftables table, `inet palisade`, through a fixed apply unit that checks
 //! the plan in an empty network namespace and rolls back unless Palisade confirms
-//! it can still reach the host. See examples/host-checks.
+//! it can still reach the host. On an agent that confirmation goes out over a new
+//! outgoing connection, which inbound rules never block, so the rollback does not
+//! guard agent hosts; the agent refuses plans that close its SSH port instead
+//! (`agent_guard`). See examples/host-checks.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -461,6 +464,276 @@ pub async fn refresh_here(st: &AppState) -> Result<(), crate::hostchecks::RunErr
     Ok(())
 }
 
+/// Failure code when an agent refuses a plan that would restrict a protected port.
+pub const PROTECTED: &str = "FIREWALL_PROTECTED";
+
+/// What an agent's firewall guard keeps open: the sshd ports from its sshd_config,
+/// or, when none is readable, 22 plus AGENT_FIREWALL_PROTECT if that is set.
+/// Err (refuse every plan) when neither tells it which port is SSH.
+pub fn guard_ports(etc_ssh: &Path, protect: &[u16]) -> Result<Vec<u16>, String> {
+    match sshd_ports(etc_ssh) {
+        Ok(p) => Ok(p),
+        Err(_) if !protect.is_empty() => Ok(vec![22]),
+        Err(why) => Err(format!(
+            "{why}; without sshd_config this agent cannot tell which port SSH uses. Mount /etc/ssh/sshd_config and /etc/ssh/sshd_config.d into it read-only, or set AGENT_FIREWALL_PROTECT"
+        )),
+    }
+}
+
+/// Failure code when an agent cannot tell which port its sshd uses and has no
+/// AGENT_FIREWALL_PROTECT either: it refuses firewall plans rather than guess.
+pub const NO_SSHD: &str = "FIREWALL_NO_SSHD";
+
+/// Most files and bytes read through `Include` (sshd's own depth limit is 16).
+const SSHD_MAX_FILES: usize = 64;
+const SSHD_MAX_DEPTH: usize = 16;
+
+/// The ports sshd listens on, read the way sshd reads `<etc_ssh>/sshd_config`:
+/// keywords in any case, `Keyword value` or `Keyword=value`, quoted values,
+/// `Include` (globs, relative to `etc_ssh`), and `Match` blocks skipped (`Port`
+/// and `ListenAddress` are not allowed there). Every `Port` (22 when none is
+/// set) counts, plus the port of each `ListenAddress host:port`, so a bare
+/// `ListenAddress` next to `host:port` ones keeps the `Port` lines guarded.
+/// Err when sshd_config (or a file it includes) cannot be read: the caller then
+/// must not guess (an agent in a container sees its own /etc/ssh, if any).
+pub fn sshd_ports(etc_ssh: &Path) -> Result<Vec<u16>, String> {
+    let main = etc_ssh.join("sshd_config");
+    let mut st = SshdScan {
+        etc: etc_ssh.to_path_buf(),
+        ports: Vec::new(),
+        listen: Vec::new(),
+        files: 0,
+    };
+    let text = read_sshd(&main).map_err(|e| format!("cannot read {}: {e}", main.display()))?;
+    st.parse(&text, 0, false)?;
+    let mut out = if st.ports.is_empty() {
+        vec![22]
+    } else {
+        st.ports
+    };
+    for p in st.listen {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    Ok(out)
+}
+
+fn read_sshd(p: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(p)?
+        .take(256 * 1024)
+        .read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// One line of sshd_config: its keyword and arguments, quotes removed, comments dropped.
+fn sshd_line(line: &str) -> Option<(String, Vec<String>)> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    // The keyword ends at white space or `=`; one `=` may sit between it and the value.
+    let end = line
+        .find(|c: char| c.is_whitespace() || c == '=')
+        .unwrap_or(line.len());
+    let key = line[..end].to_ascii_lowercase();
+    let mut rest = line[end..].trim_start();
+    if let Some(r) = rest.strip_prefix('=') {
+        rest = r.trim_start();
+    }
+    let mut args = Vec::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if c == '#' {
+            break;
+        }
+        let mut arg = String::new();
+        if c == '"' {
+            chars.next();
+            for c in chars.by_ref() {
+                if c == '"' {
+                    break;
+                }
+                arg.push(c);
+            }
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                arg.push(c);
+                chars.next();
+            }
+        }
+        args.push(arg);
+    }
+    Some((key, args))
+}
+
+/// The port of `host:port` or `[v6]:port`; None for a bare address.
+fn listen_port(v: &str) -> Option<u16> {
+    let (host, port) = v.rsplit_once(':')?;
+    if host.contains(':') && !host.ends_with(']') {
+        return None; // a bare IPv6 address
+    }
+    port.parse().ok()
+}
+
+/// `*` and `?` in one path component.
+fn glob_match(pat: &str, name: &str) -> bool {
+    fn m(p: &[u8], n: &[u8]) -> bool {
+        match (p.first(), n.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => m(&p[1..], n) || (!n.is_empty() && m(p, &n[1..])),
+            (Some(b'?'), Some(_)) => m(&p[1..], &n[1..]),
+            (Some(a), Some(b)) if a == b => m(&p[1..], &n[1..]),
+            _ => false,
+        }
+    }
+    m(pat.as_bytes(), name.as_bytes())
+}
+
+struct SshdScan {
+    etc: std::path::PathBuf,
+    ports: Vec<u16>,
+    listen: Vec<u16>,
+    files: usize,
+}
+
+impl SshdScan {
+    /// Where an Include path is in this view of the host: `/etc/ssh/...` and relative
+    /// paths under `etc`, anything else as it is.
+    fn place(&self, p: &str) -> std::path::PathBuf {
+        if let Some(r) = p.strip_prefix("/etc/ssh/") {
+            self.etc.join(r)
+        } else if p.starts_with('/') {
+            std::path::PathBuf::from(p)
+        } else {
+            self.etc.join(p)
+        }
+    }
+
+    fn include(&mut self, pattern: &str, depth: usize) -> Result<(), String> {
+        let path = self.place(pattern);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        if parent.to_string_lossy().contains(['*', '?']) {
+            return Err(format!(
+                "Include {pattern}: globs in folder names are not read"
+            ));
+        }
+        let mut found = Vec::new();
+        let literal = !name.contains(['*', '?']);
+        if !literal {
+            match std::fs::read_dir(&parent) {
+                Ok(rd) => {
+                    for e in rd.flatten() {
+                        let n = e.file_name().to_string_lossy().into_owned();
+                        if glob_match(&name, &n) {
+                            found.push(e.path());
+                        }
+                    }
+                }
+                // No folder, no match: sshd reads nothing either.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("cannot read {}: {e}", parent.display())),
+            }
+            found.sort();
+        } else {
+            found.push(path);
+        }
+        for f in found {
+            self.files += 1;
+            if self.files > SSHD_MAX_FILES {
+                return Err("sshd_config includes too many files".into());
+            }
+            let text = match read_sshd(&f) {
+                Ok(t) => t,
+                // sshd skips an Include that matches nothing, a named file too.
+                Err(e) if literal && e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("cannot read {}: {e}", f.display())),
+            };
+            self.parse(&text, depth + 1, false)?;
+        }
+        Ok(())
+    }
+
+    fn parse(&mut self, text: &str, depth: usize, mut in_match: bool) -> Result<(), String> {
+        if depth > SSHD_MAX_DEPTH {
+            return Err("sshd_config includes nest too deep".into());
+        }
+        for line in text.lines() {
+            let Some((key, args)) = sshd_line(line) else {
+                continue;
+            };
+            match key.as_str() {
+                "match" => {
+                    in_match = !args.first().is_some_and(|a| a.eq_ignore_ascii_case("all"));
+                }
+                // Port and ListenAddress are not allowed inside Match; sshd would refuse them.
+                _ if in_match => {}
+                "include" => {
+                    for a in &args {
+                        self.include(a, depth)?;
+                    }
+                }
+                "port" => {
+                    for a in &args {
+                        if let Ok(p) = a.parse::<u16>()
+                            && p != 0
+                            && !self.ports.contains(&p)
+                        {
+                            self.ports.push(p);
+                        }
+                    }
+                }
+                "listenaddress" => {
+                    if let Some(p) = args.first().and_then(|a| listen_port(a))
+                        && p != 0
+                        && !self.listen.contains(&p)
+                    {
+                        self.listen.push(p);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The agent's own last check before it loads a plan: never close a port sshd
+/// listens on to everyone, and never restrict a port in AGENT_FIREWALL_PROTECT
+/// at all. The server checks too, but a plan reaches the agent from the server,
+/// so this check must not depend on it.
+pub fn agent_guard(rules: &[Rule], ssh: &[u16], protect: &[u16]) -> Result<(), String> {
+    for r in rules {
+        if protect.contains(&r.port) {
+            return Err(format!(
+                "{}/{} is in AGENT_FIREWALL_PROTECT on this host; Palisade may not restrict it",
+                r.port,
+                r.proto.as_str()
+            ));
+        }
+        if r.proto == Proto::Tcp && r.allow.is_empty() && ssh.contains(&r.port) {
+            return Err(format!(
+                "the plan closes {}/tcp, where this host's sshd listens, to everyone",
+                r.port
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Every 15 minutes, read this server's firewall when the folder is mounted.
 pub fn spawn(st: Arc<AppState>) {
     tokio::spawn(async move {
@@ -478,7 +751,111 @@ pub fn spawn(st: Arc<AppState>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn agents_refuse_plans_that_close_ssh_or_touch_protected_ports() {
+        use super::{Proto, Rule, agent_guard, sshd_ports};
+        let d = std::env::temp_dir().join(format!("palisade-sshd-{}", crate::db::new_id()));
+        std::fs::create_dir_all(d.join("sshd_config.d")).expect("dir");
+        assert!(sshd_ports(&d).is_err(), "nothing readable: no guess");
+        std::fs::write(
+            d.join("sshd_config"),
+            "# Port 2200\nInclude /etc/ssh/sshd_config.d/*.conf\nport 2222\nListenAddress 10.0.0.5\n",
+        )
+        .expect("main");
+        std::fs::write(
+            d.join("sshd_config.d/10-extra.conf"),
+            "ListenAddress [::1]:2223\nListenAddress 0.0.0.0:2224\n",
+        )
+        .expect("drop-in");
+        std::fs::write(d.join("sshd_config.d/ignored.txt"), "Port 9999\n").expect("other");
+        let ssh = sshd_ports(&d).expect("ports");
+        assert_eq!(ssh, vec![2222, 2223, 2224]);
+        let rule = |port, proto, allow: &[&str]| Rule {
+            port,
+            proto,
+            allow: allow.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        // Closing the real SSH port to everyone is refused; narrowing it is the admin's call.
+        assert!(agent_guard(&[rule(2222, Proto::Tcp, &[])], &ssh, &[]).is_err());
+        assert!(agent_guard(&[rule(2222, Proto::Tcp, &["10.0.0.0/8"])], &ssh, &[]).is_ok());
+        assert!(agent_guard(&[rule(2222, Proto::Udp, &[])], &ssh, &[]).is_ok());
+        assert!(agent_guard(&[rule(22, Proto::Tcp, &[])], &[22], &[]).is_err());
+        // Protected ports may not appear in a plan at all.
+        assert!(agent_guard(&[rule(8443, Proto::Tcp, &["10.0.0.0/8"])], &ssh, &[8443]).is_err());
+        assert!(agent_guard(&[rule(8443, Proto::Udp, &[])], &ssh, &[8443]).is_err());
+        assert!(agent_guard(&[rule(80, Proto::Tcp, &[])], &ssh, &[8443]).is_ok());
+        // No sshd_config to read: refuse unless the host names its ports itself.
+        let none = d.join("nothing-here");
+        let why = super::guard_ports(&none, &[]).expect_err("fail closed");
+        assert!(
+            why.contains("AGENT_FIREWALL_PROTECT") && why.contains("read-only"),
+            "{why}"
+        );
+        assert_eq!(super::guard_ports(&none, &[2222]), Ok(vec![22]));
+        assert_eq!(super::guard_ports(&d, &[]), Ok(ssh));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     use super::*;
+
+    fn sshd(main: &str, extra: &[(&str, &str)]) -> Result<Vec<u16>, String> {
+        let d = std::env::temp_dir().join(format!("palisade-sshd-{}", crate::db::new_id()));
+        std::fs::create_dir_all(d.join("sshd_config.d")).expect("dir");
+        std::fs::write(d.join("sshd_config"), main).expect("main");
+        for (n, t) in extra {
+            std::fs::write(d.join(n), t).expect("extra");
+        }
+        let r = sshd_ports(&d);
+        let _ = std::fs::remove_dir_all(&d);
+        r
+    }
+
+    #[test]
+    fn sshd_config_is_read_the_way_sshd_reads_it() {
+        for (cfg, want) in [
+            ("Port=2222\n", vec![2222]),
+            ("Port = 2222\n", vec![2222]),
+            ("  PORT\t\"2222\"\n", vec![2222]),
+            ("port 2222 # old one was 22\n", vec![2222]),
+            ("Port 2222\nPort 2200\n", vec![2222, 2200]),
+            ("# Port 2200\n", vec![22]),
+            ("", vec![22]),
+            // A bare ListenAddress uses Port; host:port adds its own; 22 is not dropped.
+            (
+                "ListenAddress 10.0.0.5\nListenAddress 0.0.0.0:2224\n",
+                vec![22, 2224],
+            ),
+            (
+                "ListenAddress=[::1]:2223\nListenAddress ::1\n",
+                vec![22, 2223],
+            ),
+            // Match blocks cannot hold Port; a stray one is not trusted.
+            (
+                "Port 2222\nMatch User bob\n  Port 9999\nMatch all\nPort 2200\n",
+                vec![2222, 2200],
+            ),
+        ] {
+            assert_eq!(sshd(cfg, &[]).expect(cfg), want, "{cfg:?}");
+        }
+        // Include, relative or under /etc/ssh, with globs, in order.
+        let got = sshd(
+            "Include sshd_config.d/*.conf\nInclude /etc/ssh/extra\n",
+            &[
+                ("sshd_config.d/20-b.conf", "Port 2202\n"),
+                ("sshd_config.d/10-a.conf", "Port=2201\n"),
+                ("sshd_config.d/x.conf.bak", "Port 9999\n"),
+                ("extra", "Port 2203\n"),
+            ],
+        )
+        .expect("include");
+        assert_eq!(got, vec![2201, 2202, 2203]);
+        // A named file that is missing matches nothing, as for sshd.
+        assert_eq!(sshd("Include /etc/ssh/missing.conf\n", &[]), Ok(vec![22]));
+        // One that exists but cannot be read (here a folder) is not guessed past.
+        assert!(sshd("Include /etc/ssh/sshd_config.d\n", &[]).is_err());
+        // An include loop stops.
+        assert!(sshd("Include /etc/ssh/sshd_config\n", &[]).is_err());
+    }
 
     const RAW: &str = "### nft
 table ip filter {

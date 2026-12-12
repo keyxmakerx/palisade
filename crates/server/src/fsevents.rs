@@ -92,7 +92,9 @@ mod imp {
         }
     }
 
-    pub fn files(roots: Vec<PathBuf>) -> std::io::Result<mpsc::Receiver<PathBuf>> {
+    pub fn files(
+        roots: Vec<PathBuf>,
+    ) -> std::io::Result<(mpsc::Receiver<PathBuf>, tokio::task::JoinHandle<()>)> {
         let ino = Inotify::init()?;
         let (tx, rx) = mpsc::channel(4096);
         let mut stream = ino.into_event_stream(vec![0u8; 64 * 1024])?;
@@ -101,7 +103,7 @@ mod imp {
         for r in &roots {
             add_tree(&mut w, &mut dirs, r, false, &mut Vec::new());
         }
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
             let mut tick = tokio::time::interval(QUIET / 2);
             loop {
@@ -132,6 +134,8 @@ mod imp {
                             pending.insert(path, Instant::now());
                         }
                     }
+                    // The folder list changed and the caller dropped us: free the task and its inotify handle.
+                    () = tx.closed() => return,
                     _ = tick.tick() => {
                         let ready: Vec<PathBuf> = pending
                             .iter()
@@ -148,7 +152,7 @@ mod imp {
                 }
             }
         });
-        Ok(rx)
+        Ok((rx, task))
     }
 
     fn canary_mask() -> WatchMask {
@@ -243,7 +247,7 @@ mod imp {
 pub fn files(roots: Vec<PathBuf>) -> std::io::Result<mpsc::Receiver<PathBuf>> {
     #[cfg(target_os = "linux")]
     {
-        imp::files(roots)
+        imp::files(roots).map(|(rx, _)| rx)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -292,6 +296,19 @@ mod tests {
             .await
             .expect("event");
         assert_eq!(got, Some(d.join("sub").join("b.bin")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_receiver_ends_the_watcher() {
+        let d = tmp("fsev-drop");
+        let (rx, task) = imp::files(vec![d.clone()]).expect("watch");
+        drop(rx);
+        // Nothing happens in the folder, so only the closed channel can end the task.
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the watcher task must exit once nobody listens")
+            .expect("join");
         let _ = std::fs::remove_dir_all(&d);
     }
 

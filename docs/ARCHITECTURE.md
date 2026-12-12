@@ -104,7 +104,7 @@ Everything that scans or acts on a host is a row in `scan_jobs`.
 
 Status goes `QUEUED → RUNNING → FINISHED`, with a verdict of `OK`, `VIRUS_FOUND` or `ERROR` plus an error code. Two codes matter beyond display: `CANCELLED` (an operator stopped it; late results are refused) and `AGENT_LOST` (the server gave up on an offline agent; a late result reopens and finishes it).
 
-**Runner** (`scan::start`). A dispatcher wakes on a notify or every 30 s, lists queued local jobs, takes a permit from a `SCAN_CONCURRENCY` semaphore, claims the job with a conditional `UPDATE` (so two loops never run one job) and runs it. A path scan resolves symlinks and must stay inside `SCAN_ROOTS`, then calls MULTISCAN; single files the app picks itself also honour clamd.conf `ExcludePath`. Results are trimmed to 1,000 stored lines with detections kept first. At start, jobs left `RUNNING` by a crash are marked interrupted.
+**Runner** (`scan::start`). A dispatcher wakes on a notify or every 30 s, lists queued local jobs, takes a permit from a `SCAN_CONCURRENCY` semaphore, claims the job with a conditional `UPDATE` (so two loops never run one job) and runs it. A path scan resolves symlinks and must stay inside `SCAN_ROOTS`, then calls MULTISCAN; single files the app picks itself also honour clamd.conf `ExcludePath`. Results are trimmed to 1,000 stored lines with detections kept first. If clamd cannot be reached, the job goes back to the queue and its endpoint is paused; a prober PINGs it with backoff and the dispatcher skips paused endpoints until it answers (`outage.rs`). At start, path scans left `RUNNING` by a crash are queued again once; other kinds, and a second interruption, are marked interrupted.
 
 **Finishing** goes through `scan::finish`, which writes the outcome only if the job is still open and reports `Saved`, `AlreadyFinished` or `Failed`. Detections also land in a `detections` table for the Detections page and the dashboard. Then come the audit entry, a structured log line with a stable `event` field, metrics and, for detections and failures, an alert.
 
@@ -134,7 +134,7 @@ These read what the host already produces and feed the Timeline, Coverage page a
 - **Integrity**: AIDE and rkhunter report files, mounted read-only. Every new run is stored and a run with findings alerts. With `host-setup`, Palisade can also start the fixed check units and switch their timers through polkit, still unprivileged.
 - **Falco**: follows the JSON alert file; Error and worse notify, throttled per rule and host.
 - **CrowdSec**: signs in to a Local API as a watcher and keeps alerts and decisions in memory (nothing in the database). Admins add or remove bans; very wide ranges and their own address are refused.
-- **Firewall**: reads each host's nftables through a snapshot unit and writes only its own table through an apply unit. The unit tests the plan in an empty network namespace and rolls back after 90 s unless Palisade reconnects.
+- **Firewall**: reads each host's nftables through a snapshot unit and writes only its own table through an apply unit. The unit tests the plan in an empty network namespace and rolls back after 90 s unless Palisade reconnects. On agents that reconnect is the agent's own outgoing connection, which inbound rules never block, so the agent checks plans against its SSH port and `AGENT_FIREWALL_PROTECT` instead. Firewall writes need Advanced features on.
 - **Timeline**: merges all of the above with detections. Two different sensors on one host within an hour make an incident, logged and notified once.
 
 ## Alerts and observability
@@ -154,7 +154,7 @@ These read what the host already produces and feed the Timeline, Coverage page a
 
 ## Image and deployment
 
-A static musl build on `rust:1-alpine`, shipped on `gcr.io/distroless/static-debian12:nonroot`: no shell, no package manager, no libc, no OpenSSL. It runs as UID 10001 in a read-only container with every capability dropped and a memory limit; only `/app/data` is writable. clamd runs in its own container (`clamav/clamav`) or wherever you already have it. Compose files use `:latest`; every build also gets a short commit tag for rollback, and releases add `:X.Y.Z` and `:X.Y`.
+A static musl binary (cross-compiled in CI for amd64 and arm64, or built on `rust:1-alpine` by `docker build .`), shipped on `gcr.io/distroless/static-debian12:nonroot`: no shell, no package manager, no libc, no OpenSSL. It runs as UID 10001 in a read-only container with every capability dropped and a memory limit; only `/app/data` is writable. clamd runs in its own container (`clamav/clamav`) or wherever you already have it. Compose files use `:latest`; every build also gets a short commit tag for rollback, and releases add `:X.Y.Z` and `:X.Y`.
 
 ## clamctl and MCP
 

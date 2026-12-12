@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// 2: agents list the job kinds they run, the server can cancel running jobs.
+/// Optional fields with defaults (relay mode) extend 2 without a bump, so old and new sides still talk.
 pub const PROTOCOL: u32 = 2;
 /// Oldest agent protocol the server still talks to.
 pub const MIN_PROTOCOL: u32 = 1;
@@ -54,6 +55,45 @@ pub struct PollRequest {
     /// Job kinds this agent runs (protocol 2+).
     #[serde(default)]
     pub kinds: Vec<String>,
+    /// This host has no clamd and relays files to the server (its AGENT_RELAY); older agents omit it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relay: bool,
+}
+
+/// `POST /agent/v1/enroll`: trade an enrollment code for an agent token.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EnrollRequest {
+    /// The code's secret part (`pal_enroll_...`); a trailing `.fingerprint` is ignored.
+    pub code: String,
+    /// The name the agent asks for; a name set on the code wins.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Stable id of the host, so enrolling the same host again finds its agent.
+    pub host_id: String,
+    #[serde(default)]
+    pub version: String,
+    /// The agent's protocol; checked like a poll when sent.
+    #[serde(default)]
+    pub protocol: Option<u32>,
+    /// Replace the token of the agent this host already has.
+    #[serde(default)]
+    pub force: bool,
+    /// A random secret the agent made at its first enrollment and keeps (0600) next to
+    /// its host id; it proves a later `force` or a retry comes from the same host.
+    /// Same characters as a code (base64url). Older agents omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_secret: Option<String>,
+}
+
+/// 201 answer to an enrollment.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EnrollResponse {
+    pub agent_id: i64,
+    pub name: String,
+    pub token: String,
+    /// AGENT_ALLOW the admin suggested with the code; the host decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +111,36 @@ pub struct PollResponse {
     /// Running jobs to stop at once: cancelled on the server.
     #[serde(default)]
     pub cancel: Vec<String>,
+    /// For an agent in relay mode: whether and how it may relay right now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayGrant>,
+}
+
+/// What the server lets a relay agent send. The server checks every file again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayGrant {
+    pub allowed: bool,
+    /// Why not, when not allowed: one of the `RELAY_*` codes.
+    #[serde(default)]
+    pub code: Option<String>,
+    /// Largest file the server takes; bigger ones are reported as not scanned.
+    pub max_bytes: u64,
+    /// Files this agent may send at once.
+    pub concurrency: u32,
+}
+
+/// Header on `POST /agent/v1/relay/scan` with the relay wire version.
+pub const RELAY_HEADER: &str = "x-palisade-relay";
+/// Relay wire version: the body is the raw file, the answer a [`RelayReply`].
+pub const RELAY_VERSION: u32 = 1;
+
+/// Answer to a relayed file: a report, or a code saying why not.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct RelayReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<Report>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

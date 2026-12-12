@@ -19,13 +19,17 @@ use crate::app::AppState;
 use crate::auth::Role;
 use crate::db::audit::AuditEntry;
 use crate::db::now_ms;
-use crate::install::{self, Plan};
+use crate::install::{self, Cred, Plan};
+
+/// Where "Confirm it's you" returns to.
+const NEXT: &str = "/admin/agents/install";
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/admin/agents/install", get(page).post(generate))
         .route("/admin/agents/install/{code}/script", get(download))
-        .route("/install/{code}", get(fetch))
+        // POST only: link previewers and mail scanners fetch with GET and would use it up.
+        .route("/install/{code}", axum::routing::post(fetch))
 }
 
 /// Shown once, after the script is made.
@@ -41,6 +45,7 @@ pub struct Ready {
 #[template(path = "admin_install.html")]
 struct InstallPage {
     nav: Nav,
+    confirm: super::mfa::ConfirmView,
     f: install::Form,
     /// Whether this server serves its own certificate, so agents can pin it.
     can_pin: bool,
@@ -67,13 +72,14 @@ async fn page(
         Err(r) => return r,
     };
     let can_pin = cert(&st).is_some();
-    let mut f = install::Form::defaults(super::agents::server_url(&st, &headers, &uri));
+    let mut f = install::Form::defaults(super::agents::server_url_at(&st, &headers, Some(&uri)));
     if !can_pin {
         f.pin = None;
     }
     render(
         StatusCode::OK,
         &InstallPage {
+            confirm: super::mfa::confirm_view(&st, &s, &u, NEXT).await,
             nav: Nav::new("agents", &s, &u),
             f,
             can_pin,
@@ -107,11 +113,18 @@ async fn generate(
     let crt = cert(&st);
     let can_pin = crt.is_some();
     let mut nav = Nav::new("agents", &s, &me);
-    let show = |nav: Nav, f: install::Form, existing, preview, ready, status| {
+    let show = |nav: Nav,
+                confirm: super::mfa::ConfirmView,
+                f: install::Form,
+                existing,
+                preview,
+                ready,
+                status| {
         render(
             status,
             &InstallPage {
                 nav,
+                confirm,
                 f,
                 can_pin,
                 existing,
@@ -120,12 +133,21 @@ async fn generate(
             },
         )
     };
+    let confirm = super::mfa::confirm_view(&st, &s, &me, NEXT).await;
     let fingerprint = crt.as_deref().and_then(crate::tls::fingerprint);
     let plan = match Plan::from_form(&p.f, fingerprint) {
         Ok(plan) => plan,
         Err(e) => {
             nav.error = Some(e);
-            return show(nav, p.f, false, None, None, StatusCode::BAD_REQUEST);
+            return show(
+                nav,
+                confirm,
+                p.f,
+                false,
+                None,
+                None,
+                StatusCode::BAD_REQUEST,
+            );
         }
     };
     let Ok(agents) = st.db.list_agents().await else {
@@ -133,57 +155,121 @@ async fn generate(
     };
     let existing = agents.iter().find(|a| a.name == plan.name);
     if p.action != "create" {
-        let preview = Some(plan.script(None));
-        return show(nav, p.f, existing.is_some(), preview, None, StatusCode::OK);
+        let cred = if existing.is_some() && p.f.update.is_some() {
+            Cred::Keep
+        } else {
+            Cred::Preview
+        };
+        let preview = Some(plan.script(&cred));
+        return show(
+            nav,
+            confirm,
+            p.f,
+            existing.is_some(),
+            preview,
+            None,
+            StatusCode::OK,
+        );
     }
-    let secret = match existing {
-        Some(a) if p.f.replace.is_some() => match st.db.rotate_agent_secret(a.id).await {
-            Ok(Some(secret)) => {
-                audit(
-                    &st,
-                    &me,
-                    &info,
-                    "AGENT_ROTATE",
-                    format!("{} (installer)", a.name),
-                )
-                .await;
-                secret
-            }
-            _ => return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable."),
-        },
+    let cred = match existing {
+        // Changing what an enrolled host runs mints nothing: it keeps its own token.
+        Some(a) if p.f.update.is_some() => {
+            audit(
+                &st,
+                &me,
+                &info,
+                "AGENT_INSTALL_SCRIPT",
+                format!("{} (update, no new credential)", a.name),
+            )
+            .await;
+            Cred::Keep
+        }
         Some(_) => {
             nav.error = Some(format!(
-                "{} already exists. Tick Replace its token to set it up again, or pick another name.",
+                "{} already exists. Tick Update this agent to change what its host runs, or pick another name.",
                 plan.name
             ));
-            return show(nav, p.f, true, None, None, StatusCode::BAD_REQUEST);
+            return show(nav, confirm, p.f, true, None, None, StatusCode::BAD_REQUEST);
         }
         None => {
-            if agents.len() >= super::agents::MAX_AGENTS {
-                nav.error = Some(format!("At most {} agents.", super::agents::MAX_AGENTS));
-                return show(nav, p.f, false, None, None, StatusCode::BAD_REQUEST);
+            // A new agent gets a one-use code, which needs the same fresh confirmation as any code.
+            if !super::mfa::is_confirmed(&st, &s) {
+                nav.error = Some(
+                    "Confirm it's you first (at the top of this page), then create the script."
+                        .into(),
+                );
+                return show(
+                    nav,
+                    confirm,
+                    p.f,
+                    false,
+                    None,
+                    None,
+                    StatusCode::BAD_REQUEST,
+                );
             }
-            match st.db.create_agent(&plan.name, &me.username).await {
-                Ok((a, secret)) => {
+            let allow = plan.allow();
+            let made = crate::agent::enroll::create_code(
+                &st,
+                crate::agent::enroll::CodeRequest {
+                    uses: Some(1),
+                    ttl_minutes: Some(install::TTL_MS / 60_000),
+                    name: Some(&plan.name),
+                    allow: Some(&allow),
+                    created_by: &me.username,
+                    created_by_id: Some(&me.id),
+                    agent_id: None,
+                },
+            )
+            .await;
+            match made {
+                Ok((code, e)) => {
                     audit(
                         &st,
                         &me,
                         &info,
-                        "AGENT_CREATE",
-                        format!("{} (installer)", a.name),
+                        "AGENT_ENROLL_CODE_CREATE",
+                        format!("{}… for {} (installer script)", e.prefix, plan.name),
                     )
                     .await;
-                    secret
+                    // Unpinned (a reverse proxy serves HTTPS): drop the certificate part.
+                    let code = if plan.fingerprint.is_some() {
+                        code
+                    } else {
+                        code.split('.').next().unwrap_or_default().to_owned()
+                    };
+                    Cred::Code(code)
                 }
-                Err(_) => {
-                    nav.error = Some("That name is already taken.".into());
-                    return show(nav, p.f, true, None, None, StatusCode::BAD_REQUEST);
+                Err(m) => {
+                    nav.error = Some(m);
+                    return show(
+                        nav,
+                        confirm,
+                        p.f,
+                        false,
+                        None,
+                        None,
+                        StatusCode::BAD_REQUEST,
+                    );
                 }
             }
         }
     };
-    let script = plan.script(Some(&secret));
-    drop(secret);
+    audit(
+        &st,
+        &me,
+        &info,
+        "AGENT_INSTALL_SCRIPT",
+        format!(
+            "{}: allow {}; {}",
+            plan.name,
+            plan.allow(),
+            plan.components()
+        ),
+    )
+    .await;
+    let script = plan.script(&cred);
+    drop(cred);
     let code = st.installs.add(&plan.name, script, now_ms());
     tracing::info!(event = "agent.install_script", agent = %plan.name, by = %me.username, "install script made");
     let link = format!("{}/install/{code}", plan.server);
@@ -196,8 +282,8 @@ async fn generate(
             _ => None,
         };
         Some(match pin {
-            Some(pin) => format!("curl -fsSk --pinnedpubkey '{pin}' '{link}' | sudo bash"),
-            None => format!("curl -fsS '{link}' | sudo bash"),
+            Some(pin) => format!("curl -fsSk -X POST --pinnedpubkey '{pin}' '{link}' | sudo bash"),
+            None => format!("curl -fsS -X POST '{link}' | sudo bash"),
         })
     } else {
         None
@@ -209,7 +295,7 @@ async fn generate(
         download: format!("/admin/agents/install/{code}/script"),
         minutes: install::TTL_MS / 60_000,
     };
-    show(nav, p.f, false, None, Some(ready), StatusCode::OK)
+    show(nav, confirm, p.f, false, None, Some(ready), StatusCode::OK)
 }
 
 fn script_response(name: &str, script: String, attachment: bool) -> Response {

@@ -45,6 +45,10 @@ async fn app(extra: &[&str]) -> (Router, Arc<AppState>) {
         .await
         .expect("clear");
     let st = Arc::new(AppState::new(cli.config.clone(), db));
+    st.sealer
+        .prepare(&st.db, &std::env::temp_dir(), false)
+        .await
+        .expect("key");
     (router(st.clone(), &cli.config), st)
 }
 
@@ -130,7 +134,12 @@ async fn sign_in(app: &Router) -> axum::response::Response {
 async fn totp_and_recovery_codes() {
     let (app, st) = app(&[]).await;
     let res = sign_in(&app).await;
-    assert_eq!(res.headers()[header::LOCATION], "/dashboard", "no 2FA yet");
+    // An admin lands on Setup while it is not done (clamd is unreachable here).
+    assert_eq!(
+        res.headers()[header::LOCATION],
+        "/admin/setup",
+        "no 2FA yet"
+    );
     let session = pair(&cookies(&res)[0]);
 
     // Enrol: the page shows the key; confirm with a code from it.
@@ -434,7 +443,7 @@ async fn passkeys_register_sign_in_and_second_step() {
             .iter()
             .any(|c| c.starts_with("palisade_session=") && c.len() > 20)
     );
-    assert!(text(res).await.contains("/dashboard"));
+    assert!(text(res).await.contains("/admin/setup"));
     // Replaying the same answer fails (challenge spent).
     let res = app
         .clone()
@@ -806,6 +815,9 @@ async fn host_check_baselines_need_a_fresh_passkey() {
     }
 
     // Firewall plans need the same passkey; a plan that closes SSH to everyone is refused.
+    // Firewall writes are an Advanced feature (off by default).
+    st.advanced
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     use palisade::firewall::{Proto, Rule};
     let stepup = |host: String| {
         let app = app.clone();

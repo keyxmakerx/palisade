@@ -1,5 +1,6 @@
 //! Firewall page: each host's rules with their owners (read-only), what
-//! listens, and Palisade's own plan, applied with a passkey.
+//! listens, and Palisade's own plan, applied with a passkey. Changing the
+//! plan, applying and removing need "Advanced features" on.
 
 use std::sync::Arc;
 
@@ -85,8 +86,12 @@ struct FirewallPage {
     /// Shown inside the refreshed part, so a background check can show it.
     confirmed: bool,
     dir: String,
+    /// This server has the firewall folder mounted (else the page explains how).
+    dir_mounted: bool,
     /// The tool the host writes Palisade's plan through.
     backend: &'static str,
+    /// "Advanced features" is on: plan editing, apply and remove are offered.
+    advanced: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -294,7 +299,9 @@ async fn show(st: &AppState, mut nav: Nav, host: Option<i64>) -> Response {
             pending,
             confirmed,
             dir: crate::firewall::DIR.to_owned(),
+            dir_mounted: crate::firewall::dir().is_dir(),
             backend: s.backend(),
+            advanced: st.advanced(),
             nav,
         },
     )
@@ -343,6 +350,9 @@ async fn add_rule(
         Ok(x) => x,
         Err(r) => return r,
     };
+    if let Some(r) = super::settings::advanced_refusal(&st) {
+        return r;
+    }
     let host = match super::integrity::parse_host(&st, &f.host).await {
         Ok(h) => h,
         Err(m) => return result(&st, &s, &me, None, Err(m)).await,
@@ -407,6 +417,9 @@ async fn delete_rule(
         Ok(x) => x,
         Err(r) => return r,
     };
+    if let Some(r) = super::settings::advanced_refusal(&st) {
+        return r;
+    }
     let host = match super::integrity::parse_host(&st, &f.host).await {
         Ok(h) => h,
         Err(m) => return result(&st, &s, &me, None, Err(m)).await,
@@ -578,7 +591,7 @@ pub(super) async fn apply_plan(
         Some(id) => {
             queue(st, id, &Op::Apply { rules }, &me.username).await?;
             format!(
-                "Sent to {name}. The host rolls back in 90 s unless the agent confirms it still reaches this server."
+                "Sent to {name}. Nothing rolls back on an agent's host: the agent confirms over its own outgoing connection, which these rules never block. Check you can still reach {name} over SSH."
             )
         }
     };

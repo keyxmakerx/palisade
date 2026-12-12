@@ -133,8 +133,22 @@ pub async fn run(h: &HostSetup) -> anyhow::Result<()> {
         "unix:path={}",
         h.root.join("run/dbus/system_bus_socket").display()
     );
+    legacy::clean(&h.root, &bus, h.remove_legacy_firewall).await?;
     if h.remove {
         return remove(h, &bus).await;
+    }
+    if let Some(cmds) = legacy::rename_commands(&h.root, h.uid)? {
+        let res = imp::run_on_host(&bus, "palisade-host-setup-rename", &cmds).await?;
+        if res != "done" {
+            bail!(
+                "could not rename the host user clamv to palisade (usermod/groupmod: {res}); \
+                 usermod refuses while processes run as that user, so stop Palisade's containers \
+                 on this host and run host-setup again (journalctl -u palisade-host-setup-rename shows why)"
+            );
+        }
+        println!(
+            "Renamed the host user clamv to palisade with usermod, as the polkit rule now names it."
+        );
     }
     let (palisade, holder) = passwd(&h.root, h.uid);
     match (palisade, holder.as_deref()) {
@@ -173,7 +187,7 @@ pub async fn run(h: &HostSetup) -> anyhow::Result<()> {
                 .join(format!("palisade-{t}-check.timer.d")),
         )?;
     }
-    imp::reload(&bus, palisade.is_none().then_some(h.root.as_path())).await?;
+    imp::reload(&bus, palisade.is_none()).await?;
     if passwd(&h.root, h.uid).0 != Some(h.uid) {
         bail!(
             "systemd-sysusers did not add the palisade user; add it by hand with uid {}",
@@ -187,6 +201,19 @@ pub async fn run(h: &HostSetup) -> anyhow::Result<()> {
         println!("Note: {n}");
     }
     Ok(())
+}
+
+/// The first of `tool` in the host's usual sbin/bin folders, as a host path.
+fn host_tool(root: &Path, tool: &str) -> Option<String> {
+    ["usr/sbin", "sbin", "usr/bin", "bin"]
+        .iter()
+        .map(|d| format!("{d}/{tool}"))
+        .find(|rel| {
+            root.join(rel)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() || m.file_type().is_symlink())
+        })
+        .map(|rel| format!("/{rel}"))
 }
 
 /// polkit's version from dpkg where there is one, else whether rules.d exists.
@@ -259,9 +286,37 @@ fn notes(root: &Path) -> Vec<String> {
 }
 
 async fn remove(h: &HostSetup, bus: &str) -> anyhow::Result<()> {
-    imp::stop(bus).await;
+    imp::stop_timers(
+        bus,
+        &["palisade-aide-check.timer", "palisade-rkhunter-check.timer"],
+    )
+    .await;
+    // Keep the removal unit and its scripts unless it really ran, so it can be run again.
+    let firewall = if h.root.join(UNITS).join(FIREWALL_REMOVE).is_file() {
+        let res = imp::start_and_wait(bus, FIREWALL_REMOVE).await;
+        match &res {
+            Ok(r) if r == "done" => {
+                println!("Ran {FIREWALL_REMOVE}: Palisade's firewall rules are gone.")
+            }
+            Ok(r) => println!(
+                "{FIREWALL_REMOVE} ended with \"{r}\"; Palisade's firewall rules may still be in place."
+            ),
+            Err(e) => println!("Could not run {FIREWALL_REMOVE}: {e:#}"),
+        }
+        res.is_ok_and(|r| r == "done")
+    } else {
+        true
+    };
     println!("Removing from {}:", h.root.display());
+    let keep = |rel: &Path| !firewall && FIREWALL_REMOVE_FILES.iter().any(|f| rel.ends_with(f));
     for (rel, _, _) in files(h.uid) {
+        if keep(&rel) {
+            println!(
+                "  kept /{} (the firewall removal did not succeed)",
+                rel.display()
+            );
+            continue;
+        }
         match std::fs::remove_file(h.root.join(&rel)) {
             Ok(()) => println!("  /{}", rel.display()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -275,77 +330,476 @@ async fn remove(h: &HostSetup, bus: &str) -> anyhow::Result<()> {
                 .join(format!("palisade-{t}-check.timer.d/palisade-time.conf")),
         );
     }
-    imp::reload(bus, None).await?;
+    imp::reload(bus, false).await?;
+    if !firewall {
+        bail!(
+            "{FIREWALL_REMOVE} did not succeed, so it and its scripts stay; see journalctl -u {FIREWALL_REMOVE}, fix it and run host-setup --remove again"
+        );
+    }
     println!(
         "Done. The palisade user, /var/lib/palisade and the AIDE and rkhunter packages stay; remove them by hand if you want."
     );
     Ok(())
 }
 
+const FIREWALL_REMOVE: &str = "palisade-firewall-remove.service";
+/// The unit that takes the firewall rules away and the scripts it runs.
+const FIREWALL_REMOVE_FILES: [&str; 3] = [FIREWALL_REMOVE, "firewall-remove", "firewall-lib"];
+
+/// What host-setup installed before the project was renamed to Palisade
+/// (commit 72c95c8). Hosts set up then keep `clamv-*` units, the old polkit rule
+/// and possibly the `inet clamv` firewall table; an upgrade takes the units away.
+/// Only files that still carry one of the old project's exact header lines are touched.
+mod legacy {
+    use std::path::{Path, PathBuf};
+
+    use anyhow::{Context, bail};
+
+    const UNITS: &str = "etc/systemd/system";
+    const LIBEXEC: &str = "usr/local/libexec/clamv";
+    const POLKIT: &str = "etc/polkit-1/rules.d/50-clamv-host-checks.rules";
+    const SYSUSERS: &str = "etc/sysusers.d/clamv.conf";
+    pub const TIMERS: [&str; 2] = ["clamv-aide-check.timer", "clamv-rkhunter-check.timer"];
+    pub const FIREWALL_REMOVE: &str = "clamv-firewall-remove.service";
+    const UNIT_FILES: [&str; 10] = [
+        "clamv-timer-set.service",
+        "clamv-aide-check.service",
+        "clamv-aide-check.timer",
+        "clamv-aide-accept.service",
+        "clamv-rkhunter-check.service",
+        "clamv-rkhunter-check.timer",
+        "clamv-rkhunter-propupd.service",
+        "clamv-firewall-snapshot.service",
+        "clamv-firewall-apply.service",
+        "clamv-firewall-remove.service",
+    ];
+    /// Each old script with the header lines its versions carried (second line).
+    const SCRIPTS: [(&str, &[&str]); 6] = [
+        (
+            "aide-accept",
+            &[
+                "# Rebuild AIDE's database and make it the baseline; handles plain and gzipped databases.",
+            ],
+        ),
+        (
+            "firewall-lib",
+            &[
+                "# Shared by clamv's firewall units: write a checked plan through nftables, ufw or firewalld.",
+            ],
+        ),
+        (
+            "timer-set",
+            &[
+                "# Set when clamv's daily AIDE and rkhunter timers fire, from the times clamv asked for.",
+            ],
+        ),
+        (
+            "firewall-snapshot",
+            &["# Write what this host's firewall looks like, for clamv to read; changes nothing."],
+        ),
+        (
+            "firewall-apply",
+            &[
+                "# Load clamv's checked plan through nftables, ufw or firewalld; refuse anything else; roll back unless clamv confirms.",
+                "# Load clamv's own nftables table from plan.nft; refuse anything else; roll back unless clamv confirms.",
+            ],
+        ),
+        (
+            "firewall-remove",
+            &[
+                "# Remove what clamv wrote to this host's firewall (its nft table, its ufw and firewalld rules), and nothing else.",
+                "# Remove clamv's own nftables table, and nothing else.",
+            ],
+        ),
+    ];
+    const POLKIT_HEADERS: [&str; 2] = [
+        "// clamv may start its own host-check and firewall units and switch their timers, nothing else.",
+        "// clamv may start its own host-check units and switch their timers, nothing else.",
+    ];
+    const SYSUSERS_HEADER: &str =
+        "# clamv-webui's containers run as this uid; its polkit rule names this user.";
+    /// The user its sysusers file made: `u clamv <uid> "clamv-webui" - /usr/sbin/nologin`.
+    const GECOS: &str = "clamv-webui";
+    /// What the old firewall removal needs, kept until it has run: the unit and its two scripts.
+    const FIREWALL_FILES: [&str; 3] = [
+        "etc/systemd/system/clamv-firewall-remove.service",
+        "usr/local/libexec/clamv/firewall-remove",
+        "usr/local/libexec/clamv/firewall-lib",
+    ];
+
+    /// A regular file (not a link) one of whose first three lines passes `is_header`.
+    fn ours(p: &Path, is_header: impl Fn(&str) -> bool) -> bool {
+        if !p.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return false;
+        }
+        std::fs::read_to_string(p).is_ok_and(|t| t.lines().take(3).any(|l| is_header(l.trim_end())))
+    }
+
+    /// The old files present on this host, each checked to be the old project's own.
+    pub fn files(root: &Path) -> Vec<PathBuf> {
+        let mut v = Vec::new();
+        for u in UNIT_FILES {
+            let rel = Path::new(UNITS).join(u);
+            // Every old unit's first line was `# clamv: …` (install.sh checks `^# clamv:`).
+            if ours(&root.join(&rel), |l| l.starts_with("# clamv: ")) {
+                v.push(rel);
+            }
+        }
+        for t in ["aide", "rkhunter"] {
+            let rel = Path::new(UNITS).join(format!("clamv-{t}-check.timer.d/clamv-time.conf"));
+            if ours(&root.join(&rel), |l| l == "[Timer]") {
+                v.push(rel);
+            }
+        }
+        // `systemctl enable` links; only links to the old timers themselves.
+        for t in TIMERS {
+            let rel = Path::new(UNITS).join("timers.target.wants").join(t);
+            if std::fs::read_link(root.join(&rel))
+                .is_ok_and(|to| to.file_name().is_some_and(|n| n == t))
+            {
+                v.push(rel);
+            }
+        }
+        for (s, headers) in SCRIPTS {
+            let rel = Path::new(LIBEXEC).join(s);
+            if ours(&root.join(&rel), |l| headers.contains(&l)) {
+                v.push(rel);
+            }
+        }
+        if ours(&root.join(POLKIT), |l| POLKIT_HEADERS.contains(&l)) {
+            v.push(PathBuf::from(POLKIT));
+        }
+        if ours(&root.join(SYSUSERS), |l| l == SYSUSERS_HEADER) {
+            v.push(PathBuf::from(SYSUSERS));
+        }
+        v
+    }
+
+    /// Whether the old firewall removal unit and its scripts are all here.
+    fn can_remove_firewall(found: &[PathBuf]) -> bool {
+        FIREWALL_FILES
+            .iter()
+            .all(|f| found.iter().any(|p| p == Path::new(f)))
+    }
+
+    /// Stop the old timers and delete the old files. The old firewall rules (the
+    /// `inet clamv` table, ufw rules commented "clamv", recorded firewalld rules)
+    /// stay, with the old unit that removes them, unless `remove_firewall` asks
+    /// for them to go: removing them silently would open ports the old plan closed.
+    /// Does nothing on hosts that never had them, so it is safe to run every time.
+    pub async fn clean(root: &Path, bus: &str, remove_firewall: bool) -> anyhow::Result<()> {
+        let found = files(root);
+        if found.is_empty() {
+            if remove_firewall {
+                println!(
+                    "--remove-legacy-firewall: the old {FIREWALL_REMOVE} is not on this host, so nothing was removed; if an old inet clamv table is still loaded, remove it with: nft delete table inet clamv"
+                );
+            }
+            return Ok(());
+        }
+        println!("Removing what host-setup installed before the rename to Palisade:");
+        super::imp::stop_timers(bus, &TIMERS).await;
+        let result = if remove_firewall && can_remove_firewall(&found) {
+            Some(
+                super::imp::start_and_wait(bus, FIREWALL_REMOVE)
+                    .await
+                    .map_err(|e| format!("{e:#}")),
+            )
+        } else {
+            None
+        };
+        let done = finish(root, &found, remove_firewall, result);
+        super::imp::reload(bus, false).await?;
+        done
+    }
+
+    /// Delete the old files, keeping the firewall removal unit and its scripts
+    /// unless its run (`result`, the systemd job result) succeeded.
+    pub fn finish(
+        root: &Path,
+        found: &[PathBuf],
+        remove_firewall: bool,
+        result: Option<Result<String, String>>,
+    ) -> anyhow::Result<()> {
+        let removed = matches!(&result, Some(Ok(r)) if r == "done");
+        let keep = |p: &PathBuf| !removed && FIREWALL_FILES.iter().any(|f| p == Path::new(f));
+        for rel in found.iter().filter(|p| !keep(p)) {
+            match std::fs::remove_file(root.join(rel)) {
+                Ok(()) => println!("  /{}", rel.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("remove /{}", rel.display())),
+            }
+        }
+        // Empty folders it made; anything else in them stays.
+        for d in [
+            format!("{UNITS}/clamv-aide-check.timer.d"),
+            format!("{UNITS}/clamv-rkhunter-check.timer.d"),
+            LIBEXEC.to_owned(),
+        ] {
+            let _ = std::fs::remove_dir(root.join(d));
+        }
+        let kept = found.iter().any(keep);
+        match result {
+            Some(Ok(r)) if r == "done" => println!(
+                "  ran {FIREWALL_REMOVE}: the old inet clamv table and the old project's ufw and firewalld rules are gone; apply your plan again from the Firewall page if you used one"
+            ),
+            Some(Ok(r)) => bail!(
+                "{FIREWALL_REMOVE} ended with \"{r}\", so the old firewall rules may still be in place; it and its scripts were kept: see journalctl -u {FIREWALL_REMOVE}, then run host-setup --remove-legacy-firewall again"
+            ),
+            Some(Err(e)) => bail!(
+                "could not run {FIREWALL_REMOVE} ({e}), so the old firewall rules are still in place; it and its scripts were kept: run host-setup --remove-legacy-firewall again"
+            ),
+            None if kept => println!(
+                "Kept the old firewall rules (nft table inet clamv, ufw rules commented clamv, firewalld rules listed in /var/lib/clamv/firewall) and {FIREWALL_REMOVE}, so no port opens on upgrade. To remove them: run host-setup again with --remove-legacy-firewall."
+            ),
+            None if remove_firewall => println!(
+                "--remove-legacy-firewall: the old {FIREWALL_REMOVE} or its scripts are missing, so nothing was removed; if an old inet clamv table is still loaded, remove it with: nft delete table inet clamv"
+            ),
+            None => {}
+        }
+        if root.join("var/lib/clamv").exists() {
+            println!(
+                "Note: /var/lib/clamv holds the old snapshots and timer choices{}; remove it by hand once you no longer need it.",
+                if kept {
+                    " and the record of the old firewall rules"
+                } else {
+                    ""
+                }
+            );
+        }
+        Ok(())
+    }
+
+    /// The host commands that rename the old `clamv` system user (and its primary
+    /// group) to `palisade`, keeping the uid, so files it owns keep working. They
+    /// run on the host itself (usermod/groupmod take the passwd lock, keep SELinux
+    /// labels and update member lists). Only the user the old sysusers file made
+    /// (comment clamv-webui, uid `uid`) is renamed, and only when no `palisade`
+    /// user or group exists. Nothing is edited here.
+    pub fn rename_commands(root: &Path, uid: u32) -> anyhow::Result<Option<Vec<Vec<String>>>> {
+        let etc = root.join("etc");
+        let passwd = std::fs::read_to_string(etc.join("passwd")).unwrap_or_default();
+        let group = std::fs::read_to_string(etc.join("group")).unwrap_or_default();
+        let name = |l: &str| l.split(':').next().unwrap_or("").to_owned();
+        if passwd
+            .lines()
+            .chain(group.lines())
+            .any(|l| name(l) == "palisade")
+        {
+            return Ok(None);
+        }
+        let Some(gid) = passwd.lines().find_map(|l| {
+            let f: Vec<&str> = l.split(':').collect();
+            (f.len() == 7 && f[0] == "clamv" && f[2] == uid.to_string() && f[4] == GECOS)
+                .then(|| f[3].to_owned())
+        }) else {
+            return Ok(None);
+        };
+        let tool = |t: &str| {
+            super::host_tool(root, t).with_context(|| {
+                format!(
+                    "the host user clamv (uid {uid}) must become palisade, but {t} is not on this host; \
+                     run usermod -l palisade clamv and groupmod -n palisade clamv on the host, then host-setup again"
+                )
+            })
+        };
+        let mut cmds = vec![vec![
+            tool("usermod")?,
+            "-l".into(),
+            "palisade".into(),
+            "clamv".into(),
+        ]];
+        let group_is_users = group.lines().any(|l| {
+            let f: Vec<&str> = l.split(':').collect();
+            f.len() >= 3 && f[0] == "clamv" && f[2] == gid
+        });
+        if group_is_users {
+            cmds.push(vec![
+                tool("groupmod")?,
+                "-n".into(),
+                "palisade".into(),
+                "clamv".into(),
+            ]);
+        }
+        Ok(Some(cmds))
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
+    use std::pin::Pin;
+    use std::time::Duration;
+
+    use anyhow::Context;
+    use futures_core::Stream;
+    use zbus::{OwnedObjectPath, Variant};
+
     const DEST: &str = "org.freedesktop.systemd1";
     const PATH: &str = "/org/freedesktop/systemd1";
     const MANAGER: &str = "org.freedesktop.systemd1.Manager";
+    /// How long a unit may take before host-setup stops waiting for it.
+    const JOB_WAIT: Duration = Duration::from_secs(120);
 
     async fn connect(bus: &str) -> anyhow::Result<zbus::Connection> {
         Ok(zbus::connection::Builder::address(bus).build().await?)
     }
 
-    /// Reload systemd; with a root, also run systemd-sysusers and wait for the user.
-    pub async fn reload(bus: &str, sysusers: Option<&std::path::Path>) -> anyhow::Result<()> {
+    /// Call a Manager method that queues a job and wait for its result
+    /// (done, failed, timeout, canceled, dependency, skipped).
+    async fn job<B>(c: &zbus::Connection, method: &str, body: &B) -> anyhow::Result<String>
+    where
+        B: serde::Serialize + zbus::DynamicType,
+    {
+        // Listen before asking, so a quick job cannot end unseen.
+        let rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender(DEST)
+            .interface(MANAGER)
+            .member("JobRemoved")
+            .path(PATH)
+            .build()?;
+        let mut stream = zbus::MessageStream::for_match_rule(rule, c, None).await?;
+        c.call_method(Some(DEST), PATH, Some(MANAGER), "Subscribe", &())
+            .await
+            .context("subscribe to systemd")?;
+        let reply = c
+            .call_method(Some(DEST), PATH, Some(MANAGER), method, body)
+            .await
+            .with_context(|| format!("systemd {method}"))?;
+        let ours: OwnedObjectPath = reply.body().deserialize()?;
+        let wait = async {
+            while let Some(m) = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await
+            {
+                let Ok(m) = m else { continue };
+                let Ok((_, path, _, result)) = m
+                    .body()
+                    .deserialize::<(u32, OwnedObjectPath, String, String)>()
+                else {
+                    continue;
+                };
+                if path == ours {
+                    return Ok(result);
+                }
+            }
+            anyhow::bail!("the system bus closed before systemd answered")
+        };
+        tokio::time::timeout(JOB_WAIT, wait)
+            .await
+            .context("systemd did not finish the job in 120 s")?
+    }
+
+    /// Start one unit and wait for its job result.
+    pub async fn start_and_wait(bus: &str, unit: &str) -> anyhow::Result<String> {
+        let c = connect(bus).await?;
+        job(&c, "StartUnit", &(unit, "replace")).await
+    }
+
+    /// Run fixed commands one after another on the host as a transient oneshot
+    /// unit (like systemd-run), so they see the host's own files, locks and
+    /// SELinux policy; the result is the job's.
+    pub async fn run_on_host(
+        bus: &str,
+        name: &str,
+        cmds: &[Vec<String>],
+    ) -> anyhow::Result<String> {
+        let c = connect(bus).await?;
+        job(&c, "StartTransientUnit", &transient(name, cmds)).await
+    }
+
+    type Props<'a> = Vec<(&'static str, Variant<'a>)>;
+
+    /// StartTransientUnit's arguments: name, mode, properties, aux units.
+    pub fn transient(
+        name: &str,
+        cmds: &[Vec<String>],
+    ) -> (
+        String,
+        &'static str,
+        Props<'static>,
+        Vec<(&'static str, Props<'static>)>,
+    ) {
+        let exec: Vec<(String, Vec<String>, bool)> = cmds
+            .iter()
+            .map(|argv| (argv[0].clone(), argv.clone(), false))
+            .collect();
+        let props = vec![
+            (
+                "Description",
+                Variant::new("Palisade host-setup: rename clamv to palisade"),
+            ),
+            ("Type", Variant::new("oneshot")),
+            ("ExecStart", Variant::from(exec)),
+            ("CollectMode", Variant::new("inactive-or-failed")),
+        ];
+        (format!("{name}.service"), "fail", props, Vec::new())
+    }
+
+    /// Reload systemd; when asked, also run systemd-sysusers and wait for it.
+    pub async fn reload(bus: &str, sysusers: bool) -> anyhow::Result<()> {
         let c = connect(bus).await?;
         c.call_method(Some(DEST), PATH, Some(MANAGER), "Reload", &())
             .await?;
         println!("Reloaded systemd.");
-        if let Some(root) = sysusers {
-            c.call_method(
-                Some(DEST),
-                PATH,
-                Some(MANAGER),
-                "RestartUnit",
-                &("systemd-sysusers.service", "replace"),
-            )
-            .await?;
-            // RestartUnit returns once queued; give the oneshot a moment.
-            for _ in 0..20 {
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                if std::fs::read_to_string(root.join("etc/passwd"))
-                    .is_ok_and(|p| p.lines().any(|l| l.starts_with("palisade:")))
-                {
-                    break;
-                }
+        if sysusers {
+            let res = job(&c, "RestartUnit", &("systemd-sysusers.service", "replace")).await?;
+            if res != "done" {
+                anyhow::bail!("systemd-sysusers ended with \"{res}\"");
             }
             println!("Ran systemd-sysusers.");
         }
         Ok(())
     }
 
-    /// Stop the timers and take Palisade's firewall table away before the units go.
-    pub async fn stop(bus: &str) {
-        let Ok(c) = connect(bus).await else {
-            return;
+    /// Stop and disable timers; a failure is shown, the files go anyway.
+    pub async fn stop_timers(bus: &str, timers: &[&str]) {
+        let c = match connect(bus).await {
+            Ok(c) => c,
+            Err(e) => {
+                println!(
+                    "  could not reach systemd to stop {}: {e:#}",
+                    timers.join(", ")
+                );
+                return;
+            }
         };
-        for (m, u) in [
-            ("StopUnit", "palisade-aide-check.timer"),
-            ("StopUnit", "palisade-rkhunter-check.timer"),
-            ("StartUnit", "palisade-firewall-remove.service"),
-        ] {
-            let _ = c
-                .call_method(Some(DEST), PATH, Some(MANAGER), m, &(u, "replace"))
-                .await;
+        for t in timers {
+            match job(&c, "StopUnit", &(*t, "replace")).await {
+                Ok(r) if r == "done" => {}
+                Ok(r) => println!("  stopping {t} ended with \"{r}\""),
+                Err(e) if format!("{e:#}").contains("NoSuchUnit") => {}
+                Err(e) => println!("  could not stop {t}: {e:#}"),
+            }
+            if let Err(e) = c
+                .call_method(
+                    Some(DEST),
+                    PATH,
+                    Some(MANAGER),
+                    "DisableUnitFiles",
+                    &(vec![*t], false),
+                )
+                .await
+            {
+                println!("  could not disable {t}: {e}");
+            }
         }
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 mod imp {
-    pub async fn reload(_: &str, _: Option<&std::path::Path>) -> anyhow::Result<()> {
+    pub async fn reload(_: &str, _: bool) -> anyhow::Result<()> {
         anyhow::bail!("host-setup is Linux only")
     }
 
-    pub async fn stop(_: &str) {}
+    pub async fn start_and_wait(_: &str, _: &str) -> anyhow::Result<String> {
+        anyhow::bail!("host-setup is Linux only")
+    }
+
+    pub async fn run_on_host(_: &str, _: &str, _: &[Vec<String>]) -> anyhow::Result<String> {
+        anyhow::bail!("host-setup is Linux only")
+    }
+
+    pub async fn stop_timers(_: &str, _: &[&str]) {}
 }
 
 #[cfg(test)]
@@ -408,6 +862,261 @@ mod tests {
         .expect("status");
         assert!(polkit_ok(&d).is_ok());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn tmp_root(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("palisade-{tag}-{}", crate::db::new_id()));
+        std::fs::create_dir_all(d.join("etc/systemd/system/timers.target.wants")).expect("dirs");
+        d
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn transient_unit_matches_systemds_signature() {
+        use zbus::DynamicType;
+        let cmds = vec![vec![
+            "/usr/sbin/usermod".to_owned(),
+            "-l".into(),
+            "palisade".into(),
+            "clamv".into(),
+        ]];
+        let body = imp::transient("x", &cmds);
+        assert_eq!(body.signature().to_string(), "(ssa(sv)a(sa(sv)))");
+        let exec = &body
+            .2
+            .iter()
+            .find(|(k, _)| *k == "ExecStart")
+            .expect("exec")
+            .1;
+        assert_eq!(exec.value_signature().to_string(), "a(sasb)");
+    }
+
+    fn put(d: &Path, rel: &str, body: &str) {
+        let p = d.join(rel);
+        std::fs::create_dir_all(p.parent().expect("parent")).expect("dir");
+        std::fs::write(p, body).expect("write");
+    }
+
+    #[test]
+    fn finds_only_the_old_projects_own_files() {
+        let d = tmp_root("legacy");
+        assert!(
+            legacy::files(&d).is_empty(),
+            "a clean host has nothing to do"
+        );
+        put(
+            &d,
+            "etc/systemd/system/clamv-aide-check.timer",
+            "# clamv: daily AIDE check; clamv turns it on or off, clamv sets its time with a drop-in.\n[Timer]\n",
+        );
+        put(
+            &d,
+            "etc/systemd/system/clamv-firewall-remove.service",
+            "# clamv: remove only what clamv wrote to the firewall; one fixed script, no traffic.\n[Service]\n",
+        );
+        // Someone else's unit that happens to share a name is left alone, even when it says clamv.
+        put(
+            &d,
+            "etc/systemd/system/clamv-timer-set.service",
+            "# my own unit, not clamv's\n[Service]\n",
+        );
+        put(
+            &d,
+            "etc/systemd/system/clamv-aide-check.timer.d/clamv-time.conf",
+            "[Timer]\nOnCalendar=\n",
+        );
+        put(
+            &d,
+            "usr/local/libexec/clamv/firewall-remove",
+            "#!/bin/sh\n# Remove what clamv wrote to this host's firewall (its nft table, its ufw and firewalld rules), and nothing else.\n",
+        );
+        put(
+            &d,
+            "usr/local/libexec/clamv/timer-set",
+            "#!/bin/sh\n# my clamv timer helper\n",
+        );
+        put(
+            &d,
+            "etc/polkit-1/rules.d/50-clamv-host-checks.rules",
+            "// clamv may start its own host-check and firewall units and switch their timers, nothing else.\n",
+        );
+        put(
+            &d,
+            "etc/sysusers.d/clamv.conf",
+            "# clamv-webui's containers run as this uid; its polkit rule names this user.\nu clamv 10001 \"clamv-webui\" - /usr/sbin/nologin\n",
+        );
+        std::os::unix::fs::symlink(
+            "/etc/systemd/system/clamv-aide-check.timer",
+            d.join("etc/systemd/system/timers.target.wants/clamv-aide-check.timer"),
+        )
+        .expect("link");
+        let mut got: Vec<String> = legacy::files(&d)
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                "etc/polkit-1/rules.d/50-clamv-host-checks.rules",
+                "etc/systemd/system/clamv-aide-check.timer",
+                "etc/systemd/system/clamv-aide-check.timer.d/clamv-time.conf",
+                "etc/systemd/system/clamv-firewall-remove.service",
+                "etc/systemd/system/timers.target.wants/clamv-aide-check.timer",
+                "etc/sysusers.d/clamv.conf",
+                "usr/local/libexec/clamv/firewall-remove",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// An old host with the firewall removal unit, its scripts and one timer.
+    fn old_host(tag: &str) -> PathBuf {
+        let d = tmp_root(tag);
+        put(
+            &d,
+            "etc/systemd/system/clamv-firewall-remove.service",
+            "# clamv: remove only what clamv wrote to the firewall; one fixed script, no traffic.\n",
+        );
+        put(
+            &d,
+            "etc/systemd/system/clamv-aide-check.timer",
+            "# clamv: daily AIDE check; clamv turns it on or off, clamv sets its time with a drop-in.\n",
+        );
+        put(
+            &d,
+            "usr/local/libexec/clamv/firewall-remove",
+            "#!/bin/sh\n# Remove what clamv wrote to this host's firewall (its nft table, its ufw and firewalld rules), and nothing else.\n",
+        );
+        put(
+            &d,
+            "usr/local/libexec/clamv/firewall-lib",
+            "# Shared by clamv's firewall units: write a checked plan through nftables, ufw or firewalld.\n",
+        );
+        d
+    }
+
+    #[test]
+    fn upgrade_keeps_the_old_firewall_rules_unless_asked() {
+        let removal = [
+            "etc/systemd/system/clamv-firewall-remove.service",
+            "usr/local/libexec/clamv/firewall-remove",
+            "usr/local/libexec/clamv/firewall-lib",
+        ];
+        // Default: the timer goes, the removal unit and its scripts stay (nothing ran).
+        let d = old_host("keep-fw");
+        let found = legacy::files(&d);
+        assert_eq!(found.len(), 4);
+        legacy::finish(&d, &found, false, None).expect("finish");
+        assert!(!d.join("etc/systemd/system/clamv-aide-check.timer").exists());
+        for f in removal {
+            assert!(d.join(f).is_file(), "{f} must stay");
+        }
+        // A later run still finds them, so --remove-legacy-firewall works then.
+        assert_eq!(legacy::files(&d).len(), 3);
+        let _ = std::fs::remove_dir_all(&d);
+
+        // Asked, but the unit failed or could not run: report it and keep the scripts.
+        for res in [Err("no bus".to_owned()), Ok("failed".to_owned())] {
+            let d = old_host("fail-fw");
+            let found = legacy::files(&d);
+            let e = legacy::finish(&d, &found, true, Some(res)).expect_err("must fail");
+            assert!(e.to_string().contains("kept"), "{e}");
+            for f in removal {
+                assert!(d.join(f).is_file(), "{f} must stay after a failed removal");
+            }
+            assert!(!d.join("etc/systemd/system/clamv-aide-check.timer").exists());
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        // Asked and it ran: everything goes.
+        let d = old_host("done-fw");
+        let found = legacy::files(&d);
+        legacy::finish(&d, &found, true, Some(Ok("done".into()))).expect("finish");
+        assert!(legacy::files(&d).is_empty());
+        assert!(!d.join("usr/local/libexec/clamv").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn renames_the_old_service_user_with_usermod_only() {
+        let d = tmp_root("rename");
+        let passwd =
+            "root:x:0:0::/root:/bin/sh\nclamv:x:10001:10001:clamv-webui:/:/usr/sbin/nologin\n";
+        let group = "root:x:0:\nclamv:x:10001:\nadm:x:4:clamv\n";
+        let shadow = "root:*:1::::::\nclamv:!*:20000::::::\n";
+        std::fs::write(d.join("etc/passwd"), passwd).expect("passwd");
+        std::fs::write(d.join("etc/group"), group).expect("group");
+        std::fs::write(d.join("etc/shadow"), shadow).expect("shadow");
+        // No usermod on this host: refuse with a clear message rather than edit files by hand.
+        let e = legacy::rename_commands(&d, 10001).expect_err("no usermod");
+        assert!(e.to_string().contains("usermod -l palisade clamv"), "{e}");
+        std::fs::create_dir_all(d.join("usr/sbin")).expect("sbin");
+        for t in ["usermod", "groupmod"] {
+            std::fs::write(d.join("usr/sbin").join(t), "").expect("tool");
+        }
+        // Wrong uid: not the one Palisade runs as, so not ours to rename.
+        assert!(legacy::rename_commands(&d, 10002).expect("other").is_none());
+        assert_eq!(
+            legacy::rename_commands(&d, 10001).expect("rename"),
+            Some(vec![
+                vec![
+                    "/usr/sbin/usermod".to_owned(),
+                    "-l".into(),
+                    "palisade".into(),
+                    "clamv".into()
+                ],
+                vec![
+                    "/usr/sbin/groupmod".to_owned(),
+                    "-n".into(),
+                    "palisade".into(),
+                    "clamv".into()
+                ],
+            ])
+        );
+        // Nothing was written: the host's own tools do the edit, under its passwd lock.
+        assert_eq!(
+            std::fs::read_to_string(d.join("etc/passwd")).expect("r"),
+            passwd
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.join("etc/group")).expect("r"),
+            group
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.join("etc/shadow")).expect("r"),
+            shadow
+        );
+        // A group clamv with another gid than the user's is not renamed.
+        std::fs::write(d.join("etc/group"), "clamv:x:20000:\n").expect("group");
+        assert_eq!(
+            legacy::rename_commands(&d, 10001)
+                .expect("rename")
+                .map(|c| c.len()),
+            Some(1)
+        );
+        // Once palisade exists there is nothing to do.
+        std::fs::write(
+            d.join("etc/passwd"),
+            "palisade:x:10001:10001:clamv-webui:/:/usr/sbin/nologin\n",
+        )
+        .expect("passwd");
+        assert!(legacy::rename_commands(&d, 10001).expect("again").is_none());
+        // A clamv user someone made by hand (no clamv-webui comment) is not touched.
+        let d2 = tmp_root("rename2");
+        std::fs::write(
+            d2.join("etc/passwd"),
+            "clamv:x:10001:10001::/home/clamv:/bin/sh\n",
+        )
+        .expect("passwd");
+        assert!(
+            legacy::rename_commands(&d2, 10001)
+                .expect("hand made")
+                .is_none()
+        );
+        assert_eq!(super::passwd(&d2, 10001), (None, Some("clamv".into())));
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&d2);
     }
 
     #[test]

@@ -1,4 +1,7 @@
 # syntax=docker/dockerfile:1
+# build: compile here, for any one platform. prebuilt: use the release binaries in dist/ (CI, multi-arch).
+ARG PALISADE_BINARY=build
+
 # ---- build ----
 # Static musl binary: the runtime image then needs no libc, libgcc or OpenSSL.
 FROM rust:1-alpine AS build
@@ -14,12 +17,27 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     install -D -m 0555 target/release/palisade /out/palisade && \
     install -d -m 0700 /out/data
 
+# ---- prebuilt: the static binary CI built for this platform, checked against its sum ----
+# Runs on the build machine; nothing is emulated.
+FROM --platform=$BUILDPLATFORM alpine:3 AS prebuilt
+ARG TARGETARCH
+WORKDIR /dist
+COPY dist/ ./
+RUN case "$TARGETARCH" in amd64) a=x86_64 ;; arm64) a=aarch64 ;; \
+      *) echo "no prebuilt palisade binary for $TARGETARCH" >&2; exit 1 ;; esac && \
+    sha256sum -c "palisade-$a.sha256" && \
+    install -D -m 0555 "palisade-$a" /out/palisade && \
+    install -d -m 0700 /out/data
+
+FROM ${PALISADE_BINARY} AS bin
+
 # ---- runtime: no shell, no package manager, no shared libraries ----
 FROM gcr.io/distroless/static-debian12:nonroot
 WORKDIR /app
-COPY --from=build --chown=0:0 /out/palisade /app/palisade
+COPY --from=bin --chown=0:0 /out/palisade /app/palisade
 # Same UID/GID as the Java image, so existing volumes keep working.
-COPY --from=build --chown=10001:10001 /out/data /app/data
+# A fresh named volume mounted here starts with this owner and mode, so compose needs no chown.
+COPY --from=bin --chown=10001:10001 /out/data /app/data
 VOLUME ["/app/data"]
 USER 10001:10001
 ENV LISTEN_ADDR=0.0.0.0:8080 DATA_DIR=/app/data

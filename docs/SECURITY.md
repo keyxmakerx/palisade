@@ -10,7 +10,7 @@ A read-only audit of `main` at `5715cd5` covered every file under `auth/` and th
 - Form sign-in, HTTP Basic and password change go through one throttled check. Basic is refused for accounts with a second factor.
 - CSP without inline script or style, `frame-ancestors 'none'`, cookies `HttpOnly; SameSite=Strict`.
 - Every signed-in state-changing UI handler checks the session CSRF token, on top of a same-origin check on every unsafe request.
-- Session ids, API tokens, agent tokens and recovery codes are stored as SHA-256 only. TOTP seeds are AES-256-GCM sealed and bound to their user. No log line carries a secret.
+- Session ids, API tokens, agent tokens and recovery codes are stored as SHA-256 only. TOTP seeds and the URLs and tokens of alert destinations added in the UI are AES-256-GCM sealed with `SECRET_KEY_FILE` and bound to their row ([details](#sealed-secrets-and-the-secret-key)). No log line carries a secret.
 - Passkey and OIDC checks: single-use challenges, origin, RP hash, user verification, counter, PKCE, state bound to the browser, nonce, issuer, audience, algorithm list.
 - API tokens act only within the scopes they were given when created, and are stored as SHA-256 only.
 
@@ -38,7 +38,13 @@ A stolen session cookie alone cannot add its own sign-in method or make a new ad
 - turning on an authenticator app,
 - adding or removing a passkey,
 - creating an admin, raising someone's role or re-enabling them,
-- resetting someone's password or second factors.
+- resetting someone's password or second factors,
+- issuing an API token (in the UI, or `POST /api/v1/tokens` from a browser session),
+- adding an agent or giving one a new token,
+- allowing an agent to relay its files to this server, or turning that off.
+
+`POST /api/v1/tokens` with HTTP Basic needs no separate confirmation: the password on that request is the proof, and Basic is refused for accounts with a second factor anyway.
+- adding, changing or removing an alert destination (it receives detection details).
 
 What counts as confirmation: a current authenticator code (if you have one), else your password, else your directory password (LDAP). SSO users sign in again at the provider, which is asked for a fresh login (`prompt=login`, `max_age=0`) and must return a recent `auth_time`. Confirmations are kept in memory, so a restart forgets them.
 
@@ -52,9 +58,61 @@ What counts as confirmation: a current authenticator code (if you have one), els
 
 - `REQUIRE_ADMIN_2FA=true` (also on the Settings page) sends an admin with a local password and no second factor to Account until they add one. SSO and LDAP admins are exempt: their provider's policy applies.
 - API tokens stop working when the admin who made them is deleted, disabled, demoted or changes their password.
+- A token remembers its creator's user id, not just the name, so deleting `bob` and making a new `bob` does not bring `bob`'s old tokens back. Each request checks that this user still exists, is enabled and is an admin.
+- Palisade cannot see an account removed at an SSO provider or LDAP directory. A token made by an SSO or LDAP admin therefore works only while that admin has signed in there within `SSO_TOKEN_IDLE_DAYS` (default 30). Disable the user in Palisade to stop their tokens at once.
+- Tokens from before this rule (migration 0003) are tied to their creator only if that account already existed when the token was made. Any other old token stays refused; issue a new one. Admin > API tokens marks refused tokens as inactive and says why.
+
+## Firewall and CrowdSec bans
+
+- Changing the firewall plan, applying it, removing Palisade's table and adding or removing CrowdSec decisions are Advanced features, off by default (`ADVANCED_FEATURES` or Admin > Settings). With them off, those actions are hidden and refused with HTTP 403; the read-only views stay.
+- The 90 s rollback protects only this server, where the confirmation comes from your browser. On an agent's host it does not: the agent confirms over its own outgoing connection, which inbound rules never block. Instead the agent refuses any plan that closes its real SSH port (read from its `sshd_config`) to everyone, or touches a port in `AGENT_FIREWALL_PROTECT`. If it cannot read `sshd_config` and `AGENT_FIREWALL_PROTECT` is not set, it refuses every plan.
+- "Protect this server" and "Protect this host" are admin-only form posts with the form token, and each press is audited (`PROTECT_SERVER`, `PROTECT_HOST`). They only add schedules and a watched folder inside `SCAN_ROOTS`. The watched folder is only the one the page offered; any other posted path is ignored.
+
+## Agent enrollment
+
+- An enrollment code is `pal_enroll_` plus 256 random bits. Only its SHA-256 is stored; the page and the API show it once. It works for a set number of hosts (default 1, at most 100) and a set time (default 60 minutes, at most 24 hours), and can be revoked.
+- When the server has its own TLS certificate, the code ends in `.` and that certificate's SHA-256. The agent checks the server against it during the TLS handshake, before it sends the code, so nothing is trusted on first use.
+- Making a code needs an admin who confirmed it is them in the last few minutes, an admin over HTTP Basic, or an API token with the `agents:enroll` scope and no endpoint or path limits.
+- `POST /agent/v1/enroll` needs no login: the code is the credential. It allows 10 attempts a minute per address (IPv6 per /64) and 60 overall, answers the same for wrong, expired, used-up and revoked codes, and audits each outcome without the code or the token. A use is spent by one conditional database update, so two hosts can never share the last use. Replacing an existing agent's token (`--force`) needs the host secret the agent made at its first enrollment (only its hash is stored) or a one-use code an admin made from that agent's row with a fresh confirmation; a disabled or connected agent is never replaced. A retry after a lost answer gets a fresh token for the same agent only with the same code, host id and host secret, and only until the agent first connects.
+- Enrolling the same host again finds its agent. Only `--force` gives it a new token, and only while that agent is offline, so a copied host id cannot take over a running host.
+- A container that enrolled itself deletes its code file, or logs once that it should be deleted (a read-only mount). It never reads the code again while its token file exists, and stops instead of enrolling again when that file exists but cannot be read. The token, pin and host id are written at mode 0600 next to `AGENT_TOKEN_FILE` by a rename, never anywhere else.
+- The agent writes its token to a file with mode 0600, through a temporary file, and prints nothing secret. Commands on the page read the code from a file, never from the command line.
+
+## Relay mode
+
+An agent host without clamd can send its files to this server's clamd ([how](AGENTS.md#agents-without-their-own-clamd-relay-mode)). The server then sees the contents of every file that host scans.
+
+- Both sides opt in. The host sets `AGENT_RELAY=true`; the server never turns it on. An admin allows relay per agent, off by default. Changing it needs "Confirm it's you" and is audited (`AGENT_RELAY`). With either side off, nothing is sent and the job says why (`RELAY_NOT_ALLOWED`).
+- Contents travel only over HTTPS. The agent refuses relay with an `http://` server URL, even with `AGENT_ALLOW_PLAINTEXT`. The server refuses relayed files unless it serves TLS itself or a proxy in `TRUSTED_PROXIES` reports HTTPS (`RELAY_PLAINTEXT`).
+- The route takes only agent tokens, and only from enabled agents allowed to relay. Allowing is not sticky: a new token, a new enrollment, or the host no longer saying it relays turns it off. Disabling the agent, turning relay off or a new token stops its files in flight.
+- The agent still enforces its own `SCAN_ROOTS`, path checks and `AGENT_ALLOW`. It opens each file as a bare reference without following symlinks, checks it is a regular file, and only then opens it for reading, so a pipe or device swapped in is never opened. Folders are walked by open descriptor, so a folder swapped for a symlink is never listed. Each opened file's real path (from `/proc`) must lie inside `SCAN_ROOTS`; without `/proc` nothing is sent.
+- A file that changed while it was sent, an empty folder, and a walk cut short are never reported clean.
+- `palisade agent install --relay` keeps one capability in the systemd unit: `CAP_DAC_READ_SEARCH`, which lets the agent read (not write) any file, since it reads files itself instead of clamd. The trade-off: a compromised agent could read any file on the host and send it to the server it already sends files to. The unit stays read-only and `NoNewPrivileges`, and the agent opens only files inside `SCAN_ROOTS`. Install with `--no-read-all` to drop it; files the service user cannot read are then reported as not scanned.
+- The server streams each file into clamd in small pieces and keeps it in memory only: never on disk, never in a log. Logs name the agent, the size and any signature, not the contents.
+- Caps bound what one agent can cost: file size, files at once per agent and overall, a byte rate per agent, and a lowest upload pace (`RELAY_MIN_KBPS`), so a trickle cannot hold a slot. A cut or oversized upload never yields a verdict. Only clamd being unreachable pauses the endpoint; one agent's file that clamd drops does not.
+- clamd's port 3310 is never exposed: files go agent to Palisade over HTTPS, then Palisade to clamd.
 
 ## HTTP and host names
 
 - With `PUBLIC_URL` set, requests for any other host name get 421, which shuts out DNS rebinding. `localhost`, `127.0.0.1` and `[::1]` are always accepted; add other names (say the mesh IP your CLI uses) to `ALLOWED_HOSTS`. Health, metrics and agent routes are exempt.
 - HTTP Basic is accepted over plain HTTP by default, so it works on a private mesh. `API_BASIC_HTTPS_ONLY=true` refuses it unless the request came over HTTPS (directly or from a trusted proxy). Bearer tokens are unaffected.
 - The sign-in page no longer says whether `admin` still has its one-time password. It is in `DATA_DIR/bootstrap-admin-password` on first start.
+
+## Path scan answers
+
+- A path outside `SCAN_ROOTS`, or one that does not resolve inside them, gets one answer: "That path is not allowed or does not exist." So nothing outside the roots can be probed.
+- "That path does not exist inside the allowed folders." is said only when the path is missing and its nearest existing folder, symlinks resolved, is inside a root. A path with `..` or `.` parts always gets the generic answer.
+- An API token narrowed to some roots always gets the generic answer for a missing path.
+- Job reasons are fixed texts chosen by code ("clamd refused the connection", "clamd can't see this path"); clamd's raw reply is never stored as the reason.
+## Sealed secrets and the secret key
+
+- Secrets Palisade must read back (TOTP seeds, alert destination URLs and tokens) are sealed with AES-256-GCM. The key is `DATA_DIR/secret.key` or the file in `SECRET_KEY_FILE` (a Docker secret works), mode 600. A stolen database alone reveals none of them.
+- Each sealed value is bound to its row (a user or destination id), so it cannot be copied to another row.
+- Changing a destination's URL to another scheme, host or port removes its stored token unless a new one is entered, so a token never goes to a receiver it was not entered for.
+- Sealed values are never rendered in a page, logged or written to the audit log. The Integrations page shows "set" and a field to replace the value.
+- Palisade makes a key only when the database holds no sealed values. If the key is missing, unreadable, not a valid key or not the key the stored values were sealed with, it refuses to start. The message names the key file, `DATA_DIR` and the fix. It never makes a new key that would silently lock those values away. While nothing is sealed yet, an unreadable or invalid key file only logs `secret_key.unusable` and Palisade starts: the file is never overwritten, and 2FA apps and alert destinations cannot be saved until it is fixed or removed. The Java version's `auth_provider_settings.encrypted_secret` values are not used and do not count.
+
+### Lost secret key
+
+1. Restore `secret.key` from the backup of `DATA_DIR` (or point `SECRET_KEY_FILE` at it) and start again. Nothing is lost.
+2. Only if the key is gone for good: move any wrong key file away, start once with `SEALED_KEY_RESET=1`, then remove the variable. Palisade makes a new key and deletes every sealed value: users with an authenticator app lose it (passkeys stay) and must set it up again, and alert destinations added in the UI must be added again. Each affected user and the reset are logged and audited. The variable does nothing while a key file is present.

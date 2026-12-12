@@ -82,13 +82,25 @@ jobs:
           docker run -d --name ldap --hostname localhost -p 13389:389 -p 13636:636 \
             -e LDAP_DOMAIN=lan.test -e LDAP_ADMIN_PASSWORD=adminpw -e LDAP_TLS_VERIFY_CLIENT=never \
             osixia/openldap:1.5.0
-          for i in $(seq 60); do docker exec ldap ldapsearch -x -H ldap://localhost -D cn=admin,dc=lan,dc=test -w adminpw -b dc=lan,dc=test -s base >/dev/null 2>&1 && break; sleep 2; done
+          for _ in $(seq 60); do docker exec ldap ldapsearch -x -H ldap://localhost -D cn=admin,dc=lan,dc=test -w adminpw -b dc=lan,dc=test -s base >/dev/null 2>&1 && break; sleep 2; done
           docker cp crates/server/tests/fixtures/ldap-seed.ldif ldap:/tmp/seed.ldif
           docker exec ldap ldapadd -x -H ldap://localhost -D cn=admin,dc=lan,dc=test -w adminpw -f /tmp/seed.ldif
           docker exec ldap cat /container/service/:ssl-tools/assets/default-ca/default-ca.pem > "$RUNNER_TEMP/ldap-ca.pem"
       - run: cargo test --locked -p palisade --test ldap -- --nocapture
         env:
           TEST_LDAP_CA: ${{ runner.temp }}/ldap-ca.pem
+
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Every compose file is valid (no image pulls)
+        run: |
+          for f in docker-compose*.yml; do
+            echo "checking $f"
+            docker compose -f "$f" config -q
+          done
 
   deny:
     runs-on: ubuntu-latest
@@ -99,8 +111,79 @@ jobs:
         with:
           command: check advisories bans licenses sources
 
+  binaries:
+    # Static musl binaries, cross-compiled with zig (no emulation); the image and the release use these.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        # arch is what `uname -m` prints, so hosts fetch palisade-$(uname -m). armv7l: binary only, no image.
+        include:
+          - { arch: x86_64, target: x86_64-unknown-linux-musl, machine: X86-64, qemu: '' }
+          - { arch: aarch64, target: aarch64-unknown-linux-musl, machine: AArch64, qemu: qemu-aarch64 }
+          - { arch: armv7l, target: armv7-unknown-linux-musleabihf, machine: ARM, qemu: qemu-arm }
+    env:
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.target }}
+      MACHINE: ${{ matrix.machine }}
+      QEMU: ${{ matrix.qemu }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: ${{ env.TARGET }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ env.TARGET }}
+      - name: Install zig and cargo-zigbuild (wheels pinned by SHA-256)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --quiet --require-hashes --only-binary :all: \
+            -r .github/zig-requirements.txt
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: |
+          cargo zigbuild --locked --release --target "$TARGET" -p palisade
+          install -D -m 0755 "target/$TARGET/release/palisade" "dist/palisade-$ARCH"
+          cd dist && sha256sum "palisade-$ARCH" > "palisade-$ARCH.sha256" && cat "palisade-$ARCH.sha256"
+      - name: Static, and for the right CPU
+        run: |
+          bin="dist/palisade-$ARCH"
+          readelf -h "$bin" | grep -qE "Machine:.*[[:space:]]$MACHINE\$" || { echo "$bin is not $MACHINE" >&2; exit 1; }
+          if readelf -lW "$bin" | grep -q 'program interpreter'; then echo "$bin is not static" >&2; exit 1; fi
+          if readelf -dW "$bin" | grep -q NEEDED; then echo "$bin needs shared libraries" >&2; exit 1; fi
+      - name: Starts and answers /healthz over HTTPS (ARM under qemu-user)
+        run: |
+          run="env"
+          if [ -n "$QEMU" ]; then
+            sudo apt-get update -q && sudo apt-get install -y -q qemu-user
+            run="$QEMU"
+          fi
+          "$run" "dist/palisade-$ARCH" agent --help >/dev/null
+          data="$(mktemp -d)"
+          # HTTPS, so the TLS code for this CPU runs too; -k: the certificate is the one just made.
+          DATA_DIR="$data" TLS_SELF_SIGNED=true LISTEN_ADDR=127.0.0.1:18081 \
+            "$run" "dist/palisade-$ARCH" serve >"$RUNNER_TEMP/serve.log" 2>&1 &
+          pid=$!
+          for _ in $(seq 60); do
+            if curl -fsSk https://127.0.0.1:18081/healthz >/dev/null; then
+              echo "palisade-$ARCH answers /healthz over HTTPS"; kill "$pid"; exit 0
+            fi
+            sleep 2
+          done
+          echo "palisade-$ARCH did not start" >&2
+          # Log lines only, with anything credential-like left out.
+          grep -viE 'password|token|secret' "$RUNNER_TEMP/serve.log" | tail -n 40 >&2
+          exit 1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: palisade-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
   image:
-    needs: [check, migrations, db, ldap, deny]
+    needs: [check, migrations, db, ldap, deny, compose, binaries]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -109,6 +192,11 @@ jobs:
       security-events: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: palisade-*
+          path: dist
+          merge-multiple: true
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
@@ -123,15 +211,17 @@ jobs:
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
+          build-args: PALISADE_BINARY=prebuilt
           load: true
           tags: palisade:scan
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Start the image once (a broken image never reaches a tag)
         run: |
+          # A fresh named volume, as docker-compose.yml uses: it must start writable for UID 10001.
           docker run -d --name smoke --read-only --tmpfs /tmp --cap-drop ALL \
-            --security-opt no-new-privileges -p 18080:8080 palisade:scan
-          for i in $(seq 30); do
+            --security-opt no-new-privileges -v palisade-smoke:/app/data -p 18080:8080 palisade:scan
+          for _ in $(seq 30); do
             if docker exec smoke /app/palisade healthcheck >/dev/null 2>&1 \
               && curl -fsS http://127.0.0.1:18080/healthz >/dev/null; then
               echo "image started and answers /healthz"; docker rm -f smoke >/dev/null; exit 0
@@ -168,6 +258,29 @@ jobs:
           ignore-unfixed: true
           exit-code: '1'
           skip-setup-trivy: true
+      - name: Build arm64
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          build-args: PALISADE_BINARY=prebuilt
+          platforms: linux/arm64
+          load: true
+          tags: palisade:scan-arm64
+      - name: Trivy gate on the arm64 image too
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: palisade:scan-arm64
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+          skip-setup-trivy: true
+      - name: The arm64 image holds the aarch64 binary that passed its test
+        run: |
+          test "$(docker image inspect --format '{{.Architecture}}' palisade:scan-arm64)" = arm64
+          id="$(docker create --platform linux/arm64 palisade:scan-arm64)"
+          docker cp "$id:/app/palisade" "$RUNNER_TEMP/palisade-arm64"
+          docker rm "$id" >/dev/null
+          cmp "$RUNNER_TEMP/palisade-arm64" dist/palisade-aarch64
       - if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
@@ -178,7 +291,8 @@ jobs:
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
-          platforms: linux/amd64
+          build-args: PALISADE_BINARY=prebuilt
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -188,15 +302,48 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [image]
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write  # build provenance (Sigstore), this job only
+      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: palisade-*
+          path: dist
+          merge-multiple: true
+      - name: The binaries are the ones built and tested
+        run: cd dist && sha256sum -c palisade-*.sha256
+      - name: Build provenance for the binaries (gh attestation verify)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/palisade-x86_64
+            dist/palisade-aarch64
+            dist/palisade-armv7l
       - name: Publish the GitHub release (drives the dashboard's update notice)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # A re-run finds the release already there.
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+          set -eu
+          tag="$GITHUB_REF_NAME"
+          # A draft until every asset is attached, so no one downloads a half-made release.
+          gh release view "$tag" >/dev/null 2>&1 \
+            || gh release create "$tag" --verify-tag --generate-notes --title "$tag" --draft
+          have="$(gh release view "$tag" --json assets --jq '.assets[].name')"
+          for f in dist/palisade-*; do
+            n="$(basename "$f")"
+            if printf '%s\n' "$have" | grep -qxF "$n"; then
+              # A re-run never replaces an asset; one that differs from this build stops the job.
+              d="$(mktemp -d)"
+              gh release download "$tag" --pattern "$n" --dir "$d"
+              cmp "$f" "$d/$n" || { echo "$n on the release differs from this build; not replaced" >&2; exit 1; }
+            else
+              gh release upload "$tag" "$f"
+            fi
+          done
+          if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = true ]; then
+            gh release edit "$tag" --draft=false
+          fi

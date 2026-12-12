@@ -60,4 +60,14 @@ impl Db {
         .await?;
         Ok(n > 0)
     }
+
+    /// When the provider last vouched for this user (their latest external sign-in), if ever.
+    pub async fn identity_last_seen(&self, user_id: &str) -> Result<Option<i64>, DbError> {
+        Ok(sqlx::query_scalar(
+            self.sql("SELECT MAX(last_seen_at) FROM external_identities WHERE user_id = ?"),
+        )
+        .bind(user_id)
+        .fetch_one(self.pool())
+        .await?)
+    }
 }

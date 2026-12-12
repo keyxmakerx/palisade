@@ -13,3 +13,4 @@ __pycache__/
 *.key
 *.pem
 !crates/server/tests/fixtures/*.pem
+/dist/

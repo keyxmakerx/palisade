@@ -134,6 +134,49 @@ paths:
       summary: Remote agents (endpoints:read); empty for tokens limited to endpoints or path roots
       responses:
         '200': {description: Agent list, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Agent'}}}}}
+  /agent-enrollments:
+    get:
+      tags: [Agents]
+      summary: Enrollment codes from the last week, without their secrets (agents:enroll; a browser session must confirm it is its user first)
+      responses:
+        '200': {description: Code list, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Enrollment'}}}}}
+    post:
+      tags: [Agents]
+      summary: Make an enrollment code; the code is in this answer only (agents:enroll)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                uses: {type: integer, minimum: 1, maximum: 100, default: 1}
+                ttl_minutes: {type: integer, minimum: 1, maximum: 1440, default: 60}
+                name: {type: string, maxLength: 64, description: Name the enrolled agent gets}
+                allow: {type: string, example: 'scan,canaries,checks', description: AGENT_ALLOW suggested to the host; the host decides}
+      responses:
+        '201':
+          description: 'pal_enroll_<secret>, plus .<server certificate SHA-256 hex> when the server has TLS'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: {type: integer, format: int64}
+                  code: {type: string}
+                  expires_at: {type: string, format: date-time}
+                  prefix: {type: string}
+                  uses: {type: integer}
+                  server_url: {type: string, description: AGENT_PUBLIC_URL or PUBLIC_URL when set}
+  /agent-enrollments/{id}:
+    delete:
+      tags: [Agents]
+      summary: Revoke an enrollment code (agents:enroll)
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: integer, format: int64}}
+      responses:
+        '204': {description: Revoked}
+        '404': {description: No such open code}
   /schedules:
     get:
       tags: [Schedules]
@@ -253,7 +296,7 @@ paths:
         '200': {description: Token metadata}
     post:
       tags: [Administration]
-      summary: Admin browser session + CSRF required; secret shown exactly once
+      summary: Admin session + CSRF required; a browser session must have confirmed it's you within 5 minutes (HTTP Basic counts as that); secret shown exactly once
       requestBody:
         required: true
         content:
@@ -263,13 +306,13 @@ paths:
               required: [label, scopes]
               properties:
                 label: {type: string}
-                scopes: {type: array, items: {type: string, enum: [scan:upload, scan:path, jobs:read, endpoints:read, health:read, audit:read, schedules:read, schedules:write]}}
+                scopes: {type: array, items: {type: string, enum: [scan:upload, scan:path, jobs:read, endpoints:read, health:read, audit:read, schedules:read, schedules:write, agents:enroll]}}
                 endpointIds: {type: array, items: {type: integer, format: int64}}
                 pathRoots: {type: array, items: {type: string}}
                 expiresAt: {type: string, format: date-time}
       responses:
         '201': {description: One-time secret and public token metadata}
-        '403': {description: Only administrators may issue credentials}
+        '403': {description: Only administrators may issue credentials, or confirmation_required (confirm it's you first)}
   /tokens/{id}:
     delete:
       tags: [Administration]
@@ -333,13 +376,29 @@ components:
         durationMillis: {type: integer, format: int64, nullable: true, description: Execution duration from startedAt to finishedAt; queue time is excluded}
         quarantineStatus: {type: string, enum: [PENDING, RECORDED, NOT_RECORDED, NOT_APPLICABLE, UNKNOWN], description: Recorded quarantine evidence only; no live filesystem check. PATH/WATCH history without a recorded location is UNKNOWN.}
         error: {$ref: '#/components/schemas/JobError'}
+        waiting: {allOf: [{$ref: '#/components/schemas/JobError'}], description: 'Set on a QUEUED job that already tried: clamd was unreachable (it waits and runs once clamd answers) or a restart interrupted it'}
     JobError:
       type: object
       nullable: true
       required: [code, message]
       properties:
         code: {type: string, description: 'Includes POLICY_REJECTED, NO_ELIGIBLE_FILES, CONFIGURATION_UNAVAILABLE, LIMIT_EXCEEDED, SCAN_FAILED, CANCELLED, AGENT_LOST, AGENT_UNSUPPORTED, AGENT_REFUSED, AGENT_RATE_LIMITED'}
+        reason: {type: string, description: 'The exact cause. Equals code, or one of CLAMD_REFUSED, CLAMD_UNREACHABLE, CLAMD_TIMEOUT, CLAMD_DISCONNECTED, CLAMD_LOADING, CLAMD_GAVE_UP, CLAMD_PATH_HIDDEN, CLAMD_DENIED, CLAMD_BAD_REPLY, INTERRUPTED (code SCAN_FAILED) or PATH_MISSING (code POLICY_REJECTED)'}
         message: {type: string, description: Fixed public summary; raw daemon and exception messages are never returned}
+    Enrollment:
+      type: object
+      properties:
+        id: {type: integer, format: int64}
+        prefix: {type: string, description: First characters of the code; not enough to use it}
+        uses_total: {type: integer}
+        uses_left: {type: integer}
+        expires_at: {type: string, format: date-time}
+        name: {type: string, nullable: true}
+        allow: {type: string, nullable: true}
+        created_by: {type: string}
+        created_at: {type: string, format: date-time}
+        last_used_at: {type: string, format: date-time, nullable: true}
+        state: {type: string, enum: [active, used, expired, revoked]}
     Agent:
       type: object
       properties:
@@ -353,6 +412,8 @@ components:
         roots: {type: array, items: {type: string}}
         slots: {type: integer}
         versionHint: {type: string, nullable: true, description: Set when the agent is refused for its protocol version}
+        relay: {type: boolean, description: The host has no clamd and relays files to this server (AGENT_RELAY)}
+        relayAllowed: {type: boolean, description: An admin lets this agent relay files to this server's clamd}
     Schedule:
       type: object
       properties:

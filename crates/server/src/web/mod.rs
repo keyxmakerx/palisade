@@ -18,12 +18,14 @@ pub mod jobcancel;
 pub mod mfa;
 pub mod oidc;
 pub mod passkeys;
+pub mod protect;
 pub mod quarantine;
 pub mod scan;
 pub mod schedules;
 pub mod search;
 pub mod session;
 pub mod settings;
+pub mod setup;
 pub mod timeline;
 pub mod tokens;
 pub mod ux;
@@ -88,6 +90,8 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(crowdsec::routes())
         .merge(firewall::routes())
         .merge(quarantine::routes())
+        .merge(setup::routes())
+        .merge(protect::routes())
         .route(
             "/{*path}",
             get(asset).layer(tower_http::compression::CompressionLayer::new()),
@@ -132,6 +136,56 @@ impl Nav {
     /// `s` in this user's language.
     pub fn t<'a>(&self, s: &'a str) -> &'a str {
         crate::i18n::t(self.lang, s)
+    }
+
+    /// The current page's name for the top bar, as the sidebar labels it.
+    pub fn title(&self) -> &'static str {
+        self.t(match self.page {
+            "dashboard" => "Dashboard",
+            "clamd" => "clamd Status",
+            "scan" => "Scan",
+            "jobs" => "Jobs",
+            "timeline" => "Timeline",
+            "integrity" => "Host Checks",
+            "crowdsec" => "CrowdSec",
+            "detections" => "Detections",
+            "coverage" => "Coverage",
+            "setup" => "Setup",
+            "users" => "Users",
+            "endpoints" => "clamd Endpoints",
+            "schedules" => "Schedules",
+            "canaries" => "Canaries",
+            "quarantine" => "Quarantine",
+            "firewall" => "Firewall",
+            "watch" => "Watched Folders",
+            "clamdconf" => "clamd Config",
+            "integrations" => "Integrations",
+            "settings" => "Settings",
+            "agents" => "Agents",
+            "tokens" => "API Tokens",
+            "audit" => "Audit Log",
+            "security" => "Account",
+            _ => "Palisade",
+        })
+    }
+
+    /// The sidebar group the current page sits in, for the top bar's breadcrumb.
+    pub fn section(&self) -> &'static str {
+        self.t(match self.page {
+            "dashboard" | "clamd" | "scan" | "jobs" | "timeline" | "integrity" | "crowdsec"
+            | "detections" | "coverage" => "Operations",
+            "security" => "Account",
+            _ => "Administration",
+        })
+    }
+
+    /// First letter of the user name, for the user menu's avatar.
+    pub fn initial(&self) -> String {
+        self.username
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().collect())
+            .unwrap_or_default()
     }
 
     pub fn new(page: &'static str, s: &crate::db::sessions::Session, u: &User) -> Self {
@@ -230,6 +284,22 @@ pub(crate) struct LoginPage {
     pub sso: Option<String>,
     pub ldap: bool,
     pub source: String,
+    /// Where the one-time admin password file is, while it still exists (never its content).
+    pub first_run: Option<FirstRun>,
+}
+
+/// First-start sign-in hint: where to find the one-time admin password.
+pub(crate) struct FirstRun {
+    /// The file inside the container.
+    pub file: String,
+}
+
+/// Set only while the generated password file is still there.
+pub(crate) fn first_run(st: &AppState) -> Option<FirstRun> {
+    st.setup_fs
+        .get()
+        .bootstrap_file
+        .map(|file| FirstRun { file })
 }
 
 #[derive(Deserialize)]
@@ -262,6 +332,7 @@ async fn login_page(
             sso: st.oidc.as_ref().map(|o| o.label().to_owned()),
             ldap: st.ldap.is_some(),
             source: String::new(),
+            first_run: first_run(&st),
         },
     )
 }
@@ -300,6 +371,7 @@ async fn login(
                 sso: st.oidc.as_ref().map(|o| o.label().to_owned()),
                 ldap: st.ldap.is_some(),
                 source: source.clone(),
+                first_run: first_run(&st),
             },
         )
     };
@@ -329,7 +401,7 @@ async fn login(
             Err(D::Unavailable) => {
                 return page(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "The directory is unavailable right now.",
+                    "The directory (LDAP) did not answer. Try again, or sign in with a local account.",
                 );
             }
         };
@@ -360,7 +432,10 @@ async fn login(
             );
         }
         Err(Failure::Unavailable) => {
-            return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
+            return page(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Sign-in is unavailable: the database did not answer. Try again in a minute; if it keeps failing, check the server log.",
+            );
         }
     };
     mfa::after_password(&st, auth, &user, &req_parts, "UI").await
@@ -394,7 +469,7 @@ pub(crate) async fn begin_session(
             tracing::error!(error = %e, "session create failed");
             return Err(error_page(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "Service unavailable.",
+                "Signed in, but the session could not be saved: the database did not answer. Try again in a minute.",
             ));
         }
     };
@@ -411,8 +486,11 @@ pub(crate) async fn begin_session(
         })
         .await;
     tracing::info!(event = "auth.login", user = %user.username, ip = %info.ip, transport, "signed in");
+    // An admin lands on Setup while it is not done (and not hidden), instead of an empty dashboard.
     let to = if user.must_change_password {
         "/account/password"
+    } else if setup::land_on_setup(st, user).await {
+        "/admin/setup"
     } else {
         "/dashboard"
     };
@@ -461,6 +539,8 @@ struct PasswordPage {
     csrf: String,
     must_change: bool,
     error: Option<String>,
+    /// Signing in with the generated one-time password for the first time.
+    first_admin: bool,
 }
 
 async fn password_page(auth: Auth) -> Response {
@@ -476,6 +556,7 @@ async fn password_page(auth: Auth) -> Response {
             csrf: s.csrf_token,
             must_change: u.must_change_password,
             error,
+            first_admin: u.must_change_password && u.username == "admin",
         },
     )
 }
@@ -511,6 +592,7 @@ async fn change_password(
                 csrf: s.csrf_token.clone(),
                 must_change: u.must_change_password,
                 error: Some(msg.to_owned()),
+                first_admin: u.must_change_password && u.username == "admin",
             },
         )
     };
@@ -525,11 +607,19 @@ async fn change_password(
     .await
     {
         Ok(_) => {}
-        Err(Failure::Locked) => return fail("Too many attempts. Try again later."),
-        Err(Failure::Bad) => return fail("Current password is wrong."),
+        Err(Failure::Locked) => {
+            return fail("Too many wrong attempts. Wait 15 minutes, then try again.");
+        }
+        Err(Failure::Bad) => {
+            return fail(if u.must_change_password && u.username == "admin" {
+                "Current password is wrong. It is the one-time password you just signed in with."
+            } else {
+                "Current password is wrong."
+            });
+        }
         Err(Failure::Busy) => return fail("The server is busy. Try again in a moment."),
         Err(Failure::Unavailable) => {
-            return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
+            return fail("The database did not answer. Try again in a minute.");
         }
     }
     if f.new != f.confirm {
@@ -541,12 +631,25 @@ async fn change_password(
     let new_pw = f.new.clone();
     let hash = match tokio::task::spawn_blocking(move || password::hash(&new_pw)).await {
         Ok(Ok(h)) => h,
-        Ok(Err(e)) => return fail(&e.to_string()),
-        Err(_) => return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable."),
+        Ok(Err(password::PasswordError::Length)) => {
+            return fail(&format!(
+                "The new password must be {} to {} characters.",
+                password::MIN_LEN,
+                password::MAX_LEN
+            ));
+        }
+        Ok(Err(_)) | Err(_) => {
+            return fail("The new password could not be saved. Try again in a moment.");
+        }
     };
     if let Err(e) = st.db.set_password(&u.id, &hash, false, true).await {
         tracing::error!(error = %e, "password update failed");
-        return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
+        return fail("The new password could not be saved: the database did not answer.");
+    }
+    // The generated password no longer works; do not leave it on disk.
+    if u.must_change_password && u.username == "admin" {
+        crate::auth::bootstrap::forget(&st.cfg.data_dir);
+        st.setup_fs.bootstrap_removed();
     }
     st.db
         .audit(AuditEntry {
@@ -583,11 +686,87 @@ struct DashboardPage {
     recent: Vec<scan::JobRow>,
     controls: Vec<(String, String, bool)>,
     update: Option<crate::update::Release>,
+    /// Admins only: required or recommended setup that needs attention.
+    setup: Option<setup::Banner>,
+    /// Infected files and failed scans in the range, for the status summary.
+    hits: i64,
+    failed: i64,
+    /// Agents: online now, enabled, registered.
+    agents_online: usize,
+    agents_enabled: usize,
+    agents_total: usize,
+    /// The protection status headline and its checks.
+    health: crate::health::Report,
+    /// Admins, while nothing is protected: what "Protect this server" would add.
+    protect: Option<protect::Plan>,
 }
 
 impl DashboardPage {
     fn badge(&self, v: &str) -> &'static str {
         scan::badge(v)
+    }
+
+    /// Enabled endpoints, and how many of them answered.
+    fn scanners(&self) -> (usize, usize) {
+        let up = self
+            .endpoints
+            .iter()
+            .filter(|(e, _, _)| matches!(e.status, Status::Up(_)))
+            .count();
+        let enabled = self
+            .endpoints
+            .iter()
+            .filter(|(e, _, _)| !matches!(e.status, Status::Disabled))
+            .count();
+        (up, enabled)
+    }
+
+    fn stale(&self) -> usize {
+        self.endpoints.iter().filter(|(_, _, s)| *s).count()
+    }
+
+    fn controls_failed(&self) -> usize {
+        self.controls.iter().filter(|(_, _, ok)| !*ok).count()
+    }
+
+    // Tone per status tile: "ok", "warn", "danger" or "muted".
+    fn scanner_tone(&self) -> &'static str {
+        let (up, enabled) = self.scanners();
+        if enabled == 0 {
+            "warn"
+        } else if up < enabled {
+            "danger"
+        } else if self.stale() > 0 {
+            "warn"
+        } else {
+            "ok"
+        }
+    }
+
+    fn hits_tone(&self) -> &'static str {
+        if self.hits > 0 { "danger" } else { "ok" }
+    }
+
+    fn failed_tone(&self) -> &'static str {
+        if self.failed > 0 { "warn" } else { "ok" }
+    }
+
+    fn control_tone(&self) -> &'static str {
+        if self.controls.is_empty() {
+            "muted"
+        } else if self.controls_failed() > 0 {
+            "danger"
+        } else {
+            "ok"
+        }
+    }
+
+    fn agents_tone(&self) -> &'static str {
+        if self.agents_online < self.agents_enabled {
+            "warn"
+        } else {
+            "ok"
+        }
     }
 }
 
@@ -714,11 +893,20 @@ async fn dashboard(
         Ok(x) => x,
         Err(r) => return r,
     };
+    // The banner sits outside the refreshed region, so background refreshes skip the checks.
+    let setup = if ux::is_refresh(&headers) {
+        None
+    } else {
+        setup::banner(&st, &u, &setup::ctx_of(&st, &headers, true)).await
+    };
     let list = match st.db.list_endpoints().await {
         Ok(l) => l,
         Err(e) => {
             tracing::error!(error = %e, "list endpoints failed");
-            return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
+            return error_page(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The dashboard could not load: the database did not answer. Try again in a minute; if it keeps failing, check the server log.",
+            );
         }
     };
     // Raw clamd errors go to the log; the page shows a short reason.
@@ -781,7 +969,8 @@ async fn dashboard(
             String::new()
         }
     };
-    let mut kpis = vec![
+    // Infected files and agents are in the status summary above the trends row.
+    let kpis = vec![
         Kpi {
             label: "Scans",
             value: cur.0.to_string(),
@@ -795,17 +984,6 @@ async fn dashboard(
             delta: delta(cur.1, prev.1),
             tone: if cur.1 > 0 { "danger" } else { "ok" },
             href: jl("&verdict=VIRUS_FOUND"),
-        },
-        Kpi {
-            label: "Infected files",
-            value: hits.to_string(),
-            delta: String::new(),
-            tone: if hits > 0 { "danger" } else { "ok" },
-            href: if is_op {
-                format!("/detections?range={range}")
-            } else {
-                String::new()
-            },
         },
         Kpi {
             label: "Failed scans",
@@ -833,30 +1011,22 @@ async fn dashboard(
             },
         },
     ];
-    if !agents.is_empty() {
-        kpis.push(Kpi {
-            label: "Agents online",
-            value: format!("{online} / {}", agents.len()),
-            delta: String::new(),
-            tone: if online < agents.iter().filter(|a| a.enabled).count() {
-                "warn"
-            } else {
-                "ok"
-            },
-            href: if u.role.allows(Role::Admin) {
-                "/admin/agents".into()
-            } else {
-                String::new()
-            },
-        });
-    }
     let buckets = st
         .db
         .activity(since, bucket, offset)
         .await
         .unwrap_or_default();
     let count = usize::try_from(span / bucket).unwrap_or(24) + 1;
-    let chart = charts::activity(&buckets, since, bucket, count, offset, hourly);
+    // Bars grow once on a full page load, not on every background refresh.
+    let chart = charts::activity(
+        &buckets,
+        since,
+        bucket,
+        count,
+        offset,
+        hourly,
+        !ux::is_refresh(&headers),
+    );
 
     let names = scan::endpoint_names(&st).await;
     let f = crate::db::stats::DetectionFilter {
@@ -927,6 +1097,12 @@ async fn dashboard(
             controls.push((sc.name.clone(), admin::fmt_ts(j.submitted_at), ok));
         }
     }
+    let health = crate::health::evaluate(&st).await;
+    let protect = if u.role.allows(Role::Admin) && !health.protected() {
+        Some(protect::plan_server(&st).await)
+    } else {
+        None
+    };
     render(
         StatusCode::OK,
         &DashboardPage {
@@ -946,6 +1122,14 @@ async fn dashboard(
                 .allows(Role::Admin)
                 .then(|| st.updates.available())
                 .flatten(),
+            setup,
+            hits,
+            failed: cur.2,
+            agents_online: online,
+            agents_enabled: agents.iter().filter(|a| a.enabled).count(),
+            agents_total: agents.len(),
+            health,
+            protect,
         },
     )
 }

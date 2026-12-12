@@ -303,6 +303,36 @@ async fn console_reads_alerts_and_manages_decisions() {
     )
     .await;
     assert!(page.contains("198.51.100.4") && !page.contains("<code>192.0.2.9</code>"));
+    // Ban editing is an Advanced feature: off by default, hidden and refused.
+    assert!(!page.contains("Add a decision") && page.contains("Advanced feature"));
+    for (uri, b) in [
+        (
+            "/crowdsec/decisions",
+            "value=203.0.113.7&kind=ban&duration=4h&reason=x",
+        ),
+        ("/crowdsec/decisions/11/delete", ""),
+        ("/crowdsec/decisions/remove", "value=198.51.100.4"),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(post_req(uri, b, &c))
+            .await
+            .expect("res");
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{uri}");
+    }
+    {
+        let f = fake.lock().expect("lock");
+        assert!(f.posted.is_empty() && f.deleted.is_empty());
+    }
+    st.advanced
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let page = body(
+        app.clone()
+            .oneshot(get_req("/crowdsec/decisions", &c))
+            .await
+            .expect("res"),
+    )
+    .await;
     assert!(page.contains("Add a decision"));
     let page = body(
         app.clone()
@@ -353,7 +383,7 @@ async fn console_reads_alerts_and_manages_decisions() {
         ))
         .await
         .expect("res");
-    assert!(follow(&app, res, &c).await.contains("alert-danger"));
+    assert!(follow(&app, res, &c).await.contains("callout-danger"));
 
     // Removing one decision, then all on an IP.
     let res = app
@@ -411,6 +441,9 @@ async fn read_only_wrong_password_and_unset() {
         "true",
     ])
     .await;
+    // Even with Advanced features on, CROWDSEC_READ_ONLY keeps bans read-only.
+    st.advanced
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     palisade::crowdsec::tick(&st, true).await;
     let s = st.crowdsec.status();
     assert!(!s.up);
@@ -436,7 +469,7 @@ async fn read_only_wrong_password_and_unset() {
 
     let (app, _st, c) = app_with(&[]).await;
     let page = body(app.oneshot(get_req("/crowdsec", &c)).await.expect("res")).await;
-    assert!(page.contains("Connect CrowdSec"));
+    assert!(page.contains("Not set up yet: CrowdSec") && page.contains("CROWDSEC_LAPI_URL"));
 }
 
 #[tokio::test]

@@ -26,15 +26,49 @@ const WEEK: i64 = 7 * DAY;
 
 #[derive(Clone)]
 pub struct Cell {
-    /// ok, warn or off.
+    /// ok, warn, off, or quiet (a sensor that is set up but has nothing to report).
     pub state: &'static str,
     pub text: String,
+    /// The page that fixes it (admins only), or empty.
+    pub fix: String,
 }
 
 fn cell(state: &'static str, text: impl Into<String>) -> Cell {
     Cell {
         state,
         text: text.into(),
+        fix: String::new(),
+    }
+}
+
+/// Where to fix threat row `i` for a host (None: this server), unless it is fine or quiet.
+fn fix_for(i: usize, c: &Cell, agent: Option<i64>, realtime: bool) -> String {
+    if matches!(c.state, "ok" | "quiet") {
+        return String::new();
+    }
+    let protect = match agent {
+        Some(id) => format!("/admin/protect?agent={id}"),
+        None => "/admin/protect".to_owned(),
+    };
+    let offline = c.text == "agent offline" || c.text == "agent disabled";
+    match i {
+        0 if offline => "/admin/agents".into(),
+        0 if c.text == "no clamd endpoint answers" => "/admin/setup#clamd".into(),
+        0 => protect,
+        1 if agent.is_none() && realtime => "/admin/watch".into(),
+        2 => "/admin/canaries".into(),
+        3 if c.text == "no EICAR check scheduled" => protect,
+        3 => "/admin/schedules".into(),
+        4 if offline => "/admin/agents".into(),
+        8 if c.state == "warn" => "/admin/firewall".into(),
+        _ => format!("/admin/setup#{}", SETUP[i]),
+    }
+}
+
+/// Set each cell's fix link.
+fn with_fixes(cells: &mut [Cell], agent: Option<i64>, realtime: bool) {
+    for (i, c) in cells.iter_mut().enumerate() {
+        c.fix = fix_for(i, c, agent, realtime);
     }
 }
 
@@ -43,6 +77,19 @@ pub struct Threat {
     pub what: &'static str,
     pub cells: Vec<Cell>,
 }
+
+/// The Setup row for each of THREATS, in the same order (the fallback fix link).
+const SETUP: [&str; 9] = [
+    "schedules",
+    "watch",
+    "canaries",
+    "schedules",
+    "signatures",
+    "integrity",
+    "falco",
+    "crowdsec",
+    "host-setup",
+];
 
 pub struct Host {
     pub name: String,
@@ -197,9 +244,12 @@ fn falco(
     week: &[(Option<i64>, i64, i64)],
     agent: Option<i64>,
     now: i64,
+    set_up: bool,
 ) -> Cell {
     match by_host.iter().find(|h| h.0 == agent) {
-        None => cell("off", "no Falco alerts in 30 days"),
+        // Falco only speaks up when something happens: silence from a known sensor is quiet, not a gap.
+        None if set_up => cell("quiet", "quiet: no Falco alerts in 30 days"),
+        None => cell("off", "no Falco reports from this host"),
         Some((_, _, last)) => {
             let n = week.iter().find(|h| h.0 == agent).map_or(0, |h| h.1);
             cell(
@@ -222,7 +272,8 @@ fn host(
     roots: String,
     cells: Vec<Cell>,
 ) -> Host {
-    let counted: Vec<&Cell> = cells.iter().collect();
+    // A quiet sensor is neither a protection seen working nor a gap.
+    let counted: Vec<&Cell> = cells.iter().filter(|c| c.state != "quiet").collect();
     Host {
         name,
         role,
@@ -280,8 +331,8 @@ fn crowdsec(
     match by_machine.get(&host.to_lowercase()) {
         Some(n) => cell("ok", format!("{n} alert(s) this week")),
         None => cell(
-            "warn",
-            format!("no alerts from a watcher named {host} this week"),
+            "quiet",
+            format!("quiet: no alerts from a watcher named {host} this week"),
         ),
     }
 }
@@ -312,6 +363,10 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
         .await
         .unwrap_or_default();
     let falco7 = st.db.falco_by_host(now - WEEK).await.unwrap_or_default();
+    // Hosts Falco ever reported from, and whether this server reads a Falco log.
+    let falco_ever = st.db.falco_by_host(0).await.unwrap_or_default();
+    let falco_here = st.setup_fs.get().falco_readable();
+    let realtime = st.cfg.watch_realtime;
     let mut cs_hosts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for a in st.crowdsec.alerts(now - WEEK, |_| true) {
         *cs_hosts.entry(a.machine.to_lowercase()).or_default() += 1;
@@ -391,9 +446,16 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
             .unwrap_or_else(|| cell("off", "no clamd endpoint answers")),
     ];
     cells.push(integrity(&reports, None, now));
-    cells.push(falco(&falco30, &falco7, None, now));
+    cells.push(falco(
+        &falco30,
+        &falco7,
+        None,
+        now,
+        falco_here || falco_ever.iter().any(|h| h.0.is_none()),
+    ));
     cells.push(crowdsec(&st, &crate::canary::hostname(), &cs_hosts));
     cells.push(firewall(&st, None).await);
+    with_fixes(&mut cells, None, realtime);
     let mut hosts = vec![host(
         crate::canary::hostname(),
         "this server",
@@ -442,9 +504,16 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
             },
         ];
         cells.push(integrity(&reports, id, now));
-        cells.push(falco(&falco30, &falco7, id, now));
+        cells.push(falco(
+            &falco30,
+            &falco7,
+            id,
+            now,
+            falco_ever.iter().any(|h| h.0 == id),
+        ));
         cells.push(crowdsec(&st, &a.name, &cs_hosts));
         cells.push(firewall(&st, id).await);
+        with_fixes(&mut cells, id, realtime);
         hosts.push(host(
             a.name.clone(),
             "agent",
@@ -474,4 +543,52 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
             threats,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_sensors_are_grey_and_not_counted() {
+        let now = 10 * WEEK;
+        let set_up = falco(&[], &[], None, now, true);
+        assert_eq!(set_up.state, "quiet");
+        assert_eq!(falco(&[], &[], None, now, false).state, "off");
+        let reporting = falco(&[(None, 3, now - DAY)], &[(None, 1, now)], None, now, false);
+        assert_eq!(reporting.state, "ok");
+        let h = host(
+            "nas".into(),
+            "agent",
+            true,
+            String::new(),
+            String::new(),
+            String::new(),
+            vec![cell("ok", "a"), set_up.clone()],
+        );
+        assert_eq!((h.on, h.of), (1, 1), "quiet is neither on nor a gap");
+        assert!(fix_for(6, &set_up, None, true).is_empty());
+    }
+
+    #[test]
+    fn fixes_point_at_the_host_and_the_page() {
+        let off = cell("off", "no EICAR check scheduled");
+        assert_eq!(fix_for(3, &off, Some(4), true), "/admin/protect?agent=4");
+        assert_eq!(fix_for(3, &off, None, true), "/admin/protect");
+        let failed = cell("warn", "failed 2 h ago");
+        assert_eq!(fix_for(3, &failed, None, true), "/admin/schedules");
+        assert_eq!(
+            fix_for(0, &cell("off", "agent offline"), Some(4), true),
+            "/admin/agents"
+        );
+        assert_eq!(
+            fix_for(1, &cell("off", "no watched folders"), None, true),
+            "/admin/watch"
+        );
+        assert_eq!(
+            fix_for(7, &cell("off", "LAPI unreachable"), None, true),
+            "/admin/setup#crowdsec"
+        );
+        assert!(fix_for(0, &cell("ok", "scanned"), None, true).is_empty());
+    }
 }

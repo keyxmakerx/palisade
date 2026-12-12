@@ -2,9 +2,9 @@
 //! Every request is pinned to addresses checked against the SSRF policy,
 //! redirects are off and the URL is never logged.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use reqwest::Url;
@@ -17,6 +17,10 @@ use crate::db::jobs;
 const QUEUE: usize = 100;
 const WORKERS: usize = 2;
 const ATTEMPTS: u32 = 3;
+/// A test send waits at most this long.
+pub const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Test sends per admin per minute.
+const TESTS_PER_MINUTE: u32 = 5;
 /// Most destinations one instance sends to.
 pub const MAX_TARGETS: usize = 5;
 
@@ -142,12 +146,35 @@ fn metadata(ip: IpAddr) -> bool {
 }
 
 #[derive(Debug, Clone)]
-struct Policy {
+pub struct Policy {
     allow_private: bool,
     cidrs: Vec<Cidr>,
 }
 
 impl Policy {
+    /// WEBHOOK_ALLOWED_CIDRS and WEBHOOK_ALLOW_PRIVATE; they apply to every destination.
+    pub fn from_config(cfg: &Config) -> anyhow::Result<Self> {
+        let cidrs = cfg
+            .webhook_allowed_cidrs
+            .iter()
+            .filter(|c| !c.trim().is_empty())
+            .map(|c| Cidr::parse(c))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| anyhow::anyhow!("WEBHOOK_ALLOWED_CIDRS: {e}"))?;
+        Ok(Self {
+            allow_private: cfg.webhook_allow_private,
+            cidrs,
+        })
+    }
+
+    /// Public addresses only.
+    fn strict() -> Self {
+        Self {
+            allow_private: false,
+            cidrs: Vec::new(),
+        }
+    }
+
     fn permits(&self, ip: IpAddr) -> bool {
         if self.cidrs.iter().any(|c| c.contains(ip)) {
             return true;
@@ -171,6 +198,14 @@ pub enum Format {
 }
 
 impl Format {
+    pub const ALL: [Self; 5] = [
+        Self::Json,
+        Self::Discord,
+        Self::Slack,
+        Self::Ntfy,
+        Self::Gotify,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Json => "JSON",
@@ -180,13 +215,53 @@ impl Format {
             Self::Gotify => "Gotify",
         }
     }
+
+    /// The stored name, also the WEBHOOK_URL prefix.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Discord => "discord",
+            Self::Slack => "slack",
+            Self::Ntfy => "ntfy",
+            Self::Gotify => "gotify",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "json" => Some(Self::Json),
+            "discord" => Some(Self::Discord),
+            "slack" | "mattermost" => Some(Self::Slack),
+            "ntfy" => Some(Self::Ntfy),
+            "gotify" => Some(Self::Gotify),
+            _ => None,
+        }
+    }
+
+    /// Whether a separate bearer token makes sense (Discord and Slack URLs carry their own).
+    pub fn takes_token(self) -> bool {
+        matches!(self, Self::Json | Self::Ntfy | Self::Gotify)
+    }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Target {
     url: Url,
     format: Format,
+    /// Sent as `Authorization: Bearer`; only set for destinations added in the UI.
+    token: Option<String>,
     policy: Policy,
+}
+
+/// Never prints the URL or the token: both may be secrets.
+impl std::fmt::Debug for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Target")
+            .field("host", &self.url.host_str())
+            .field("format", &self.format)
+            .field("token", &self.token.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Target {
@@ -204,17 +279,7 @@ impl Target {
                 .trim()
                 .to_owned(),
         };
-        let cidrs = cfg
-            .webhook_allowed_cidrs
-            .iter()
-            .filter(|c| !c.trim().is_empty())
-            .map(|c| Cidr::parse(c))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| anyhow::anyhow!("WEBHOOK_ALLOWED_CIDRS: {e}"))?;
-        let policy = Policy {
-            allow_private: cfg.webhook_allow_private,
-            cidrs,
-        };
+        let policy = Policy::from_config(cfg)?;
         let parts: Vec<&str> = raw
             .split([',', '\n'])
             .map(str::trim)
@@ -237,20 +302,25 @@ impl Target {
     fn parse(raw: &str, policy: Policy) -> anyhow::Result<Self> {
         let (forced, rest) = match raw.split_once('+') {
             Some((p, rest)) if rest.starts_with("http") && !p.contains(':') => {
-                let f = match p.to_ascii_lowercase().as_str() {
-                    "ntfy" => Format::Ntfy,
-                    "gotify" => Format::Gotify,
-                    "slack" | "mattermost" => Format::Slack,
-                    "discord" => Format::Discord,
-                    "json" => Format::Json,
-                    _ => anyhow::bail!("unknown prefix; use ntfy+, gotify+, slack+ or json+"),
-                };
+                let f = Format::from_key(p).ok_or_else(|| {
+                    anyhow::anyhow!("unknown prefix; use ntfy+, gotify+, slack+ or json+")
+                })?;
                 (Some(f), rest)
             }
             _ => (None, raw),
         };
+        Self::build(forced, rest, None, policy)
+    }
+
+    /// A destination from its parts. `format` None picks Discord by host, else JSON.
+    pub fn build(
+        forced: Option<Format>,
+        raw: &str,
+        token: Option<String>,
+        policy: Policy,
+    ) -> anyhow::Result<Self> {
         // The URL may hold a token, so errors never quote it.
-        let url = Url::parse(rest).map_err(|_| anyhow::anyhow!("not a valid URL"))?;
+        let url = Url::parse(raw.trim()).map_err(|_| anyhow::anyhow!("not a valid URL"))?;
         if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
             anyhow::bail!("must be an http or https URL with a host");
         }
@@ -266,6 +336,16 @@ impl Target {
         } else {
             Format::Json
         });
+        if let Some(t) = &token {
+            if !format.takes_token() {
+                anyhow::bail!(
+                    "Discord and Slack URLs carry their own secret; leave the token empty"
+                );
+            }
+            if t.is_empty() || t.len() > 1024 || !t.bytes().all(|b| b.is_ascii_graphic()) {
+                anyhow::bail!("the token must be 1 to 1024 visible ASCII characters, no spaces");
+            }
+        }
         if format == Format::Ntfy
             && url
                 .path_segments()
@@ -274,12 +354,16 @@ impl Target {
         {
             anyhow::bail!("an ntfy URL ends with the topic, e.g. ntfy+https://ntfy.sh/my-topic");
         }
-        if format == Format::Gotify && !url.query_pairs().any(|(k, _)| k == "token") {
+        if format == Format::Gotify
+            && token.is_none()
+            && !url.query_pairs().any(|(k, _)| k == "token")
+        {
             anyhow::bail!("a Gotify URL needs ?token=<app token>");
         }
         Ok(Self {
             url,
             format,
+            token,
             policy,
         })
     }
@@ -290,6 +374,11 @@ impl Target {
 
     pub fn format(&self) -> Format {
         self.format
+    }
+
+    /// Resolve the host and apply the address policy, as every send does.
+    pub async fn check_addrs(&self) -> Result<(), String> {
+        self.addrs().await.map(|_| ())
     }
 
     /// Resolve and check every address; all must pass so DNS cannot mix in a private one.
@@ -385,7 +474,8 @@ impl Target {
         }
     }
 
-    async fn deliver(&self, e: &Event) -> Result<(), String> {
+    /// POST `e`, retrying server errors up to `attempts` times. Ok is the HTTP status.
+    async fn deliver(&self, e: &Event, attempts: u32) -> Result<u16, String> {
         let addrs = self.addrs().await?;
         let mut b = reqwest::Client::builder()
             .no_proxy()
@@ -400,12 +490,16 @@ impl Target {
         let client = b.build().map_err(|e| format!("client: {e}"))?;
         let (url, body) = self.request(e);
         let mut last = String::new();
-        for attempt in 1..=ATTEMPTS {
+        for attempt in 1..=attempts.max(1) {
             if attempt > 1 {
                 tokio::time::sleep(Duration::from_secs(if attempt == 2 { 1 } else { 5 })).await;
             }
-            match client.post(url.clone()).json(&body).send().await {
-                Ok(r) if r.status().is_success() => return Ok(()),
+            let mut req = client.post(url.clone()).json(&body);
+            if let Some(t) = &self.token {
+                req = req.bearer_auth(t);
+            }
+            match req.send().await {
+                Ok(r) if r.status().is_success() => return Ok(r.status().as_u16()),
                 Ok(r) => {
                     let s = r.status();
                     last = format!("HTTP {}", s.as_u16());
@@ -418,6 +512,13 @@ impl Target {
             }
         }
         Err(last)
+    }
+
+    /// One attempt, bounded by [`TEST_TIMEOUT`], for "Send test".
+    async fn deliver_test(&self, e: &Event) -> Result<u16, String> {
+        tokio::time::timeout(TEST_TIMEOUT, self.deliver(e, 1))
+            .await
+            .unwrap_or_else(|_| Err(format!("no answer within {} s", TEST_TIMEOUT.as_secs())))
     }
 }
 
@@ -481,6 +582,13 @@ fn severity(e: &Event) -> u8 {
         ("falco.alert", _) if matches!(e.kind.as_str(), "CRITICAL" | "ALERT" | "EMERGENCY") => 5,
         ("falco.alert" | "crowdsec.lapi_down", _) => 4,
         ("crowdsec.lapi_up", _) => 2,
+        (h, _) if h.starts_with("health.") => {
+            if crate::health::is_problem(h) {
+                4
+            } else {
+                2
+            }
+        }
         ("eicar.control_failed" | "integrity.findings", _) | (_, jobs::VIRUS_FOUND) => 4,
         ("test", _) | (_, jobs::ERROR) => 3,
         _ if e.file_errors > 0 => 3,
@@ -516,6 +624,7 @@ fn title(e: &Event) -> String {
         ("incident.correlated", _) => format!("Incident on {}", e.endpoint),
         ("crowdsec.lapi_down", _) => "CrowdSec LAPI unreachable".to_owned(),
         ("crowdsec.lapi_up", _) => "CrowdSec LAPI reachable again".to_owned(),
+        (h, _) if h.starts_with("health.") => crate::health::title(e),
         ("integrity.findings", _) => format!(
             "{} found changes on {}",
             e.kind.to_ascii_lowercase(),
@@ -581,6 +690,11 @@ fn discord_text(e: &Event) -> String {
             "**CrowdSec LAPI reachable again** at `{}`.",
             clean(&e.target)
         ),
+        (h, _) if h.starts_with("health.") => format!(
+            "**{}**\n{}",
+            clean(&crate::health::title(e)),
+            clean(e.error.as_deref().unwrap_or(""))
+        ),
         ("falco.alert", _) => format!(
             "**Falco {}** on `{}`: {}",
             e.kind.to_ascii_lowercase(),
@@ -635,7 +749,10 @@ fn discord_text(e: &Event) -> String {
         Some(m) if e.event == "integrity.findings" => {
             lines.extend(m.lines().map(|f| format!("- `{}`", clean(f))));
         }
-        Some(m) if !matches!(e.event, "canary.tripped" | "crowdsec.lapi_down") => {
+        Some(m)
+            if !matches!(e.event, "canary.tripped" | "crowdsec.lapi_down")
+                && !e.event.starts_with("health.") =>
+        {
             lines.push(format!("Reason: {}", clean(m)))
         }
         _ => {}
@@ -653,14 +770,112 @@ pub struct Delivery {
     pub detail: String,
 }
 
+/// What an event is about, for per-destination choices. Kinds this code does
+/// not know (added later) count as health, so they are delivered by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Category {
+    /// Finished scans: detections, failures and unscannable files (clean ones optional).
+    Scans,
+    /// Canary hits, Falco alerts, correlated incidents, file-integrity findings.
+    Intrusion,
+    /// Everything else: EICAR checks, CrowdSec, clamd and agent state.
+    Health,
+}
+
+pub fn category(event: &str) -> Category {
+    match event {
+        "scan.finished" => Category::Scans,
+        "canary.tripped" | "falco.alert" | "incident.correlated" | "integrity.findings" => {
+            Category::Intrusion
+        }
+        _ => Category::Health,
+    }
+}
+
+/// Which events one destination receives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Filter {
+    pub scans: bool,
+    /// Also scans that found nothing and had no errors (WEBHOOK_EVENTS=all).
+    pub clean: bool,
+    pub intrusion: bool,
+    pub health: bool,
+}
+
+impl Filter {
+    pub fn wants(&self, e: &Event) -> bool {
+        match category(e.event) {
+            _ if e.event == "test" => true,
+            Category::Scans => self.scans && (self.clean || e.is_alert()),
+            Category::Intrusion => self.intrusion,
+            Category::Health => self.health,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// WEBHOOK_URL or WEBHOOK_URL_FILE: read-only in the UI.
+    Env,
+    /// Added in Admin > Integrations, stored sealed.
+    Ui,
+}
+
+/// One place alerts go.
+#[derive(Debug, Clone)]
+pub struct Dest {
+    /// `env-1`… for the environment, else the row id.
+    pub id: String,
+    pub name: String,
+    pub source: Source,
+    pub target: Target,
+    pub filter: Filter,
+    pub enabled: bool,
+}
+
 /// Queues events for a small worker pool so scans never wait on the network.
 pub struct Notifier {
-    targets: Vec<Target>,
+    /// WEBHOOK_URL or WEBHOOK_URL_FILE is set: its destinations win and UI ones are not used.
+    env_set: bool,
+    env: Vec<Dest>,
+    ui: RwLock<Arc<Vec<Dest>>>,
+    /// UI rows that cannot be used, by id: why (never a secret).
+    problems: RwLock<HashMap<String, String>>,
+    policy: Policy,
     events: WebhookEvents,
     ignore: Vec<String>,
     tx: mpsc::Sender<Event>,
     rx: Mutex<Option<mpsc::Receiver<Event>>>,
-    last: Mutex<Vec<Option<Delivery>>>,
+    last: Mutex<HashMap<String, Delivery>>,
+    tests: crate::auth::ratelimit::RateLimit,
+}
+
+/// Whether the environment names alert destinations (an empty value does not count).
+pub fn env_set(cfg: &Config) -> bool {
+    cfg.webhook_url_file.is_some()
+        || cfg
+            .webhook_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+}
+
+fn test_event() -> Event {
+    Event {
+        event: "test",
+        job_id: String::new(),
+        kind: "TEST".into(),
+        target: String::new(),
+        endpoint: String::new(),
+        submitted_by: None,
+        verdict: jobs::OK.into(),
+        found_viruses: Vec::new(),
+        detections: BTreeMap::new(),
+        files_scanned: 0,
+        file_errors: 0,
+        error_code: None,
+        error: None,
+        finished_at: crate::timefmt::rfc3339(crate::db::now_ms()),
+    }
 }
 
 impl Notifier {
@@ -669,10 +884,35 @@ impl Notifier {
             tracing::error!(event = "webhook.config_invalid", error = %e, "webhook disabled");
             Vec::new()
         });
+        let var = if cfg.webhook_url_file.is_some() {
+            "WEBHOOK_URL_FILE"
+        } else {
+            "WEBHOOK_URL"
+        };
+        let filter = Filter {
+            scans: true,
+            clean: cfg.webhook_events == WebhookEvents::All,
+            intrusion: true,
+            health: true,
+        };
         let (tx, rx) = mpsc::channel(QUEUE);
         Self {
-            last: Mutex::new(vec![None; targets.len()]),
-            targets,
+            env_set: env_set(cfg),
+            env: targets
+                .into_iter()
+                .enumerate()
+                .map(|(i, target)| Dest {
+                    id: format!("env-{}", i + 1),
+                    name: format!("{var} #{}", i + 1),
+                    source: Source::Env,
+                    target,
+                    filter,
+                    enabled: true,
+                })
+                .collect(),
+            ui: RwLock::new(Arc::new(Vec::new())),
+            problems: RwLock::default(),
+            policy: Policy::from_config(cfg).unwrap_or_else(|_| Policy::strict()),
             events: cfg.webhook_events,
             ignore: cfg
                 .webhook_ignore_signatures
@@ -682,11 +922,65 @@ impl Notifier {
                 .collect(),
             tx,
             rx: Mutex::new(Some(rx)),
+            last: Mutex::default(),
+            tests: crate::auth::ratelimit::RateLimit::new(
+                TESTS_PER_MINUTE,
+                Duration::from_secs(60),
+            ),
         }
     }
 
-    pub fn targets(&self) -> &[Target] {
-        &self.targets
+    /// The environment sets the destinations; UI ones are kept but not used.
+    pub fn env_set(&self) -> bool {
+        self.env_set
+    }
+
+    pub fn env_dests(&self) -> &[Dest] {
+        &self.env
+    }
+
+    /// Every usable destination stored in the UI, enabled or not.
+    pub fn ui_dests(&self) -> Arc<Vec<Dest>> {
+        self.ui.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Why a stored destination cannot be used, if it cannot.
+    pub fn problem(&self, id: &str) -> Option<String> {
+        self.problems.read().ok().and_then(|g| g.get(id).cloned())
+    }
+
+    /// The address policy every destination is held to.
+    pub fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
+    /// Where events go now: the environment's destinations when set, else the enabled UI ones.
+    pub fn active(&self) -> Vec<Dest> {
+        if self.env_set {
+            return self.env.clone();
+        }
+        self.ui_dests()
+            .iter()
+            .filter(|d| d.enabled)
+            .cloned()
+            .collect()
+    }
+
+    /// Swap in the UI destinations (after a change); later events use them.
+    pub fn set_ui(&self, dests: Vec<Dest>, problems: HashMap<String, String>) {
+        if let Ok(mut g) = self.last.lock() {
+            g.retain(|id, _| id.starts_with("env-") || dests.iter().any(|d| d.id == *id));
+        }
+        if let Ok(mut g) = self.ui.write() {
+            *g = Arc::new(dests);
+        }
+        if let Ok(mut g) = self.problems.write() {
+            *g = problems;
+        }
+    }
+
+    pub fn targets(&self) -> Vec<Target> {
+        self.active().into_iter().map(|d| d.target).collect()
     }
 
     /// Signature prefixes that never raise a notification on their own.
@@ -712,19 +1006,27 @@ impl Notifier {
 
     /// The latest delivery to any destination.
     pub fn last(&self) -> Option<Delivery> {
-        self.last
-            .lock()
-            .ok()
-            .and_then(|g| g.iter().flatten().max_by_key(|d| d.at).cloned())
+        let ids: Vec<String> = self.active().into_iter().map(|d| d.id).collect();
+        self.last.lock().ok().and_then(|g| {
+            g.iter()
+                .filter(|(id, _)| ids.contains(id))
+                .map(|(_, d)| d)
+                .max_by_key(|d| d.at)
+                .cloned()
+        })
     }
 
-    /// The latest delivery per destination, in configured order.
+    /// The latest delivery per active destination, in the order of [`Self::targets`].
     pub fn last_each(&self) -> Vec<Option<Delivery>> {
-        self.last.lock().map(|g| g.clone()).unwrap_or_default()
+        self.active().iter().map(|d| self.last_for(&d.id)).collect()
+    }
+
+    pub fn last_for(&self, id: &str) -> Option<Delivery> {
+        self.last.lock().ok().and_then(|g| g.get(id).cloned())
     }
 
     pub fn notify(&self, e: Event) {
-        if self.targets.is_empty() || (self.events == WebhookEvents::Alerts && !e.is_alert()) {
+        if !self.active().iter().any(|d| d.filter.wants(&e)) {
             return;
         }
         if self.muted(&e) {
@@ -739,34 +1041,25 @@ impl Notifier {
         }
     }
 
-    /// Send a test event now and report the result.
+    /// Count a test send for `who`; false when over the limit.
+    pub fn allow_test(&self, who: &str) -> bool {
+        self.tests.allow(who) && self.tests.allow("*all*")
+    }
+
+    /// Send a test event to every active destination now and report the result.
     pub async fn test(&self) -> Result<(), String> {
-        if self.targets.is_empty() {
+        let dests = self.active();
+        if dests.is_empty() {
             return Err("No webhook is configured.".into());
         }
-        let e = Event {
-            event: "test",
-            job_id: String::new(),
-            kind: "TEST".into(),
-            target: String::new(),
-            endpoint: String::new(),
-            submitted_by: None,
-            verdict: jobs::OK.into(),
-            found_viruses: Vec::new(),
-            detections: BTreeMap::new(),
-            files_scanned: 0,
-            file_errors: 0,
-            error_code: None,
-            error: None,
-            finished_at: crate::timefmt::rfc3339(crate::db::now_ms()),
-        };
+        let e = test_event();
         let mut errs = Vec::new();
-        for (i, t) in self.targets.iter().enumerate() {
-            let r = t.deliver(&e).await;
-            self.record(i, t, &e, &r);
+        for d in &dests {
+            let r = d.target.deliver_test(&e).await;
+            self.record(d, &e, &r);
             if let Err(m) = r {
-                errs.push(if self.targets.len() > 1 {
-                    format!("{} ({}): {m}", t.host(), t.format.label())
+                errs.push(if dests.len() > 1 {
+                    format!("{} ({}): {m}", d.target.host(), d.target.format.label())
                 } else {
                     m
                 });
@@ -779,24 +1072,108 @@ impl Notifier {
         }
     }
 
-    fn record(&self, i: usize, t: &Target, e: &Event, r: &Result<(), String>) {
+    /// Send a test event to one destination (active or not), once, within
+    /// [`TEST_TIMEOUT`]. None when there is no such destination.
+    pub async fn test_one(&self, id: &str) -> Option<(Dest, Result<u16, String>)> {
+        let d = self
+            .env
+            .iter()
+            .find(|d| d.id == id)
+            .cloned()
+            .or_else(|| self.ui_dests().iter().find(|d| d.id == id).cloned())?;
+        let e = test_event();
+        let r = d.target.deliver_test(&e).await;
+        self.record(&d, &e, &r);
+        Some((d, r))
+    }
+
+    fn record(&self, d: &Dest, e: &Event, r: &Result<u16, String>) {
+        let host = d.target.host();
         match r {
-            Ok(()) => {
-                tracing::info!(event = "webhook.delivered", host = %t.host(), webhook_event = e.event, job_id = %e.job_id, "webhook delivered");
+            Ok(_) => {
+                tracing::info!(event = "webhook.delivered", host = %host, webhook_event = e.event, job_id = %e.job_id, "webhook delivered");
             }
             Err(m) => {
-                tracing::error!(event = "webhook.failed", host = %t.host(), webhook_event = e.event, job_id = %e.job_id, reason = %m, "webhook delivery failed");
+                tracing::error!(event = "webhook.failed", host = %host, webhook_event = e.event, job_id = %e.job_id, reason = %m, "webhook delivery failed");
             }
         }
         let Ok(mut g) = self.last.lock() else { return };
-        if let Some(slot) = g.get_mut(i) {
-            *slot = Some(Delivery {
+        g.insert(
+            d.id.clone(),
+            Delivery {
                 at: crate::db::now_ms(),
                 ok: r.is_ok(),
-                detail: r.as_ref().err().cloned().unwrap_or_default(),
-            });
+                detail: match r {
+                    Ok(s) => format!("HTTP {s}"),
+                    Err(m) => m.clone(),
+                },
+            },
+        );
+    }
+}
+
+/// A stored row as a destination: opens the sealed URL and token and checks them.
+pub fn ui_dest(
+    sealer: &crate::auth::sealed::Sealer,
+    policy: &Policy,
+    r: &crate::db::alerts::AlertDest,
+) -> Result<Dest, String> {
+    use crate::db::alerts::{token_context, url_context};
+    let url = sealer
+        .open(&r.url_sealed, &url_context(&r.id))
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .ok_or("the stored URL cannot be decrypted (SECRET_KEY_FILE changed?)")?;
+    let token = match &r.token_sealed {
+        Some(t) => Some(
+            sealer
+                .open(t, &token_context(&r.id))
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .ok_or("the stored token cannot be decrypted (SECRET_KEY_FILE changed?)")?,
+        ),
+        None => None,
+    };
+    let format = Format::from_key(&r.format).ok_or("unknown kind")?;
+    let target =
+        Target::build(Some(format), &url, token, policy.clone()).map_err(|e| e.to_string())?;
+    Ok(Dest {
+        id: r.id.clone(),
+        name: r.name.clone(),
+        source: Source::Ui,
+        target,
+        filter: Filter {
+            scans: r.send_scans,
+            clean: r.send_clean,
+            intrusion: r.send_intrusion,
+            health: r.send_health,
+        },
+        enabled: r.enabled,
+    })
+}
+
+/// Load the UI destinations from the database into the notifier. Runs at start
+/// and after every change, so a change applies without a restart.
+pub async fn reload(st: &crate::app::AppState) {
+    let rows = match st.db.list_alert_dests().await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(event = "webhook.reload_failed", error = %e, "cannot read alert destinations; keeping the current ones");
+            return;
+        }
+    };
+    let mut dests = Vec::new();
+    let mut problems = HashMap::new();
+    for r in &rows {
+        match ui_dest(&st.sealer, st.notifier.policy(), r) {
+            Ok(d) => dests.push(d),
+            Err(m) => {
+                tracing::error!(event = "webhook.dest_unusable", id = %r.id, host = %r.host, reason = %m, "alert destination skipped");
+                problems.insert(r.id.clone(), m);
+            }
         }
     }
+    st.notifier.set_ui(dests, problems);
 }
 
 /// Start the delivery workers.
@@ -812,9 +1189,10 @@ pub fn spawn(st: Arc<crate::app::AppState>) {
                 let Some(e) = rx.lock().await.recv().await else {
                     return;
                 };
-                for (i, t) in st.notifier.targets().iter().enumerate() {
-                    let r = t.deliver(&e).await;
-                    st.notifier.record(i, t, &e, &r);
+                // The destinations as they are now, so a change applies to queued events too.
+                for d in st.notifier.active().iter().filter(|d| d.filter.wants(&e)) {
+                    let r = d.target.deliver(&e, ATTEMPTS).await;
+                    st.notifier.record(d, &e, &r);
                 }
             }
         });
@@ -1047,5 +1425,115 @@ mod tests {
         assert_eq!(two.len(), 2);
         assert!(parse(&["https://a.example/x"; 6].join(",")).is_err());
         assert!(parse("").expect("none").is_empty());
+    }
+
+    #[test]
+    fn unknown_event_kinds_count_as_health_and_are_delivered() {
+        let all = Filter {
+            scans: true,
+            clean: false,
+            intrusion: true,
+            health: true,
+        };
+        let mut e = hit(&["Eicar"]);
+        assert!(all.wants(&e));
+        e.event = "agent.offline";
+        assert_eq!(category(e.event), Category::Health);
+        assert!(all.wants(&e), "a kind added later is delivered by default");
+        let no_health = Filter {
+            health: false,
+            ..all
+        };
+        assert!(!no_health.wants(&e));
+        e.event = "canary.tripped";
+        assert!(no_health.wants(&e));
+        let mut clean = hit(&[]);
+        clean.verdict = jobs::OK.into();
+        clean.found_viruses.clear();
+        clean.detections.clear();
+        assert!(!all.wants(&clean));
+        assert!(Filter { clean: true, ..all }.wants(&clean));
+        clean.event = "test";
+        let none = Filter {
+            scans: false,
+            clean: false,
+            intrusion: false,
+            health: false,
+        };
+        assert!(none.wants(&clean), "a test always goes out");
+    }
+
+    #[test]
+    fn env_destinations_keep_webhook_events_semantics() {
+        let cfg = crate::config::Cli::try_parse_from([
+            "palisade",
+            "--webhook-url",
+            "https://hooks.example/x",
+        ])
+        .expect("parse")
+        .config;
+        let n = Notifier::new(&cfg);
+        assert!(n.env_set());
+        let d = &n.active()[0];
+        assert_eq!(d.source, Source::Env);
+        assert!(!d.filter.clean, "alerts only by default");
+        let mut clean = hit(&[]);
+        clean.verdict = jobs::OK.into();
+        clean.found_viruses.clear();
+        clean.detections.clear();
+        assert!(!d.filter.wants(&clean));
+        // An empty WEBHOOK_URL is not "set".
+        let cfg = crate::config::Cli::try_parse_from(["palisade", "--webhook-url", " "])
+            .expect("parse")
+            .config;
+        assert!(!env_set(&cfg));
+    }
+
+    #[test]
+    fn tokens_are_checked_and_never_printed() {
+        let p = policy(false, &[]);
+        let t = Target::build(
+            Some(Format::Ntfy),
+            "https://ntfy.example/alerts",
+            Some("tk_abc".into()),
+            p.clone(),
+        )
+        .expect("ntfy with token");
+        let dbg = format!("{t:?}");
+        assert!(!dbg.contains("tk_abc") && !dbg.contains("alerts"), "{dbg}");
+        assert!(
+            Target::build(
+                Some(Format::Gotify),
+                "https://g.example/",
+                Some("t".into()),
+                p.clone()
+            )
+            .is_ok(),
+            "a token stands in for ?token="
+        );
+        for bad in ["", "has space", "line\nbreak"] {
+            assert!(
+                Target::build(
+                    Some(Format::Json),
+                    "https://h.example/",
+                    Some(bad.into()),
+                    p.clone()
+                )
+                .is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(
+            Target::build(
+                Some(Format::Slack),
+                "https://chat.example/h",
+                Some("t".into()),
+                p
+            )
+            .is_err()
+        );
+        for f in Format::ALL {
+            assert_eq!(Format::from_key(f.key()), Some(f));
+        }
     }
 }

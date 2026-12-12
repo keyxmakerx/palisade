@@ -63,13 +63,27 @@ impl FromStr for Endpoint {
     }
 }
 
+/// What [`Error::Timeout`] names when clamd sent no reply to a scan it was given
+/// within the scan timeout. Final: retrying would hold clamd that long again.
+pub const SCAN_READ: &str = "scan reply";
+
 /// Client errors. None of them means "clean".
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid clamd endpoint, expected tcp://host:port or unix:///path")]
     InvalidEndpoint,
+    /// Could not open a connection: refused, no such socket, unknown host, no route.
+    #[error("could not connect to clamd: {0}")]
+    Connect(std::io::Error),
+    /// The connection broke after it was opened.
     #[error("clamd connection failed: {0}")]
     Io(#[from] std::io::Error),
+    /// Reading the data to scan failed; clamd itself is not at fault.
+    #[error("could not read the data to scan: {0}")]
+    Input(std::io::Error),
+    /// clamd closed the connection without sending any reply.
+    #[error("clamd closed the connection without replying")]
+    Closed,
     #[error("clamd {0} timed out")]
     Timeout(&'static str),
     #[error("stream exceeds the {0}-byte limit and was not fully scanned")]
@@ -82,6 +96,81 @@ pub enum Error {
     Clamd(String),
     #[error("unexpected clamd response: {0}")]
     Protocol(String),
+}
+
+/// What kind of failure an [`Error`] is, so callers can retry the passing ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// Connection refused, or the unix socket does not exist (yet).
+    Refused,
+    /// Unknown host, no route, or another failure to connect.
+    Unreachable,
+    /// Connecting or waiting for a reply took too long.
+    Timeout,
+    /// The connection was reset or closed before a reply.
+    Disconnected,
+    /// clamd answered that it is still loading its signatures.
+    Loading,
+    /// A real answer or a local problem: trying again gives the same result.
+    Final,
+}
+
+impl Fault {
+    /// True for faults that usually pass once clamd is up again.
+    pub fn is_transient(self) -> bool {
+        self != Fault::Final
+    }
+}
+
+impl Error {
+    /// Classify this error. Only failures to reach clamd, or clamd going away
+    /// before it answered, are transient; anything clamd actually replied, and
+    /// any local problem (input, limits, paths, configuration), is final.
+    pub fn fault(&self) -> Fault {
+        use std::io::ErrorKind as K;
+        match self {
+            Error::Connect(e) => match e.kind() {
+                K::ConnectionRefused | K::NotFound => Fault::Refused,
+                K::TimedOut => Fault::Timeout,
+                _ => Fault::Unreachable,
+            },
+            Error::Io(e) => match e.kind() {
+                K::ConnectionReset
+                | K::ConnectionAborted
+                | K::BrokenPipe
+                | K::UnexpectedEof
+                | K::NotConnected => Fault::Disconnected,
+                K::TimedOut => Fault::Timeout,
+                _ => Fault::Final,
+            },
+            Error::Closed => Fault::Disconnected,
+            // The input source stalling is local, so not a clamd timeout.
+            Error::Timeout("input read") => Fault::Final,
+            // clamd took the whole scan timeout over this request: the same data would
+            // only hold it that long again (it may hang on this very file).
+            Error::Timeout(SCAN_READ) => Fault::Final,
+            Error::Timeout(_) => Fault::Timeout,
+            Error::Clamd(m) | Error::Protocol(m) if is_loading(m) => Fault::Loading,
+            Error::InvalidEndpoint
+            | Error::Input(_)
+            | Error::StreamTooLarge(_)
+            | Error::ResponseTooLarge
+            | Error::InvalidPath
+            | Error::Clamd(_)
+            | Error::Protocol(_) => Fault::Final,
+        }
+    }
+
+    /// Shorthand for `self.fault().is_transient()`.
+    pub fn is_transient(&self) -> bool {
+        self.fault().is_transient()
+    }
+}
+
+/// clamd replies that mean "not ready yet" rather than a verdict.
+fn is_loading(m: &str) -> bool {
+    let m = m.to_ascii_lowercase();
+    m.contains("loading") || m.contains("not ready") || m.contains("reloading")
 }
 
 /// One detection reported by clamd.
@@ -206,7 +295,8 @@ impl Client {
         loop {
             let n = timeout(self.limits.io_timeout, data.read(&mut buf))
                 .await
-                .map_err(|_| Error::Timeout("input read"))??;
+                .map_err(|_| Error::Timeout("input read"))?
+                .map_err(Error::Input)?;
             if n == 0 {
                 break;
             }
@@ -285,6 +375,9 @@ impl Client {
         self.write(&mut conn, format!("z{cmd}\0").as_bytes())
             .await?;
         let r = self.read_reply(&mut conn, self.limits.io_timeout).await?;
+        if r.is_empty() {
+            return Err(Error::Closed);
+        }
         let r = String::from_utf8_lossy(&r).replace('\0', "\n");
         let r = r.trim();
         if r.is_empty() {
@@ -304,13 +397,15 @@ impl Client {
             Endpoint::Tcp { host, port } => Box::new(
                 timeout(t, TcpStream::connect((host.as_str(), *port)))
                     .await
-                    .map_err(|_| Error::Timeout("connect"))??,
+                    .map_err(|_| Error::Timeout("connect"))?
+                    .map_err(Error::Connect)?,
             ),
             #[cfg(unix)]
             Endpoint::Unix(p) => Box::new(
                 timeout(t, UnixStream::connect(p))
                     .await
-                    .map_err(|_| Error::Timeout("connect"))??,
+                    .map_err(|_| Error::Timeout("connect"))?
+                    .map_err(Error::Connect)?,
             ),
             #[cfg(not(unix))]
             Endpoint::Unix(_) => return Err(Error::InvalidEndpoint),
@@ -354,14 +449,20 @@ impl Client {
     ) -> Result<ScanReport, Error> {
         let mut p = Parser::new(base);
         let mut buf = [0u8; 8192];
+        let mut got = false;
         loop {
             let n = timeout(idle, conn.read(&mut buf))
                 .await
-                .map_err(|_| Error::Timeout("read"))??;
+                .map_err(|_| Error::Timeout(SCAN_READ))??;
             if n == 0 {
                 break;
             }
+            got = true;
             p.feed(&buf[..n])?;
+        }
+        // Nothing at all: clamd went away (or dropped us) before answering.
+        if !got {
+            return Err(Error::Closed);
         }
         p.finish()
     }
@@ -700,5 +801,93 @@ mod tests {
         let r = parse_scan(reply.as_bytes(), "/data").expect("parsed");
         assert_eq!(r.detections[0].path, "/data/Amélie/日本.mkv");
         assert_eq!(r.ok, 1);
+    }
+
+    #[test]
+    fn faults_split_transient_from_final() {
+        use std::io::{Error as IoError, ErrorKind as K};
+        let refused = Error::Connect(IoError::from(K::ConnectionRefused));
+        assert_eq!(refused.fault(), Fault::Refused);
+        assert_eq!(
+            Error::Connect(IoError::from(K::NotFound)).fault(),
+            Fault::Refused,
+            "unix socket not there yet"
+        );
+        assert_eq!(
+            Error::Connect(IoError::other("dns")).fault(),
+            Fault::Unreachable
+        );
+        assert_eq!(Error::Timeout("connect").fault(), Fault::Timeout);
+        assert_eq!(Error::Timeout("read").fault(), Fault::Timeout);
+        assert_eq!(
+            Error::Timeout(SCAN_READ).fault(),
+            Fault::Final,
+            "a scan clamd sat on for the whole scan timeout is not tried again"
+        );
+        assert_eq!(
+            Error::Io(IoError::from(K::ConnectionReset)).fault(),
+            Fault::Disconnected
+        );
+        assert_eq!(Error::Closed.fault(), Fault::Disconnected);
+        assert_eq!(
+            Error::Clamd("Signatures are still loading".into()).fault(),
+            Fault::Loading
+        );
+        for e in [
+            Error::Timeout("input read"),
+            Error::Input(IoError::from(K::PermissionDenied)),
+            Error::Io(IoError::from(K::PermissionDenied)),
+            Error::StreamTooLarge(1),
+            Error::ResponseTooLarge,
+            Error::InvalidPath,
+            Error::InvalidEndpoint,
+            Error::Clamd("INSTREAM size limit exceeded.".into()),
+            Error::Protocol("UNKNOWN COMMAND".into()),
+        ] {
+            assert!(!e.is_transient(), "{e} must be final");
+        }
+        assert!(refused.is_transient());
+    }
+
+    #[tokio::test]
+    async fn refused_and_silent_close_are_transient() {
+        // A port that was just free: nothing listens there.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = l.local_addr().expect("addr").port();
+        drop(l);
+        let c = Client::new(
+            Endpoint::Tcp {
+                host: "127.0.0.1".into(),
+                port,
+            },
+            Limits::default(),
+        );
+        let e = c.ping().await.expect_err("nothing listens");
+        assert_eq!(e.fault(), Fault::Refused, "{e}");
+
+        // Accepts, reads the command, closes without a word.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = l.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut b = [0u8; 64];
+                let _ = s.read(&mut b).await;
+            }
+        });
+        let c = Client::new(
+            Endpoint::Tcp {
+                host: "127.0.0.1".into(),
+                port,
+            },
+            Limits::default(),
+        );
+        let e = c.multiscan(Path::new("/data")).await.expect_err("closed");
+        assert!(e.is_transient(), "{e}");
+        let e = c.ping().await.expect_err("closed");
+        assert!(matches!(e, Error::Closed), "{e}");
     }
 }

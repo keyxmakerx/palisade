@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use crate::auth::token::{hash_secret, random_secret};
 
-/// Where the script keeps the agent's compose file, token and queue.
+/// Where the script keeps the agent's compose file and state (token, host id, queue).
 pub const DIR: &str = "/opt/palisade-agent";
 /// How long a one-time install link works.
 pub const TTL_MS: i64 = 30 * 60 * 1000;
@@ -76,7 +76,7 @@ pub struct Form {
     pub auditd: Option<String>,
     pub falco: Option<String>,
     pub crowdsec: Option<String>,
-    pub replace: Option<String>,
+    pub update: Option<String>,
 }
 
 impl Form {
@@ -158,6 +158,34 @@ impl Plan {
         })
     }
 
+    /// What the script installs, for the audit log.
+    pub fn components(&self) -> String {
+        let mut v = vec![match self.clamd {
+            Clamd::Bundled => "clamav".to_owned(),
+            Clamd::External(_) => "external clamd".to_owned(),
+        }];
+        for (on, n) in [
+            (self.install_docker, "docker"),
+            (self.aide, "aide"),
+            (self.rkhunter, "rkhunter"),
+            (self.firewall, "nftables"),
+            (self.auditd, "auditd"),
+            (self.falco, "falco"),
+            (self.crowdsec, "crowdsec"),
+            (self.quarantine, "quarantine"),
+        ] {
+            if on {
+                v.push(n.to_owned());
+            }
+        }
+        v.join(",")
+    }
+
+    /// Whether the ticks install host packages (apt, dnf or yum).
+    pub fn needs_packages(&self) -> bool {
+        self.aide || self.rkhunter || self.firewall || self.auditd || self.falco || self.crowdsec
+    }
+
     /// Whether the host needs Palisade's units (`host-setup`).
     pub fn managed(&self) -> bool {
         self.aide || self.rkhunter || self.firewall
@@ -201,18 +229,22 @@ impl Plan {
         l("    mem_limit: 256m  # caps memory if scans spike");
         if self.clamd == Clamd::Bundled {
             l("    depends_on:");
-            l("      - clamav");
+            l("      clamav:");
+            l("        condition: service_healthy  # waits for clamd's signatures");
         }
         l("    environment:");
         l(&format!(
             "      AGENT_SERVER_URL: \"{}\"  # the server as this host reaches it",
             self.server
         ));
-        l("      AGENT_TOKEN_FILE: /run/secrets/agent_token  # written by the installer, mode 600");
-        if let Some(fp) = &self.fingerprint {
-            l(&format!(
-                "      AGENT_SERVER_FINGERPRINT: \"{fp}\"  # trusts exactly this server certificate"
-            ));
+        l(
+            "      AGENT_ENROLL_CODE_FILE: /app/data/enroll-code  # used once on first start, then deleted",
+        );
+        l("      AGENT_TOKEN_FILE: /app/data/agent_token  # written by the enrollment, mode 600");
+        if self.fingerprint.is_some() {
+            l(
+                "      AGENT_SERVER_FINGERPRINT_FILE: /app/data/server_fingerprint  # pin from the code, kept here",
+            );
         }
         if self.server.starts_with("http://") {
             l(
@@ -247,7 +279,7 @@ impl Plan {
             self.allow()
         ));
         if self.queue {
-            l("      AGENT_QUEUE_DIR: /queue  # keeps unsent results across restarts");
+            l("      AGENT_QUEUE_DIR: /app/data/queue  # keeps unsent results across restarts");
         }
         if self.quarantine {
             l("      QUARANTINE_DIR: /quarantine  # detections an admin moves aside");
@@ -256,8 +288,6 @@ impl Plan {
             l("      CLAMD_MAX_STREAM_MB: \"1024\"  # matches the bundled clamd's limits");
         }
         l("      LOG_FORMAT: json  # one JSON object per line");
-        l("    secrets:");
-        l("      - agent_token");
         l("    read_only: true");
         l("    cap_drop:");
         l("      - ALL");
@@ -273,9 +303,7 @@ impl Plan {
                 "      - \"{p}:{p}\"  # read-write so decoys can be placed"
             ));
         }
-        if self.queue {
-            l("      - ./queue:/queue");
-        }
+        l("      - ./state:/app/data  # token, host id and queue; owned by 10001");
         if self.quarantine {
             l("      - ./quarantine:/quarantine");
         }
@@ -305,6 +333,10 @@ impl Plan {
             l(
                 "      - /var/lib/palisade/firewall:/var/lib/palisade/firewall  # firewall snapshots and plans",
             );
+            l(
+                "      - /etc/ssh/sshd_config:/etc/ssh/sshd_config:ro  # the agent keeps this host's SSH port open",
+            );
+            l("      - /etc/ssh/sshd_config.d:/etc/ssh/sshd_config.d:ro  # Port lines in drop-ins");
         }
         if self.clamd == Clamd::Bundled {
             l("");
@@ -314,6 +346,14 @@ impl Plan {
             );
             l("    container_name: palisade-clamav");
             l("    restart: unless-stopped");
+            l("    healthcheck:");
+            l(
+                "      test: [\"CMD\", \"clamdcheck.sh\"]  # answers once clamd has loaded its signatures",
+            );
+            l("      interval: 60s");
+            l("      timeout: 10s");
+            l("      retries: 3");
+            l("      start_period: 10m");
             l("    environment:");
             l("      CLAMD_CONF_StreamMaxLength: 1024M  # matches CLAMD_MAX_STREAM_MB");
             l("      CLAMD_CONF_MaxScanSize: 1024M  # keep at or above StreamMaxLength");
@@ -324,10 +364,6 @@ impl Plan {
                 l(&format!("      - \"{p}:{p}:ro\""));
             }
         }
-        l("");
-        l("secrets:");
-        l("  agent_token:");
-        l("    file: ./agent_token  # owned by 10001, mode 600");
         if self.clamd == Clamd::Bundled {
             l("");
             l("volumes:");
@@ -336,33 +372,43 @@ impl Plan {
         y
     }
 
-    /// The whole script. `token` is `None` for the preview shown on the page.
-    pub fn script(&self, token: Option<&str>) -> String {
-        let token_line = match token {
-            Some(t) => {
-                // Only ever a token this server made; refuse anything that could escape its quotes.
-                assert!(valid_token(t), "agent token has an unexpected shape");
-                format!("TOKEN='{t}'")
+    /// The whole script.
+    pub fn script(&self, cred: &Cred) -> String {
+        let cred_line = match cred {
+            Cred::Code(c) => {
+                // Only ever a code this server made; refuse anything that could escape its quotes.
+                assert!(valid_code(c), "enrollment code has an unexpected shape");
+                format!("CODE='{c}'")
             }
-            None => "TOKEN='<the token is put here when you generate the script>'".to_owned(),
+            Cred::Preview => {
+                "CODE='<a one-use enrollment code is put here when you create the script>'"
+                    .to_owned()
+            }
+            Cred::Keep => "CODE=''  # updates an enrolled host; it keeps its own token".to_owned(),
         };
         let mut s = String::with_capacity(16 * 1024);
         s.push_str(HEAD);
         s.push_str(&format!(
-            "# Agent {name} for {server}. The token in this file is a secret: delete the file after use.\n\
+            "# Agent {name} for {server}. The enrollment code in this file is a secret: delete the file after use.\n\
              SELF=${{BASH_SOURCE[0]:-}}\n\
+             if [ -n \"$SELF\" ]; then SELF=$(readlink -f -- \"$SELF\" 2>/dev/null || true); fi\n\
              main() {{\n\
              set -euo pipefail\n\
-             umask 077\n\
+             umask 022\n\
+             NEEDS_PACKAGES={needs}\n\
              AGENT={name}\n\
              DIR={dir}\n\
-             {token_line}\n",
+             {cred_line}\n",
             name = sq(&self.name),
             server = self.server,
             dir = sq(DIR),
+            needs = u8::from(self.needs_packages()),
         ));
         s.push_str(PRELUDE);
         s.push_str(FINISH);
+        if matches!(cred, Cred::Keep) {
+            s.push_str(KEEP_CHECK);
+        }
         let mut step = |title: &str, body: &str| {
             s.push_str(&format!("step {}\n{body}", sq(title)));
         };
@@ -396,15 +442,13 @@ impl Plan {
         for p in self.scan_roots.iter().chain(&self.canary_dirs) {
             dirs.push_str(&format!("mkdir_if_missing {}\n", sq(p)));
         }
-        if self.queue {
-            dirs.push_str("install -d -m 0700 -o 10001 -g 10001 \"$DIR/queue\"\n");
-        }
+        dirs.push_str("install -d -m 0700 -o 10001 -g 10001 \"$DIR/state\"\n");
         if self.quarantine {
             dirs.push_str("install -d -m 0700 -o 10001 -g 10001 \"$DIR/quarantine\"\n");
         }
         for p in &self.canary_dirs {
             dirs.push_str(&format!(
-                "chown 10001 {p} || warn \"could not hand {p} to uid 10001; decoys can only be watched there\"\n",
+                "if command -v setfacl >/dev/null || pkg acl >/dev/null 2>&1; then setfacl -m u:10001:rwx {p}; ok \"uid 10001 may place decoys in {p}\"; else warn \"no setfacl; decoys in {p} can only be watched\"; fi\n",
                 p = sq(p)
             ));
         }
@@ -412,12 +456,9 @@ impl Plan {
             "Agent files",
             &format!(
                 "install -d -m 0750 \"$DIR\"\n{dirs}\
-                 printf '%s\\n' \"$TOKEN\" > \"$DIR/agent_token\"\n\
-                 chown 10001:10001 \"$DIR/agent_token\"\n\
-                 chmod 0600 \"$DIR/agent_token\"\n\
-                 unset TOKEN\n\
+                 {WRITE_CODE}\
                  cat > \"$DIR/docker-compose.yml\" <<'PALISADE_COMPOSE'\n{}PALISADE_COMPOSE\n\
-                 ok \"wrote $DIR/docker-compose.yml and the token file\"\n",
+                 ok \"wrote $DIR/docker-compose.yml\"\n",
                 self.compose()
             ),
         );
@@ -434,6 +475,17 @@ impl Plan {
     }
 }
 
+/// What the script hands the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cred {
+    /// A one-use enrollment code; the agent swaps it for its own token on first start.
+    Code(String),
+    /// The page's preview: a placeholder, nothing usable.
+    Preview,
+    /// Updating a host that is already enrolled: no new credential at all.
+    Keep,
+}
+
 /// Wraps a checked value in single quotes for bash.
 fn sq(v: &str) -> String {
     format!("'{}'", v.replace('\'', r"'\''"))
@@ -447,11 +499,24 @@ pub fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
 }
 
-fn valid_token(t: &str) -> bool {
-    t.starts_with(crate::db::agents::SECRET_PREFIX)
-        && t.len() <= 128
-        && t.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+/// `pal_enroll_` and 43 base64url characters, then optionally `.` and 64 lowercase hex digits.
+pub fn valid_code(c: &str) -> bool {
+    let (secret, fp) = match c.split_once('.') {
+        Some((s, f)) => (s, Some(f)),
+        None => (c, None),
+    };
+    secret
+        .strip_prefix(crate::db::enrollments::CODE_PREFIX)
+        .is_some_and(|r| {
+            r.len() == 43
+                && r.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+        })
+        && fp.is_none_or(|f| {
+            f.len() == 64
+                && f.chars()
+                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        })
 }
 
 fn valid_fingerprint(fp: &str) -> bool {
@@ -515,17 +580,28 @@ fn endpoint(raw: &str) -> Result<String, String> {
     Ok(format!("tcp://{host}:{port}"))
 }
 
-/// Folders the container mounts at these same paths, so they may not shadow its own.
-const RESERVED: [&str; 9] = [
+/// Folders that would shadow the container's own, break it, or hand it the Docker socket.
+const RESERVED: [&str; 20] = [
     "/proc",
     "/sys",
     "/dev",
     "/run",
+    "/var/run",
+    "/tmp",
+    "/etc",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/boot",
     "/app",
-    "/queue",
     "/quarantine",
     "/var/log",
     "/var/lib/palisade",
+    "/var/lib/docker",
+    "/var/lib/clamav",
+    "/opt/palisade-agent",
 ];
 
 /// Absolute folders, one per line or comma-separated.
@@ -636,24 +712,49 @@ die() { printf 'error: %s\n' "$1" >&2; exit 1; }
 WARNINGS=0
 [ "$(id -u)" -eq 0 ] || die "run this as root, e.g. with sudo"
 [ "$(uname -s)" = Linux ] || die "this installer is for Linux hosts"
+case "$(uname -m)" in x86_64|aarch64) ;; *) die "Palisade's images are for x86_64 and aarch64; on $(uname -m) use the static binary and 'palisade agent install'" ;; esac
 command -v curl >/dev/null || die "curl is missing; install it and run this again"
-[ "$(uname -m)" = x86_64 ] || die "the Palisade image is built for x86_64 only; this host is $(uname -m)"
 if command -v apt-get >/dev/null; then PM=apt
 elif command -v dnf >/dev/null; then PM=dnf
 elif command -v yum >/dev/null; then PM=yum
 else PM=none
 fi
+if [ "$NEEDS_PACKAGES" -eq 1 ] && [ "$PM" = none ]; then
+  die "the ticked extras need apt, dnf or yum; untick them or install them by hand. Nothing was changed"
+fi
 APT_FRESH=0
 pkg() {
   case "$PM" in
     apt)
-      if [ "$APT_FRESH" -eq 0 ]; then apt-get update -qq; APT_FRESH=1; fi
-      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@" ;;
+      if [ "$APT_FRESH" -eq 0 ]; then apt-get -o DPkg::Lock::Timeout=300 update -qq; APT_FRESH=1; fi
+      DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq --no-install-recommends "$@" ;;
     dnf|yum) "$PM" install -y -q "$@" ;;
     *) return 1 ;;
   esac
 }
 mkdir_if_missing() { [ -d "$1" ] || { install -d -m 0755 "$1"; ok "created $1"; }; }
+acl_read() { # acl_read DIR: lets uid 10001 read DIR and what is written there later.
+  command -v setfacl >/dev/null || pkg acl >/dev/null 2>&1 || true
+  command -v setfacl >/dev/null || return 1
+  setfacl -m u:10001:rx "$1" && setfacl -d -m u:10001:r "$1" && find "$1" -maxdepth 1 -type f -exec setfacl -m u:10001:r {} +
+}
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+"#;
+
+/// Without a code, the host must already hold its agent state.
+const KEEP_CHECK: &str = r#"[ -s "$DIR/state/agent_token" ] || die "$AGENT has no agent state in $DIR/state on this host. Use Re-enroll code on its row in Admin > Agents, or remove it there and set the host up again. Nothing was changed"
+"#;
+
+/// Puts the code where the agent reads it once; a host that already enrolled keeps its token.
+const WRITE_CODE: &str = r#"if [ -z "$CODE" ]; then ok "keeping the enrolled agent's token"
+elif [ -s "$DIR/state/agent_token" ]; then ok "already enrolled; keeping its token and leaving the new code unused"
+else
+  (umask 077; printf '%s\n' "$CODE" > "$DIR/state/enroll-code")
+  chown 10001:10001 "$DIR/state/enroll-code"
+  ok "wrote the one-use enrollment code; the agent deletes it once enrolled"
+fi
+unset CODE
 "#;
 
 const DOCKER_CHECK: &str = r#"command -v docker >/dev/null || die "Docker is missing; tick Install Docker or install it first"
@@ -664,13 +765,12 @@ ok "$(docker --version)"
 const DOCKER_INSTALL: &str = r#"if command -v docker >/dev/null; then
   ok "already installed: $(docker --version)"
 else
-  curl -fsSL https://get.docker.com -o /tmp/palisade-get-docker.sh
-  sh /tmp/palisade-get-docker.sh >/dev/null
-  rm -f /tmp/palisade-get-docker.sh
+  curl -fsSL https://get.docker.com -o "$TMP/get-docker.sh"
+  sh "$TMP/get-docker.sh" >/dev/null || die "Docker's installer does not support this distribution; install Docker by hand and run this again"
   systemctl enable --now docker >/dev/null 2>&1 || true
   ok "installed $(docker --version)"
 fi
-docker compose version >/dev/null 2>&1 || die "the docker compose plugin is missing"
+docker compose version >/dev/null 2>&1 || die "the docker compose plugin is missing (on Debian, docker.io lacks it: install docker-compose-plugin from Docker's repository)"
 "#;
 
 const AIDE: &str = r#"if command -v aide >/dev/null; then ok "already installed"
@@ -694,12 +794,13 @@ fi
 
 const RKHUNTER: &str = r#"if command -v rkhunter >/dev/null; then ok "already installed"
 elif pkg rkhunter; then ok "installed"
-else warn "could not install rkhunter (on RHEL it needs EPEL); skipping"
+else warn "could not install rkhunter (on RHEL it needs EPEL); its report stays empty"
 fi
+touch /var/log/rkhunter.log && chmod 0644 /var/log/rkhunter.log
 if command -v rkhunter >/dev/null; then
-  rkhunter --propupd --nocolors >/dev/null 2>&1 || warn "rkhunter --propupd failed"
-  touch /var/log/rkhunter.log && chmod 0644 /var/log/rkhunter.log
-  ok "file properties recorded"
+  if ls /var/lib/rkhunter/db/rkhunter.dat >/dev/null 2>&1; then ok "file properties already recorded; accept changes from the Integrity page"
+  else rkhunter --propupd --nocolors >/dev/null 2>&1 || warn "rkhunter --propupd failed"; ok "file properties recorded"
+  fi
 fi
 "#;
 
@@ -713,18 +814,12 @@ else
   case "$PM" in apt) pkg auditd ;; *) pkg audit ;; esac || die "could not install auditd"
   ok "installed"
 fi
-conf=/etc/audit/auditd.conf
-if [ -f "$conf" ]; then
-  if grep -qE '^\s*log_group\s*=' "$conf"; then sed -i -E 's/^\s*log_group\s*=.*/log_group = 10001/' "$conf"
-  else echo 'log_group = 10001' >> "$conf"
-  fi
-fi
 systemctl enable auditd >/dev/null 2>&1 || true
-service auditd restart >/dev/null 2>&1 || systemctl restart auditd >/dev/null 2>&1 || warn "restart auditd by hand"
+systemctl start auditd >/dev/null 2>&1 || service auditd start >/dev/null 2>&1 || warn "start auditd by hand"
 install -d /var/log/audit
-chgrp 10001 /var/log/audit /var/log/audit/audit.log 2>/dev/null || true
-chmod 0750 /var/log/audit
-ok "the agent's group (10001) can read the audit log"
+if acl_read /var/log/audit; then ok "uid 10001 (the agent) may read the audit log"
+else warn "no setfacl, so the agent cannot read the audit log; canary alerts will not name who touched a file"
+fi
 "#;
 
 const FALCO: &str = r#"if command -v falco >/dev/null; then ok "already installed"
@@ -733,6 +828,7 @@ else
     apt)
       pkg gnupg ca-certificates
       curl -fsSL https://falco.org/repo/falcosecurity-packages.asc | gpg --dearmor --yes -o /usr/share/keyrings/falco-archive-keyring.gpg
+      chmod 0644 /usr/share/keyrings/falco-archive-keyring.gpg
       echo "deb [signed-by=/usr/share/keyrings/falco-archive-keyring.gpg] https://download.falco.org/packages/deb stable main" > /etc/apt/sources.list.d/falcosecurity.list
       APT_FRESH=0
       FALCO_FRONTEND=noninteractive FALCO_DRIVER_CHOICE=modern_ebpf pkg falco ;;
@@ -746,13 +842,26 @@ else
 fi
 install -d -m 0755 /etc/falco/config.d /var/log/falco
 cat > /etc/falco/config.d/palisade.yaml <<'PALISADE_FALCO'
-# Palisade reads JSON alerts from this file.
+# Palisade reads JSON alerts from this file; warning and above only.
 json_output: true
+priority: warning
 file_output:
   enabled: true
   keep_alive: false
   filename: /var/log/falco/events.json
 PALISADE_FALCO
+cat > /etc/logrotate.d/palisade-falco <<'PALISADE_ROTATE'
+# Keeps Falco's alert file from filling the disk.
+/var/log/falco/events.json {
+  daily
+  rotate 7
+  maxsize 100M
+  missingok
+  notifempty
+  compress
+  copytruncate
+}
+PALISADE_ROTATE
 systemctl enable falco-modern-bpf.service >/dev/null 2>&1 || true
 systemctl restart falco-modern-bpf.service >/dev/null 2>&1 || warn "Falco did not start; see journalctl -u falco-modern-bpf"
 ok "alerts go to /var/log/falco/events.json"
@@ -760,15 +869,13 @@ ok "alerts go to /var/log/falco/events.json"
 
 const CROWDSEC: &str = r#"if command -v cscli >/dev/null; then ok "already installed"
 else
-  [ "$PM" != none ] || die "no apt, dnf or yum to install CrowdSec with"
-  curl -fsSL https://install.crowdsec.net -o /tmp/palisade-crowdsec-repo.sh
-  sh /tmp/palisade-crowdsec-repo.sh >/dev/null
-  rm -f /tmp/palisade-crowdsec-repo.sh
+  curl -fsSL https://install.crowdsec.net -o "$TMP/crowdsec-repo.sh"
+  sh "$TMP/crowdsec-repo.sh" >/dev/null
   APT_FRESH=0
   pkg crowdsec || die "could not install CrowdSec"
   ok "installed"
 fi
-if systemctl list-unit-files 'crowdsec-firewall-bouncer*' 2>/dev/null | grep -q bouncer; then ok "bouncer already installed"
+if systemctl list-unit-files 'crowdsec-firewall-bouncer*' 2>/dev/null | grep 'bouncer' >/dev/null; then ok "bouncer already installed"
 elif command -v nft >/dev/null && pkg crowdsec-firewall-bouncer-nftables; then ok "nftables bouncer installed"
 elif pkg crowdsec-firewall-bouncer-iptables; then ok "iptables bouncer installed"
 else warn "could not install a firewall bouncer"
@@ -787,20 +894,22 @@ docker compose up -d --remove-orphans
 echo "    waiting up to 2 minutes for the agent to reach the server"
 CONNECTED=0
 for _ in $(seq 1 24); do
-  if docker logs --since "$SINCE" palisade-agent 2>&1 | grep -q 'agent.connected'; then CONNECTED=1; break; fi
+  # grep without -q reads to the end, so pipefail never sees docker logs cut off.
+  if docker logs --since "$SINCE" palisade-agent 2>&1 | grep 'agent.connected' >/dev/null; then CONNECTED=1; break; fi
   sleep 5
 done
 if [ "$CONNECTED" -eq 1 ]; then ok "connected"
 else warn "not connected yet; see: docker logs palisade-agent"
 fi
 "#;
+
 /// Closing lines, shared by every script.
 const FINISH: &str = r#"finish() {
   printf '\n'
   if [ "$WARNINGS" -eq 0 ]; then echo "Done. $AGENT shows under Admin > Agents."
   else echo "Done with $WARNINGS warning(s) above. $AGENT shows under Admin > Agents."
   fi
-  if [ -n "$SELF" ] && [ -f "$SELF" ]; then echo "Delete this script now: $SELF holds the agent token."; fi
+  if [ -n "$SELF" ] && [ -f "$SELF" ]; then echo "Delete this script now: $SELF held a one-use enrollment code."; fi
 }
 "#;
 
@@ -819,47 +928,72 @@ mod tests {
         Some(vec!["AB"; 32].join(":"))
     }
 
+    fn code() -> String {
+        format!("pal_enroll_{}.{}", "A".repeat(43), "ab".repeat(32))
+    }
+
     #[test]
     fn defaults_build_a_bundled_agent() {
         let p = Plan::from_form(&form(), fp()).expect("plan");
         assert_eq!(p.clamd, Clamd::Bundled);
         assert_eq!(p.allow(), "scan,canaries,checks");
         let c = p.compose();
-        assert!(c.contains("AGENT_SERVER_FINGERPRINT: \"AB:AB"));
+        assert!(c.contains("AGENT_SERVER_FINGERPRINT_FILE: /app/data/server_fingerprint"));
+        assert!(c.contains("AGENT_ENROLL_CODE_FILE: /app/data/enroll-code"));
+        assert!(c.contains("- ./state:/app/data"));
         assert!(c.contains("clamav/clamav:latest") && c.contains("\"/data:/data:ro\""));
-        assert!(!c.contains("system_bus_socket"));
+        assert!(c.contains("condition: service_healthy"));
+        assert!(!c.contains("system_bus_socket") && !c.contains("secrets:"));
     }
 
     #[test]
-    fn script_holds_the_token_but_never_echoes_it() {
+    fn script_holds_the_code_but_never_echoes_it() {
         let p = Plan::from_form(&form(), fp()).expect("plan");
-        let t = "pal_agent_abcDEF123-_x";
-        let s = p.script(Some(t));
+        let c = code();
+        let s = p.script(&Cred::Code(c.clone()));
         assert_eq!(
-            s.matches(t).count(),
+            s.matches(&c).count(),
             1,
-            "token appears once, in the assignment"
+            "code appears once, in the assignment"
         );
-        assert!(s.contains(&format!("TOKEN='{t}'")));
+        assert!(s.contains(&format!("CODE='{c}'")));
         for l in s.lines() {
             let l = l.trim_start();
             if l.starts_with("echo") || l.starts_with("printf") || l.starts_with("ok ") {
                 assert!(
-                    !l.contains("TOKEN") || l.contains("> \"$DIR/agent_token\""),
+                    !l.contains("$CODE") || l.contains("> \"$DIR/state/enroll-code\""),
                     "{l}"
                 );
             }
         }
-        assert!(s.contains("unset TOKEN"));
-        let preview = p.script(None);
-        assert!(!preview.contains("pal_agent_"));
+        assert!(s.contains("unset CODE") && !s.contains("pal_agent_"));
+        assert!(!p.script(&Cred::Preview).contains("pal_enroll_"));
+        let keep = p.script(&Cred::Keep);
+        assert!(!keep.contains("pal_enroll_") && keep.contains("has no agent state"));
     }
 
     #[test]
     #[should_panic(expected = "unexpected shape")]
-    fn odd_tokens_are_refused() {
+    fn odd_codes_are_refused() {
         let p = Plan::from_form(&form(), fp()).expect("plan");
-        let _ = p.script(Some("pal_agent_x';rm -rf /;'"));
+        let _ = p.script(&Cred::Code("pal_enroll_x';rm -rf /;'".into()));
+    }
+
+    #[test]
+    fn code_shapes() {
+        assert!(valid_code(&code()));
+        assert!(valid_code(&format!(
+            "pal_enroll_{}",
+            "a-_9".repeat(10) + "abc"
+        )));
+        assert!(!valid_code(&format!("pal_enroll_{}", "A".repeat(42))));
+        assert!(!valid_code(&format!(
+            "pal_enroll_{}.{}",
+            "A".repeat(43),
+            "AB".repeat(32)
+        )));
+        assert!(!valid_code(&format!("pal_agent_{}", "A".repeat(43))));
+        assert!(!valid_code(&format!("pal_enroll_{}'", "A".repeat(42))));
     }
 
     #[test]
@@ -876,6 +1010,10 @@ mod tests {
             ("roots", "/var"),
             ("roots", "/data with space"),
             ("roots", "/x'y"),
+            ("roots", "/var/run/docker"),
+            ("roots", "/etc"),
+            ("roots", "/tmp/x"),
+            ("roots", "/opt"),
             ("endpoint", "tcp://h:99999"),
             ("endpoint", "tcp://h$(x):3310"),
             ("name", "a b"),
@@ -945,13 +1083,17 @@ mod tests {
         let c = p.compose();
         assert!(c.contains("\"/data:/data:rw\"") && c.contains("/var/lib/palisade/firewall"));
         assert!(!c.contains("clamav/clamav"));
-        let s = p.script(None);
+        let s = p.script(&Cred::Preview);
+        assert!(c.contains("/etc/ssh/sshd_config:/etc/ssh/sshd_config:ro"));
         for want in [
             "host-setup",
             "falco-modern-bpf",
             "install.crowdsec.net",
             "aideinit",
-            "log_group = 10001",
+            "setfacl -m u:10001:rx",
+            "priority: warning",
+            "copytruncate",
+            "NEEDS_PACKAGES=1",
         ] {
             assert!(s.contains(want), "{want}");
         }

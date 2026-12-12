@@ -12,7 +12,13 @@ pub fn files(cfg: &Config) -> anyhow::Result<(PathBuf, PathBuf)> {
     if let (Some(c), Some(k)) = (&cfg.tls_cert_file, &cfg.tls_key_file) {
         return Ok((c.clone(), k.clone()));
     }
-    self_signed(&cfg.data_dir.join("tls"), &cfg.tls_self_signed_names)
+    let dir = cfg.data_dir.join("tls");
+    self_signed(&dir, &cfg.tls_self_signed_names).map_err(|e| {
+        anyhow::anyhow!(
+            "cannot create the self-signed certificate in {} ({e}); DATA_DIR must be writable",
+            dir.display()
+        )
+    })
 }
 
 /// How long a new self-signed certificate is valid.
@@ -186,10 +192,88 @@ pub fn fingerprint(cert_pem: &Path) -> Option<String> {
 pub async fn config(cfg: &Config) -> anyhow::Result<(RustlsConfig, PathBuf)> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let (cert, key) = files(cfg)?;
-    let rc = RustlsConfig::from_pem_file(&cert, &key)
-        .await
-        .map_err(|e| anyhow::anyhow!("TLS certificate {}: {e}", cert.display()))?;
+    let rc = RustlsConfig::from_pem_file(&cert, &key).await.map_err(|e| {
+        let fix = if cfg.tls_cert_file.is_some() {
+            "TLS_CERT_FILE and TLS_KEY_FILE must be PEM files this container can read"
+        } else {
+            "the files in DATA_DIR/tls are damaged; remove that folder to make a new certificate (agents then need the new fingerprint)"
+        };
+        anyhow::anyhow!(
+            "TLS certificate {} or key {}: {e}; {fix}",
+            cert.display(),
+            key.display()
+        )
+    })?;
     Ok((rc, cert))
+}
+
+/// The TLS acceptor, noting handshakes the client refused (an agent with a stale
+/// pin sends an alert) so Admin > Agents can say why that host never connects.
+#[derive(Clone)]
+pub struct WatchedAcceptor {
+    inner: axum_server::tls_rustls::RustlsAcceptor,
+    hub: std::sync::Arc<crate::app::AppState>,
+}
+
+impl WatchedAcceptor {
+    pub fn new(tls: RustlsConfig, hub: std::sync::Arc<crate::app::AppState>) -> Self {
+        Self {
+            inner: axum_server::tls_rustls::RustlsAcceptor::new(tls),
+            hub,
+        }
+    }
+}
+
+/// What a TLS alert from the client means for the operator, if it is about our certificate.
+pub fn refused_certificate(e: &std::io::Error) -> Option<&'static str> {
+    use rustls::AlertDescription as A;
+    let rustls::Error::AlertReceived(alert) = e.get_ref()?.downcast_ref::<rustls::Error>()? else {
+        return None;
+    };
+    match alert {
+        A::HandshakeFailure => Some(
+            "Refused this server's certificate: most likely an agent whose AGENT_SERVER_FINGERPRINT (or enrollment code) is for another certificate. Give it the fingerprint shown on this page.",
+        ),
+        A::UnknownCA | A::BadCertificate | A::CertificateUnknown => Some(
+            "Did not trust this server's certificate: an agent without AGENT_SERVER_FINGERPRINT or AGENT_CA_FILE, or a browser that has not accepted it yet.",
+        ),
+        _ => None,
+    }
+}
+
+impl<S> axum_server::accept::Accept<tokio::net::TcpStream, S> for WatchedAcceptor
+where
+    S: Send + 'static,
+{
+    type Stream = <axum_server::tls_rustls::RustlsAcceptor as axum_server::accept::Accept<
+        tokio::net::TcpStream,
+        S,
+    >>::Stream;
+    type Service = <axum_server::tls_rustls::RustlsAcceptor as axum_server::accept::Accept<
+        tokio::net::TcpStream,
+        S,
+    >>::Service;
+    type Future = std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::io::Result<(Self::Stream, Self::Service)>> + Send,
+        >,
+    >;
+
+    fn accept(&self, stream: tokio::net::TcpStream, service: S) -> Self::Future {
+        let peer = stream.peer_addr().ok().map(|a| a.ip());
+        let fut = self.inner.accept(stream, service);
+        let hub = self.hub.clone();
+        Box::pin(async move {
+            let r = fut.await;
+            if let (Err(e), Some(ip)) = (&r, peer)
+                && let Some(what) = refused_certificate(e)
+            {
+                tracing::debug!(event = "tls.client_refused", ip = %ip, "client refused the server certificate");
+                hub.agents.note_rejection(ip.to_string(), what);
+            }
+            r
+        })
+    }
 }
 
 #[cfg(test)]
@@ -240,5 +324,41 @@ mod tests {
         let want = format!("sha256//{}", b.encode(Sha256::digest(spki)));
         assert_eq!(spki_pin(&c), Some(want));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn cfg(args: &[&str]) -> Config {
+        use clap::Parser;
+        let mut all = vec!["palisade"];
+        all.extend_from_slice(args);
+        crate::config::Cli::try_parse_from(all)
+            .expect("parse")
+            .config
+    }
+
+    #[tokio::test]
+    async fn startup_errors_name_the_fix() {
+        let e = config(&cfg(&[
+            "--tls-cert-file",
+            "/nonexistent/cert.pem",
+            "--tls-key-file",
+            "/nonexistent/key.pem",
+        ]))
+        .await
+        .expect_err("missing files")
+        .to_string();
+        assert!(e.contains("TLS_CERT_FILE and TLS_KEY_FILE"), "{e}");
+        // DATA_DIR is a file, so the certificate folder cannot be made.
+        let file = std::env::temp_dir().join(format!("palisade-tls-file-{}", crate::db::new_id()));
+        std::fs::write(&file, b"").expect("write");
+        let e = config(&cfg(&[
+            "--tls-self-signed",
+            "--data-dir",
+            file.to_str().expect("utf8"),
+        ]))
+        .await
+        .expect_err("not a folder")
+        .to_string();
+        assert!(e.contains("DATA_DIR must be writable"), "{e}");
+        let _ = std::fs::remove_file(&file);
     }
 }

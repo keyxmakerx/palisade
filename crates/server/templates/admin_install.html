@@ -3,11 +3,12 @@
 {% block content %}
 <p class="small mb-1"><a href="/admin/agents">{{ nav.t("Agents") }}</a> /</p>
 <h1 class="h3">{{ nav.t("Set up a host") }}</h1>
-<p class="muted">{{ nav.t("Tick what this host should run. Palisade makes one script that installs it, enrolls the host as an agent and starts it. The script writes the agent's token to a file and never prints it.") }}</p>
+<p class="muted">{{ nav.t("Tick what this host should run. Palisade makes one script that installs it, enrolls the host as an agent and starts it. The script carries a one-use enrollment code, never a token, and prints neither.") }}</p>
+{% include "_confirm.html" %}
 {% if let Some(r) = ready %}<div class="alert alert-success" role="alert"><strong>{{ nav.t("Run this on") }} {{ r.name }} {{ nav.t("as root:") }}</strong>
 {% if let Some(c) = r.command %}<pre class="small mt-2 mb-2 user-select-all text-wrap text-break"><code>{{ c }}</code></pre>
 <div class="small">{{ nav.t("The link works once and expires in") }} {{ r.minutes }} {{ nav.t("minutes. The command pins this server's key, so it only runs a script that came from here. Use it or the download, not both.") }}</div>
-{% else %}<div class="small mt-2">{{ nav.t("This server uses plain HTTP, so there is no one-line command: the link would carry the token unencrypted. Download the script and copy it to the host over SSH.") }}</div>{% endif %}
+{% else %}<div class="small mt-2">{{ nav.t("This server uses plain HTTP, so there is no one-line command: the link would carry the enrollment code unencrypted. Download the script and copy it to the host over SSH.") }}</div>{% endif %}
 <div class="mt-2"><a class="btn btn-sm btn-outline-secondary" href="{{ r.download }}">{{ nav.t("Download the script instead") }}</a> <span class="small muted">{{ nav.t("then run") }} <code>sudo bash palisade-install-{{ r.name }}.sh</code> {{ nav.t("and delete the file.") }}</span></div>
 <div class="small mt-2">{{ nav.t("When it finishes, the host shows as online on") }} <a href="/admin/agents">{{ nav.t("Agents") }}</a>.</div></div>{% endif %}
 <form method="post" action="/admin/agents/install">
@@ -18,7 +19,7 @@
 <div class="col-md-5"><label class="form-label" for="is">{{ nav.t("This server, as the host reaches it") }}</label><input class="form-control" id="is" name="server" required maxlength="300" value="{{ f.server }}" autocomplete="off"></div>
 <div class="col-md-3 d-flex flex-column justify-content-end gap-1">
 {% if can_pin %}<label class="form-check-label small"><input class="form-check-input" type="checkbox" name="pin" value="1"{% if f.pin.is_some() %} checked{% endif %}> {{ nav.t("pin this server's certificate") }}</label>{% endif %}
-{% if existing || f.replace.is_some() %}<label class="form-check-label small"><input class="form-check-input" type="checkbox" name="replace" value="1"{% if f.replace.is_some() %} checked{% endif %}> {{ nav.t("replace its token (set it up again)") }}</label>{% endif %}
+{% if existing || f.update.is_some() %}<label class="form-check-label small"><input class="form-check-input" type="checkbox" name="update" value="1"{% if f.update.is_some() %} checked{% endif %}> {{ nav.t("update this agent (its host keeps its token)") }}</label>{% endif %}
 </div>
 <div class="col-12"><label class="form-check-label"><input class="form-check-input" type="checkbox" name="docker" value="1"{% if f.docker.is_some() %} checked{% endif %}> {{ nav.t("Install Docker if it is missing") }}</label> <span class="small muted">{{ nav.t("(Docker's official get.docker.com script)") }}</span></div>
 </div></section>
@@ -56,7 +57,7 @@
 </form>
 {% if let Some(p) = preview %}<section class="card mt-3"><div class="card-body">
 <h2 class="h5">{{ nav.t("Script preview") }}</h2>
-<p class="small muted">{{ nav.t("Nothing was created. The real script is the same, with the token filled in.") }}</p>
+<p class="small muted">{{ nav.t("Nothing was created. The real script is the same, with a one-use enrollment code filled in.") }}</p>
 <pre class="small mb-0"><code>{{ p }}</code></pre>
 </div></section>{% endif %}
 {% endblock %}

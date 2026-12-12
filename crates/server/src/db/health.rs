@@ -1,0 +1,127 @@
+//! Health alert state (the last state an alert went out for) and the
+//! small summaries the protection-status checks read.
+
+use sqlx::Row;
+
+use super::{Db, DbError, Kind, now_ms};
+
+/// A health state an alert was sent for and not yet cleared by a recovery alert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alerted {
+    pub key: String,
+    pub state: String,
+    /// When the state was first seen.
+    pub since: i64,
+    pub alerted_at: i64,
+}
+
+/// Path jobs of one scheduled run: how many, how many failed, how many are not finished.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunSummary {
+    pub total: i64,
+    pub failed: i64,
+    pub active: i64,
+}
+
+impl Db {
+    pub async fn list_health_alerts(&self) -> Result<Vec<Alerted>, DbError> {
+        let rows = sqlx::query(self.sql(
+            "SELECT check_key, state, since_at, alerted_at FROM health_alerts ORDER BY check_key",
+        ))
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(Alerted {
+                    key: r.try_get("check_key")?,
+                    state: r.try_get("state")?,
+                    since: r.try_get("since_at")?,
+                    alerted_at: r.try_get("alerted_at")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Remember that an alert for `state` went out for `key`.
+    pub async fn set_health_alert(
+        &self,
+        key: &str,
+        state: &str,
+        since: i64,
+    ) -> Result<(), DbError> {
+        let q = match self.kind() {
+            Kind::Sqlite | Kind::Postgres => {
+                "INSERT INTO health_alerts (check_key, state, since_at, alerted_at) VALUES (?, ?, ?, ?) \
+                 ON CONFLICT (check_key) DO UPDATE SET state = excluded.state, \
+                 since_at = excluded.since_at, alerted_at = excluded.alerted_at"
+            }
+            Kind::MySql => {
+                "INSERT INTO health_alerts (check_key, state, since_at, alerted_at) VALUES (?, ?, ?, ?) \
+                 ON DUPLICATE KEY UPDATE state = VALUES(state), \
+                 since_at = VALUES(since_at), alerted_at = VALUES(alerted_at)"
+            }
+        };
+        sqlx::query(self.sql(q))
+            .bind(key)
+            .bind(state)
+            .bind(since)
+            .bind(now_ms())
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn clear_health_alert(&self, key: &str) -> Result<(), DbError> {
+        sqlx::query(self.sql("DELETE FROM health_alerts WHERE check_key = ?"))
+            .bind(key)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    /// The path jobs a schedule queued at or after `since` (its last run).
+    pub async fn schedule_run_summary(
+        &self,
+        schedule_id: &str,
+        since: i64,
+    ) -> Result<RunSummary, DbError> {
+        let row = sqlx::query(self.sql(
+            "SELECT COUNT(*) AS total, \
+             COUNT(CASE WHEN status = 'FINISHED' AND verdict = 'ERROR' THEN 1 END) AS failed, \
+             COUNT(CASE WHEN status <> 'FINISHED' THEN 1 END) AS active \
+             FROM scan_jobs WHERE schedule_id = ? AND kind = 'PATH' AND submitted_at >= ?",
+        ))
+        .bind(schedule_id)
+        .bind(since)
+        .fetch_one(self.pool())
+        .await?;
+        Ok(RunSummary {
+            total: row.try_get("total")?,
+            failed: row.try_get("failed")?,
+            active: row.try_get("active")?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn alert_state_round_trips() {
+        let db = Db::open("sqlite::memory:", 1).await.expect("db");
+        db.set_health_alert("clamd:default", "bad", 10)
+            .await
+            .expect("set");
+        db.set_health_alert("clamd:default", "bad", 20)
+            .await
+            .expect("upsert");
+        let all = db.list_health_alerts().await.expect("list");
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].since, 20);
+        db.clear_health_alert("clamd:default").await.expect("clear");
+        assert!(db.list_health_alerts().await.expect("list").is_empty());
+        let s = db.schedule_run_summary("none", 0).await.expect("summary");
+        assert_eq!(s, RunSummary::default());
+    }
+}

@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-use palisade::config::{Cli, Command};
+use palisade::config::{AgentArgs, Cli, Command};
 use palisade::{app, healthcheck, logging};
 
 #[tokio::main]
@@ -18,22 +18,29 @@ async fn main() -> ExitCode {
                 Ok(file) => {
                     println!("New admin password written to {}", file.display());
                     println!(
+                        "With Docker, copy it to the host without printing it: docker compose cp palisade:{} ./admin-password",
+                        file.display()
+                    );
+                    println!(
                         "Sign-in locks are kept in memory: restart the server to clear one now."
                     );
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    tracing::error!(error = %e, "reset-admin failed");
+                    tracing::error!(error = %format_args!("{e:#}"), "reset-admin failed");
                     ExitCode::FAILURE
                 }
             }
         }
-        Command::Agent => {
+        Command::Agent(AgentArgs {
+            action: Some(action),
+        }) => palisade::agent::install::main(cli.config, action).await,
+        Command::Agent(_) => {
             logging::init(&cli.config);
             match palisade::agent::client::run(cli.config).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
-                    tracing::error!(error = %e, "agent failed");
+                    tracing::error!(error = %format_args!("{e:#}"), "agent failed");
                     ExitCode::FAILURE
                 }
             }
@@ -50,7 +57,8 @@ async fn main() -> ExitCode {
             match app::serve(cli.config).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
-                    tracing::error!(error = %e, "fatal");
+                    // The message names the setting and the fix; see app::preflight.
+                    tracing::error!(error = %format_args!("{e:#}"), "cannot start");
                     ExitCode::FAILURE
                 }
             }

@@ -155,6 +155,10 @@ async fn agent_runs_jobs_and_reports_back() {
     let out = queue(&srv.st, "PATH", "/etc", agent.id).await;
     let j = wait_done(&srv.st, &out.id).await;
     assert_eq!(j.error_code.as_deref(), Some("POLICY_REJECTED"));
+    // Inside its roots, a missing path is named as such.
+    let gone = queue(&srv.st, "PATH", &format!("{root_s}/gone"), agent.id).await;
+    let j = wait_done(&srv.st, &gone.id).await;
+    assert_eq!(j.error_code.as_deref(), Some("PATH_MISSING"));
 
     // Removing the agent fails its queued work; nothing else runs it.
     handle.abort();
@@ -328,6 +332,20 @@ async fn agent_pins_the_server_certificate() {
     let clamd = fake_clamd().await;
 
     let wrong = ["00"; 32].join(":");
+    let mut c = agent_cli(&url, &token, clamd, &data);
+    c.config.agent_server_fingerprint = Some(wrong.clone());
+    // The log line says what to fix, not just that TLS failed.
+    let e = palisade::agent::client::check(c.config.clone())
+        .await
+        .expect_err("wrong pin");
+    assert!(
+        e.contains("wrong AGENT_SERVER_FINGERPRINT") && e.contains("Admin > Agents"),
+        "{e}"
+    );
+    let e = palisade::agent::client::check(agent_cli(&url, &token, clamd, &data).config)
+        .await
+        .expect_err("no pin");
+    assert!(e.contains("not trusted"), "{e}");
     let mut c = agent_cli(&url, &token, clamd, &data);
     c.config.agent_server_fingerprint = Some(wrong);
     let h = tokio::spawn(palisade::agent::client::run(c.config));
@@ -743,6 +761,65 @@ async fn firewall_jobs_go_through_the_fixed_units_only() {
     let j = wait_done(&srv.st, &bad.id).await;
     assert_eq!(j.error_code.as_deref(), Some("HOSTCHECK_FAILED"));
     handle.abort();
+    // The agent itself refuses a plan that restricts a port in AGENT_FIREWALL_PROTECT,
+    // before any unit runs, whatever the server allowed.
+    let guarded = queue(
+        &srv.st,
+        "FIREWALL",
+        r#"{"op":"apply","rules":[{"port":8443,"proto":"tcp","allow":["10.0.0.0/8"]}]}"#,
+        agent.id,
+    )
+    .await;
+    let cli = agent_cli_with(
+        &srv.url,
+        &token,
+        clamd,
+        &root_s,
+        &[
+            "--agent-allow",
+            "scan,checks,firewall",
+            "--agent-firewall-protect",
+            "8443,9000",
+        ],
+    );
+    let handle = tokio::spawn(palisade::agent::client::run(cli.config));
+    let j = wait_done(&srv.st, &guarded.id).await;
+    assert_eq!(j.error_code.as_deref(), Some("FIREWALL_PROTECTED"), "{j:?}");
+    assert!(
+        j.error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("AGENT_FIREWALL_PROTECT")
+    );
+    handle.abort();
+    // Without an sshd_config to read (a container without the mounts) and no
+    // AGENT_FIREWALL_PROTECT, the agent cannot tell the SSH port and refuses.
+    if !std::path::Path::new("/etc/ssh/sshd_config").exists() {
+        let blind = queue(
+            &srv.st,
+            "FIREWALL",
+            r#"{"op":"apply","rules":[{"port":80,"proto":"tcp","allow":[]}]}"#,
+            agent.id,
+        )
+        .await;
+        let cli = agent_cli_with(
+            &srv.url,
+            &token,
+            clamd,
+            &root_s,
+            &["--agent-allow", "scan,checks,firewall"],
+        );
+        let handle = tokio::spawn(palisade::agent::client::run(cli.config));
+        let j = wait_done(&srv.st, &blind.id).await;
+        assert_eq!(j.error_code.as_deref(), Some("FIREWALL_NO_SSHD"), "{j:?}");
+        assert!(
+            j.error_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("sshd_config")
+        );
+        handle.abort();
+    }
     // A snapshot an agent sends is kept for that agent.
     let call = |uri: &'static str, body: String| {
         Request::post(uri)
@@ -804,6 +881,9 @@ async fn agents_refuse_what_their_host_does_not_allow() {
                 .contains("AGENT_ALLOW")
         );
     }
+    // The Agents page shows the latest refusal with what to add.
+    let (_, what) = srv.st.agents.last_problem(agent.id).expect("problem");
+    assert!(what.contains("to AGENT_ALLOW on that host"), "{what}");
     handle.abort();
 }
 

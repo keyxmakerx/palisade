@@ -327,12 +327,51 @@ async fn jobs_claim_filter_and_prune() {
             })
             .await
             .expect("create");
-        assert_eq!(db.interrupt_running_jobs().await.expect("interrupt"), 1);
+        assert_eq!(
+            db.interrupt_running_jobs().await.expect("interrupt"),
+            (0, 1)
+        );
         let r = db.job(&r.id).await.expect("q").expect("job");
-        assert_eq!(r.error_code.as_deref(), Some("SCAN_FAILED"), "{kind:?}");
+        assert_eq!(r.error_code.as_deref(), Some("INTERRUPTED"), "{kind:?}");
+        assert_eq!(r.status, "FINISHED", "an upload cannot run again");
+        // A path scan is queued again once; interrupted a second time, it fails.
+        let p = db
+            .create_job(NewJob {
+                kind: "PATH",
+                target: "/d",
+                endpoint_id: None,
+                schedule_id: None,
+                agent_id: None,
+                submitted_by: None,
+                transport: "UI",
+                running: true,
+            })
+            .await
+            .expect("create");
+        assert_eq!(
+            db.interrupt_running_jobs().await.expect("interrupt"),
+            (1, 0)
+        );
+        let again = db.job(&p.id).await.expect("q").expect("job");
+        assert_eq!(
+            (
+                again.status.as_str(),
+                again.started_at,
+                again.error_code.as_deref()
+            ),
+            ("QUEUED", None, Some("INTERRUPTED")),
+            "{kind:?}"
+        );
+        assert!(db.claim_job(&p.id).await.expect("claim"));
+        assert_eq!(
+            db.interrupt_running_jobs().await.expect("interrupt"),
+            (0, 1)
+        );
+        let p = db.job(&p.id).await.expect("q").expect("job");
+        assert_eq!(p.status, "FINISHED", "{kind:?}");
         assert_eq!(
             db.prune_jobs(now_ms() + 1, i64::MIN).await.expect("prune"),
-            1,
+            2,
             "{kind:?}: the detection is kept longer"
         );
         assert_eq!(
@@ -341,6 +380,120 @@ async fn jobs_claim_filter_and_prune() {
                 .expect("prune"),
             1,
             "{kind:?}"
+        );
+        db.close().await;
+    }
+}
+
+#[tokio::test]
+async fn queue_skips_paused_endpoints_and_requeues() {
+    use palisade::db::jobs::NewJob;
+    for db in databases().await {
+        let kind = db.kind();
+        for t in ["DELETE FROM scan_jobs", "DELETE FROM endpoints"] {
+            sqlx::query(db.sql(t))
+                .execute(db.pool())
+                .await
+                .expect("clear");
+        }
+        let a = db
+            .create_endpoint(&format!("a-{}", &new_id()[..8]), "tcp://a:3310", true)
+            .await
+            .expect("a");
+        let b = db
+            .create_endpoint(&format!("b-{}", &new_id()[..8]), "tcp://b:3310", false)
+            .await
+            .expect("b");
+        let mut ids = Vec::new();
+        for ep in [None, Some(a.id), Some(b.id)] {
+            let j = db
+                .create_job(NewJob {
+                    kind: "PATH",
+                    target: "/d",
+                    endpoint_id: ep,
+                    schedule_id: None,
+                    agent_id: None,
+                    submitted_by: None,
+                    transport: "UI",
+                    running: false,
+                })
+                .await
+                .expect("create");
+            ids.push(j.id);
+        }
+        let names = |v: Vec<(String, Option<i64>)>| -> Vec<String> {
+            let mut v: Vec<String> = v.into_iter().map(|(id, _)| id).collect();
+            v.sort();
+            v
+        };
+        let mut all = ids.clone();
+        all.sort();
+        let q = |paused: Vec<i64>| {
+            let db = &db;
+            async move {
+                db.queued_jobs_except(50, Some(a.id), &paused)
+                    .await
+                    .expect("queued")
+            }
+        };
+        assert_eq!(names(q(vec![]).await), all, "{kind:?}");
+        assert_eq!(
+            names(q(vec![a.id]).await),
+            vec![ids[2].clone()],
+            "{kind:?}: the default endpoint's jobs wait, with or without an explicit id"
+        );
+        let mut first_two = vec![ids[0].clone(), ids[1].clone()];
+        first_two.sort();
+        assert_eq!(names(q(vec![b.id]).await), first_two, "{kind:?}");
+        // More paused endpoints than the query has slots.
+        let many: Vec<i64> = (1000..1010).chain([b.id]).collect();
+        assert_eq!(names(q(many).await), first_two, "{kind:?}");
+
+        assert_eq!(
+            db.queued_for_endpoint(a.id).await.expect("n"),
+            2,
+            "{kind:?}"
+        );
+        assert_eq!(
+            db.queued_for_endpoint(b.id).await.expect("n"),
+            1,
+            "{kind:?}"
+        );
+        let waiting = db
+            .queued_jobs_for_endpoint(a.id, now_ms() + 1, 10)
+            .await
+            .expect("list");
+        assert_eq!(waiting.len(), 2, "{kind:?}");
+        assert!(
+            db.queued_jobs_for_endpoint(a.id, 0, 10)
+                .await
+                .expect("list")
+                .is_empty(),
+            "{kind:?}: none submitted that early"
+        );
+
+        assert!(db.claim_job(&ids[2]).await.expect("claim"));
+        assert!(
+            db.requeue_job(&ids[2], "CLAMD_REFUSED", "refused")
+                .await
+                .expect("requeue")
+        );
+        let j = db.job(&ids[2]).await.expect("q").expect("job");
+        assert_eq!(
+            (
+                j.status.as_str(),
+                j.started_at,
+                j.error_code.as_deref(),
+                j.error_message.as_deref()
+            ),
+            ("QUEUED", None, Some("CLAMD_REFUSED"), Some("refused")),
+            "{kind:?}"
+        );
+        assert!(
+            !db.requeue_job(&ids[2], "CLAMD_REFUSED", "refused")
+                .await
+                .expect("requeue"),
+            "{kind:?}: only a running job goes back"
         );
         db.close().await;
     }
@@ -1072,6 +1225,82 @@ async fn large_results_store_on_every_backend() {
         assert_eq!(j.detections.len(), jobs::MAX_STORED_LINES, "{kind:?}");
         assert_eq!(j.errors.len(), jobs::MAX_STORED_LINES, "{kind:?}");
         assert_eq!(j.results_omitted, 200 + 300, "{kind:?}");
+        db.close().await;
+    }
+}
+
+#[tokio::test]
+async fn enrollment_uses_are_spent_once_on_every_backend() {
+    use palisade::db::enrollments::NewEnrollment;
+    for db in databases().await {
+        let kind = db.kind();
+        let (secret, e) = db
+            .create_enrollment(NewEnrollment {
+                uses: 2,
+                ttl_minutes: 5,
+                name: Some("edge"),
+                allow_hint: None,
+                created_by: "admin",
+                created_by_id: None,
+                agent_id: None,
+            })
+            .await
+            .expect("create");
+        assert!(db.take_enrollment_use(e.id).await.expect("1"), "{kind:?}");
+        assert!(db.take_enrollment_use(e.id).await.expect("2"), "{kind:?}");
+        assert!(!db.take_enrollment_use(e.id).await.expect("3"), "{kind:?}");
+        db.refund_enrollment_use(e.id).await.expect("refund");
+        let got = db.enrollment_by_code(&secret).await.expect("q").expect("e");
+        assert_eq!(got.uses_left, 1, "{kind:?}");
+        assert!(db.revoke_enrollment(e.id).await.expect("revoke"));
+        assert!(!db.take_enrollment_use(e.id).await.expect("4"), "{kind:?}");
+        let host = new_id().replace('-', "");
+        let (a, _) = db
+            .create_enrolled_agent(
+                &format!("e-{}", &host[..8]),
+                "admin",
+                &host,
+                Some("s".repeat(43).as_str()),
+                e.id,
+            )
+            .await
+            .expect("agent");
+        assert_eq!(
+            db.agent_by_host(&host).await.expect("q").map(|x| x.id),
+            Some(a.id)
+        );
+        let es = db.agent_enrollment(a.id).await.expect("state");
+        assert_eq!(es.code_id, Some(e.id), "{kind:?}");
+        assert!(es.enrolled_at.is_some(), "{kind:?}");
+        let stored = es.host_secret_hash.expect("hash");
+        assert_eq!(stored, palisade::auth::token::hash_secret(&"s".repeat(43)));
+        // Re-enrolling keeps the stored secret unless the code was made for this agent.
+        db.re_enroll_agent(a.id, e.id, Some("t".repeat(43).as_str()), false)
+            .await
+            .expect("re")
+            .expect("token");
+        let es = db.agent_enrollment(a.id).await.expect("state");
+        assert_eq!(
+            es.host_secret_hash.as_deref(),
+            Some(stored.as_str()),
+            "{kind:?}"
+        );
+        db.re_enroll_agent(a.id, e.id, Some("t".repeat(43).as_str()), true)
+            .await
+            .expect("re")
+            .expect("token");
+        let es = db.agent_enrollment(a.id).await.expect("state");
+        assert_eq!(
+            es.host_secret_hash,
+            Some(palisade::auth::token::hash_secret(&"t".repeat(43))),
+            "{kind:?}"
+        );
+        assert!(
+            db.create_enrolled_agent(&format!("f-{}", &host[..8]), "admin", &host, None, e.id)
+                .await
+                .is_err(),
+            "one agent per host id, {kind:?}"
+        );
         db.close().await;
     }
 }
