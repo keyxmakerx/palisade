@@ -34,7 +34,7 @@ sh get-palisade.sh            # or: sh get-palisade.sh vX.Y.Z
 sudo install -m 0755 "palisade-$(uname -m)" /usr/local/bin/palisade
 ```
 
-It downloads `SHA256SUMS` and `palisade-$(uname -m)`, checks the binary against `SHA256SUMS` (with `sha256sum`, `shasum` or `openssl`) and deletes it on a mismatch. If `cosign` is installed, it first checks the signature on `SHA256SUMS` with the release identity above and stops if that fails. Without cosign it says so and prints the `gh attestation verify` command to run instead. `PALISADE_REQUIRE_SIGNATURE=1` makes it stop when cosign is missing. It prefers `curl`; some busybox builds of `wget` do not check TLS certificates, and it warns when it uses one without cosign. It installs nothing itself.
+It downloads `SHA256SUMS` and `palisade-$(uname -m)`, checks the binary against `SHA256SUMS` (with `sha256sum`, `shasum` or `openssl`) and deletes it on a mismatch. If `cosign` is installed, it first checks the signature on `SHA256SUMS` with the release identity above and stops if that fails. Without cosign it says so and prints the `gh attestation verify` command to run instead. `PALISADE_REQUIRE_SIGNATURE=1` makes it stop when cosign is missing. It prefers `curl`. Some busybox builds of `wget` do not check TLS certificates, so without cosign it refuses busybox `wget` unless you set `PALISADE_INSECURE_OK=1`. It installs nothing itself.
 
 ## A binary, by hand
 

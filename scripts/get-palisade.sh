@@ -8,6 +8,8 @@
 # With cosign on PATH it also checks that SHA256SUMS was signed by this
 # repository's release workflow; PALISADE_REQUIRE_SIGNATURE=1 refuses to go on
 # without cosign. PALISADE_RELEASE_URL points at an https mirror of the release.
+# BusyBox wget may not check TLS certificates: without curl or cosign it is
+# refused unless PALISADE_INSECURE_OK=1.
 # It installs nothing: the checked binary is left as ./palisade-ARCH.
 # POSIX sh: runs under dash, busybox ash and bash.
 set -eu
@@ -52,16 +54,28 @@ esac
 name="palisade-$arch"
 
 if command -v curl >/dev/null 2>&1; then dl=curl
-elif command -v wget >/dev/null 2>&1; then dl=wget
+elif command -v wget >/dev/null 2>&1; then
+  case "$(wget --help 2>&1 || true)" in
+    *BusyBox*) dl=busybox-wget ;;
+    *) dl=wget ;;
+  esac
 else die "needs curl or wget (on Alpine wget is built in, or: apk add curl)"
+fi
+# BusyBox wget may not check TLS certificates; then only a signature makes the download trustworthy.
+if [ "$dl" = busybox-wget ] && ! command -v cosign >/dev/null 2>&1; then
+  if [ "${PALISADE_INSECURE_OK:-0}" = 1 ]; then
+    printf 'warning: PALISADE_INSECURE_OK=1: using busybox wget, which may not check TLS certificates, without cosign\n' >&2
+  else
+    die "only busybox wget is here, and some builds of it do not check TLS certificates; install curl (apk add curl) or cosign, or set PALISADE_INSECURE_OK=1 to accept that risk; nothing was downloaded"
+  fi
 fi
 
 fetch() { # fetch URL FILE
-  if [ "$dl" = curl ]; then
-    curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 -o "$2" "$1" || die "could not download $1"
-  else
-    wget -q -O "$2" "$1" || die "could not download $1"
-  fi
+  case "$dl" in
+    curl) curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 -o "$2" "$1" || die "could not download $1" ;;
+    wget) wget -q --https-only -O "$2" "$1" || die "could not download $1" ;;
+    *) wget -q -O "$2" "$1" || die "could not download $1" ;;
+  esac
 }
 
 sha256_of() { # prints the lowercase hex SHA-256 of FILE
@@ -99,11 +113,6 @@ elif [ "${PALISADE_REQUIRE_SIGNATURE:-0}" = 1 ]; then
   die "PALISADE_REQUIRE_SIGNATURE=1 but cosign is not installed; nothing was downloaded"
 else
   signature=""
-  if [ "$dl" = wget ]; then
-    case "$(wget --help 2>&1 || true)" in
-      *BusyBox*) printf 'warning: some busybox builds of wget do not check TLS certificates; install cosign or curl to be sure of this download\n' >&2 ;;
-    esac
-  fi
 fi
 
 want=$(awk -v n="$name" '$2 == n || $2 == "*" n { print $1; c++ } END { if (c != 1) exit 1 }' "$tmp/SHA256SUMS") \

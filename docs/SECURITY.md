@@ -156,7 +156,7 @@ Extra signature sets change what clamd reports, so ([how it works](SIGNATURES.md
 
 - Release binaries, `SHA256SUMS`, `get-palisade.sh` and the images are signed in CI with cosign keyless signing (Sigstore, GitHub OIDC). No signing key exists to leak. Only the jobs that sign get `id-token: write`, and only on pushes to `main` and release tags.
 - Each binary has GitHub build provenance and a CycloneDX SBOM attestation; each image has build provenance and an SPDX SBOM attestation per platform. The SBOM files are release assets too.
-- `get-palisade.sh` stops and deletes the download when its SHA-256 does not match `SHA256SUMS`. With cosign on the host it first checks that `SHA256SUMS` was signed by this repository's release workflow; without cosign it says so. Some busybox builds of `wget` do not check TLS certificates, so it warns when it falls back to one without cosign.
+- `get-palisade.sh` stops and deletes the download when its SHA-256 does not match `SHA256SUMS`. With cosign on the host it first checks that `SHA256SUMS` was signed by this repository's release workflow; without cosign it says so. Some busybox builds of `wget` do not check TLS certificates, so without curl or cosign it refuses busybox `wget` unless `PALISADE_INSECURE_OK=1` is set. GNU `wget` runs with `--https-only`.
 - A re-run of the release job never replaces an asset. A signature bundle already on the release stays only if it verifies this build's file.
 - Every GitHub Action is pinned by commit SHA (a test checks this). syft is pinned by version and SHA-256; govulncheck and cargo-cyclonedx by version, checked by the Go checksum database and crates.io.
 - [VERIFY.md](VERIFY.md) has the commands and the exact certificate identity.

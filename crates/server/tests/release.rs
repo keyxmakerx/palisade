@@ -426,43 +426,65 @@ fn refuses_odd_versions_and_mirrors() {
 }
 
 #[test]
-fn uses_wget_without_curl_and_warns_about_busybox() {
-    for (help, warns) in [
-        ("GNU Wget 1.21", false),
-        ("BusyBox v1.36.1 multi-call binary", true),
-    ] {
-        let r = Rig::new(&["sha256sum"]);
-        let want = r.good_release();
-        std::fs::remove_file(r.bin.join("curl")).expect("rm curl");
+fn uses_wget_without_curl_and_refuses_busybox_without_a_signature() {
+    let wget = |r: &Rig, help: &str| {
         r.stub(
             "wget",
             &format!(
                 r#"[ "$1" = --help ] && {{ echo "{help}"; exit 0; }}
 out= url=
 while [ $# -gt 0 ]; do
-  case "$1" in -O) out=$2; shift 2 ;; -q) shift ;; *) url=$1; shift ;; esac
+  case "$1" in -O) out=$2; shift 2 ;; -q) shift ;; --https-only) echo https-only >> "$RIG_LOG"; shift ;; -*) exit 2 ;; *) url=$1; shift ;; esac
 done
 printf '%s\n' "$url" >> "$RIG_LOG"
 cat "$RIG_REL/${{url##*/}}" > "$out""#
             ),
         );
-        let o = r.run(&[], &[]);
-        let (out, err) = text(&o);
-        assert!(o.status.success(), "{help}: {out}{err}");
-        assert_eq!(r.kept("palisade-x86_64").as_deref(), Some(&want[..]));
-        assert_eq!(
-            err.contains("busybox builds of wget"),
-            warns,
-            "{help}: {err}"
-        );
-        assert!(r.fetched().contains("/SHA256SUMS\n"));
-        // With cosign the signature covers it, so no warning.
-        r.cosign(0);
-        std::fs::remove_file(r.work.join("palisade-x86_64")).expect("rm");
-        let o = r.run(&[], &[]);
-        assert!(o.status.success());
-        assert!(!text(&o).1.contains("busybox builds of wget"));
-    }
+    };
+    // GNU wget checks certificates and is told to stay on https.
+    let r = Rig::new(&["sha256sum"]);
+    let want = r.good_release();
+    std::fs::remove_file(r.bin.join("curl")).expect("rm curl");
+    wget(&r, "GNU Wget 1.21");
+    let o = r.run(&[], &[]);
+    let (out, err) = text(&o);
+    assert!(o.status.success(), "{out}{err}");
+    assert_eq!(r.kept("palisade-x86_64").as_deref(), Some(&want[..]));
+    assert!(r.fetched().contains("/SHA256SUMS\n"));
+    assert_eq!(
+        r.fetched().matches("https-only").count(),
+        2,
+        "{}",
+        r.fetched()
+    );
+
+    // BusyBox wget may not check certificates: refused before any download.
+    let r = Rig::new(&["sha256sum"]);
+    r.good_release();
+    std::fs::remove_file(r.bin.join("curl")).expect("rm curl");
+    wget(&r, "BusyBox v1.36.1 multi-call binary");
+    let o = r.run(&[], &[]);
+    let err = text(&o).1;
+    assert!(!o.status.success());
+    assert!(err.contains("PALISADE_INSECURE_OK=1"), "{err}");
+    assert!(r.fetched().is_empty(), "{}", r.fetched());
+    assert_eq!(r.kept("palisade-x86_64"), None);
+    r.assert_clean_tmp();
+    // Accepted on request, with a warning.
+    let o = r.run(&[], &[("PALISADE_INSECURE_OK", "1")]);
+    let (out, err) = text(&o);
+    assert!(o.status.success(), "{out}{err}");
+    assert!(err.contains("may not check TLS certificates"), "{err}");
+    assert_eq!(r.kept("palisade-x86_64").as_deref(), Some(&want[..]));
+    // With cosign the signature covers it: no refusal, no warning.
+    r.cosign(0);
+    std::fs::remove_file(r.work.join("palisade-x86_64")).expect("rm");
+    let o = r.run(&[], &[]);
+    let (out, err) = text(&o);
+    assert!(o.status.success(), "{out}{err}");
+    assert!(!err.contains("TLS certificates"), "{err}");
+    assert!(out.contains("signature verified with cosign"), "{out}");
+
     let r = Rig::new(&["sha256sum"]);
     r.good_release();
     std::fs::remove_file(r.bin.join("curl")).expect("rm curl");
