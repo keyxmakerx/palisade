@@ -355,6 +355,13 @@ impl Plan {
         if let Some(why) = bin_problem(&bin, meta) {
             anyhow::bail!(why);
         }
+        // A link is judged by where it leads, too.
+        if meta.is_some()
+            && let Ok(real) = std::fs::canonicalize(&bin)
+            && let Some(why) = bin_problem(&real.to_string_lossy(), Some(bin_meta(&real)?))
+        {
+            anyhow::bail!(why);
+        }
         Ok(Self {
             init,
             distro,
