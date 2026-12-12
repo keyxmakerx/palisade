@@ -2040,3 +2040,72 @@ async fn extra_signature_sets_ignores_and_false_positives_everywhere() {
         assert!(db.sigset(s.id).await.expect("get").is_none());
     }
 }
+
+#[tokio::test]
+async fn held_agent_jobs_never_starve_newer_ones_on_every_backend() {
+    use palisade::db::jobs::NewJob;
+    for db in databases().await {
+        let kind = db.kind();
+        let (a, _) = db
+            .create_agent(&format!("held-{}", &new_id()[..8]), "admin")
+            .await
+            .expect("agent");
+        let mk = |k: &'static str, t: &'static str| NewJob {
+            kind: k,
+            target: t,
+            endpoint_id: None,
+            schedule_id: None,
+            agent_id: Some(a.id),
+            submitted_by: None,
+            transport: "UI",
+            running: false,
+        };
+        // More waiting jobs than one look used to cover: held by kind (in the query) ...
+        let mut first = None;
+        for _ in 0..600 {
+            let j = db.create_job(mk("PATH", "/data")).await.expect("job");
+            first.get_or_insert(j.id);
+        }
+        // ... and by target (page after page).
+        for _ in 0..450 {
+            db.create_job(mk("HOSTCHECK", "held")).await.expect("job");
+        }
+        let free = db.create_job(mk("HOSTCHECK", "free")).await.expect("free");
+        let hold = |k: &str, t: &str, approved: bool| {
+            !approved && (k == "PATH" || (k == "HOSTCHECK" && t == "held"))
+        };
+        let got = db
+            .claim_agent_jobs_where(a.id, 5, &["PATH"], hold)
+            .await
+            .expect("claim");
+        assert_eq!(
+            got.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(),
+            vec![free.id.as_str()],
+            "{kind:?}: the newer job that needs no approval is not starved"
+        );
+        // An approved job of a held kind is claimed, oldest first.
+        let first = first.expect("first");
+        assert!(
+            db.set_job_approval(&first, a.id, "{}")
+                .await
+                .expect("approve")
+        );
+        let got = db
+            .claim_agent_jobs_where(a.id, 5, &["PATH"], hold)
+            .await
+            .expect("claim");
+        assert_eq!(
+            got.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(),
+            vec![first.as_str()],
+            "{kind:?}"
+        );
+        // Nothing else is claimable.
+        assert!(
+            db.claim_agent_jobs_where(a.id, 5, &["PATH"], hold)
+                .await
+                .expect("claim")
+                .is_empty()
+        );
+        db.close().await;
+    }
+}

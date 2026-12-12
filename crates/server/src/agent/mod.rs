@@ -569,7 +569,12 @@ async fn claim(
     let hold = |kind: &str, target: &str, approved: bool| {
         !approved && signing.is_some_and(|s| approval::needed(s, kind, target))
     };
-    let list = match st.db.claim_agent_jobs_where(a.id, i64::from(n), hold).await {
+    let held = signing.map(approval::held_kinds).unwrap_or_default();
+    let list = match st
+        .db
+        .claim_agent_jobs_where(a.id, i64::from(n), &held, hold)
+        .await
+    {
         Ok(l) => l,
         Err(e) => {
             tracing::warn!(error = %e, agent = %a.name, "could not claim agent jobs");

@@ -563,6 +563,19 @@ pub fn needed(info: &super::proto::SigningInfo, kind: &str, target: &str) -> boo
     super::policy::classify(kind, target).is_some_and(|p| info.kinds.iter().any(|k| k == p.name()))
 }
 
+/// Job kinds whose permission does not depend on the target, so the server can hold
+/// them (until approved) in its query: the ones an agent with these settings requires.
+pub fn held_kinds(info: &super::proto::SigningInfo) -> Vec<&'static str> {
+    [
+        crate::scan::KIND_PATH,
+        crate::schedule::KIND_CONTROL,
+        crate::quarantine::KIND,
+    ]
+    .into_iter()
+    .filter(|k| needed(info, k, ""))
+    .collect()
+}
+
 /// Parse a pasted `pal_sig1.KEY.SIGNATURE` into an Ed25519 proof.
 pub fn parse_sig_token(s: &str) -> Option<Proof> {
     let rest = s.trim().strip_prefix(SIG_PREFIX)?;

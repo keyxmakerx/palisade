@@ -475,41 +475,71 @@ impl Db {
     }
 
     /// Like [`Self::claim_agent_jobs`], leaving queued jobs for which `hold(kind, target,
-    /// approved)` is true where they are (waiting for an approval).
+    /// approved)` is true where they are (waiting for an approval). `held_kinds` are kinds
+    /// held whatever their target until approved: the query skips those itself, so any
+    /// number of them never hides a job behind them. The rest is read page by page.
     pub async fn claim_agent_jobs_where(
         &self,
         agent_id: i64,
         n: i64,
+        held_kinds: &[&str],
         hold: impl Fn(&str, &str, bool) -> bool,
     ) -> Result<Vec<Job>, DbError> {
-        // Held jobs stay queued, so look past them: up to this many.
-        const LOOK: i64 = 500;
-        let rows = sqlx::query(self.sql(
-            "SELECT id, kind, target, approval FROM scan_jobs WHERE status = 'QUEUED' AND agent_id = ? \
-             ORDER BY submitted_at, id LIMIT ?",
-        ))
-        .bind(agent_id)
-        .bind(LOOK.max(n))
-        .fetch_all(self.pool())
-        .await?;
+        /// Kinds the query itself can skip; more are left to `hold`.
+        const SKIP: usize = 4;
+        const PAGE: i64 = 200;
+        let skip: Vec<&str> = (0..SKIP)
+            .map(|i| {
+                held_kinds
+                    .get(i)
+                    .or(held_kinds.first())
+                    .copied()
+                    .unwrap_or("")
+            })
+            .collect();
         let mut out = Vec::new();
-        for r in &rows {
-            if i64::try_from(out.len()).unwrap_or(i64::MAX) >= n {
-                break;
+        let mut after: (i64, String) = (i64::MIN, String::new());
+        loop {
+            let rows = sqlx::query(self.sql(
+                "SELECT id, kind, target, approval, submitted_at FROM scan_jobs \
+                 WHERE status = 'QUEUED' AND agent_id = ? \
+                 AND (approval IS NOT NULL OR kind NOT IN (?, ?, ?, ?)) \
+                 AND (submitted_at > ? OR (submitted_at = ? AND id > ?)) \
+                 ORDER BY submitted_at, id LIMIT ?",
+            ))
+            .bind(agent_id)
+            .bind(skip[0])
+            .bind(skip[1])
+            .bind(skip[2])
+            .bind(skip[3])
+            .bind(after.0)
+            .bind(after.0)
+            .bind(after.1.as_str())
+            .bind(PAGE.max(n))
+            .fetch_all(self.pool())
+            .await?;
+            let last = rows.len() < usize::try_from(PAGE.max(n)).unwrap_or(usize::MAX);
+            for r in &rows {
+                if i64::try_from(out.len()).unwrap_or(i64::MAX) >= n {
+                    return Ok(out);
+                }
+                let (id, kind, target): (String, String, String) =
+                    (r.try_get("id")?, r.try_get("kind")?, r.try_get("target")?);
+                after = (r.try_get("submitted_at")?, id.clone());
+                let approved = r.try_get::<Option<String>, _>("approval")?.is_some();
+                if hold(&kind, &target, approved) {
+                    continue;
+                }
+                if self.claim_job(&id).await?
+                    && let Some(j) = self.job(&id).await?
+                {
+                    out.push(j);
+                }
             }
-            let (id, kind, target): (String, String, String) =
-                (r.try_get("id")?, r.try_get("kind")?, r.try_get("target")?);
-            let approved = r.try_get::<Option<String>, _>("approval")?.is_some();
-            if hold(&kind, &target, approved) {
-                continue;
-            }
-            if self.claim_job(&id).await?
-                && let Some(j) = self.job(&id).await?
-            {
-                out.push(j);
+            if last || i64::try_from(out.len()).unwrap_or(i64::MAX) >= n {
+                return Ok(out);
             }
         }
-        Ok(out)
     }
 
     /// Attach an approval to a queued job of this agent that has none yet; true if it did.
