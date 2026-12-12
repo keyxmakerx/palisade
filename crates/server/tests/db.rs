@@ -1430,3 +1430,197 @@ async fn apps_scans_stats_and_prune() {
         db.close().await;
     }
 }
+
+#[tokio::test]
+async fn extra_signature_sets_ignores_and_false_positives_everywhere() {
+    use palisade::db::jobs::{NewJob, Outcome};
+    use palisade::db::sigsets::{FALSE_POSITIVE, NewSigSet};
+    use palisade::db::stats::DetectionFilter;
+    for db in databases().await {
+        let kind = db.kind();
+        let tag = new_id()[..8].to_owned();
+        // Sets: create, unique names, on and off, stored and failed, deleted.
+        let name = format!("Set {tag}");
+        let s = db
+            .create_sigset(
+                &NewSigSet {
+                    name: &name,
+                    kind: "ndb",
+                    source: "url",
+                    url: Some("https://example.com/x.ndb"),
+                    pin_sha256: None,
+                    enabled: false,
+                },
+                "boss",
+            )
+            .await
+            .expect("create");
+        assert!(!s.enabled && s.content_sha256.is_none(), "{kind:?}");
+        let twin = NewSigSet {
+            name: &name,
+            kind: "ndb",
+            source: "upload",
+            url: None,
+            pin_sha256: None,
+            enabled: true,
+        };
+        assert!(
+            db.create_sigset(&twin, "boss").await.is_err(),
+            "{kind:?}: names are unique"
+        );
+        assert!(db.set_sigset_enabled(s.id, true).await.expect("on"));
+        db.sigset_stored(s.id, &"a".repeat(64), 120, 3, 1_000)
+            .await
+            .expect("stored");
+        db.sigset_failed(s.id, "HTTP 503", 2_000).await.expect("f1");
+        db.sigset_failed(s.id, "HTTP 504", 3_000).await.expect("f2");
+        let x = db.sigset(s.id).await.expect("get").expect("some");
+        assert!(x.enabled, "{kind:?}");
+        assert_eq!(x.content_sha256.as_deref(), Some("a".repeat(64).as_str()));
+        assert_eq!((x.content_bytes, x.rules), (Some(120), Some(3)));
+        assert_eq!(x.fetched_at, Some(1_000), "{kind:?}: the good copy stays");
+        assert_eq!(x.checked_at, Some(3_000));
+        assert_eq!(x.error.as_deref(), Some("HTTP 504"));
+        assert_eq!(
+            x.error_since,
+            Some(2_000),
+            "{kind:?}: the run of failures began at the first"
+        );
+        db.sigset_stored(s.id, &"b".repeat(64), 130, 4, 4_000)
+            .await
+            .expect("stored");
+        let x = db.sigset(s.id).await.expect("get").expect("some");
+        assert_eq!((x.error, x.error_since), (None, None), "{kind:?}");
+        assert!(
+            db.list_sigsets()
+                .await
+                .expect("list")
+                .iter()
+                .any(|y| y.id == s.id)
+        );
+        assert!(db.count_sigsets().await.expect("count") >= 1);
+
+        // Ignores: once each, with a reason.
+        let rule = format!("Sane.Rule.{tag}");
+        assert!(
+            db.add_signature_ignore(&rule, Some("noisy"), "boss")
+                .await
+                .expect("add")
+        );
+        assert!(
+            !db.add_signature_ignore(&rule, None, "boss")
+                .await
+                .expect("again")
+        );
+        let i = db.list_signature_ignores().await.expect("ignores");
+        let mine = i.iter().find(|g| g.signature == rule).expect("listed");
+        assert_eq!(mine.reason.as_deref(), Some("noisy"), "{kind:?}");
+        assert_eq!(mine.created_by.as_deref(), Some("boss"));
+        assert!(db.remove_signature_ignore(&rule).await.expect("rm"));
+        assert!(!db.remove_signature_ignore(&rule).await.expect("rm again"));
+
+        // False positives: three hits of one extra rule, one of a YARA rule, one official.
+        let target = format!("/data/{tag}");
+        let j = db
+            .create_job(NewJob {
+                kind: "WATCH",
+                target: &target,
+                endpoint_id: None,
+                schedule_id: None,
+                agent_id: None,
+                submitted_by: Some("watcher"),
+                transport: "WATCH",
+                running: true,
+            })
+            .await
+            .expect("job");
+        let extra = format!("Sane.Phish.{tag}.UNOFFICIAL");
+        let yara = format!("YARA.rule_{tag}.UNOFFICIAL");
+        let mut det = std::collections::BTreeMap::new();
+        for n in 0..3 {
+            det.insert(format!("{target}/p{n}"), vec![extra.clone()]);
+        }
+        det.insert(format!("{target}/y"), vec![yara.clone()]);
+        det.insert(format!("{target}/o"), vec![format!("Win.Test.{tag}")]);
+        let o = Outcome {
+            verdict: "VIRUS_FOUND",
+            files_scanned: 5,
+            detections: det,
+            errors: Vec::new(),
+            error_code: None,
+            error_message: None,
+            sha256: None,
+            size_bytes: None,
+            hashes: Default::default(),
+        };
+        assert!(
+            db.finish_job_if(&j.id, "RUNNING", &o)
+                .await
+                .expect("finish")
+        );
+        let f = DetectionFilter {
+            signature: Some(extra.clone()),
+            ..Default::default()
+        };
+        let rows = db.list_detections(&f, 0, 10).await.expect("rows");
+        assert_eq!(rows.len(), 3, "{kind:?}");
+        assert!(rows.iter().all(|r| r.triage.is_none()));
+        let (a, b) = (rows[0].id, rows[1].id);
+        assert!(
+            db.set_detection_triage(a, Some(FALSE_POSITIVE), "op")
+                .await
+                .expect("fp")
+        );
+        assert!(
+            db.set_detection_triage(b, Some(FALSE_POSITIVE), "op")
+                .await
+                .expect("fp")
+        );
+        assert!(
+            db.set_detection_triage(b, None, "op")
+                .await
+                .expect("reopen")
+        );
+        assert!(
+            !db.set_detection_triage(-1, Some(FALSE_POSITIVE), "op")
+                .await
+                .expect("none")
+        );
+        assert_eq!(
+            db.detection_signature(a).await.expect("sig"),
+            Some((extra.clone(), Some(FALSE_POSITIVE.to_owned()))),
+            "{kind:?}"
+        );
+        assert_eq!(
+            db.detection_signature(b).await.expect("sig"),
+            Some((extra.clone(), None))
+        );
+        let rows = db.list_detections(&f, 0, 10).await.expect("rows");
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.triage.as_deref() == Some(FALSE_POSITIVE))
+                .count(),
+            1
+        );
+
+        let counts = db.extra_signature_counts(1000).await.expect("counts");
+        let c = counts
+            .iter()
+            .find(|c| c.signature == extra)
+            .expect("extra counted");
+        assert_eq!((c.hits, c.false_positives), (3, 1), "{kind:?}");
+        assert!(c.last_at > 0);
+        let y = counts
+            .iter()
+            .find(|c| c.signature == yara)
+            .expect("yara counted");
+        assert_eq!((y.hits, y.false_positives), (1, 0), "{kind:?}");
+        assert!(
+            !counts.iter().any(|c| c.signature.starts_with("Win.Test.")),
+            "{kind:?}: official signatures are not counted"
+        );
+
+        assert!(db.delete_sigset(s.id).await.expect("delete"));
+        assert!(db.sigset(s.id).await.expect("get").is_none());
+    }
+}

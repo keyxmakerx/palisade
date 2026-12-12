@@ -40,6 +40,8 @@ pub const MAX_SETS: i64 = 20;
 pub const MAX_IGNORES: usize = 1000;
 const TICK: Duration = Duration::from_secs(300);
 /// A download in the background or from a button waits at most this long.
+/// How long a generation clamd refused waits before it is tried again.
+const RETRY_FAILED_MS: i64 = 3_600_000;
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(330);
 
 /// A free set an admin can add with one click. Never added or turned on by itself.
@@ -165,6 +167,8 @@ pub struct Status {
     pub error: Option<String>,
     pub error_since: Option<i64>,
     pub rolled_back: bool,
+    /// The generation clamd refused last: not tried again for an hour unless something changes.
+    pub failed: Option<String>,
 }
 
 /// Extra-signature state shared by the page, the background task and the agent routes.
@@ -344,8 +348,17 @@ pub async fn build(st: &AppState) -> Result<Generation, String> {
         }
     }
     let g = Generation::new(files);
-    if let Ok(mut c) = st.sigsets.current.lock() {
-        *c = Some(g.clone());
+    let moved = match st.sigsets.current.lock() {
+        Ok(mut c) => {
+            let moved = c.as_ref().is_some_and(|o| o.hash != g.hash);
+            *c = Some(g.clone());
+            moved
+        }
+        Err(_) => false,
+    };
+    // Agents waiting in a long poll hear about the new generation now, not in 25 s.
+    if moved {
+        st.agents.poke();
     }
     Ok(g)
 }
@@ -398,6 +411,12 @@ pub async fn sync(st: &AppState, check: bool) {
     if !check && st_now.applied.as_deref() == Some(g.hash.as_str()) && st_now.error.is_none() {
         return;
     }
+    // Each try makes clamd reload everything twice; a set it refused waits an hour.
+    if st_now.failed.as_deref() == Some(g.hash.as_str())
+        && st_now.tried_at.is_some_and(|t| now - t < RETRY_FAILED_MS)
+    {
+        return;
+    }
     let r = match ap {
         Ok(ap) => {
             if st_now.applied.as_deref() == Some(g.hash.as_str())
@@ -427,12 +446,15 @@ pub async fn sync(st: &AppState, check: bool) {
             s.error = None;
             s.error_since = None;
             s.rolled_back = false;
+            s.failed = None;
         }
         Err(e) => {
             tracing::error!(event = "signatures.apply_failed", error = %e.reason, rolled_back = e.rolled_back, "clamd did not take the extra signatures");
             s.error = Some(e.reason);
             s.error_since.get_or_insert(now);
             s.rolled_back = e.rolled_back;
+            // Only a generation clamd answered for and refused; an unreachable clamd is tried every round.
+            s.failed = e.rolled_back.then(|| g.hash.clone());
         }
     }
 }

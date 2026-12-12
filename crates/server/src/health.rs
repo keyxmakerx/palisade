@@ -2364,4 +2364,48 @@ mod tests {
         let row = c.iter().find(|c| c.key == "updates:server").expect("row");
         assert_eq!(row.subject, "this server");
     }
+    #[test]
+    fn extra_signature_sets_warn_only_after_the_stale_days() {
+        use crate::sigsets::{SetHealth, Status};
+        let set = |name: &str, enabled: bool, since: Option<i64>| SetHealth {
+            name: name.into(),
+            enabled,
+            error: since.map(|_| "HTTP 503.".to_owned()),
+            error_since: since,
+        };
+        let mut i = healthy();
+        i.sigsets_stale_days = 3;
+        i.sigsets = vec![
+            set("fresh-failure", true, Some(NOW - 2 * DAY)),
+            set("stale", true, Some(NOW - 4 * DAY)),
+            set("off-and-stale", false, Some(NOW - 9 * DAY)),
+            set("fine", true, None),
+        ];
+        let c = compute(&i, NOW);
+        let rows: Vec<&Check> = c.iter().filter(|c| c.kind == "extra_signatures").collect();
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        assert_eq!(rows[0].key, "extra_signatures:stale");
+        assert_eq!(rows[0].level, Level::Warn);
+        assert_eq!(rows[0].fix, "/admin/signatures");
+        // A warning, never a failure: the official signatures still protect.
+        assert_eq!(head(&i), Headline::Warnings);
+
+        // clamd refusing the latest change is its own row, and says the old set is back.
+        i.sigsets.clear();
+        i.sigsets_apply = Status {
+            error: Some("clamd did not load the marker in time".into()),
+            error_since: Some(NOW - MIN),
+            rolled_back: true,
+            ..Status::default()
+        };
+        let c = compute(&i, NOW);
+        let r = c
+            .iter()
+            .find(|c| c.key == "extra_signatures:clamd")
+            .expect("apply row");
+        assert_eq!(r.level, Level::Warn);
+        assert!(r.reason.contains("last good set"), "{r:#?}");
+        i.sigsets_apply = Status::default();
+        assert_eq!(head(&i), Headline::Protected);
+    }
 }

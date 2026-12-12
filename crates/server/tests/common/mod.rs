@@ -106,3 +106,85 @@ pub async fn silent_clamd() -> u16 {
     });
     port
 }
+
+/// A clamd that loads `.hsb` lines from `dir` on RELOAD and keeps the old ones when a
+/// file there holds `POISON` (a failed concurrent reload). INSTREAM reports a loaded
+/// hash as `<name>.UNOFFICIAL`. Returns the port and the RELOAD count.
+pub async fn loading_clamd(
+    dir: std::path::PathBuf,
+) -> (u16, std::sync::Arc<std::sync::Mutex<u32>>) {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = l.local_addr().expect("addr").port();
+    let engine: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+    let reloads: Arc<Mutex<u32>> = Arc::default();
+    let r2 = reloads.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let (engine, dir, reloads) = (engine.clone(), dir.clone(), r2.clone());
+            tokio::spawn(async move {
+                let mut cmd = Vec::new();
+                let mut b = [0u8; 1];
+                while s.read_exact(&mut b).await.is_ok() && b[0] != 0 {
+                    cmd.push(b[0]);
+                }
+                let reply = match cmd.as_slice() {
+                    b"zPING" => "PONG".to_owned(),
+                    b"zVERSION" => "ClamAV 1.4.0/27000/Thu Nov 12 09:00:00 2026".to_owned(),
+                    b"zRELOAD" => {
+                        *reloads.lock().expect("lock") += 1;
+                        let mut next = HashMap::new();
+                        let mut broken = false;
+                        for e in std::fs::read_dir(&dir).expect("dir").filter_map(Result::ok) {
+                            let n = e.file_name().to_string_lossy().into_owned();
+                            if n.ends_with(".tmp") || e.path().is_dir() {
+                                continue;
+                            }
+                            let text = std::fs::read_to_string(e.path()).unwrap_or_default();
+                            broken |= text.contains("POISON");
+                            if n.ends_with(".hsb") {
+                                for l in text.lines() {
+                                    let f: Vec<&str> = l.split(':').collect();
+                                    if f.len() >= 3 {
+                                        next.insert(f[0].to_owned(), f[2].to_owned());
+                                    }
+                                }
+                            }
+                        }
+                        if !broken {
+                            *engine.lock().expect("lock") = next;
+                        }
+                        "RELOADING".to_owned()
+                    }
+                    b"zINSTREAM" => {
+                        let mut data = Vec::new();
+                        loop {
+                            let mut len = [0u8; 4];
+                            if s.read_exact(&mut len).await.is_err() {
+                                return;
+                            }
+                            let n = u32::from_be_bytes(len) as usize;
+                            if n == 0 {
+                                break;
+                            }
+                            let mut c = vec![0u8; n];
+                            if s.read_exact(&mut c).await.is_err() {
+                                return;
+                            }
+                            data.extend_from_slice(&c);
+                        }
+                        let hash = palisade::sigsets::format::sha256_hex(&data);
+                        match engine.lock().expect("lock").get(&hash) {
+                            Some(n) => format!("stream: {n}.UNOFFICIAL FOUND"),
+                            None => "stream: OK".to_owned(),
+                        }
+                    }
+                    _ => "UNKNOWN COMMAND".to_owned(),
+                };
+                let _ = s.write_all(format!("{reply}\0").as_bytes()).await;
+            });
+        }
+    });
+    (port, reloads)
+}
