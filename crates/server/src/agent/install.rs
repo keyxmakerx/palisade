@@ -238,6 +238,73 @@ pub struct Plan {
     pub systemd_version: Option<u32>,
     /// With --refresh-updates: the fixed command that refreshes the package index.
     pub refresh: Option<String>,
+    /// With --require-signed-jobs: jobs that run only with a signed approval.
+    pub signing: Option<SigningPlan>,
+}
+
+/// What --require-signed-jobs writes: the trusted keys and the settings that use them.
+#[derive(Debug, Clone)]
+pub struct SigningPlan {
+    /// The trusted keys file as given (public keys only), checked.
+    pub keys: String,
+    pub origin: Option<String>,
+    pub kinds: Option<String>,
+}
+
+impl SigningPlan {
+    fn new(a: &InstallArgs) -> anyhow::Result<Option<Self>> {
+        let Some(file) = &a.require_signed_jobs else {
+            return Ok(None);
+        };
+        let keys = std::fs::read_to_string(file)
+            .map_err(|e| anyhow::anyhow!("--require-signed-jobs {}: {e}", file.display()))?;
+        let parsed = super::approval::parse_trusted(&keys)
+            .map_err(|e| anyhow::anyhow!("--require-signed-jobs {}: {e}", file.display()))?;
+        let passkeys = parsed
+            .iter()
+            .any(|k| matches!(k, super::approval::TrustedKey::Passkey { .. }));
+        let origin = match &a.approval_origin {
+            Some(u) => {
+                let (o, _) = super::approval::origin_parts(u).map_err(|e| anyhow::anyhow!(e))?;
+                Some(plain("--approval-origin", &o)?)
+            }
+            None => None,
+        };
+        // The agent checks all this again when it starts; failing here writes nothing.
+        let kinds = match &a.signed {
+            Some(k) => {
+                let set = super::policy::parse(std::slice::from_ref(k))
+                    .map_err(|e| anyhow::anyhow!("--signed: {e}"))?;
+                if set.is_empty() {
+                    anyhow::bail!("--signed names no action");
+                }
+                Some(plain("--signed", k.trim())?)
+            }
+            None => None,
+        };
+        super::approval::Signing::new(
+            std::collections::BTreeSet::new(),
+            parsed,
+            a.approval_origin.as_ref(),
+            "",
+            None,
+        )
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "--require-signed-jobs: {}",
+                if passkeys && origin.is_none() {
+                    "the file lists a passkey: add --approval-origin with the address users open Palisade at".to_owned()
+                } else {
+                    e
+                }
+            )
+        })?;
+        Ok(Some(Self {
+            keys,
+            origin,
+            kinds,
+        }))
+    }
 }
 
 /// The daily index refresh (--refresh-updates): systemd units, or an OpenRC cron script.
@@ -429,7 +496,9 @@ impl Plan {
         } else {
             None
         };
+        let signing = SigningPlan::new(a)?;
         Ok(Self {
+            signing,
             refresh,
             init,
             distro,
@@ -485,6 +554,19 @@ impl Plan {
             let _ = writeln!(s, "CLAMD_ENDPOINT={}", self.clamd);
         }
         let _ = writeln!(s, "AGENT_ALLOW={}", self.allow);
+        if let Some(g) = &self.signing {
+            let _ = writeln!(
+                s,
+                "# Risky jobs run only with an approval signed by a key in this file."
+            );
+            let _ = writeln!(s, "AGENT_TRUSTED_KEYS_FILE={ETC}/trusted_keys");
+            if let Some(k) = &g.kinds {
+                let _ = writeln!(s, "AGENT_REQUIRE_SIGNED={k}");
+            }
+            if let Some(o) = &g.origin {
+                let _ = writeln!(s, "AGENT_APPROVAL_ORIGIN={o}");
+            }
+        }
         let _ = writeln!(s, "DATA_DIR={STATE}");
         let _ = writeln!(s, "AGENT_QUEUE_DIR={STATE}/queue");
         let _ = writeln!(s, "LISTEN_ADDR={HEALTH_ADDR}");
@@ -708,6 +790,10 @@ mkdir -p {stamp_dir} && touch {stamp}
     /// The files to write: (path on the host, contents, mode).
     pub fn files(&self) -> Vec<(String, String, u32)> {
         let mut f = vec![(format!("{ETC}/agent.env"), self.env_file(), 0o600)];
+        if let Some(g) = &self.signing {
+            // Public keys only; root-owned so the agent's own user cannot change them.
+            f.push((format!("{ETC}/trusted_keys"), g.keys.clone(), 0o644));
+        }
         match self.init {
             InitSystem::Systemd => f.push((
                 format!("/etc/systemd/system/{SERVICE}.service"),
@@ -1004,6 +1090,70 @@ mod tests {
     fn mode(p: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(p).expect("meta").permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn signed_jobs_are_set_up_on_the_host() {
+        use crate::auth::webauthn::testkit::SoftKey;
+        let root = temp_root();
+        let keys = root.join("approvers");
+        let sk = SoftKey::new();
+        let passkey = format!(
+            "passkey {} {} ann/desk",
+            crate::auth::webauthn::b64u(&sk.cred_id),
+            sk.public_key()
+        );
+        std::fs::write(&keys, format!("# approvers\n{passkey}\n")).expect("w");
+        let k = keys.to_str().expect("utf8");
+        let plan = Plan::new(&args(
+            &root,
+            &[
+                "--init",
+                "none",
+                "--require-signed-jobs",
+                k,
+                "--approval-origin",
+                "https://palisade.example.com",
+                "--signed",
+                "firewall,quarantine",
+            ],
+        ))
+        .expect("plan");
+        let env = plan.env_file();
+        assert!(env.contains("\nAGENT_TRUSTED_KEYS_FILE=/etc/palisade-agent/trusted_keys\n"));
+        assert!(env.contains("\nAGENT_REQUIRE_SIGNED=firewall,quarantine\n"));
+        assert!(env.contains("\nAGENT_APPROVAL_ORIGIN=https://palisade.example.com\n"));
+        let files = plan.files();
+        let (_, body, mode) = files
+            .iter()
+            .find(|(p, _, _)| p == "/etc/palisade-agent/trusted_keys")
+            .expect("keys file");
+        assert!(body.contains(&passkey) && *mode == 0o644);
+        // A passkey needs the origin; a broken file or action is refused before anything is written.
+        let e = Plan::new(&args(
+            &root,
+            &["--init", "none", "--require-signed-jobs", k],
+        ))
+        .err()
+        .expect("refused")
+        .to_string();
+        assert!(e.contains("--approval-origin"), "{e}");
+        std::fs::write(&keys, "ed25519 AAAA\n").expect("w");
+        assert!(
+            Plan::new(&args(
+                &root,
+                &["--init", "none", "--require-signed-jobs", k]
+            ))
+            .is_err()
+        );
+        assert!(
+            Plan::new(&args(&root, &["--init", "none"]))
+                .expect("plan")
+                .files()
+                .iter()
+                .all(|(p, _, _)| !p.ends_with("trusted_keys")),
+            "off unless asked for"
+        );
     }
 
     #[test]

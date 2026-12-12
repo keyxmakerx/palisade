@@ -135,6 +135,15 @@ pub struct InstallArgs {
     /// Also refresh the package index daily as root (systemd timer or OpenRC cron script), so pending-update checks stay current.
     #[arg(long)]
     pub refresh_updates: bool,
+    /// Run risky jobs only with an approval signed by a key in this file (approvers' public keys).
+    #[arg(long, value_name = "TRUSTED_KEYS_FILE")]
+    pub require_signed_jobs: Option<std::path::PathBuf>,
+    /// With --require-signed-jobs: the address users open Palisade at; needed when it lists passkeys.
+    #[arg(long, requires = "require_signed_jobs")]
+    pub approval_origin: Option<url::Url>,
+    /// With --require-signed-jobs: the AGENT_ALLOW actions that need an approval (default: timers,baseline,firewall,quarantine).
+    #[arg(long, requires = "require_signed_jobs")]
+    pub signed: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
