@@ -598,6 +598,77 @@ async fn agent_gauges(st: &AppState, o: &mut Out) {
             o.line(name, &[("agent", agent)], &v[i].to_string());
         }
     }
+    relay_metrics(st, &list, o);
+}
+
+/// Relay mode per agent: whether it relays and may, and what it sent since start.
+fn relay_metrics(st: &AppState, list: &[crate::db::agents::Agent], o: &mut Out) {
+    o.head(
+        "clamav_agent_relay",
+        "gauge",
+        "1 when the agent host has no clamd and relays files (AGENT_RELAY)",
+    );
+    for a in list {
+        o.line(
+            "clamav_agent_relay",
+            &[("agent", &a.name)],
+            if a.relay_mode { "1" } else { "0" },
+        );
+    }
+    o.head(
+        "clamav_agent_relay_allowed",
+        "gauge",
+        "1 when an admin lets the agent relay files to this server",
+    );
+    for a in list {
+        o.line(
+            "clamav_agent_relay_allowed",
+            &[("agent", &a.name)],
+            if a.relay_allowed { "1" } else { "0" },
+        );
+    }
+    let counts: Vec<_> = list
+        .iter()
+        .map(|a| (a.name.as_str(), st.agents.relay.counts(a.id)))
+        .collect();
+    o.head(
+        "clamav_agent_relay_files_total",
+        "counter",
+        "Files relayed from the agent and scanned since start",
+    );
+    for (name, c) in &counts {
+        o.line(
+            "clamav_agent_relay_files_total",
+            &[("agent", name)],
+            &c.files.to_string(),
+        );
+    }
+    o.head(
+        "clamav_agent_relay_bytes_total",
+        "counter",
+        "Bytes relayed from the agent and scanned since start",
+    );
+    for (name, c) in &counts {
+        o.line(
+            "clamav_agent_relay_bytes_total",
+            &[("agent", name)],
+            &c.bytes.to_string(),
+        );
+    }
+    o.head(
+        "clamav_agent_relay_refusals_total",
+        "counter",
+        "Relayed files refused since start, by reason code",
+    );
+    for (name, c) in &counts {
+        for (reason, n) in &c.refused {
+            o.line(
+                "clamav_agent_relay_refusals_total",
+                &[("agent", name), ("reason", reason)],
+                &n.to_string(),
+            );
+        }
+    }
 }
 
 /// clamd prints memory as e.g. `565.123M`; K, M, G and T are powers of 1024.

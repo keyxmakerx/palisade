@@ -220,6 +220,8 @@ pub struct Inputs {
     /// The last run of each enabled schedule that ran.
     pub runs: Vec<(String, RunSummary)>,
     pub server_version: String,
+    /// The endpoint relay agents' files go to (RELAY_ENDPOINT or the default), by name.
+    pub relay_endpoint: Option<String>,
 }
 
 impl Inputs {
@@ -332,7 +334,76 @@ pub async fn gather(st: &AppState, now: i64) -> Inputs {
         runs,
         schedules,
         server_version: crate::VERSION.to_owned(),
+        relay_endpoint: match st.cfg.relay_endpoint.as_deref().map(str::trim) {
+            Some(n) if !n.is_empty() => Some(n.to_owned()),
+            _ => st
+                .db
+                .default_endpoint()
+                .await
+                .ok()
+                .flatten()
+                .map(|e| e.name),
+        },
     }
+}
+
+/// The check of a relay agent's scanner: relay allowed, and the server clamd it uses answers.
+fn relay_check(i: &Inputs, a: &Agent) -> Check {
+    let key = format!("agent_clamd:{}", a.id);
+    if !a.relay_allowed {
+        return Check::new(
+            key,
+            "clamd",
+            &a.name,
+            Level::Fail,
+            "This host has no clamd of its own and relay is off for it, so its scans are refused: allow relay for it in Admin > Agents.",
+        )
+        .fix("/admin/agents");
+    }
+    let ep = i
+        .relay_endpoint
+        .as_deref()
+        .and_then(|n| i.endpoints.iter().find(|e| e.name == n));
+    let c = match ep {
+        None => Check::new(
+            key,
+            "clamd",
+            &a.name,
+            Level::Fail,
+            "Relays its files to this server, but the relay endpoint is missing or disabled.",
+        ),
+        Some(e) if e.sample.as_ref().is_some_and(|s| s.available) => Check::new(
+            key,
+            "clamd",
+            &a.name,
+            Level::Ok,
+            format!(
+                "No clamd on this host: its files are relayed to this server's clamd {}, which answers.",
+                e.name
+            ),
+        ),
+        Some(e) if e.starting || e.sample.is_none() => Check::new(
+            key,
+            "clamd",
+            &a.name,
+            Level::Unknown,
+            format!(
+                "Relays its files to this server's clamd {}, which has not answered yet.",
+                e.name
+            ),
+        ),
+        Some(e) => Check::new(
+            key,
+            "clamd",
+            &a.name,
+            Level::Fail,
+            format!(
+                "Relays its files to this server's clamd {}, which is not answering; this host's scans wait.",
+                e.name
+            ),
+        ),
+    };
+    c.fix("/admin/agents")
 }
 
 fn clamd_checks(i: &Inputs, now: i64, out: &mut Vec<Check>) {
@@ -525,6 +596,19 @@ fn coverage_checks(i: &Inputs, out: &mut Vec<Check>) {
             .schedules
             .iter()
             .find(|s| s.enabled && s.agent_id == Some(a.id));
+        if a.relay_mode && !a.relay_allowed {
+            out.push(
+                Check::new(
+                    key,
+                    "coverage",
+                    &a.name,
+                    Level::Fail,
+                    "No clamd on this host and relay is off for it, so nothing on it is scanned.",
+                )
+                .fix("/admin/agents"),
+            );
+            continue;
+        }
         out.push(match s {
             Some(s) => Check::new(
                 key,
@@ -626,7 +710,10 @@ fn agent_checks(i: &Inputs, now: i64, out: &mut Vec<Check>) {
         };
         out.push(c.fix("/admin/agents"));
         // The agent's own clamd, from its last heartbeat (it asks clamd once a minute).
-        if online && o.version_hint.is_none() {
+        // A relay host has none: its files go to this server's clamd.
+        if online && o.version_hint.is_none() && a.relay_mode {
+            out.push(relay_check(i, a));
+        } else if online && o.version_hint.is_none() {
             match a.clamd_version.as_deref() {
                 None => out.push(
                     Check::new(
@@ -1142,15 +1229,32 @@ pub async fn observe(st: &AppState, now: i64) -> Option<Observed> {
         o.known.insert(ck.clone());
         o.known.insert(sk.clone());
         let reporting = online && st.agents.version_hint(a.id).is_none();
+        // A relay host has no clamd: only a refused relay is its own problem (the server clamd alerts by itself).
+        let own_bad = if a.relay_mode {
+            !a.relay_allowed
+        } else {
+            a.clamd_version.is_none()
+        };
         o.items.push(Observation {
             key: ck,
-            bad: reporting.then_some(a.clamd_version.is_none()),
+            bad: reporting.then_some(own_bad),
             subject: a.name.clone(),
-            problem: format!(
-                "clamd on agent {} does not answer, so its scans fail.",
-                a.name
-            ),
-            recovery: format!("clamd on agent {} answers again.", a.name),
+            problem: if a.relay_mode {
+                format!(
+                    "Agent {} has no clamd and relay is off for it, so its scans are refused.",
+                    a.name
+                )
+            } else {
+                format!(
+                    "clamd on agent {} does not answer, so its scans fail.",
+                    a.name
+                )
+            },
+            recovery: if a.relay_mode {
+                format!("Agent {} may relay its files again.", a.name)
+            } else {
+                format!("clamd on agent {} answers again.", a.name)
+            },
         });
         let built = a
             .clamd_version
@@ -1414,6 +1518,8 @@ mod tests {
                 roots: vec!["/data".into()],
                 slots: 1,
                 online: seen.is_some(),
+                relay_mode: false,
+                relay_allowed: false,
             },
             version_hint: None,
         }
@@ -1612,6 +1718,31 @@ mod tests {
             (None, jobs::ERROR.into(), NOW - DAY),
         ];
         assert_eq!(level(&compute(&i, NOW), "eicar:server"), Level::Ok);
+    }
+
+    #[test]
+    fn relay_agents_use_the_server_clamd() {
+        let mut i = healthy();
+        i.schedules.push(sched("b", &["/data"], Some(1), true));
+        i.controls.push((Some(1), jobs::OK.into(), NOW));
+        i.agents = vec![agent(1, Some(NOW - 10_000), "1.0.0")];
+        i.agents[0].agent.relay_mode = true;
+        i.relay_endpoint = Some("default".into());
+        // No clamd version is expected from a relay host; relay off is the problem.
+        let c = compute(&i, NOW);
+        assert_eq!(level(&c, "agent_clamd:1"), Level::Fail);
+        assert_eq!(level(&c, "coverage:agent:1"), Level::Fail);
+        assert!(!c.iter().any(|c| c.key == "agent_signatures:1"));
+        i.agents[0].agent.relay_allowed = true;
+        let c = compute(&i, NOW);
+        assert_eq!(level(&c, "agent_clamd:1"), Level::Ok);
+        assert_eq!(level(&c, "coverage:agent:1"), Level::Ok);
+        assert_eq!(head(&i), Headline::Protected);
+        // The server's clamd down means the relay host's scans wait too.
+        i.endpoints[0].sample.as_mut().expect("sample").available = false;
+        assert_eq!(level(&compute(&i, NOW), "agent_clamd:1"), Level::Fail);
+        i.relay_endpoint = Some("gone".into());
+        assert_eq!(level(&compute(&i, NOW), "agent_clamd:1"), Level::Fail);
     }
 
     #[test]

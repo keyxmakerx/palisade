@@ -253,9 +253,21 @@ pub fn router(state: Arc<AppState>, cfg: &Config) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             crate::agent::POLL_HOLD + std::time::Duration::from_secs(30),
         ));
+    // Relay mode: one file per request, streamed to clamd; capped at RELAY_MAX_FILE_MB.
+    let relay_limit =
+        usize::try_from(crate::agent::relay::max_bytes(cfg).saturating_add(64 * 1024))
+            .unwrap_or(usize::MAX);
+    let relay = crate::agent::relay::routes()
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(relay_limit))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            crate::agent::relay::TIMEOUT,
+        ));
     let mut app = pages
         .merge(uploads)
         .merge(agents)
+        .merge(relay)
         .with_state(state.clone())
         .layer(axum::middleware::from_fn(crate::web::csrf::same_origin))
         .layer(axum::middleware::from_fn(crate::i18n::layer))

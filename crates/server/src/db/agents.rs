@@ -25,6 +25,10 @@ pub struct Agent {
     pub slots: i64,
     /// Last known state, used to log transitions once.
     pub online: bool,
+    /// The host has no clamd of its own and relays files to this server (its AGENT_RELAY).
+    pub relay_mode: bool,
+    /// An admin lets this agent relay files to this server's clamd. Off by default.
+    pub relay_allowed: bool,
 }
 
 /// What an agent reports on each poll.
@@ -54,6 +58,8 @@ fn from_row(r: &AnyRow) -> Result<Agent, DbError> {
             .unwrap_or_default(),
         slots: r.try_get("slots")?,
         online: r.try_get::<i64, _>("online")? != 0,
+        relay_mode: r.try_get::<i64, _>("relay_mode")? != 0,
+        relay_allowed: r.try_get::<i64, _>("relay_allowed")? != 0,
     })
 }
 
@@ -61,7 +67,7 @@ macro_rules! select {
     ($tail:literal) => {
         concat!(
             "SELECT id, name, prefix, enabled, created_at, created_by, last_seen_at, last_ip, version, ",
-            "clamd_version, roots_json, slots, online FROM agents ",
+            "clamd_version, roots_json, slots, online, relay_mode, relay_allowed FROM agents ",
             $tail
         )
     };
@@ -203,6 +209,29 @@ impl Db {
         .execute(self.pool())
         .await?;
         Ok(())
+    }
+
+    /// Record whether the host says it relays; true if it changed (so the caller logs once).
+    pub async fn set_agent_relay_mode(&self, id: i64, on: bool) -> Result<bool, DbError> {
+        let r = sqlx::query(
+            self.sql("UPDATE agents SET relay_mode = ? WHERE id = ? AND relay_mode = ?"),
+        )
+        .bind(i64::from(on))
+        .bind(id)
+        .bind(i64::from(!on))
+        .execute(self.pool())
+        .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    /// Let an agent relay files to this server's clamd, or stop it.
+    pub async fn set_agent_relay_allowed(&self, id: i64, on: bool) -> Result<bool, DbError> {
+        let r = sqlx::query(self.sql("UPDATE agents SET relay_allowed = ? WHERE id = ?"))
+            .bind(i64::from(on))
+            .bind(id)
+            .execute(self.pool())
+            .await?;
+        Ok(r.rows_affected() == 1)
     }
 
     /// Record the online flag; true if it changed (so the caller logs once).

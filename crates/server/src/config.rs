@@ -106,6 +106,9 @@ pub struct InstallArgs {
     /// Replace files that differ from what would be written, and the token when enrolling.
     #[arg(long)]
     pub force: bool,
+    /// No clamd on this host: send files over HTTPS to the server's clamd (AGENT_RELAY=true).
+    #[arg(long)]
+    pub relay: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -801,6 +804,54 @@ pub struct Config {
     /// Agent mode: name to ask for when enrolling (default: the host name).
     #[arg(long, env = "AGENT_NAME", global = true)]
     pub agent_name: Option<String>,
+
+    /// Agent mode: no clamd on this host; send file contents over the HTTPS link to the server's clamd.
+    #[arg(
+        long,
+        env = "AGENT_RELAY",
+        default_value_t = false,
+        action = clap::ArgAction::Set,
+        global = true
+    )]
+    pub agent_relay: bool,
+
+    /// Relay mode: largest file an agent may send, in MiB; larger files are reported as not scanned.
+    #[arg(
+        long,
+        env = "RELAY_MAX_FILE_MB",
+        default_value_t = 100,
+        value_parser = clap::value_parser!(u64).range(1..=4096),
+        global = true
+    )]
+    pub relay_max_file_mb: u64,
+
+    /// Relay mode: files relayed at once from all agents together.
+    #[arg(
+        long,
+        env = "RELAY_CONCURRENCY",
+        default_value_t = 4,
+        value_parser = clap::value_parser!(u32).range(1..=64),
+        global = true
+    )]
+    pub relay_concurrency: u32,
+
+    /// Relay mode: files relayed at once from one agent.
+    #[arg(
+        long,
+        env = "RELAY_AGENT_CONCURRENCY",
+        default_value_t = 2,
+        value_parser = clap::value_parser!(u32).range(1..=16),
+        global = true
+    )]
+    pub relay_agent_concurrency: u32,
+
+    /// Relay mode: most MiB per second one agent may send; 0 is no limit.
+    #[arg(long, env = "RELAY_AGENT_RATE_MB", default_value_t = 20, global = true)]
+    pub relay_agent_rate_mb: u64,
+
+    /// Relay mode: name of the clamd endpoint relayed files go to (default: the default endpoint).
+    #[arg(long, env = "RELAY_ENDPOINT", global = true)]
+    pub relay_endpoint: Option<String>,
 }
 
 /// A comma-separated list of TCP/UDP ports; empty is an empty list.

@@ -61,6 +61,16 @@ pub const CLAMD_BAD_REPLY: &str = "CLAMD_BAD_REPLY";
 pub const PATH_MISSING: &str = "PATH_MISSING";
 /// A restart stopped the scan.
 pub const INTERRUPTED: &str = "INTERRUPTED";
+/// Relay mode: an admin has not allowed this agent to relay files.
+pub const RELAY_NOT_ALLOWED: &str = "RELAY_NOT_ALLOWED";
+/// Relay mode: the link is not HTTPS, so file contents would travel unencrypted.
+pub const RELAY_PLAINTEXT: &str = "RELAY_PLAINTEXT";
+/// Relay mode: the file is larger than the server's RELAY_MAX_FILE_MB; not scanned.
+pub const RELAY_TOO_LARGE: &str = "RELAY_TOO_LARGE";
+/// Relay mode: the server does not take relayed files (too old).
+pub const RELAY_UNSUPPORTED: &str = "RELAY_UNSUPPORTED";
+/// Relay mode: the server stayed busy with other relayed files for too long.
+pub const RELAY_BUSY: &str = "RELAY_BUSY";
 
 /// The fixed English text for a reason code; empty for codes without one.
 /// Templates translate by code (`_reason.html`).
@@ -87,6 +97,17 @@ pub fn reason_text(code: &str) -> &'static str {
         CLAMD_BAD_REPLY => "clamd sent a reply Palisade does not understand.",
         PATH_MISSING => PATH_MISSING_TEXT,
         INTERRUPTED => "Interrupted by a restart.",
+        RELAY_NOT_ALLOWED => {
+            "This host has no clamd of its own and relay is off for it: allow relay for this agent in Admin > Agents, or run clamd on the host."
+        }
+        RELAY_PLAINTEXT => {
+            "Relay needs HTTPS between the agent and this server: file contents would travel unencrypted."
+        }
+        RELAY_TOO_LARGE => {
+            "The file is larger than the server's RELAY_MAX_FILE_MB, so it was not scanned."
+        }
+        RELAY_UNSUPPORTED => "This server does not take relayed files: update the server.",
+        RELAY_BUSY => "The server stayed busy relaying other files for too long.",
         _ => "",
     }
 }
@@ -99,7 +120,10 @@ pub fn api_code(code: &str) -> &str {
         | CLAMD_GAVE_UP | CLAMD_PATH_HIDDEN | CLAMD_DENIED | CLAMD_BAD_REPLY | INTERRUPTED => {
             SCAN_FAILED
         }
-        PATH_MISSING => POLICY_REJECTED,
+        PATH_MISSING | RELAY_NOT_ALLOWED | RELAY_PLAINTEXT => POLICY_REJECTED,
+        RELAY_TOO_LARGE => LIMIT_EXCEEDED,
+        RELAY_UNSUPPORTED => CONFIGURATION_UNAVAILABLE,
+        RELAY_BUSY => SCAN_FAILED,
         other => other,
     }
 }
@@ -1098,6 +1122,9 @@ mod tests {
             CLAMD_BAD_REPLY,
             PATH_MISSING,
             INTERRUPTED,
+            RELAY_NOT_ALLOWED,
+            RELAY_PLAINTEXT,
+            RELAY_BUSY,
         ] {
             assert!(!reason_text(c).is_empty(), "{c}");
             // The stored text is the translation key, so a gave-up job's last reason translates too.
@@ -1109,6 +1136,15 @@ mod tests {
             assert!([SCAN_FAILED, POLICY_REJECTED].contains(&api_code(c)), "{c}");
         }
         assert_eq!(api_code(LIMIT_EXCEEDED), LIMIT_EXCEEDED);
+        assert_eq!(api_code(RELAY_TOO_LARGE), LIMIT_EXCEEDED);
+        assert_eq!(api_code(RELAY_UNSUPPORTED), CONFIGURATION_UNAVAILABLE);
+        let partial = include_str!("../templates/_reason.html");
+        for c in [RELAY_TOO_LARGE, RELAY_UNSUPPORTED] {
+            assert!(
+                partial.contains(&format!("nav.t(\"{}\")", reason_text(c))),
+                "{c}"
+            );
+        }
         let refused =
             clamd::Error::Connect(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
         assert_eq!(reason_of(&refused), CLAMD_REFUSED);
