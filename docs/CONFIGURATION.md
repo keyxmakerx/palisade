@@ -183,6 +183,7 @@ Relay mode limits, set on the server:
 | `RELAY_AGENT_CONCURRENCY` | `2` | Files one agent may relay at once |
 | `RELAY_CONCURRENCY` | `4` | Files all agents together may relay at once |
 | `RELAY_AGENT_RATE_MB` | `20` | MiB per second one agent may send; `0` is no limit |
+| `RELAY_MIN_KBPS` | `64` | Slowest average upload, in KiB per second over 30 s, before a relayed file is dropped (never above `RELAY_AGENT_RATE_MB`) |
 | `RELAY_ENDPOINT` | default endpoint | Name of the clamd endpoint relayed files go to |
 
 The agent writes its own JSON line for every job it runs (`agent.action`) or refuses (`agent.action_refused`), and limits each kind per hour (scans 600, canaries and checks 60, timers 20, firewall 6, baseline 4, quarantine 120); a refused or limited job fails with `AGENT_REFUSED` or `AGENT_RATE_LIMITED`. Firewall applies and baseline accepts stay off until that host enables them.

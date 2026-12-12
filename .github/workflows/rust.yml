@@ -82,7 +82,7 @@ jobs:
           docker run -d --name ldap --hostname localhost -p 13389:389 -p 13636:636 \
             -e LDAP_DOMAIN=lan.test -e LDAP_ADMIN_PASSWORD=adminpw -e LDAP_TLS_VERIFY_CLIENT=never \
             osixia/openldap:1.5.0
-          for i in $(seq 60); do docker exec ldap ldapsearch -x -H ldap://localhost -D cn=admin,dc=lan,dc=test -w adminpw -b dc=lan,dc=test -s base >/dev/null 2>&1 && break; sleep 2; done
+          for _ in $(seq 60); do docker exec ldap ldapsearch -x -H ldap://localhost -D cn=admin,dc=lan,dc=test -w adminpw -b dc=lan,dc=test -s base >/dev/null 2>&1 && break; sleep 2; done
           docker cp crates/server/tests/fixtures/ldap-seed.ldif ldap:/tmp/seed.ldif
           docker exec ldap ldapadd -x -H ldap://localhost -D cn=admin,dc=lan,dc=test -w adminpw -f /tmp/seed.ldif
           docker exec ldap cat /container/service/:ssl-tools/assets/default-ca/default-ca.pem > "$RUNNER_TEMP/ldap-ca.pem"
@@ -136,10 +136,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ env.TARGET }}
-      - name: Install zig and cargo-zigbuild
+      - name: Install zig and cargo-zigbuild (wheels pinned by SHA-256)
         run: |
           python3 -m venv "$RUNNER_TEMP/zig"
-          "$RUNNER_TEMP/zig/bin/pip" install --quiet ziglang==0.17.1 cargo-zigbuild==0.24.1
+          "$RUNNER_TEMP/zig/bin/pip" install --quiet --require-hashes --only-binary :all: \
+            -r .github/zig-requirements.txt
           echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
       - name: Build
         run: |
@@ -220,7 +221,7 @@ jobs:
           # A fresh named volume, as docker-compose.yml uses: it must start writable for UID 10001.
           docker run -d --name smoke --read-only --tmpfs /tmp --cap-drop ALL \
             --security-opt no-new-privileges -v palisade-smoke:/app/data -p 18080:8080 palisade:scan
-          for i in $(seq 30); do
+          for _ in $(seq 30); do
             if docker exec smoke /app/palisade healthcheck >/dev/null 2>&1 \
               && curl -fsS http://127.0.0.1:18080/healthz >/dev/null; then
               echo "image started and answers /healthz"; docker rm -f smoke >/dev/null; exit 0
@@ -265,6 +266,14 @@ jobs:
           platforms: linux/arm64
           load: true
           tags: palisade:scan-arm64
+      - name: Trivy gate on the arm64 image too
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: palisade:scan-arm64
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+          skip-setup-trivy: true
       - name: The arm64 image holds the aarch64 binary that passed its test
         run: |
           test "$(docker image inspect --format '{{.Architecture}}' palisade:scan-arm64)" = arm64
@@ -293,26 +302,48 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [image]
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write  # build provenance (Sigstore), this job only
+      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Publish the GitHub release (drives the dashboard's update notice)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # A re-run finds the release already there.
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: palisade-*
           path: dist
           merge-multiple: true
-      - name: Attach the static binaries and their SHA-256 sums
+      - name: The binaries are the ones built and tested
+        run: cd dist && sha256sum -c palisade-*.sha256
+      - name: Build provenance for the binaries (gh attestation verify)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/palisade-x86_64
+            dist/palisade-aarch64
+            dist/palisade-armv7l
+      - name: Publish the GitHub release (drives the dashboard's update notice)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          (cd dist && sha256sum -c palisade-*.sha256)
-          gh release upload "$GITHUB_REF_NAME" dist/palisade-* --clobber
+          set -eu
+          tag="$GITHUB_REF_NAME"
+          # A draft until every asset is attached, so no one downloads a half-made release.
+          gh release view "$tag" >/dev/null 2>&1 \
+            || gh release create "$tag" --verify-tag --generate-notes --title "$tag" --draft
+          have="$(gh release view "$tag" --json assets --jq '.assets[].name')"
+          for f in dist/palisade-*; do
+            n="$(basename "$f")"
+            if printf '%s\n' "$have" | grep -qxF "$n"; then
+              # A re-run never replaces an asset; one that differs from this build stops the job.
+              d="$(mktemp -d)"
+              gh release download "$tag" --pattern "$n" --dir "$d"
+              cmp "$f" "$d/$n" || { echo "$n on the release differs from this build; not replaced" >&2; exit 1; }
+            else
+              gh release upload "$tag" "$f"
+            fi
+          done
+          if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = true ]; then
+            gh release edit "$tag" --draft=false
+          fi

@@ -68,7 +68,7 @@ AGENT_SERVER_FINGERPRINT_FILE: /app/data/server_fingerprint
 
 On first start the agent finds no token, enrolls with the code, writes the token, the fingerprint and its host id into the folder of `AGENT_TOKEN_FILE` (each at mode 0600, written to a temporary file in that same folder and then renamed), and carries on. Nothing is written anywhere else, so the container stays `read_only: true`. A bind mount works as well as a volume, for example `/opt/palisade-agent/state:/app/data` with the folder owned by 10001.
 
-After enrolling, the agent deletes the code file if it can. A Docker secret is a read-only mount, so there it logs once (`agent.enroll_code_kept`) that you should delete `enroll-code` on the host: a code may have uses left. While the token file exists the agent never reads the code again. If the token file exists but cannot be read, the agent stops with an error instead of enrolling again. Before the first start, let the container read the code: `sudo chown 10001 enroll-code`.
+After enrolling, the agent deletes the code file if it can. So give each host its own copy of the code file: one file on a shared mount is gone after the first host enrolls, and the others then cannot. A Docker secret is a read-only mount, so there it logs once (`agent.enroll_code_kept`) that you should delete `enroll-code` on the host: a code may have uses left. While the token file exists the agent never reads the code again. If the token file exists but cannot be read, the agent stops with an error instead of enrolling again. Before the first start, let the container read the code: `sudo chown 10001 enroll-code`.
 
 The image runs on `amd64` and `arm64` hosts alike.
 
@@ -78,7 +78,7 @@ The agent waits for the clamav service's healthcheck, which passes once signatur
 
 ### Get the binary
 
-Each release has `palisade-x86_64`, `palisade-aarch64` and `palisade-armv7l`, each with a `.sha256` file. The names match `uname -m`:
+Each release has `palisade-x86_64`, `palisade-aarch64` and `palisade-armv7l`, each with a `.sha256` file and GitHub build provenance. The names match `uname -m`. Alpine has no `curl` by default: use `wget` (built in) or `apk add curl`.
 
 ```sh
 a=$(uname -m)
@@ -89,7 +89,13 @@ sudo install -m 0755 "palisade-$a" /usr/local/bin/palisade
 palisade --version
 ```
 
-`sha256sum -c` failing means the download is damaged or not ours: delete it and do not run it. For a fixed version, replace `latest/download` with `download/vX.Y.Z`. Every push to `main` also keeps the binaries as build artifacts of the `rust` workflow.
+`sha256sum -c` failing means the download is damaged: delete it and do not run it. The `.sha256` file comes from the same place as the binary, so it catches a broken download, not a tampered one. To check that the binary was built by this repository's release workflow, verify its provenance with the GitHub CLI:
+
+```sh
+gh attestation verify "palisade-$a" --repo keyxmakerx/palisade
+```
+
+For a fixed version, replace `latest/download` with `download/vX.Y.Z`. Every push to `main` also keeps the binaries as build artifacts of the `rust` workflow (without provenance).
 
 ### Install the agent
 
@@ -155,17 +161,22 @@ The agent asks its clamd to scan a path, so clamd has to read that path by the s
 
 A clamd needs 1 to 2 GiB of memory, too much for a Raspberry Pi or a 1 GB VM. Such a host can run the agent alone and send its files to the server's clamd instead.
 
-1. On the agent host, set `AGENT_RELAY=true` and leave out clamd: with Docker, uncomment `AGENT_RELAY` in the agent compose file and remove its `clamav` service; without Docker, add `--relay` to `palisade agent install`. `AGENT_SERVER_URL` must be `https://`; the agent refuses relay over plain HTTP even with `AGENT_ALLOW_PLAINTEXT`.
-2. The host shows up in **Admin > Agents** with a **relay** label. Its scans are refused (`RELAY_NOT_ALLOWED`) until an admin confirms it is them and clicks **Allow relay** on that row. The server never turns relay on for a host by itself.
+1. On the agent host, set `AGENT_RELAY=true` and leave out clamd: with Docker, uncomment `AGENT_RELAY` in the agent compose file and remove its `clamav` service and the agent's `depends_on: clamav`; without Docker, add `--relay` to `palisade agent install`. `AGENT_SERVER_URL` must be `https://`; the agent refuses relay over plain HTTP even with `AGENT_ALLOW_PLAINTEXT`.
+2. The host shows up in **Admin > Agents** with a **relay** label. Its scans are refused (`RELAY_NOT_ALLOWED`) until an admin confirms it is them and clicks **Allow relay** on that row. The server never turns relay on for a host by itself, and turns it off again when the host gets a new token, enrolls again, or stops saying it relays.
 
 How it works:
 
-- The agent still checks every path against its own `SCAN_ROOTS` and `AGENT_ALLOW`. For a path scan or a schedule it walks the folder itself and sends one regular file at a time. It does not follow symlinks and skips devices and pipes. Real-time folders (`REALTIME_PATHS`), the EICAR self-test and quarantine checks go the same way.
+- The agent still checks every path against its own `SCAN_ROOTS` and `AGENT_ALLOW`. For a path scan or a schedule it walks the folder itself and sends one regular file at a time. It does not follow symlinks, never opens devices or pipes, and checks that each file it opens really lies inside `SCAN_ROOTS`; for that it needs `/proc`, and without it every file is reported as not scanned. Real-time folders (`REALTIME_PATHS`), the EICAR self-test and the check before a quarantine move go the same way.
+- Kernel file systems are skipped: `/proc`, `/sys`, cgroups, `/dev/pts`, debugfs, tracefs, securityfs, pstore, bpf, configfs, efivarfs, selinuxfs, mqueue and hugetlbfs. `/dev` itself only holds devices, which are skipped; files in `/dev/shm` and `/run` are scanned.
+- A folder with no files is reported as not scanned, never as clean. A file that changes while it is sent is sent once more, then reported as not scanned. If relay is refused or the server stays away in the middle of a scan, the job keeps what it found (malware found still counts) and names the reason.
 - Each file travels over the agent's own pinned HTTPS link to `POST /agent/v1/relay/scan`. The server streams it into its clamd in 64 KiB pieces. Nothing is written to disk and no content is logged. clamd's port 3310 stays closed to the network.
 - Files go to the default clamd endpoint, or the one named in `RELAY_ENDPOINT` on the server.
 - Files over `RELAY_MAX_FILE_MB` (default 100) are not sent. They show on the job as not scanned (`RELAY_TOO_LARGE`), never as clean.
-- The server takes at most `RELAY_AGENT_CONCURRENCY` files at once from one agent (default 2), `RELAY_CONCURRENCY` from all agents together (default 4), and `RELAY_AGENT_RATE_MB` MiB/s from one agent (default 20, `0` for no limit), so relays cannot starve local scans.
-- When the server's clamd is down, the server pauses that endpoint as usual and the agent waits and retries, up to `CLAMD_RETRY_MAX_MINUTES`, as it would for its own clamd.
+- The server takes at most `RELAY_AGENT_CONCURRENCY` files at once from one agent (default 2), `RELAY_CONCURRENCY` from all agents together (default 4), and `RELAY_AGENT_RATE_MB` MiB/s from one agent (default 20, `0` for no limit), so relays cannot starve local scans. An upload slower than `RELAY_MIN_KBPS` (default 64 KiB/s) over 30 s is dropped, so a stalled link cannot hold a slot; raise or lower it to fit your slowest link. A busy server answers 429 and the agent waits its turn, for up to 35 minutes.
+- Disabling the agent, turning relay off, or giving it a new token stops its files in flight at once.
+- When the server's clamd cannot be reached, the server pauses that endpoint as usual and the agent waits and retries, up to `CLAMD_RETRY_MAX_MINUTES`, as it would for its own clamd. One agent's file that clamd drops or sits on does not pause the endpoint for anyone else.
+- `palisade agent install --relay` gives the systemd unit read-only access to every file (`CAP_DAC_READ_SEARCH`, the only capability it keeps), because the agent reads files itself instead of clamd. The unit stays read-only (`ProtectSystem=strict`) and `NoNewPrivileges`. Without it, files only root can read are reported as not scanned; install with `--no-read-all` to choose that. The OpenRC script asks for the same capability (OpenRC 0.45 or later); with `--init none`, the user you run it as needs read access.
+- The systemd unit gives the agent its own private `/tmp`, `/var/tmp` and `/dev`, so `install` refuses roots there. A root of `/` does not see the host's `/tmp`; scan such folders with the Docker agent or under another supervisor.
 - On the dashboard, a relay host's scanner check follows the server's clamd. Prometheus gets `clamav_agent_relay`, `clamav_agent_relay_allowed`, `clamav_agent_relay_files_total`, `clamav_agent_relay_bytes_total` and `clamav_agent_relay_refusals_total`.
 
 What the server learns: the contents of every file the host scans, for as long as the scan takes. Allow relay only for hosts whose files may be seen by this server. See [Security](SECURITY.md#relay-mode).
@@ -175,8 +186,8 @@ What the server learns: the contents of every file the host scans, for as long a
 | Distribution | clamd | Notes |
 |---|---|---|
 | Debian, Ubuntu | `apt install clamav-daemon`; socket `/run/clamav/clamd.ctl` | On Ubuntu, clamd runs under AppArmor; if scans fail with "Permission denied", check `journalctl -k \| grep apparmor` |
-| Fedora, RHEL, Rocky, Alma | `dnf install clamd clamav-update` (EPEL on RHEL); `systemctl enable --now clamd@scan` | Uncomment `LocalSocket /run/clamd.scan/clamd.sock` in `/etc/clamd.d/scan.conf`. The unit joins `virusgroup` to reach the socket. For SELinux: `setsebool -P antivirus_can_scan_system 1` |
-| Alpine | `apk add clamav-daemon freshclam`; `rc-update add clamd` | OpenRC; socket `/run/clamav/clamd.sock` (check `LocalSocket` in `/etc/clamav/clamd.conf`) |
+| Fedora, RHEL, Rocky, Alma | `dnf install clamd clamav-update` (EPEL on RHEL); `systemctl enable --now clamd@scan clamav-freshclam` | Uncomment `LocalSocket /run/clamd.scan/clamd.sock` in `/etc/clamd.d/scan.conf`. The unit joins `virusgroup` to reach the socket. For SELinux: `setsebool -P antivirus_can_scan_system 1` |
+| Alpine | `apk add clamav-daemon freshclam`; `rc-update add clamd`; `rc-update add freshclam` | OpenRC; socket `/run/clamav/clamd.sock` (check `LocalSocket` in `/etc/clamav/clamd.conf`) |
 | Arch | `pacman -S clamav`; `systemctl enable --now clamav-daemon clamav-freshclam` | Socket `/run/clamav/clamd.ctl`; uncomment `LocalSocket` in `/etc/clamav/clamd.conf` if needed |
 | Raspberry Pi OS (64-bit) | As Debian | `uname -m` says `aarch64`. clamd needs about 1.5 GB of memory for its signatures, so use a Pi with 2 GB or more, or point the agent at a clamd on another host |
 | NixOS | `services.clamav.daemon.enable = true;` | `/etc` is managed by Nix, so `install` cannot write there. Run `palisade agent install --init none --prefix /tmp/pa ...` to see the settings and copy them into a `systemd.services.palisade-agent` entry, or use the Docker agent |
@@ -200,7 +211,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now palisade-agent
 ```sh
 sudo dnf install clamd clamav-update
 sudo sed -i 's/^#LocalSocket /LocalSocket /' /etc/clamd.d/scan.conf
-sudo freshclam && sudo systemctl enable --now clamd@scan
+sudo freshclam && sudo systemctl enable --now clamd@scan clamav-freshclam
 sudo setsebool -P antivirus_can_scan_system 1
 sudo palisade agent install --server https://SERVER:8080 --code-file enroll-code --roots /data
 sudo systemctl daemon-reload && sudo systemctl enable --now palisade-agent
@@ -211,6 +222,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now palisade-agent
 ```sh
 sudo apk add clamav-daemon freshclam
 sudo freshclam && sudo rc-update add clamd default && sudo rc-service clamd start
+sudo rc-update add freshclam default && sudo rc-service freshclam start   # keeps signatures fresh
 sudo palisade agent install --server https://SERVER:8080 --code-file enroll-code --roots /data
 # run the "Add its user" line the command prints, then:
 sudo rc-update add palisade-agent default && sudo rc-service palisade-agent start
@@ -225,7 +237,7 @@ sudo palisade agent install --server https://SERVER:8080 --code-file enroll-code
 sudo systemctl daemon-reload && sudo systemctl enable --now palisade-agent
 ```
 
-Then delete `enroll-code`. The agent logs `agent.connected` once it reaches the server: `journalctl -u palisade-agent -f` with systemd, syslog (`/var/log/messages` on Alpine) with OpenRC.
+Then delete `enroll-code`. On Debian and Ubuntu, `clamav-freshclam` starts by itself; on Arch the recipe enables it. Without it, signatures go stale and the dashboard says so. The agent logs `agent.connected` once it reaches the server: `journalctl -u palisade-agent -f` with systemd, syslog (`/var/log/messages` on Alpine) with OpenRC.
 
 On Alpine without `sudo`, use `doas` or a root shell.
 
