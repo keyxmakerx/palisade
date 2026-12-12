@@ -66,7 +66,7 @@ async fn code(st: &AppState, uses: i64) -> String {
 }
 
 fn from(ip: &str) -> ConnectInfo<SocketAddr> {
-    ConnectInfo(format!("{ip}:40000").parse().expect("addr"))
+    ConnectInfo(SocketAddr::new(ip.parse().expect("addr"), 40000))
 }
 
 fn enroll_req(ip: &str, body: &Value) -> Request<Body> {
@@ -342,6 +342,22 @@ async fn enrollment_is_rate_limited_per_address_and_overall() {
         limited |= s == StatusCode::TOO_MANY_REQUESTS;
     }
     assert!(limited, "global limit");
+}
+
+#[tokio::test]
+async fn one_ipv6_network_shares_one_enrollment_limit() {
+    let t = setup().await;
+    let bad = json!({"code": "pal_enroll_wrong", "host_id": host(1)});
+    // A host with a /64 can pick a new address for every try; they all count together.
+    for i in 0..palisade::agent::enroll::PER_IP_PER_MIN {
+        let (s, _) = call(&t.app, enroll_req(&format!("2001:db8:5:6::{:x}", i + 1), &bad)).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+    let good = json!({"code": code(&t.st, 1).await, "host_id": host(2)});
+    let (s, _) = call(&t.app, enroll_req("2001:db8:5:6:ffff::1", &good)).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    let (s, _) = call(&t.app, enroll_req("2001:db8:5:7::1", &good)).await;
+    assert_eq!(s, StatusCode::CREATED, "another /64 is not affected");
 }
 
 fn poll_req(tok: &str) -> Request<Body> {
@@ -644,6 +660,33 @@ async fn token(st: &AppState, scopes: &[&str], endpoints: Option<&[i64]>) -> Str
         .await
         .expect("token")
         .0
+}
+
+#[tokio::test]
+async fn api_codes_name_the_tokens_creator_by_id() {
+    let t = setup().await;
+    let admin = t.st.db.user_by_username("admin").await.expect("q").expect("admin");
+    let enroll = format!("Bearer {}", token(&t.st, &["agents:enroll"], None).await);
+    // The name on the token now belongs to someone else; the id still names its creator.
+    let other = t
+        .st
+        .db
+        .create_user("someone-else", "x", palisade::auth::Role::Admin, false)
+        .await
+        .expect("user");
+    sqlx::query(t.st.db.sql("UPDATE api_tokens SET created_by = ?"))
+        .bind(&other.username)
+        .execute(t.st.db.pool())
+        .await
+        .expect("rename");
+    let (s, b) = call(
+        &t.app,
+        api("POST", "/api/v1/agent-enrollments", &enroll, Some(json!({}))),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let list = t.st.db.list_enrollments().await.expect("l");
+    assert_eq!(list[0].created_by_id.as_deref(), Some(admin.id.as_str()));
 }
 
 #[tokio::test]

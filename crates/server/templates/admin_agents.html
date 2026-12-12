@@ -143,6 +143,6 @@
 <div class="card-head"><h2 class="card-title"><i class="fas fa-ban" aria-hidden="true"></i> {{ nav.t("Refused connections") }}</h2><span class="card-sub">{{ nav.t("Recent attempts this server turned away, newest first; kept until restart.") }}</span></div>
 <div class="table-responsive"><table class="table table-sm align-middle">
 <thead><tr><th>{{ nav.t("When") }}</th><th>{{ nav.t("From") }}</th><th>{{ nav.t("What to do") }}</th></tr></thead>
-<tbody>{% for r in rejections %}<tr><td class="small text-nowrap">{{ r.at }}</td><td class="small"><code>{{ r.ip }}</code></td><td class="small">{{ r.what }}</td></tr>{% endfor %}</tbody></table></div>
+<tbody>{% for r in rejections %}<tr><td class="small text-nowrap">{{ r.at }}</td><td class="small"><code>{{ r.ip }}</code></td><td class="small">{{ r.what }}{% if r.count > 1 %} <span class="badge badge-muted">&times;{{ r.count }}</span>{% endif %}</td></tr>{% endfor %}</tbody></table></div>
 </section>{% endif %}
 {% endblock %}

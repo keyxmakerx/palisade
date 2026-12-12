@@ -71,9 +71,11 @@ const MAX_BODY: usize = 8 * 1024;
 
 pub async fn enroll(State(st): State<Arc<AppState>>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
-    let ip = crate::web::session::client_ip(&parts.extensions).to_string();
-    // Per address first, so one noisy host does not use up the shared budget.
-    if !st.agents.enroll_per_ip.allow(&ip) || !st.agents.enroll_all.allow("all") {
+    let addr = crate::web::session::client_ip(&parts.extensions);
+    let ip = addr.to_string();
+    // Per address (an IPv6 /64 counts as one) first, so one noisy host does not use up the shared budget.
+    let source = crate::auth::lockout::ip_key(addr).to_string();
+    if !st.agents.enroll_per_ip.allow(&source) || !st.agents.enroll_all.allow("all") {
         tracing::warn!(event = "agent.enroll_rate_limited", ip = %ip, "too many enrollment attempts");
         st.agents.note_rejection(
             ip,

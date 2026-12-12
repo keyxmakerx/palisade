@@ -245,5 +245,5 @@ Each agent remembers a host id: a hash of `/etc/machine-id` on a normal host, or
 ## When an agent does not show up
 
 - The agent's own log says what is wrong and what to do (`docker compose logs palisade-agent`, `journalctl -u palisade-agent`).
-- **Admin > Agents** shows the last problem on the agent's row, and a **Refused connections** list for attempts no row can show: an unknown or replaced token, a certificate the agent refused (a stale `AGENT_SERVER_FINGERPRINT`), and wrong or used-up enrollment codes. The list lives in memory until the server restarts.
-- Enrollment attempts are limited to 10 a minute per address and 60 overall; a host over the limit waits a minute.
+- **Admin > Agents** shows the last problem on the agent's row, and a **Refused connections** list for attempts no row can show: an unknown or replaced token, a certificate the agent refused (a stale `AGENT_SERVER_FINGERPRINT`), and wrong or used-up enrollment codes. The list lives in memory until the server restarts. Repeats of the same reason from one source are counted on one line, and one source (an address, or an IPv6 /64) keeps at most 3 lines.
+- Enrollment attempts are limited to 10 a minute per address (an IPv6 /64 counts as one) and 60 overall; a host over the limit waits a minute.

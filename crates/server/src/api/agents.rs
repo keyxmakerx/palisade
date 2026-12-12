@@ -633,10 +633,8 @@ pub async fn create_enrollment(
     };
     let creator_id = match &p.who {
         Who::User(u) => Some(u.id.clone()),
-        Who::Token(t) => match t.created_by.as_deref() {
-            Some(n) => st.db.user_by_username(n).await.ok().flatten().map(|u| u.id),
-            None => None,
-        },
+        // The id the token was checked against, not its creator's name, which another account may hold now.
+        Who::Token(t) => t.created_by_user_id.clone(),
     };
     let by = p.name();
     let made = crate::agent::enroll::create_code(

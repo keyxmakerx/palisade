@@ -72,10 +72,20 @@ pub struct Rejection {
     pub at: i64,
     pub ip: String,
     pub what: String,
+    /// How many times this source was refused for this reason.
+    pub count: u64,
 }
 
 /// Refused connections kept for the Agents page.
 const MAX_REJECTIONS: usize = 20;
+/// Entries one source (an IPv4 address or an IPv6 /64) may hold, so it cannot push the others out.
+const MAX_REJECTIONS_PER_SOURCE: usize = 3;
+
+/// Who a refusal is counted against: an IPv4 address, or the /64 of an IPv6 one.
+fn rejection_source(ip: &str) -> String {
+    ip.parse::<std::net::IpAddr>()
+        .map_or_else(|_| ip.to_owned(), |a| crate::auth::lockout::ip_key(a).to_string())
+}
 
 impl Default for Hub {
     fn default() -> Self {
@@ -131,15 +141,33 @@ impl Hub {
         self.problems.lock().ok()?.get(&agent_id).cloned()
     }
 
-    /// Remember a refused connection; the same address and reason only moves to the top.
+    /// Remember a refused connection.
+    /// The same source and reason is counted and moves to the top; one source keeps a few entries at most.
     pub fn note_rejection(&self, ip: impl Into<String>, what: impl Into<String>) {
         let (ip, what) = (ip.into(), what.into());
+        let source = rejection_source(&ip);
         if let Ok(mut g) = self.rejections.lock() {
-            g.retain(|r| !(r.ip == ip && r.what == what));
+            let mut count = 1;
+            if let Some(i) = g
+                .iter()
+                .position(|r| r.what == what && rejection_source(&r.ip) == source)
+            {
+                count = g.remove(i).map_or(1, |r| r.count.saturating_add(1));
+            } else {
+                let mine: Vec<usize> = (0..g.len())
+                    .filter(|&i| rejection_source(&g[i].ip) == source)
+                    .collect();
+                if mine.len() >= MAX_REJECTIONS_PER_SOURCE
+                    && let Some(&oldest) = mine.last()
+                {
+                    g.remove(oldest);
+                }
+            }
             g.push_front(Rejection {
                 at: now_ms(),
                 ip,
                 what,
+                count,
             });
             g.truncate(MAX_REJECTIONS);
         }
@@ -862,5 +890,36 @@ mod tests {
         assert!(!path_in_roots(&roots, "/data/x\n"));
         assert!(!path_in_roots(&["rel".to_owned()], "rel/x"));
         assert!(!path_in_roots(&[], "/data"));
+    }
+
+    #[test]
+    fn one_source_cannot_push_other_refusals_out() {
+        let hub = Hub::default();
+        hub.note_rejection("192.0.2.7", "unknown token");
+        hub.note_rejection("192.0.2.7", "unknown token");
+        assert_eq!(hub.rejections().len(), 1);
+        assert_eq!(hub.rejections()[0].count, 2);
+        hub.note_rejection("198.51.100.1", "bad certificate");
+        // Many addresses in one IPv6 /64, each with its own reason.
+        for i in 0..100 {
+            hub.note_rejection(format!("2001:db8:1:2::{i:x}"), format!("reason {i}"));
+            hub.note_rejection("2001:db8:1:2::ffff", "too many enrollment attempts");
+        }
+        let list = hub.rejections();
+        let flood = list
+            .iter()
+            .filter(|r| r.ip.starts_with("2001:db8:1:2:"))
+            .count();
+        assert_eq!(flood, MAX_REJECTIONS_PER_SOURCE, "{list:?}");
+        assert!(list.iter().any(|r| r.ip == "192.0.2.7" && r.count == 2));
+        assert!(list.iter().any(|r| r.ip == "198.51.100.1"));
+        let merged = list
+            .iter()
+            .find(|r| r.what == "too many enrollment attempts")
+            .expect("merged entry");
+        assert_eq!(merged.count, 100);
+        // Another /64 is another source.
+        hub.note_rejection("2001:db8:1:3::1", "unknown token");
+        assert!(hub.rejections().iter().any(|r| r.ip == "2001:db8:1:3::1"));
     }
 }

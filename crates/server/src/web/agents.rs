@@ -153,6 +153,7 @@ pub struct RejectionRow {
     at: String,
     ip: String,
     what: String,
+    count: u64,
 }
 
 /// A new enrollment code with ready commands; shown once, never kept for a redirect.
@@ -313,6 +314,7 @@ async fn show(
                     at: fmt_ts(r.at),
                     ip: r.ip,
                     what: r.what,
+                    count: r.count,
                 })
                 .collect(),
             max_uses: crate::db::enrollments::MAX_USES,
