@@ -235,7 +235,10 @@ impl Db {
         Ok(())
     }
 
+    /// Long values are cut to their column's width (characters, so never
+    /// mid-character): `signature` 255, `error_code` 32.
     pub async fn record_app_scan(&self, s: &NewAppScan<'_>) -> Result<(), DbError> {
+        let cut = |v: Option<&str>, n: usize| v.map(|v| v.chars().take(n).collect::<String>());
         sqlx::query(self.sql(
             "INSERT INTO app_scans (app_id, at, size_bytes, verdict, signature, error_code, \
              duration_ms, job_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -244,8 +247,8 @@ impl Db {
         .bind(s.at)
         .bind(s.size_bytes)
         .bind(s.verdict)
-        .bind(s.signature)
-        .bind(s.error_code)
+        .bind(cut(s.signature, 255))
+        .bind(cut(s.error_code, 32))
         .bind(s.duration_ms)
         .bind(s.job_id)
         .execute(self.pool())

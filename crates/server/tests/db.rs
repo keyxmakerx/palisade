@@ -1370,6 +1370,32 @@ async fn apps_scans_stats_and_prune() {
             Some("Old.Sig")
         );
         assert_eq!(db.app_scans(a.id, 2).await.expect("list").len(), 2);
+        // Values wider than their columns are cut on a character boundary.
+        let long_sig = format!("Win.Test.{}", "\u{e9}".repeat(400));
+        let long_code = "X".repeat(80);
+        db.record_app_scan(&NewAppScan {
+            app_id: a.id,
+            at: now - 4 * day,
+            size_bytes: 1,
+            verdict: "ERROR",
+            signature: Some(&long_sig),
+            error_code: Some(&long_code),
+            duration_ms: 1,
+            job_id: None,
+        })
+        .await
+        .expect("long values are stored, cut");
+        let cut = db
+            .app_scans(a.id, 100)
+            .await
+            .expect("list")
+            .into_iter()
+            .find(|r| r.at == now - 4 * day)
+            .expect("long row");
+        let sig = cut.signature.expect("signature");
+        assert_eq!(sig.chars().count(), 255, "{kind:?}");
+        assert!(long_sig.starts_with(&sig));
+        assert_eq!(cut.error_code.as_deref().map(str::len), Some(32));
         // Jobs kept 30 days, detections 90: the old clean row goes, the old detection stays.
         let n = db
             .prune_app_scans(now - 30 * day, now - 90 * day)
@@ -1377,7 +1403,7 @@ async fn apps_scans_stats_and_prune() {
             .expect("prune");
         assert!(n >= 1, "{kind:?}");
         let left = db.app_scans(a.id, 100).await.expect("list");
-        assert_eq!(left.len(), 4, "{kind:?}");
+        assert_eq!(left.len(), 5, "{kind:?}");
         assert!(
             left.iter()
                 .any(|r| r.signature.as_deref() == Some("Old.Sig"))
