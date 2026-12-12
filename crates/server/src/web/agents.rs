@@ -28,6 +28,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/admin/agents/{id}/rotate", post(rotate))
         .route("/admin/agents/{id}/delete", post(delete))
         .route("/admin/agents/{id}/rename", post(rename))
+        .route("/admin/agents/{id}/relay", post(relay))
         .route("/admin/agents/enrollments", post(create_code))
         .route("/admin/agents/enrollments/{id}/revoke", post(revoke_code))
 }
@@ -52,6 +53,10 @@ pub struct AgentRow {
     problem: String,
     /// Connected, but nothing is scheduled on it yet: offer "Protect this host".
     protect: bool,
+    /// The host has no clamd and relays its files here (its AGENT_RELAY).
+    relay: bool,
+    /// An admin lets it relay.
+    relay_allowed: bool,
 }
 
 /// Shown once after creating an agent or rotating its token.
@@ -254,6 +259,8 @@ async fn show(
             running,
             hint,
             protect,
+            relay: a.relay_mode,
+            relay_allowed: a.relay_allowed,
         });
     }
     let status = if nav.error.is_some() {
@@ -832,6 +839,7 @@ async fn delete(
         Ok(true) => {
             audit(&st, &me, &info, "AGENT_DELETE", a.name.clone()).await;
             st.agents.clear_problem(a.id);
+            st.agents.relay.forget(a.id);
             result(
                 &st,
                 &s,
@@ -844,6 +852,57 @@ async fn delete(
         }
         _ => error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable."),
     }
+}
+
+#[derive(Deserialize)]
+struct RelayForm {
+    #[serde(rename = "_csrf")]
+    csrf: Option<String>,
+    allowed: Option<String>,
+}
+
+/// Let an agent relay its files to this server's clamd, or stop it. File contents
+/// then pass through this server, so the change needs a fresh confirmation.
+async fn relay(
+    State(st): State<Arc<AppState>>,
+    auth: Auth,
+    info: RequestInfo,
+    Path(id): Path<String>,
+    Form(f): Form<RelayForm>,
+) -> Response {
+    let (s, me) = match admin_post(auth, f.csrf.as_deref()) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let Ok(Some(a)) = (match id.parse::<i64>() {
+        Ok(id) => st.db.agent(id).await,
+        Err(_) => Ok(None),
+    }) else {
+        return result(&st, &s, &me, Some("Unknown agent.".into()), None, None).await;
+    };
+    if !super::mfa::is_confirmed(&st, &s) {
+        return result(&st, &s, &me, Some(CONFIRM_FIRST.into()), None, None).await;
+    }
+    let on = f.allowed.is_some();
+    if st.db.set_agent_relay_allowed(a.id, on).await.is_err() {
+        return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
+    }
+    let what = if on {
+        "relay allowed"
+    } else {
+        "relay turned off"
+    };
+    audit(&st, &me, &info, "AGENT_RELAY", format!("{} {what}", a.name)).await;
+    tracing::warn!(event = "agent.relay_changed", agent = %a.name, allowed = on, by = %me.username, "relay setting changed");
+    let msg = if on {
+        format!(
+            "{} may now send its files to this server for scanning.",
+            a.name
+        )
+    } else {
+        format!("{} may no longer send its files to this server.", a.name)
+    };
+    result(&st, &s, &me, None, Some(msg), None).await
 }
 
 // ---- enrollment codes ----

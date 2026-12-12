@@ -394,6 +394,7 @@ async fn route_table_by_role() {
         ("/admin/agents/x/enabled", Role::Admin),
         ("/admin/agents/x/rotate", Role::Admin),
         ("/admin/agents/x/delete", Role::Admin),
+        ("/admin/agents/x/relay", Role::Admin),
         ("/admin/setup/dismiss", Role::Admin),
     ];
     for role in [Role::Viewer, Role::Operator, Role::Admin] {
@@ -1927,4 +1928,98 @@ async fn unconfigured_features_explain_how_to_turn_them_on() {
         html.contains("Not set up yet: CrowdSec") && html.contains("An admin can turn this on")
     );
     assert!(!html.contains("CROWDSEC_LAPI_URL: http") && !html.contains("/admin/setup"));
+}
+
+#[tokio::test]
+async fn relay_is_labelled_and_allowing_it_needs_step_up() {
+    let (app, st) = app().await;
+    let (c, t) = admin_cookie(&st).await;
+    let (a, _) = st.db.create_agent("pi", "admin").await.expect("agent");
+    let page = || async {
+        body(
+            app.clone()
+                .oneshot(get("/admin/agents", Some(&c)))
+                .await
+                .expect("res"),
+        )
+        .await
+    };
+    // A host that does not relay shows no relay controls.
+    assert!(!page().await.contains("Allow relay"));
+    st.db.set_agent_relay_mode(a.id, true).await.expect("relay");
+    let html = page().await;
+    assert!(
+        html.contains(&format!("id=\"agent-{}-relay\"", a.id)),
+        "relay label"
+    );
+    assert!(html.contains("relay is off, so its scans are refused"));
+    assert!(html.contains("Allow relay") && html.contains("in memory only"));
+    // Allowing it lets file contents through this server: refused until "Confirm it's you".
+    let relay = |b: String| {
+        let app = app.clone();
+        let c = c.clone();
+        let uri = format!("/admin/agents/{}/relay", a.id);
+        async move { send(app, form(&uri, &b, Some(&c))).await.expect("res") }
+    };
+    let res = relay(format!("_csrf={t}&allowed=1")).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(body(res).await.contains("s you first"));
+    assert!(
+        !st.db
+            .agent(a.id)
+            .await
+            .expect("q")
+            .expect("a")
+            .relay_allowed
+    );
+    confirm_admin(&app, &c, &t, "/admin/agents").await;
+    let res = relay(format!("_csrf={t}&allowed=1")).await;
+    assert!(body(res).await.contains("may now send its files"));
+    assert!(
+        st.db
+            .agent(a.id)
+            .await
+            .expect("q")
+            .expect("a")
+            .relay_allowed
+    );
+    let html = page().await;
+    assert!(html.contains("Turn relay off") && html.contains("scanned by this server"));
+    let res = relay(format!("_csrf={t}")).await;
+    assert!(body(res).await.contains("may no longer send"));
+    assert!(
+        !st.db
+            .agent(a.id)
+            .await
+            .expect("q")
+            .expect("a")
+            .relay_allowed
+    );
+    let (rows, _) = st.db.audit_page(0, 20).await.expect("audit");
+    assert_eq!(
+        rows.iter().filter(|r| r.action == "AGENT_RELAY").count(),
+        2,
+        "both changes audited"
+    );
+    // Another session that has not confirmed cannot change it either.
+    let (c2, t2) = admin_cookie(&st).await;
+    let res = send(
+        app.clone(),
+        form(
+            &format!("/admin/agents/{}/relay", a.id),
+            &format!("_csrf={t2}&allowed=1"),
+            Some(&c2),
+        ),
+    )
+    .await
+    .expect("res");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        !st.db
+            .agent(a.id)
+            .await
+            .expect("q")
+            .expect("a")
+            .relay_allowed
+    );
 }

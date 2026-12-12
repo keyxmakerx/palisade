@@ -12,6 +12,8 @@ pub mod install;
 pub mod outbox;
 pub mod policy;
 pub mod proto;
+pub mod relay;
+pub mod relay_client;
 
 use std::path::{Component, Path};
 use std::sync::Arc;
@@ -60,6 +62,8 @@ pub struct Hub {
     /// Enrollment attempts per address, and from everywhere together.
     pub enroll_per_ip: crate::auth::ratelimit::RateLimit,
     pub enroll_all: crate::auth::ratelimit::RateLimit,
+    /// Relay mode caps and counters.
+    pub relay: relay::Relay,
 }
 
 /// A refused agent connection, kept in memory for the Agents page.
@@ -88,6 +92,7 @@ impl Default for Hub {
                 enroll::ALL_PER_MIN,
                 Duration::from_secs(60),
             ),
+            relay: relay::Relay::default(),
         }
     }
 }
@@ -188,6 +193,9 @@ pub fn refuse(a: &Agent, path: &str) -> Option<&'static str> {
     if !path_in_roots(&a.roots, path) {
         return Some(scan::PATH_REJECTED);
     }
+    if a.relay_mode && !a.relay_allowed {
+        return Some(scan::reason_text(scan::RELAY_NOT_ALLOWED));
+    }
     None
 }
 
@@ -272,6 +280,7 @@ fn clip(s: &str, n: usize) -> String {
 async fn poll(
     State(st): State<Arc<AppState>>,
     c: Caller,
+    headers: axum::http::HeaderMap,
     Json(req): Json<PollRequest>,
 ) -> Response {
     if !(proto::MIN_PROTOCOL..=proto::PROTOCOL).contains(&req.protocol) {
@@ -313,6 +322,17 @@ async fn poll(
     {
         tracing::info!(event = "agent.online", agent = %c.agent.name, ip = %ip, version = %version, clamd = clamd_version.as_deref().unwrap_or("-"), "agent connected");
     }
+    if st
+        .db
+        .set_agent_relay_mode(c.agent.id, req.relay)
+        .await
+        .unwrap_or(false)
+    {
+        tracing::info!(event = "agent.relay_mode", agent = %c.agent.name, relay = req.relay, allowed = c.agent.relay_allowed, "agent changed relay mode (its AGENT_RELAY)");
+    }
+    // Relay hosts hear whether they may send files; refused relay work fails here with the reason.
+    let secure = relay::secure(&st, &headers);
+    let (mut grant, mut blocked) = relay_state(&st, &c.agent, req.relay, secure);
     reconcile(&st, &c.agent, &req.running).await;
     if let Some(u) = req.host_checks.clone() {
         st.host_units.set(Some(c.agent.id), u.cleaned());
@@ -344,10 +364,16 @@ async fn poll(
     let free = req.free.min(MAX_BATCH);
     let mut jobs = Vec::new();
     if free > 0 {
-        jobs = claim(&st, &c.agent, free, &kinds).await;
+        jobs = claim(&st, &c.agent, free, &kinds, blocked).await;
         if jobs.is_empty() && req.wait && current {
             let _ = tokio::time::timeout(POLL_HOLD, rx.changed()).await;
-            jobs = claim(&st, &c.agent, free, &kinds).await;
+            // An admin may have changed relay while we waited.
+            if req.relay
+                && let Ok(Some(a)) = st.db.agent(c.agent.id).await
+            {
+                (grant, blocked) = relay_state(&st, &a, true, secure);
+            }
+            jobs = claim(&st, &c.agent, free, &kinds, blocked).await;
             // Canaries may have changed while we waited.
             canaries = st.db.host_canaries(Some(c.agent.id)).await.ok().map(specs);
         }
@@ -359,9 +385,29 @@ async fn poll(
             jobs,
             canaries,
             cancel,
+            relay: grant,
         }),
     )
         .into_response()
+}
+
+/// The relay grant for a relay host, and the reason its clamd work is refused, if it is.
+fn relay_state(
+    st: &AppState,
+    a: &Agent,
+    relays: bool,
+    secure: bool,
+) -> (Option<proto::RelayGrant>, Option<&'static str>) {
+    if !relays {
+        return (None, None);
+    }
+    let g = relay::grant(st, a, secure);
+    let blocked = match g.code.as_deref() {
+        None => None,
+        Some(scan::RELAY_PLAINTEXT) => Some(scan::RELAY_PLAINTEXT),
+        Some(_) => Some(scan::RELAY_NOT_ALLOWED),
+    };
+    (Some(g), blocked)
 }
 
 /// Jobs the agent runs that were cancelled here; it stops them.
@@ -379,7 +425,21 @@ async fn cancelled(st: &AppState, a: &Agent, running: &[String]) -> Vec<String> 
     out
 }
 
-async fn claim(st: &AppState, a: &Agent, n: u32, kinds: &[String]) -> Vec<Assignment> {
+/// Job kinds that need clamd, so a relay agent cannot run them while relay is refused.
+fn needs_clamd(kind: &str) -> bool {
+    matches!(
+        kind,
+        scan::KIND_PATH | crate::schedule::KIND_CONTROL | crate::quarantine::KIND
+    )
+}
+
+async fn claim(
+    st: &AppState,
+    a: &Agent,
+    n: u32,
+    kinds: &[String],
+    relay_blocked: Option<&'static str>,
+) -> Vec<Assignment> {
     let list = match st.db.claim_agent_jobs(a.id, i64::from(n)).await {
         Ok(l) => l,
         Err(e) => {
@@ -395,6 +455,17 @@ async fn claim(st: &AppState, a: &Agent, n: u32, kinds: &[String]) -> Vec<Assign
                 "This agent is too old for this job type: update the agent.",
             );
             scan::finish(st, &j, &a.name, o).await;
+            continue;
+        }
+        if let Some(code) = relay_blocked.filter(|_| needs_clamd(&j.kind)) {
+            tracing::warn!(event = "relay.refused", agent = %a.name, job_id = %j.id, code, "job not sent: this relay agent may not relay files now");
+            scan::finish(
+                st,
+                &j,
+                &a.name,
+                scan::failure(code, scan::reason_text(code)),
+            )
+            .await;
             continue;
         }
         tracing::info!(event = "agent.job_assigned", agent = %a.name, job_id = %j.id, kind = %j.kind, scan_target = %j.target, "job sent to agent");
@@ -477,7 +548,7 @@ async fn result(
     let o = match (req.report, req.failure) {
         // A permission problem on every file is named as such.
         (Some(r), _) if job.kind == scan::KIND_PATH => {
-            scan::path_outcome(r.into_report(), &job.target)
+            relay_client::name_too_large(scan::path_outcome(r.into_report(), &job.target))
         }
         (Some(r), _) => scan::outcome(r.into_report()),
         (None, Some(f)) => failure_outcome(&f),
@@ -634,6 +705,25 @@ fn failure_outcome(f: &Failure) -> jobs::Outcome {
             proto::UNSUPPORTED,
             "This agent is too old for this job type: update the agent.",
         ),
+        c @ (scan::RELAY_NOT_ALLOWED
+        | scan::RELAY_PLAINTEXT
+        | scan::RELAY_TOO_LARGE
+        | scan::RELAY_UNSUPPORTED
+        | scan::RELAY_BUSY
+        | scan::CLAMD_GAVE_UP) => {
+            let c = [
+                scan::RELAY_NOT_ALLOWED,
+                scan::RELAY_PLAINTEXT,
+                scan::RELAY_TOO_LARGE,
+                scan::RELAY_UNSUPPORTED,
+                scan::RELAY_BUSY,
+                scan::CLAMD_GAVE_UP,
+            ]
+            .into_iter()
+            .find(|k| *k == c)
+            .unwrap_or(scan::SCAN_FAILED);
+            scan::failure(c, scan::reason_text(c))
+        }
         c if c.starts_with("QUARANTINE_") => {
             use crate::quarantine as q;
             let code = [

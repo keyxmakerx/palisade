@@ -412,6 +412,8 @@ components:
         roots: {type: array, items: {type: string}}
         slots: {type: integer}
         versionHint: {type: string, nullable: true, description: Set when the agent is refused for its protocol version}
+        relay: {type: boolean, description: The host has no clamd and relays files to this server (AGENT_RELAY)}
+        relayAllowed: {type: boolean, description: An admin lets this agent relay files to this server's clamd}
     Schedule:
       type: object
       properties:

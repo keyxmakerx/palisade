@@ -29,6 +29,7 @@ services:
       # AGENT_ALLOW: scan,canaries,checks  # what this host lets the server ask for; add firewall, baseline, timers, quarantine
       # AGENT_FIREWALL_PROTECT: "8443"  # ports a firewall plan may never restrict here (the SSH port is always guarded)
       # QUARANTINE_DIR: /quarantine  # opt-in; needs a writable volume and read-write scan roots
+      # AGENT_RELAY: "true"  # no clamd here: files go over HTTPS to the server's clamd once an admin allows it; drop the clamav service
       LOG_FORMAT: json  # one JSON object per line for log shippers
     secrets:
       - agent_token

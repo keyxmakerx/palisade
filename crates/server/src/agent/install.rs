@@ -218,6 +218,8 @@ pub struct Plan {
     pub clamd: String,
     pub allow: String,
     pub bin: String,
+    /// No clamd here: files go to the server's clamd (AGENT_RELAY).
+    pub relay: bool,
 }
 
 impl Plan {
@@ -280,6 +282,7 @@ impl Plan {
             clamd,
             allow,
             bin,
+            relay: a.relay,
         })
     }
 
@@ -307,11 +310,19 @@ impl Plan {
             let _ = writeln!(s, "AGENT_TOKEN_FILE={token}");
         }
         let _ = writeln!(s, "SCAN_ROOTS={}", self.roots.join(","));
-        let _ = writeln!(
-            s,
-            "# clamd must be able to read the same folders by the same paths."
-        );
-        let _ = writeln!(s, "CLAMD_ENDPOINT={}", self.clamd);
+        if self.relay {
+            let _ = writeln!(
+                s,
+                "# No clamd here: files go over HTTPS to the server's clamd once an admin allows relay."
+            );
+            let _ = writeln!(s, "AGENT_RELAY=true");
+        } else {
+            let _ = writeln!(
+                s,
+                "# clamd must be able to read the same folders by the same paths."
+            );
+            let _ = writeln!(s, "CLAMD_ENDPOINT={}", self.clamd);
+        }
         let _ = writeln!(s, "AGENT_ALLOW={}", self.allow);
         let _ = writeln!(s, "DATA_DIR={STATE}");
         let _ = writeln!(s, "AGENT_QUEUE_DIR={STATE}/queue");
@@ -564,10 +575,16 @@ pub fn next_steps(plan: &Plan, prefix: &Path, enrolled: bool) -> Vec<String> {
             ));
         }
     }
-    out.push(format!(
-        "clamd's own user (often clamav) must be able to read {} by the same paths.",
-        plan.roots.join(", ")
-    ));
+    if plan.relay {
+        out.push(
+            "Relay mode: allow relay for this agent in Admin > Agents on the server; until then its scans are refused.".to_owned(),
+        );
+    } else {
+        out.push(format!(
+            "clamd's own user (often clamav) must be able to read {} by the same paths.",
+            plan.roots.join(", ")
+        ));
+    }
     out
 }
 
@@ -659,6 +676,23 @@ mod tests {
     fn mode(p: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(p).expect("meta").permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn relay_hosts_get_no_clamd_setting() {
+        let root = temp_root();
+        let plan = Plan::new(&args(&root, &["--init", "none", "--relay"])).expect("plan");
+        let env = plan.env_file();
+        assert!(env.contains("AGENT_RELAY=true\n"));
+        assert!(!env.contains("CLAMD_ENDPOINT"));
+        assert!(
+            env.lines().all(|l| l.starts_with('#') || !l.contains(' ')),
+            "shell and systemd read it alike"
+        );
+        let env = Plan::new(&args(&root, &["--init", "none"]))
+            .expect("plan")
+            .env_file();
+        assert!(!env.contains("AGENT_RELAY") && env.contains("CLAMD_ENDPOINT="));
     }
 
     #[test]

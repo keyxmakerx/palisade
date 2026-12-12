@@ -173,6 +173,17 @@ Set these on the agent host. Setup steps, including enrollment codes and hosts w
 | `REALTIME_PATHS` | Folders inside `SCAN_ROOTS` scanned as soon as files are written; results show up as watch jobs on the server |
 | `AGENT_ALLOW(_FILE)` | What this host lets the server ask for: `scan`, `canaries`, `checks`, `timers`, `baseline`, `firewall`, `quarantine` or `all` (default `scan,canaries,checks`); set only on the agent host |
 | `AGENT_FIREWALL_PROTECT` | Comma-separated ports a firewall plan may never restrict on this host, besides the SSH port read from `sshd_config`; a plan that does fails with `FIREWALL_PROTECTED` |
+| `AGENT_RELAY` | `true` for a host without clamd: files are sent over HTTPS to the server's clamd once an admin allows it ([relay mode](AGENTS.md#agents-without-their-own-clamd-relay-mode)); needs an `https://` server URL |
+
+Relay mode limits, set on the server:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `RELAY_MAX_FILE_MB` | `100` | Largest file an agent may relay; larger files are reported as not scanned (`RELAY_TOO_LARGE`). Never above `CLAMD_MAX_STREAM_MB` |
+| `RELAY_AGENT_CONCURRENCY` | `2` | Files one agent may relay at once |
+| `RELAY_CONCURRENCY` | `4` | Files all agents together may relay at once |
+| `RELAY_AGENT_RATE_MB` | `20` | MiB per second one agent may send; `0` is no limit |
+| `RELAY_ENDPOINT` | default endpoint | Name of the clamd endpoint relayed files go to |
 
 The agent writes its own JSON line for every job it runs (`agent.action`) or refuses (`agent.action_refused`), and limits each kind per hour (scans 600, canaries and checks 60, timers 20, firewall 6, baseline 4, quarantine 120); a refused or limited job fails with `AGENT_REFUSED` or `AGENT_RATE_LIMITED`. Firewall applies and baseline accepts stay off until that host enables them.
 

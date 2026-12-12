@@ -51,6 +51,8 @@ struct Agent {
     host_units: std::sync::Mutex<Option<crate::hostchecks::UnitStates>>,
     /// A firewall plan the host is waiting to hear we still reach the server for.
     firewall_pending: std::sync::Mutex<Option<(String, std::time::Instant)>>,
+    /// AGENT_RELAY: no clamd here; files go to the server's clamd over this link.
+    relay: Option<super::relay_client::Link>,
 }
 
 /// Check the agent settings and build the HTTP client, without connecting.
@@ -104,6 +106,12 @@ fn build(cfg: Config) -> anyhow::Result<Agent> {
     let policy =
         super::policy::Policy::new(super::policy::parse(&allow).map_err(|e| anyhow::anyhow!(e))?);
     tracing::info!(event = "agent.allow", allow = %policy.names(), "actions this host allows; set AGENT_ALLOW to change");
+    // Relay sends file contents, so it never runs over plain HTTP, whatever AGENT_ALLOW_PLAINTEXT says.
+    if cfg.agent_relay && base.scheme() != "https" {
+        anyhow::bail!(
+            "AGENT_RELAY=true sends file contents to the server, so AGENT_SERVER_URL must be https:// (AGENT_ALLOW_PLAINTEXT does not apply to relay). Turn on HTTPS on the server (TLS_SELF_SIGNED=true) and pin it with AGENT_SERVER_FINGERPRINT"
+        );
+    }
     if base.scheme() == "http" {
         if !cfg.agent_allow_plaintext {
             anyhow::bail!(
@@ -128,6 +136,20 @@ fn build(cfg: Config) -> anyhow::Result<Agent> {
         .user_agent(concat!("palisade-agent/", env!("CARGO_PKG_VERSION")))
         .tls_backend_preconfigured(tls.clone())
         .build()?;
+    let relay = if cfg.agent_relay {
+        tracing::info!(
+            event = "agent.relay",
+            "AGENT_RELAY=true: no clamd on this host; files are sent over HTTPS to the server's clamd once an admin allows it"
+        );
+        Some(super::relay_client::Link::new(
+            &base,
+            token.clone(),
+            tls.clone(),
+            cfg.scan_roots.clone(),
+        )?)
+    } else {
+        None
+    };
     let fresh = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
@@ -161,6 +183,7 @@ fn build(cfg: Config) -> anyhow::Result<Agent> {
         canary_states: std::sync::Mutex::new(None),
         host_units: std::sync::Mutex::new(None),
         firewall_pending: std::sync::Mutex::new(None),
+        relay,
         cfg,
     })
 }
@@ -174,7 +197,12 @@ pub async fn run(mut cfg: Config) -> anyhow::Result<()> {
     }
     let a = Arc::new(build(cfg)?);
     spawn_health(a.clone()).await?;
-    tracing::info!(event = "agent.started", server = %a.base, clamd = %a.cfg.clamd_endpoint, roots = ?a.cfg.scan_roots, slots = a.cfg.scan_concurrency.max(1), version = env!("CARGO_PKG_VERSION"), "agent started");
+    let clamd = if a.relay.is_some() {
+        "relay".to_owned()
+    } else {
+        a.cfg.clamd_endpoint.to_string()
+    };
+    tracing::info!(event = "agent.started", server = %a.base, clamd = %clamd, roots = ?a.cfg.scan_roots, slots = a.cfg.scan_concurrency.max(1), version = env!("CARGO_PKG_VERSION"), "agent started");
     spawn_realtime(a.clone()).await;
     spawn_canaries(a.clone());
     spawn_integrity(a.clone());
@@ -245,9 +273,13 @@ async fn poll_loop(a: Arc<Agent>) {
                 .iter()
                 .map(|k| (*k).to_owned())
                 .collect(),
+            relay: a.relay.is_some(),
         };
         match poll_once(&a, &req).await {
             Ok(resp) => {
+                if let Some(l) = &a.relay {
+                    l.set_grant(resp.relay.clone());
+                }
                 for id in &resp.cancel {
                     stop_job(&a, id);
                 }
@@ -510,6 +542,7 @@ pub async fn check(cfg: Config) -> Result<(), String> {
             .iter()
             .map(|k| (*k).to_owned())
             .collect(),
+        relay: a.relay.is_some(),
     };
     match poll_once(&a, &req).await {
         Ok(_) => Ok(()),
@@ -997,6 +1030,9 @@ fn forget_code(path: &std::path::Path) -> bool {
 
 /// clamd's version string, refreshed at most once a minute.
 async fn clamd_version(a: &Agent) -> Option<String> {
+    if a.relay.is_some() {
+        return None;
+    }
     let mut g = a.clamd_version.lock().await;
     if now_ms() - g.0 > 60_000 {
         g.1 = a.clamd.version().await.ok();
@@ -1070,6 +1106,11 @@ async fn execute(a: Arc<Agent>, j: Assignment, _permit: OwnedSemaphorePermit) {
 }
 
 async fn run_job(a: &Arc<Agent>, j: &Assignment) -> ResultRequest {
+    if let Some(l) = &a.relay
+        && j.kind == crate::schedule::KIND_CONTROL
+    {
+        return super::relay_client::control(l).await;
+    }
     match j.kind.as_str() {
         scan::KIND_PATH => scan_path(a, j).await,
         crate::schedule::KIND_CONTROL => {
@@ -1301,7 +1342,19 @@ async fn quarantine_job(a: &Agent, j: &Assignment) -> ResultRequest {
     let dir = a.cfg.quarantine_dir.as_deref();
     let r = match op {
         q::Op::Move { id, path } => {
-            match q::move_in(&a.clamd, &a.cfg.scan_roots, dir, &id, &path).await {
+            let moved =
+                match &a.relay {
+                    Some(l) => q::move_in_checked(
+                        |real| async move { super::relay_client::still_infected(l, &real).await },
+                        &a.cfg.scan_roots,
+                        dir,
+                        &id,
+                        &path,
+                    )
+                    .await,
+                    None => q::move_in(&a.clamd, &a.cfg.scan_roots, dir, &id, &path).await,
+                };
+            match moved {
                 Ok(held) => {
                     tracing::warn!(event = "quarantine.moved", path = %path, sha256 = %held.sha256, size = held.size, "infected file moved into quarantine");
                     return ResultRequest {
@@ -1362,6 +1415,19 @@ async fn scan_path(a: &Agent, j: &Assignment) -> ResultRequest {
         }
     };
     tracing::info!(event = "agent.scan_started", job_id = %j.id, scan_target = %j.target, "scan started");
+    if let Some(l) = &a.relay {
+        let conf = a.conf.load(a.cfg.clamd_conf_file.as_deref()).ok().flatten();
+        let excluded = move |p: &str| conf.as_ref().is_some_and(|c| c.excluded(p));
+        return super::relay_client::scan_path(
+            l,
+            &a.health,
+            a.cfg.clamd_retry_max(),
+            &path,
+            &j.id,
+            &excluded,
+        )
+        .await;
+    }
     // A clamd that is down or still loading is waited for, up to CLAMD_RETRY_MAX_MINUTES.
     let r = crate::outage::with_retry(&a.health, 0, a.cfg.clamd_retry_max(), || {
         a.clamd.multiscan(&path)
@@ -1554,6 +1620,18 @@ async fn spawn_realtime(a: Arc<Agent>) {
 
 async fn realtime_scan(a: &Agent, p: &std::path::Path) -> AgentEvent {
     let max = a.cfg.clamd_retry_max();
+    if let Some(l) = &a.relay {
+        let key = match p.to_str() {
+            Some(s) => s.to_owned(),
+            None => crate::watch::raw_key(p),
+        };
+        let (report, failure) = super::relay_client::realtime(l, &a.health, max, p, &key).await;
+        return AgentEvent::Scan {
+            path: key,
+            report,
+            failure,
+        };
+    }
     let (key, result) = match p.to_str() {
         Some(s) => (
             s.to_owned(),
@@ -1683,7 +1761,7 @@ fn send_event(a: &Agent, mut ev: AgentEvent) {
 }
 
 /// Trust exactly the server certificate with this SHA-256, as the server logs at start.
-fn pinned_tls(fp: &str) -> anyhow::Result<rustls::ClientConfig> {
+pub fn pinned_tls(fp: &str) -> anyhow::Result<rustls::ClientConfig> {
     let hex: String = fp.chars().filter(|c| *c != ':').collect();
     let bytes = (0..hex.len())
         .step_by(2)

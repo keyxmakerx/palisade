@@ -40,7 +40,8 @@ A stolen session cookie alone cannot add its own sign-in method or make a new ad
 - creating an admin, raising someone's role or re-enabling them,
 - resetting someone's password or second factors,
 - issuing an API token (in the UI, or `POST /api/v1/tokens` from a browser session),
-- adding an agent or giving one a new token.
+- adding an agent or giving one a new token,
+- allowing an agent to relay its files to this server, or turning that off.
 
 `POST /api/v1/tokens` with HTTP Basic needs no separate confirmation: the password on that request is the proof, and Basic is refused for accounts with a second factor anyway.
 - adding, changing or removing an alert destination (it receives detection details).
@@ -76,6 +77,17 @@ What counts as confirmation: a current authenticator code (if you have one), els
 - Enrolling the same host again finds its agent. Only `--force` gives it a new token, and only while that agent is offline, so a copied host id cannot take over a running host.
 - A container that enrolled itself deletes its code file, or logs once that it should be deleted (a read-only mount). It never reads the code again while its token file exists, and stops instead of enrolling again when that file exists but cannot be read. The token, pin and host id are written at mode 0600 next to `AGENT_TOKEN_FILE` by a rename, never anywhere else.
 - The agent writes its token to a file with mode 0600, through a temporary file, and prints nothing secret. Commands on the page read the code from a file, never from the command line.
+
+## Relay mode
+
+An agent host without clamd can send its files to this server's clamd ([how](AGENTS.md#agents-without-their-own-clamd-relay-mode)). The server then sees the contents of every file that host scans.
+
+- Both sides opt in. The host sets `AGENT_RELAY=true`; the server never turns it on. An admin allows relay per agent, off by default. Changing it needs "Confirm it's you" and is audited (`AGENT_RELAY`). With either side off, nothing is sent and the job says why (`RELAY_NOT_ALLOWED`).
+- Contents travel only over HTTPS. The agent refuses relay with an `http://` server URL, even with `AGENT_ALLOW_PLAINTEXT`. The server refuses relayed files unless it serves TLS itself or a proxy in `TRUSTED_PROXIES` reports HTTPS (`RELAY_PLAINTEXT`).
+- The route takes only agent tokens, and only from enabled agents allowed to relay. The agent still enforces its own `SCAN_ROOTS`, path checks and `AGENT_ALLOW`, and never follows symlinks while it walks a folder.
+- The server streams each file into clamd in small pieces and keeps it in memory only: never on disk, never in a log. Logs name the agent, the size and any signature, not the contents.
+- Caps bound what one agent can cost: file size, files at once per agent and overall, and a byte rate per agent. A cut or oversized upload never yields a verdict.
+- clamd's port 3310 is never exposed: files go agent to Palisade over HTTPS, then Palisade to clamd.
 
 ## HTTP and host names
 

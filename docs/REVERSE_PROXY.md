@@ -86,3 +86,5 @@ Point `clamctl` and the MCP server at the public HTTPS URL. API tokens work thro
 ## Agents
 
 Agents can reach the server through the proxy (`AGENT_SERVER_URL=https://clamav.example.com`) or directly over the mesh. Through the proxy, the certificate is checked against the system roots, or pin it with `AGENT_SERVER_FINGERPRINT`.
+
+Relay mode sends file contents through the proxy to `/agent/v1/relay/scan`. Let the proxy stream them instead of saving them to a temporary file: `proxy_request_buffering off` in nginx, as above. The server only treats the link as encrypted when the proxy is in `TRUSTED_PROXIES` and sends `X-Forwarded-Proto: https`.
