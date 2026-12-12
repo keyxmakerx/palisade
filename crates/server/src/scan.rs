@@ -1094,8 +1094,7 @@ mod tests {
         #[cfg(unix)]
         {
             std::fs::write(outside.join("there"), b"x").expect("w");
-            std::os::unix::fs::symlink(outside.join("there"), root.join("to-there"))
-                .expect("link");
+            std::os::unix::fs::symlink(outside.join("there"), root.join("to-there")).expect("link");
             std::os::unix::fs::symlink(outside.join("not-there"), root.join("to-nothing"))
                 .expect("link");
             std::os::unix::fs::symlink(outside.join("no-dir"), root.join("to-no-dir"))

@@ -253,6 +253,70 @@ async fn dropped_upload_does_not_stay_running() {
     );
 }
 
+/// A clamd that takes a whole stream, then hangs up without a verdict.
+async fn hang_up_clamd() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut b = [0u8; 1];
+                while s.read_exact(&mut b).await.is_ok() && b[0] != 0 {}
+                loop {
+                    let mut len = [0u8; 4];
+                    if s.read_exact(&mut len).await.is_err() {
+                        return;
+                    }
+                    let n = u32::from_be_bytes(len) as usize;
+                    if n == 0 {
+                        return; // dropped without a reply
+                    }
+                    let mut chunk = vec![0u8; n];
+                    if s.read_exact(&mut chunk).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+/// One upload that breaks after clamd took it fails on its own; it does not
+/// pause the endpoint for every other scan.
+#[tokio::test]
+async fn a_broken_upload_does_not_pause_the_endpoint() {
+    let (app, st, c, t) = app_on(hang_up_clamd().await, &[]).await;
+    let ep = st
+        .db
+        .default_endpoint()
+        .await
+        .expect("q")
+        .expect("default")
+        .id;
+    let res = app
+        .clone()
+        .oneshot(upload(&c, multipart(Some(&t), &[("a.txt", b"hello")])))
+        .await
+        .expect("res");
+    let id = res.headers()[header::LOCATION]
+        .to_str()
+        .expect("loc")
+        .trim_start_matches("/jobs/")
+        .to_owned();
+    let j = wait_finished(&st, &id).await;
+    assert_eq!(j.verdict.as_deref(), Some("ERROR"));
+    assert!(
+        matches!(
+            j.error_code.as_deref(),
+            Some(palisade::scan::CLAMD_DISCONNECTED | palisade::scan::CLAMD_LOADING)
+        ),
+        "{j:?}"
+    );
+    assert!(!st.runner.health.is_down(ep), "not paused by one upload");
+    assert!(palisade::outage::down_endpoints(&st).await.is_empty());
+}
+
 #[tokio::test]
 async fn huge_results_are_capped_when_stored() {
     let base = std::env::temp_dir().join(format!("palisade-many-{}", palisade::db::new_id()));

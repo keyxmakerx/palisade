@@ -483,9 +483,13 @@ pub(crate) async fn scan_field(
             scan::outcome(report)
         }
         Err(e) => {
-            // An upload cannot wait in the queue, but the endpoint is still marked down.
-            let code = if e.is_transient() {
+            // An upload cannot wait in the queue. Only a clamd that could not be reached
+            // pauses the endpoint; a break during this one upload says nothing about the
+            // rest, so it is recorded on the upload alone.
+            let code = if e.is_transient() && crate::outage::connect_phase(&e) {
                 st.runner.health.failed(ep.id, &e)
+            } else if e.is_transient() {
+                st.runner.health.reason(ep.id, &e)
             } else {
                 scan::reason_of(&e)
             };

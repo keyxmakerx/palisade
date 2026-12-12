@@ -420,6 +420,15 @@ impl Failed {
     }
 }
 
+/// Whether `e` happened while connecting (refused, unreachable, connect timeout):
+/// then clamd itself is away. Anything later may be about the one request.
+pub fn connect_phase(e: &clamd::Error) -> bool {
+    matches!(
+        e,
+        clamd::Error::Connect(_) | clamd::Error::Timeout("connect")
+    )
+}
+
 /// Whether a transient error happened after the request reached clamd, so the
 /// request itself may be what clamd chokes on.
 fn late_timeout(e: &clamd::Error) -> bool {
