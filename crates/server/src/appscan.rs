@@ -218,10 +218,47 @@ impl Rule {
     }
 }
 
+/// The first host address of `n` (`172.18.0.1` in `172.18.0.0/16`) when `n` is
+/// wider than an IPv4 /31 or IPv6 /127: on a Docker network that is the bridge
+/// gateway, and docker-proxy forwards connections to published ports from it for
+/// any client, so it never stands for the app.
+pub fn gateway(n: &Net) -> Option<IpAddr> {
+    if n.addr.is_loopback() {
+        // 127.0.0.0/8 has no gateway; 127.0.0.1 is the host itself.
+        return None;
+    }
+    match n.addr {
+        // Masked, so the low bits are zero and adding one cannot overflow.
+        IpAddr::V4(a) if n.bits < 31 => Some(IpAddr::V4((u32::from(a) | 1).into())),
+        IpAddr::V6(a) if n.bits < 127 => Some(IpAddr::V6((u128::from(a) | 1).into())),
+        _ => None,
+    }
+}
+
+/// Who a connection comes from.
+#[derive(Debug)]
+pub enum Source<'a> {
+    App(&'a Rule),
+    /// The first address of the app's network (see [`gateway`]): refused unless
+    /// some app lists that address alone.
+    Gateway(&'a Rule),
+    Unknown,
+}
+
 /// The app `ip` belongs to: the most specific network wins. Two apps listing the same
 /// network are ambiguous, so neither is chosen. A disabled app still claims its
 /// addresses, so turning it off never hands them to a wider app.
 pub fn identify(rules: &[Rule], ip: IpAddr) -> Option<&Rule> {
+    match source(rules, ip) {
+        Source::App(r) => Some(r),
+        Source::Gateway(_) | Source::Unknown => None,
+    }
+}
+
+/// As [`identify`], telling a network's gateway address apart. An app that lists
+/// the address alone wins as the most specific, so that is the way to allow it.
+pub fn source(rules: &[Rule], ip: IpAddr) -> Source<'_> {
+    let ip = canonical(ip);
     let mut best: Option<(&Rule, u8)> = None;
     let mut tie = false;
     for r in rules {
@@ -235,7 +272,36 @@ pub fn identify(rules: &[Rule], ip: IpAddr) -> Option<&Rule> {
             }
         }
     }
-    if tie { None } else { best.map(|(r, _)| r) }
+    match best {
+        None => Source::Unknown,
+        Some(_) if tie => Source::Unknown,
+        Some((r, bits))
+            if gateway(&Net {
+                addr: mask(ip, bits),
+                bits,
+            }) == Some(ip) =>
+        {
+            Source::Gateway(r)
+        }
+        Some((r, _)) => Source::App(r),
+    }
+}
+
+/// Addresses among `nets` that the listener refuses as a network's gateway: those
+/// that no app (`apps`, or `nets` themselves) lists alone. Shown when saving.
+pub fn gateways(nets: &[Net], apps: &[App]) -> Vec<IpAddr> {
+    let alone = |ip: IpAddr| {
+        let single = |n: &Net| n.addr == ip && n.bits == if ip.is_ipv4() { 32 } else { 128 };
+        nets.iter().any(single)
+            || apps
+                .iter()
+                .flat_map(|a| a.sources.iter().filter_map(|s| Net::parse(s).ok()))
+                .any(|n| single(&n))
+    };
+    nets.iter()
+        .filter_map(gateway)
+        .filter(|g| !alone(*g))
+        .collect()
 }
 
 /// Another app that lists one of `nets` already (same network, same width), if any.
@@ -562,12 +628,22 @@ async fn handle(st: Arc<AppState>, sock: TcpStream, peer: SocketAddr) {
         return;
     };
     // Unknown addresses get no answer at all.
-    let Some(rule) = identify(&rules, ip).cloned() else {
-        st.apps.refuse("unknown_source");
-        if st.apps.note(ip) {
-            tracing::warn!(event = "appscan.refused", ip = %ip, reason = "unknown_source", "connection from an address no app lists; closed (add the app in Admin > Apps)");
+    let rule = match source(&rules, ip) {
+        Source::App(r) => r.clone(),
+        Source::Gateway(r) => {
+            st.apps.refuse("gateway");
+            if st.apps.note(ip) {
+                tracing::warn!(event = "appscan.refused", app = %r.name, ip = %ip, reason = "gateway", "connection from the first address of an app's network, usually the Docker bridge gateway that forwards published ports for any client; closed (list the address alone if the app really connects from it)");
+            }
+            return;
         }
-        return;
+        Source::Unknown => {
+            st.apps.refuse("unknown_source");
+            if st.apps.note(ip) {
+                tracing::warn!(event = "appscan.refused", ip = %ip, reason = "unknown_source", "connection from an address no app lists; closed (add the app in Admin > Apps)");
+            }
+            return;
+        }
     };
     if !rule.enabled {
         st.apps.refuse("disabled");
@@ -1132,16 +1208,75 @@ mod tests {
         assert_eq!(who("172.18.0.5"), Some("nextcloud"));
         assert_eq!(who("172.18.0.6"), Some("wide"));
         assert_eq!(
-            who("10.9.0.1"),
+            who("10.9.0.2"),
             Some("off"),
             "disabled apps still claim their own"
         );
         assert_eq!(
-            who("192.168.5.1"),
+            who("192.168.5.2"),
             None,
             "two apps with one network: neither"
         );
         assert_eq!(who("8.8.8.8"), None);
+    }
+
+    #[test]
+    fn a_networks_gateway_address_is_not_the_app() {
+        let mut rules = vec![
+            rule(1, "wide", &["172.18.0.0/16"], true),
+            rule(2, "v6", &["fd00:1::/64"], true),
+            rule(3, "link", &["10.0.0.0/31"], true),
+            rule(4, "host", &["192.168.1.1"], true),
+        ];
+        let src = |rules: &[Rule], ip: &str| match source(rules, ip.parse().expect("ip")) {
+            Source::App(r) => format!("app {}", r.name),
+            Source::Gateway(r) => format!("gateway {}", r.name),
+            Source::Unknown => "unknown".into(),
+        };
+        // docker-proxy forwards published ports from the bridge gateway, for any client.
+        assert_eq!(src(&rules, "172.18.0.1"), "gateway wide");
+        assert_eq!(src(&rules, "::ffff:172.18.0.1"), "gateway wide");
+        assert_eq!(src(&rules, "172.18.0.2"), "app wide");
+        assert_eq!(src(&rules, "fd00:1::1"), "gateway v6");
+        assert_eq!(src(&rules, "fd00:1::2"), "app v6");
+        // A /31 (or /32), and loopback, have no gateway to tell apart.
+        assert_eq!(src(&rules, "10.0.0.1"), "app link");
+        assert_eq!(
+            src(&[rule(6, "local", &["127.0.0.0/8"], true)], "127.0.0.1"),
+            "app local"
+        );
+        assert_eq!(src(&rules, "192.168.1.1"), "app host");
+        assert!(identify(&rules, "172.18.0.1".parse().expect("ip")).is_none());
+        // Listed alone by an app, the address is that app's.
+        rules.push(rule(5, "on-gateway", &["172.18.0.1"], true));
+        assert_eq!(src(&rules, "172.18.0.1"), "app on-gateway");
+
+        let nets =
+            parse_sources("172.18.0.0/16, fd00:1::/64, 10.0.0.0/31, 192.168.1.1").expect("nets");
+        let found = gateways(&nets, &[]);
+        assert_eq!(
+            found,
+            vec![
+                "172.18.0.1".parse::<IpAddr>().expect("ip"),
+                "fd00:1::1".parse().expect("ip")
+            ]
+        );
+        let with_gw = parse_sources("172.18.0.0/16, 172.18.0.1").expect("nets");
+        assert!(gateways(&with_gw, &[]).is_empty());
+        let other = App {
+            id: 9,
+            name: "gw".into(),
+            sources: vec!["fd00:1::1".into()],
+            max_file_mb: 1,
+            requests_per_minute: 1,
+            max_connections: 1,
+            enabled: true,
+            created_at: 0,
+            created_by: None,
+            last_seen_at: None,
+            last_ip: None,
+        };
+        assert_eq!(gateways(&nets, &[other]).len(), 1);
     }
 
     #[test]

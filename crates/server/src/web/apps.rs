@@ -356,6 +356,32 @@ fn describe(c: &Checked) -> String {
     )
 }
 
+/// A note for the flash when the listener will refuse a listed network's first
+/// address (see [`appscan::gateway`]); empty otherwise.
+async fn gateway_note(st: &AppState, sources: &[String], id: i64) -> String {
+    let nets: Vec<appscan::Net> = sources
+        .iter()
+        .filter_map(|s| appscan::Net::parse(s).ok())
+        .collect();
+    let others: Vec<_> = st
+        .db
+        .list_apps()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| a.id != id)
+        .collect();
+    let g = appscan::gateways(&nets, &others);
+    if g.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = g.iter().map(ToString::to_string).collect();
+    format!(
+        " Connections from {} are refused: a network's first address is usually its Docker bridge gateway, which forwards published ports for any client. If the app really connects from it, list that address alone.",
+        list.join(", ")
+    )
+}
+
 async fn create(
     State(st): State<Arc<AppState>>,
     auth: Auth,
@@ -396,12 +422,13 @@ async fn create(
     } else {
         ""
     };
+    let gw = gateway_note(&st, &c.sources, app.id).await;
     super::ux::back(
         &s,
         &format!("/admin/apps/{}", app.id),
         None,
         Some(format!(
-            "Added {}. Point its clamd setting at this server, then try the EICAR test below.{note}",
+            "Added {}. Point its clamd setting at this server, then try the EICAR test below.{note}{gw}",
             app.name
         )),
     )
@@ -439,11 +466,12 @@ async fn update(
     }
     st.apps.reload(&st.db).await;
     audit(&st, &me, &info, "APP_UPDATE", describe(&c)).await;
+    let gw = gateway_note(&st, &c.sources, id).await;
     super::ux::back(
         &s,
         PAGE,
         None,
-        Some(format!("Saved {}. The change applies now.", c.name)),
+        Some(format!("Saved {}. The change applies now.{gw}", c.name)),
     )
 }
 

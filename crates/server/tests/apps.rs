@@ -589,6 +589,22 @@ async fn admins_add_apps_after_confirming_and_see_their_scans() {
     .await;
     assert!(p.contains("Removed Nextcloud."), "{p}");
     assert!(talk(e.port, b"zPING\0").await.is_empty());
+    // A Docker network: its first address is the bridge gateway, which the listener
+    // refuses, and saving says so.
+    let docker = add.replace("sources=127.0.0.1", "sources=172.20.0.0%2F16");
+    let p = post(&e.app, "/admin/apps", &docker, &c).await;
+    assert!(p.contains("Added Nextcloud."), "{p}");
+    assert!(p.contains("Connections from 172.20.0.1 are refused"), "{p}");
+    let p = post(
+        &e.app,
+        "/admin/apps",
+        &add.replace("name=Nextcloud", "name=Gateway")
+            .replace("sources=127.0.0.1", "sources=172.20.0.1"),
+        &c,
+    )
+    .await;
+    assert!(p.contains("Added Gateway."), "{p}");
+    assert!(!p.contains("are refused"), "{p}");
 }
 
 #[tokio::test]

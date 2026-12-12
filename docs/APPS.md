@@ -15,7 +15,7 @@ It works with the clamd in Palisade's compose files, with a clamd you already ru
 The clamd protocol has no password and no encryption. Palisade tells apps apart only by the address they connect from.
 
 - Keep port 3310 on a private Docker network or LAN. **Never publish it to the internet**, and do not add it to `ports:` in compose: apps on the same Docker network reach it by name.
-- A published port can make every client look like the Docker network's gateway, so Palisade could no longer tell apps apart.
+- A published port can make every client look like the Docker network's gateway, so Palisade could no longer tell apps apart. That is why the first address of a listed network (`172.30.10.1` in `172.30.10.0/24`) is always refused; an app that really connects from it must list that address alone.
 - List the narrowest address you can for each app, ideally the app container's own.
 
 More in [Security](SECURITY.md#shared-clamd-for-apps).
