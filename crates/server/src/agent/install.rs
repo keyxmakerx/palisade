@@ -11,7 +11,9 @@ use std::process::ExitCode;
 
 use crate::config::{AgentAction, Config, EnrollArgs, InitSystem, InstallArgs};
 
-use super::client::{EnrollFiles, EnrollPlan, enroll_to_files, host_id, host_name, read_code};
+use super::client::{
+    EnrollFiles, EnrollPlan, enroll_to_files, host_id, host_name, host_secret, read_code,
+};
 
 /// Settings folder on the host.
 pub const ETC: &str = "/etc/palisade-agent";
@@ -124,6 +126,7 @@ async fn enroll_cmd(cfg: &Config, a: &EnrollArgs) -> anyhow::Result<Vec<String>>
             .or_else(|| cfg.agent_name.clone())
             .or_else(host_name),
         host_id: host_id(&parent(&files.token), Path::new("/etc/machine-id"))?,
+        host_secret: Some(host_secret(&parent(&files.token))?),
         force: a.force,
         pin: None,
         ca_file: cfg.agent_ca_file.clone(),
@@ -220,6 +223,75 @@ pub struct Plan {
     pub bin: String,
     /// No clamd here: files go to the server's clamd (AGENT_RELAY).
     pub relay: bool,
+    /// The host's systemd version (`systemctl --version`); None when unknown, which
+    /// gets the unit that works on every version.
+    pub systemd_version: Option<u32>,
+}
+
+/// systemd's credentials (`LoadCredential=`, `%d`) arrived in 247.
+pub const CREDENTIALS_SINCE: u32 = 247;
+
+/// The version from the first line of `systemctl --version` ("systemd 245 (245.4-4ubuntu3)").
+pub fn parse_systemd_version(out: &str) -> Option<u32> {
+    let mut w = out.lines().next()?.split_whitespace();
+    (w.next()? == "systemd").then_some(())?;
+    w.next()?.parse().ok()
+}
+
+/// Ask the running host's systemd for its version; only when installing into `/`.
+fn detect_systemd_version(prefix: &Path) -> Option<u32> {
+    if prefix != Path::new("/") {
+        return None;
+    }
+    let out = std::process::Command::new("systemctl")
+        .arg("--version")
+        .output()
+        .ok()?;
+    parse_systemd_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Why `bin` is no place for a binary root's service manager runs, if it is not.
+/// `meta` is the file's (owner uid, mode) and its folder's mode, when known.
+pub fn bin_problem(bin: &str, meta: Option<(u32, u32, u32)>) -> Option<String> {
+    const UNSAFE: [&str; 6] = [
+        "/tmp/",
+        "/var/tmp/",
+        "/dev/shm/",
+        "/home/",
+        "/root/",
+        "/run/user/",
+    ];
+    if let Some(d) = UNSAFE.iter().find(|d| bin.starts_with(**d)) {
+        return Some(format!(
+            "--bin {bin} is under {d}, where other users or cleanup jobs can change it; copy the binary to /usr/local/bin (root-owned, mode 0755) and use --bin /usr/local/bin/palisade"
+        ));
+    }
+    let (uid, mode, dir_mode) = meta?;
+    if uid != 0 {
+        return Some(format!(
+            "--bin {bin} is not owned by root, so its owner could change what the service runs; sudo install -o root -g root -m 0755 it to /usr/local/bin/palisade"
+        ));
+    }
+    if mode & 0o022 != 0 {
+        return Some(format!(
+            "--bin {bin} can be written by its group or by anyone; sudo chmod 0755 it, or install it to /usr/local/bin"
+        ));
+    }
+    if dir_mode & 0o002 != 0 {
+        return Some(format!(
+            "--bin {bin} is in a folder anyone can write to; install it to /usr/local/bin"
+        ));
+    }
+    None
+}
+
+/// The binary's owner and mode, and its folder's mode, on this host.
+fn bin_meta(p: &Path) -> anyhow::Result<(u32, u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(p).map_err(|e| anyhow::anyhow!("--bin {}: {e}", p.display()))?;
+    let d =
+        std::fs::metadata(parent(p)).map_err(|e| anyhow::anyhow!("--bin {}: {e}", p.display()))?;
+    Ok((m.uid(), m.mode(), d.mode()))
 }
 
 impl Plan {
@@ -274,6 +346,15 @@ impl Plan {
             anyhow::bail!("--bin must be an absolute path");
         }
         let bin = plain("--bin", &bin.to_string_lossy())?;
+        // The service manager runs it as root's choice: only a root-owned, root-only file.
+        let meta = if a.prefix == Path::new("/") {
+            Some(bin_meta(Path::new(&bin))?)
+        } else {
+            None
+        };
+        if let Some(why) = bin_problem(&bin, meta) {
+            anyhow::bail!(why);
+        }
         Ok(Self {
             init,
             distro,
@@ -283,10 +364,14 @@ impl Plan {
             allow,
             bin,
             relay: a.relay,
+            systemd_version: match init {
+                InitSystem::Systemd => detect_systemd_version(&a.prefix),
+                _ => None,
+            },
         })
     }
 
-    /// Where the service reads its token: systemd hands it over as a credential,
+    /// Where the service reads its token: the systemd unit sets it itself,
     /// OpenRC copies it to /run for the service user, anything else reads it in place.
     fn token_path(&self) -> String {
         match self.init {
@@ -330,8 +415,23 @@ impl Plan {
         s
     }
 
-    /// A hardened systemd unit: its own throwaway user, read-only system, the token as a credential.
+    /// A hardened systemd unit: its own throwaway user, read-only system, the token as a
+    /// credential. systemd before 247 has no credentials: there a root-run ExecStartPre
+    /// copies the token into the service's own runtime folder, owned by its user.
     pub fn systemd_unit(&self) -> String {
+        let token = if self.systemd_version.is_some_and(|v| v >= CREDENTIALS_SINCE) {
+            format!(
+                "Environment=AGENT_TOKEN_FILE=%d/agent_token\nLoadCredential=agent_token:{ETC}/agent_token\n"
+            )
+        } else {
+            format!(
+                "# systemd before 247 has no credentials: root copies the token to the service's own /run folder.\n\
+                 Environment=AGENT_TOKEN_FILE=/run/{SERVICE}/agent_token\n\
+                 RuntimeDirectory={SERVICE}\n\
+                 RuntimeDirectoryMode=0700\n\
+                 ExecStartPre=+/bin/sh -c 'umask 077 && cp {ETC}/agent_token /run/{SERVICE}/agent_token && chown --reference=/run/{SERVICE} /run/{SERVICE}/agent_token'\n"
+            )
+        };
         let read_only: Vec<String> = self.roots.iter().map(|r| format!("-{r}")).collect();
         let groups = if self.distro == "fedora" && self.clamd.starts_with("unix:///run/clamd.scan/")
         {
@@ -351,9 +451,7 @@ After=network-online.target clamav-daemon.service clamd@scan.service clamd.servi
 Type=simple
 ExecStart={bin} agent
 EnvironmentFile={ETC}/agent.env
-Environment=AGENT_TOKEN_FILE=%d/agent_token
-LoadCredential=agent_token:{ETC}/agent_token
-DynamicUser=yes
+{token}DynamicUser=yes
 {groups}StateDirectory={SERVICE}
 StateDirectoryMode=0700
 UMask=0077
@@ -470,37 +568,26 @@ pub fn write_files(
     prefix: &Path,
     force: bool,
 ) -> anyhow::Result<Vec<(String, Written)>> {
+    check_files(plan, prefix, force)?;
     let files = plan.files();
-    let mut changed = Vec::new();
-    for (path, body, _) in &files {
-        let p = under(prefix, path);
-        if let Ok(old) = std::fs::read_to_string(&p)
-            && old != *body
-        {
-            changed.push(path.clone());
-        }
-    }
-    if !changed.is_empty() && !force {
-        anyhow::bail!(
-            "{} already exist with other contents; nothing was written. Compare them, then rerun with --force to replace them (the old ones are kept as .bak)",
-            changed.join(", ")
-        );
-    }
     let etc = under(prefix, ETC);
     std::fs::create_dir_all(&etc)?;
     set_mode(&etc, 0o755)?;
     let mut out = Vec::new();
     for (path, body, mode) in files {
         let p = under(prefix, &path);
-        let state = match std::fs::read_to_string(&p) {
-            Ok(old) if old == body => Written::Unchanged,
-            Ok(_) => {
+        let state = match std::fs::read(&p) {
+            Ok(old) if old == body.as_bytes() => Written::Unchanged,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Written::Created,
+            // Unreadable or different: only with --force (checked above), keeping a copy.
+            _ => {
                 let mut bak = p.clone().into_os_string();
                 bak.push(".bak");
-                std::fs::copy(&p, &bak)?;
+                std::fs::copy(&p, &bak).map_err(|e| {
+                    anyhow::anyhow!("cannot keep a copy of {path} before replacing it: {e}")
+                })?;
                 Written::Replaced
             }
-            Err(_) => Written::Created,
         };
         if state != Written::Unchanged {
             if let Some(d) = p.parent() {
@@ -512,6 +599,35 @@ pub fn write_files(
         out.push((path, state));
     }
     Ok(out)
+}
+
+/// The dry run of `write_files`: fails, writing nothing, when a file holds something
+/// else (or cannot be read) and `force` is not set. Run before enrolling, so a
+/// conflict does not spend a use of the code.
+pub fn check_files(plan: &Plan, prefix: &Path, force: bool) -> anyhow::Result<()> {
+    let mut changed = Vec::new();
+    let mut unreadable = Vec::new();
+    for (path, body, _) in plan.files() {
+        match std::fs::read(under(prefix, &path)) {
+            Ok(old) if old == body.as_bytes() => {}
+            Ok(_) => changed.push(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => unreadable.push(format!("{path} ({e})")),
+        }
+    }
+    if !unreadable.is_empty() {
+        anyhow::bail!(
+            "{} cannot be read; nothing was written. Check them by hand before installing over them",
+            unreadable.join(", ")
+        );
+    }
+    if !changed.is_empty() && !force {
+        anyhow::bail!(
+            "{} already exist with other contents; nothing was written. Compare them, then rerun with --force to replace them (the old ones are kept as .bak)",
+            changed.join(", ")
+        );
+    }
+    Ok(())
 }
 
 fn set_mode(p: &Path, mode: u32) -> std::io::Result<()> {
@@ -590,6 +706,8 @@ pub fn next_steps(plan: &Plan, prefix: &Path, enrolled: bool) -> Vec<String> {
 
 async fn install_cmd(a: &InstallArgs) -> anyhow::Result<Vec<String>> {
     let plan = Plan::new(a)?;
+    // Before enrolling: a file conflict must not spend a use of the code.
+    check_files(&plan, &a.prefix, a.force)?;
     let mut lines = Vec::new();
     let token = under(&a.prefix, &format!("{ETC}/agent_token"));
     let mut enrolled = file_has_text(&token);
@@ -610,6 +728,7 @@ async fn install_cmd(a: &InstallArgs) -> anyhow::Result<Vec<String>> {
                 code: read_code(code_file)?,
                 name: a.name.clone().or_else(host_name),
                 host_id: host_id(&under(&a.prefix, ETC), &under(&a.prefix, "/etc/machine-id"))?,
+                host_secret: Some(host_secret(&under(&a.prefix, ETC))?),
                 force: a.force,
                 pin: None,
                 ca_file: None,
@@ -701,12 +820,14 @@ mod tests {
         std::fs::create_dir_all(root.join("run/systemd/system")).expect("mkdir");
         std::fs::create_dir_all(root.join("etc")).expect("mkdir");
         std::fs::write(root.join("etc/os-release"), "ID=ubuntu\nID_LIKE=debian\n").expect("w");
-        let plan = Plan::new(&args(&root, &[])).expect("plan");
+        let mut plan = Plan::new(&args(&root, &[])).expect("plan");
         assert_eq!(
             plan.init,
             InitSystem::Systemd,
             "detected from /run/systemd/system"
         );
+        assert_eq!(plan.systemd_version, None, "not asked outside /");
+        plan.systemd_version = Some(255);
         let out = write_files(&plan, &root, false).expect("write");
         assert!(out.iter().all(|(_, s)| *s == Written::Created));
         let env = std::fs::read_to_string(root.join("etc/palisade-agent/agent.env")).expect("env");
@@ -774,6 +895,89 @@ mod tests {
             steps.contains("--code-file ./enroll-code"),
             "the code goes in a file"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn old_systemd_gets_a_unit_without_credentials() {
+        assert_eq!(
+            parse_systemd_version("systemd 245 (245.4-4ubuntu3.22)\n+PAM +AUDIT"),
+            Some(245)
+        );
+        assert_eq!(parse_systemd_version("systemd 239 (239-78.el8)"), Some(239));
+        assert_eq!(parse_systemd_version("systemd 256.7\n"), None);
+        assert_eq!(parse_systemd_version("systemd 257 (257.4-1)"), Some(257));
+        assert_eq!(parse_systemd_version("bash: systemctl: not found"), None);
+        let root = temp_root();
+        let mut plan = Plan::new(&args(&root, &["--init", "systemd"])).expect("plan");
+        for v in [Some(239), Some(245), Some(246), None] {
+            plan.systemd_version = v;
+            let unit = plan.systemd_unit();
+            assert!(
+                !unit.contains("LoadCredential") && !unit.contains("%d"),
+                "{v:?}: {unit}"
+            );
+            for want in [
+                "Environment=AGENT_TOKEN_FILE=/run/palisade-agent/agent_token\n",
+                "RuntimeDirectory=palisade-agent\n",
+                "RuntimeDirectoryMode=0700\n",
+                "ExecStartPre=+/bin/sh -c 'umask 077 && cp /etc/palisade-agent/agent_token /run/palisade-agent/agent_token && chown --reference=/run/palisade-agent /run/palisade-agent/agent_token'\n",
+                "DynamicUser=yes\n",
+            ] {
+                assert!(unit.contains(want), "{v:?}: missing {want:?}");
+            }
+        }
+        plan.systemd_version = Some(247);
+        let unit = plan.systemd_unit();
+        assert!(unit.contains("LoadCredential=agent_token:/etc/palisade-agent/agent_token\n"));
+        assert!(!unit.contains("ExecStartPre") && !unit.contains("RuntimeDirectory"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_binary_must_be_root_owned_and_out_of_user_folders() {
+        for bad in [
+            "/tmp/palisade",
+            "/var/tmp/x/palisade",
+            "/dev/shm/palisade",
+            "/home/bob/palisade",
+            "/root/palisade",
+        ] {
+            let why = bin_problem(bad, Some((0, 0o100755, 0o40755))).expect(bad);
+            assert!(why.contains("/usr/local/bin"), "{why}");
+        }
+        let ok = "/usr/local/bin/palisade";
+        assert_eq!(bin_problem(ok, Some((0, 0o100755, 0o40755))), None);
+        assert_eq!(bin_problem(ok, None), None, "not checked outside /");
+        assert!(
+            bin_problem(ok, Some((1000, 0o100755, 0o40755))).is_some_and(|w| w.contains("root"))
+        );
+        assert!(bin_problem(ok, Some((0, 0o100775, 0o40755))).is_some());
+        assert!(bin_problem(ok, Some((0, 0o100757, 0o40755))).is_some());
+        assert!(bin_problem(ok, Some((0, 0o100755, 0o41777))).is_some());
+        // Through the command line too, before anything is written.
+        let root = temp_root();
+        let mut a = args(&root, &[]);
+        a.bin = Some(PathBuf::from("/tmp/palisade"));
+        assert!(Plan::new(&a).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unreadable_or_binary_files_are_conflicts() {
+        let root = temp_root();
+        let plan = Plan::new(&args(&root, &["--init", "none"])).expect("plan");
+        let env = root.join("etc/palisade-agent/agent.env");
+        std::fs::create_dir_all(env.parent().expect("p")).expect("mkdir");
+        std::fs::write(&env, [0xff, 0xfe, 0x00, b'\n']).expect("w");
+        let e = write_files(&plan, &root, false).expect_err("not UTF-8 is still someone's file");
+        assert!(e.to_string().contains("--force"), "{e}");
+        assert_eq!(std::fs::read(&env).expect("r"), [0xff, 0xfe, 0x00, b'\n']);
+        // A folder where the file should be cannot be read: refused even with --force.
+        std::fs::remove_file(&env).expect("rm");
+        std::fs::create_dir(&env).expect("dir");
+        let e = check_files(&plan, &root, true).expect_err("unreadable");
+        assert!(e.to_string().contains("cannot be read"), "{e}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

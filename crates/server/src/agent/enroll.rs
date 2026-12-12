@@ -14,6 +14,8 @@ use serde_json::json;
 
 use super::proto::{self, EnrollRequest, EnrollResponse};
 use crate::app::AppState;
+use crate::auth::token::{constant_time_eq, hash_secret};
+use crate::db::agents::EnrollState;
 use crate::db::audit::AuditEntry;
 use crate::db::enrollments::Enrollment;
 
@@ -97,70 +99,244 @@ pub async fn enroll(State(st): State<Arc<AppState>>, req: Request) -> Response {
     if !valid_host_id(&req.host_id) {
         return error(StatusCode::BAD_REQUEST, "invalid host_id");
     }
-    let code = match st.db.enrollment_by_code(&req.code).await {
-        Ok(Some(e)) if e.usable(crate::db::now_ms()) => e,
-        Ok(found) => {
+    if req
+        .host_secret
+        .as_deref()
+        .is_some_and(|h| !valid_host_secret(h))
+    {
+        return error(StatusCode::BAD_REQUEST, "invalid host_secret");
+    }
+    let now = crate::db::now_ms();
+    let found = match st.db.enrollment_by_code(&req.code).await {
+        Ok(f) => f,
+        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+    };
+    let existing = match &found {
+        Some(_) => match st.db.agent_by_host(&req.host_id).await {
+            Ok(a) => a,
+            Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        },
+        None => None,
+    };
+    // The answer to an earlier try with this same code may have been lost: hand the
+    // agent a fresh token without spending another use, while it never connected since.
+    if let (Some(code), Some(a)) = (&found, &existing) {
+        let Ok(es) = st.db.agent_enrollment(a.id).await else {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+        };
+        if is_retry(code, a, &es, req.host_secret.as_deref(), now) {
+            return retry(&st, &ip, code, a).await;
+        }
+    }
+    let code = match found {
+        Some(e) if e.usable(now) => e,
+        found => {
             let what = found.map_or_else(
                 || "unknown code".to_owned(),
                 |e| format!("code {}… is no longer usable", e.prefix),
             );
-            tracing::warn!(event = "agent.enroll_failed", ip = %ip, reason = %what, "enrollment refused");
-            st.agents.note_rejection(
-                ip.clone(),
-                "Refused an enrollment code: it is wrong, expired, used up or revoked. Make a new one under Enrollment codes.",
-            );
-            audit(&st, &ip, "DENIED", what, "agent-enroll".into()).await;
-            return error(StatusCode::UNAUTHORIZED, BAD_CODE);
+            return deny(&st, &ip, what).await;
         }
-        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
     };
+    // A code made from an agent's row re-enrolls that agent and nothing else.
+    if let Some(bound) = code.agent_id
+        && existing.as_ref().map(|a| a.id) != Some(bound)
+    {
+        return deny(
+            &st,
+            &ip,
+            format!("code {}… is for another agent", code.prefix),
+        )
+        .await;
+    }
     let who = format!("enroll:{}", code.prefix);
-    match st.db.agent_by_host(&req.host_id).await {
-        Ok(Some(a)) => re_enroll(&st, &ip, &who, &code, a, req.force).await,
-        Ok(None) => new_agent(&st, &ip, &who, &code, &req).await,
-        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+    match existing {
+        Some(a) => re_enroll(&st, &ip, &who, &code, a, &req, req.force).await,
+        None => new_agent(&st, &ip, &who, &code, &req).await,
     }
 }
 
-/// The host already has an agent: say so, or with `force` give it a new token.
+/// Host secrets are what the agent made (base64url, like a code); nothing else is accepted.
+pub fn valid_host_secret(h: &str) -> bool {
+    (32..=128).contains(&h.len())
+        && h.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Whether `sent` is the host secret whose hash the agent's row keeps.
+fn proves(stored: Option<&str>, sent: Option<&str>) -> bool {
+    match (stored, sent) {
+        (Some(h), Some(s)) => constant_time_eq(h, &hash_secret(s)),
+        _ => false,
+    }
+}
+
+/// A second try of the enrollment that made (or last re-enrolled) this agent: same
+/// code, still live, same host secret (or none on either side, for older agents),
+/// and the agent has not connected since. Disabled agents never qualify.
+pub fn is_retry(
+    code: &Enrollment,
+    a: &crate::db::agents::Agent,
+    es: &EnrollState,
+    host_secret: Option<&str>,
+    now: i64,
+) -> bool {
+    let same_host = match (&es.host_secret_hash, host_secret) {
+        (None, None) => true,
+        (stored, sent) => proves(stored.as_deref(), sent),
+    };
+    a.enabled
+        && code.revoked_at.is_none()
+        && code.expires_at > now
+        && es.code_id == Some(code.id)
+        && es
+            .enrolled_at
+            .is_some_and(|t| a.last_seen_at.is_none_or(|seen| seen < t))
+        && same_host
+}
+
+async fn deny(st: &AppState, ip: &str, what: String) -> Response {
+    tracing::warn!(event = "agent.enroll_failed", ip = %ip, reason = %what, "enrollment refused");
+    st.agents.note_rejection(
+        ip.to_owned(),
+        "Refused an enrollment code: it is wrong, expired, used up or revoked. Make a new one under Enrollment codes.",
+    );
+    audit(st, ip, "DENIED", what, "agent-enroll".into()).await;
+    error(StatusCode::UNAUTHORIZED, BAD_CODE)
+}
+
+/// Answer a retried enrollment with a fresh token; no use is spent.
+async fn retry(
+    st: &AppState,
+    ip: &str,
+    code: &Enrollment,
+    a: &crate::db::agents::Agent,
+) -> Response {
+    let Ok(Some(token)) = st.db.re_enroll_agent(a.id, code.id, None, false).await else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+    };
+    tracing::info!(event = "agent.enroll_retried", agent = %a.name, ip = %ip, code = %code.prefix, "enrollment tried again before the agent connected; new token, no use spent");
+    audit(
+        st,
+        ip,
+        "OK",
+        format!(
+            "{} enrolled again before it connected; new token, no use spent (code {}…)",
+            a.name, code.prefix
+        ),
+        format!("enroll:{}", code.prefix),
+    )
+    .await;
+    created(a.id, a.name.clone(), token, code)
+}
+
+fn refuse(
+    status: StatusCode,
+    error_code: &str,
+    a: &crate::db::agents::Agent,
+    msg: &str,
+) -> Response {
+    answer(
+        status,
+        json!({
+            "error": error_code,
+            "agent_id": a.id,
+            "name": a.name,
+            "message": msg,
+        }),
+    )
+}
+
+/// The host already has an agent: say so, or with `force` (or a code made for this
+/// agent) give it a new token once the host proves it is the same one.
 async fn re_enroll(
     st: &AppState,
     ip: &str,
     who: &str,
     code: &Enrollment,
     a: crate::db::agents::Agent,
+    req: &EnrollRequest,
     force: bool,
 ) -> Response {
-    if !force {
+    let bound = code.agent_id == Some(a.id);
+    if !force && !bound {
         tracing::info!(event = "agent.enroll_exists", agent = %a.name, ip = %ip, "host is already enrolled; no use spent");
-        return answer(
+        return refuse(
             StatusCode::CONFLICT,
-            json!({
-                "error": "already enrolled",
-                "agent_id": a.id,
-                "name": a.name,
-                "message": "This host already has an agent. Keep its token, or enroll again with --force to replace it.",
-            }),
+            "already enrolled",
+            &a,
+            "This host already has an agent. Keep its token, or enroll again with --force to replace it.",
+        );
+    }
+    if !a.enabled {
+        tracing::warn!(event = "agent.enroll_disabled", agent = %a.name, ip = %ip, "re-enrollment of a disabled agent refused");
+        audit(
+            st,
+            ip,
+            "DENIED",
+            format!("{} is disabled; re-enrollment refused", a.name),
+            who.to_owned(),
+        )
+        .await;
+        return refuse(
+            StatusCode::FORBIDDEN,
+            "agent disabled",
+            &a,
+            "The agent for this host is disabled, so it cannot enroll again. Enable it in Admin > Agents first, or remove it and enroll this host anew.",
         );
     }
     // A running agent keeps its identity: a copied host id must not take over a live host.
     if super::is_online(&a, crate::db::now_ms()) {
-        return answer(
+        return refuse(
             StatusCode::CONFLICT,
-            json!({
-                "error": "agent online",
-                "agent_id": a.id,
-                "name": a.name,
-                "message": "The agent for this host is still connected. Stop it first, wait two minutes, then enroll again.",
-            }),
+            "agent online",
+            &a,
+            "The agent for this host is still connected. Stop it first, wait two minutes, then enroll again.",
         );
+    }
+    let Ok(es) = st.db.agent_enrollment(a.id).await else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+    };
+    // The host id alone is not proof (it comes from /etc/machine-id, which local users
+    // can read and cloned machines share): the host secret or a code made for this agent is.
+    if !bound && !proves(es.host_secret_hash.as_deref(), req.host_secret.as_deref()) {
+        let (why, msg) = if es.host_secret_hash.is_none() {
+            (
+                "has no host secret (enrolled before they existed)",
+                "This agent enrolled before host secrets existed, so --force alone cannot replace it. In Admin > Agents, use Re-enroll code on its row and enroll with that code.",
+            )
+        } else {
+            (
+                "host secret did not match",
+                "This host could not prove it is the agent's host (its host_secret file is missing or differs). In Admin > Agents, use Re-enroll code on the agent's row and enroll with that code.",
+            )
+        };
+        tracing::warn!(event = "agent.enroll_unproven", agent = %a.name, ip = %ip, reason = why, "forced re-enrollment refused");
+        st.agents.note_rejection(
+            ip.to_owned(),
+            "Refused to re-enroll an agent: the host did not prove it is the agent's host. Use Re-enroll code on the agent's row.",
+        );
+        audit(
+            st,
+            ip,
+            "DENIED",
+            format!("{}: forced re-enrollment refused, {why}", a.name),
+            who.to_owned(),
+        )
+        .await;
+        return refuse(StatusCode::FORBIDDEN, "host not proven", &a, msg);
     }
     match st.db.take_enrollment_use(code.id).await {
         Ok(true) => {}
         Ok(false) => return error(StatusCode::UNAUTHORIZED, BAD_CODE),
         Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
     }
-    let Ok(Some(token)) = st.db.rotate_agent_secret(a.id).await else {
+    // A code made for this agent also records the host secret it sent, replacing a lost one.
+    let Ok(Some(token)) = st
+        .db
+        .re_enroll_agent(a.id, code.id, req.host_secret.as_deref(), bound)
+        .await
+    else {
         let _ = st.db.refund_enrollment_use(code.id).await;
         return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
     };
@@ -171,8 +347,10 @@ async fn re_enroll(
         ip,
         "OK",
         format!(
-            "{} re-enrolled, token replaced (code {}…)",
-            a.name, code.prefix
+            "{} re-enrolled, token replaced (code {}…{})",
+            a.name,
+            code.prefix,
+            if bound { ", made for this agent" } else { "" }
         ),
         who.to_owned(),
     )
@@ -215,7 +393,13 @@ async fn new_agent(
         };
         match st
             .db
-            .create_enrolled_agent(&name, &created_by, &req.host_id)
+            .create_enrolled_agent(
+                &name,
+                &created_by,
+                &req.host_id,
+                req.host_secret.as_deref(),
+                code.id,
+            )
             .await
         {
             Ok((a, token)) => {
@@ -235,7 +419,7 @@ async fn new_agent(
                 // Another request for this same host won the race: answer as for a second try.
                 if let Ok(Some(a)) = st.db.agent_by_host(&req.host_id).await {
                     let _ = st.db.refund_enrollment_use(code.id).await;
-                    return re_enroll(st, ip, who, code, a, false).await;
+                    return re_enroll(st, ip, who, code, a, req, false).await;
                 }
             }
         }
@@ -293,6 +477,8 @@ pub struct CodeRequest<'a> {
     pub allow: Option<&'a str>,
     pub created_by: &'a str,
     pub created_by_id: Option<&'a str>,
+    /// Make the code for this agent only (re-enrollment from its row).
+    pub agent_id: Option<i64>,
 }
 
 /// Check and make a code. Returns the whole code (shown once) and its row, or what to fix.
@@ -354,6 +540,7 @@ pub async fn create_code(
             allow_hint: allow.as_deref(),
             created_by: r.created_by,
             created_by_id: r.created_by_id,
+            agent_id: r.agent_id,
         })
         .await
         .map_err(|_| "Service unavailable.".to_owned())?;

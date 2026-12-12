@@ -58,6 +58,7 @@ async fn code(st: &AppState, uses: i64) -> String {
             allow_hint: Some("scan"),
             created_by: "admin",
             created_by_id: None,
+            agent_id: None,
         })
         .await
         .expect("code");
@@ -215,6 +216,7 @@ async fn codes_are_hashed_expire_and_count_uses() {
                 allow_hint: None,
                 created_by: "admin",
                 created_by_id: None,
+                agent_id: None,
             })
             .await
             .expect("code");
@@ -342,63 +344,212 @@ async fn enrollment_is_rate_limited_per_address_and_overall() {
     assert!(limited, "global limit");
 }
 
+fn poll_req(tok: &str) -> Request<Body> {
+    Request::post("/agent/v1/poll")
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"protocol": 2, "version": "9", "roots": ["/data"], "slots": 1, "free": 0})
+                .to_string(),
+        ))
+        .expect("req")
+}
+
+fn host_secret(n: u32) -> String {
+    format!("hs{n:041}")
+}
+
 #[tokio::test]
-async fn re_enrolling_a_host_needs_force_and_an_offline_agent() {
+async fn re_enrolling_a_host_needs_force_its_secret_and_an_offline_agent() {
     let t = setup().await;
     let secret = code(&t.st, 5).await;
-    let body =
-        |force: bool| json!({"code": secret, "host_id": host(7), "name": "box", "force": force});
-    let (s, first) = call(&t.app, enroll_req("10.4.0.1", &body(false))).await;
+    let body = |force: bool, hs: &str| json!({"code": secret, "host_id": host(7), "name": "box", "force": force, "host_secret": hs});
+    let mine = host_secret(7);
+    let (s, first) = call(&t.app, enroll_req("10.4.0.1", &body(false, &mine))).await;
     assert_eq!(s, StatusCode::CREATED);
     let old = first["token"].as_str().expect("token").to_owned();
-    // Same host again: the existing agent, no new token, no use spent.
-    let (s, b) = call(&t.app, enroll_req("10.4.0.1", &body(false))).await;
+    let (s, _) = call(&t.app, poll_req(&old)).await;
+    assert_eq!(s, StatusCode::OK);
+    // Same host again once connected: the existing agent, no new token, no use spent.
+    let (s, b) = call(&t.app, enroll_req("10.4.0.1", &body(false, &mine))).await;
     assert_eq!(s, StatusCode::CONFLICT);
     assert_eq!(b["agent_id"], first["agent_id"]);
     assert!(b.get("token").is_none());
     assert_eq!(uses_left(&t.st, &secret).await, 4);
     // While the agent is connected, force does not take its identity.
-    let poll = |tok: &str| {
-        Request::post("/agent/v1/poll")
-            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                json!({"protocol": 2, "version": "9", "roots": ["/data"], "slots": 1, "free": 0})
-                    .to_string(),
-            ))
-            .expect("req")
-    };
-    let (s, _) = call(&t.app, poll(&old)).await;
-    assert_eq!(s, StatusCode::OK);
-    let (s, b) = call(&t.app, enroll_req("10.4.0.1", &body(true))).await;
+    let (s, b) = call(&t.app, enroll_req("10.4.0.1", &body(true, &mine))).await;
     assert_eq!(s, StatusCode::CONFLICT, "{b}");
     assert_eq!(b["error"], "agent online");
     assert_eq!(uses_left(&t.st, &secret).await, 4);
-    // Offline: force rotates the token; the old one stops working.
     let id = first["agent_id"].as_i64().expect("id");
-    let a = t.st.db.agent(id).await.expect("q").expect("a");
-    sqlx_set_last_seen(&t.st, a.id).await;
-    let (s, b) = call(&t.app, enroll_req("10.4.0.1", &body(true))).await;
+    sqlx_set_last_seen(&t.st, id).await;
+    // Offline, but the host id alone (a copied machine-id, a clone) is not enough.
+    for other in [json!(host_secret(8)), Value::Null] {
+        let mut req = body(true, "");
+        req["host_secret"] = other;
+        let (s, b) = call(&t.app, enroll_req("10.4.0.9", &req)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+        assert_eq!(b["error"], "host not proven");
+        assert!(b["message"].as_str().expect("m").contains("Re-enroll code"));
+    }
+    assert_eq!(uses_left(&t.st, &secret).await, 4, "no use spent");
+    let (s, _) = call(&t.app, poll_req(&old)).await;
+    assert_eq!(s, StatusCode::OK, "the old token still works");
+    // Disabled agents are never taken over, even with the right secret.
+    t.st.db.set_agent_enabled(id, false).await.expect("disable");
+    let (s, b) = call(&t.app, enroll_req("10.4.0.1", &body(true, &mine))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert_eq!(b["error"], "agent disabled");
+    t.st.db.set_agent_enabled(id, true).await.expect("enable");
+    sqlx_set_last_seen(&t.st, id).await;
+    // Offline and proven: force rotates the token; the old one stops working.
+    let (s, b) = call(&t.app, enroll_req("10.4.0.1", &body(true, &mine))).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     assert_eq!(b["agent_id"], first["agent_id"], "same agent");
     let new = b["token"].as_str().expect("token");
     assert_ne!(new, old);
     assert_eq!(uses_left(&t.st, &secret).await, 3);
-    let (s, _) = call(&t.app, poll(&old)).await;
+    let (s, _) = call(&t.app, poll_req(&old)).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
-    let (s, _) = call(&t.app, poll(new)).await;
+    let (s, _) = call(&t.app, poll_req(new)).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(t.st.db.list_agents().await.expect("l").len(), 1);
 }
 
-/// Make an agent look long gone, as after the old host was stopped.
+/// The 201 can be lost (a proxy timeout, a dropped connection) after the server made
+/// the agent: the same host trying again with the same code gets a fresh token, without
+/// spending another use, until the agent has connected.
+#[tokio::test]
+async fn a_lost_enrollment_answer_can_be_fetched_again() {
+    let t = setup().await;
+    let secret = code(&t.st, 1).await;
+    let mine = host_secret(20);
+    let req = json!({"code": secret, "host_id": host(20), "host_secret": mine});
+    let (s, first) = call(&t.app, enroll_req("10.8.0.1", &req)).await;
+    assert_eq!(s, StatusCode::CREATED);
+    assert_eq!(uses_left(&t.st, &secret).await, 0);
+    let lost = first["token"].as_str().expect("token").to_owned();
+    let (s, again) = call(&t.app, enroll_req("10.8.0.1", &req)).await;
+    assert_eq!(s, StatusCode::CREATED, "{again}");
+    assert_eq!(again["agent_id"], first["agent_id"]);
+    let tok = again["token"].as_str().expect("token").to_owned();
+    assert_ne!(tok, lost, "a fresh token");
+    assert_eq!(uses_left(&t.st, &secret).await, 0, "no use spent");
+    assert_eq!(t.st.db.list_agents().await.expect("l").len(), 1);
+    let (s, _) = call(&t.app, poll_req(&lost)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // Another host secret is not the same host: no token.
+    let mut other = req.clone();
+    other["host_secret"] = json!(host_secret(21));
+    let (s, b) = call(&t.app, enroll_req("10.8.0.2", &other)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
+    // Once the agent has connected, the code is spent for good.
+    let (s, _) = call(&t.app, poll_req(&tok)).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, b) = call(&t.app, enroll_req("10.8.0.1", &req)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
+    let (s, _) = call(&t.app, poll_req(&tok)).await;
+    assert_eq!(s, StatusCode::OK, "the working token stays");
+    // A revoked code hands out nothing, even before the agent connected.
+    let secret2 = code(&t.st, 1).await;
+    let req2 = json!({"code": secret2, "host_id": host(22), "host_secret": host_secret(22)});
+    let (s, _) = call(&t.app, enroll_req("10.8.0.3", &req2)).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let e =
+        t.st.db
+            .enrollment_by_code(&secret2)
+            .await
+            .expect("q")
+            .expect("e");
+    t.st.db.revoke_enrollment(e.id).await.expect("revoke");
+    let (s, _) = call(&t.app, enroll_req("10.8.0.3", &req2)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+/// Agents enrolled before host secrets existed: --force alone cannot replace them;
+/// a code made from the agent's row can, and records the host's new secret.
+#[tokio::test]
+async fn old_agents_need_a_code_made_for_them() {
+    let t = setup().await;
+    let secret = code(&t.st, 3).await;
+    // An older agent sends no host secret.
+    let legacy = json!({"code": secret, "host_id": host(30)});
+    let (s, first) = call(&t.app, enroll_req("10.9.0.1", &legacy)).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let id = first["agent_id"].as_i64().expect("id");
+    let (s, _) = call(&t.app, poll_req(first["token"].as_str().expect("t"))).await;
+    assert_eq!(s, StatusCode::OK);
+    sqlx_set_last_seen(&t.st, id).await;
+    let forced = |code: &str, hs: &str| json!({"code": code, "host_id": host(30), "force": true, "host_secret": hs});
+    let (s, b) = call(
+        &t.app,
+        enroll_req("10.9.0.1", &forced(&secret, &host_secret(30))),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert!(
+        b["message"]
+            .as_str()
+            .expect("m")
+            .contains("before host secrets existed")
+    );
+    assert_eq!(uses_left(&t.st, &secret).await, 2);
+    // A code bound to this agent: works without proof, and only for this agent.
+    let made_for = |agent: i64| NewEnrollment {
+        uses: 1,
+        ttl_minutes: 60,
+        name: None,
+        allow_hint: None,
+        created_by: "admin",
+        created_by_id: None,
+        agent_id: Some(agent),
+    };
+    let (bound, _) = t.st.db.create_enrollment(made_for(id)).await.expect("code");
+    let elsewhere = json!({"code": bound, "host_id": host(31), "host_secret": host_secret(31)});
+    let (s, _) = call(&t.app, enroll_req("10.9.0.2", &elsewhere)).await;
+    assert_eq!(
+        s,
+        StatusCode::UNAUTHORIZED,
+        "a bound code makes no new agent"
+    );
+    assert_eq!(uses_left(&t.st, &bound).await, 1);
+    let (s, b) = call(
+        &t.app,
+        enroll_req("10.9.0.1", &forced(&bound, &host_secret(30))),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["agent_id"].as_i64(), Some(id));
+    // From now on the host secret proves this host.
+    sqlx_set_last_seen(&t.st, id).await;
+    let (s, b) = call(
+        &t.app,
+        enroll_req("10.9.0.1", &forced(&secret, &host_secret(30))),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    // A bound code for a disabled agent is refused too.
+    t.st.db.set_agent_enabled(id, false).await.expect("disable");
+    let (bound2, _) = t.st.db.create_enrollment(made_for(id)).await.expect("code");
+    let (s, b) = call(
+        &t.app,
+        enroll_req("10.9.0.1", &forced(&bound2, &host_secret(30))),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert_eq!(uses_left(&t.st, &bound2).await, 1);
+}
+
+/// Make an agent look long gone, as after the old host was stopped (it had
+/// connected after it enrolled).
 async fn sqlx_set_last_seen(st: &AppState, id: i64) {
     let past = palisade::db::now_ms() - palisade::agent::OFFLINE_AFTER_MS - 1000;
     sqlx::query(
         st.db
-            .sql("UPDATE agents SET last_seen_at = ?, online = 0 WHERE id = ?"),
+            .sql("UPDATE agents SET last_seen_at = ?, online = 0, enrolled_at = ? WHERE id = ?"),
     )
     .bind(past)
+    .bind(past - 1000)
     .bind(id)
     .execute(st.db.pool())
     .await
@@ -776,6 +927,38 @@ async fn ui_codes_need_a_fresh_confirmation() {
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // A re-enroll code from an agent's row: bound to that agent, one use, step-up held.
+    let (a, _) = t.st.db.create_agent("nas", "admin").await.expect("agent");
+    let (_, html) = page(&t.app, get("/admin/agents", &cookie)).await;
+    assert!(html.contains(&format!("action=\"/admin/agents/{}/reenroll-code\"", a.id)));
+    let (s, html) = page(
+        &t.app,
+        form(
+            &format!("/admin/agents/{}/reenroll-code", a.id),
+            &format!("_csrf={csrf}"),
+            &cookie,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(html.contains("This code only re-enrolls") && html.contains("--force"));
+    let bound = t.st.db.list_enrollments().await.expect("l");
+    let bound = bound.iter().find(|e| e.agent_id.is_some()).expect("bound");
+    assert_eq!((bound.agent_id, bound.uses_total), (Some(a.id), 1));
+    // A disabled agent gets none.
+    t.st.db.set_agent_enabled(a.id, false).await.expect("off");
+    let (_, html) = page(
+        &t.app,
+        form(
+            &format!("/admin/agents/{}/reenroll-code", a.id),
+            &format!("_csrf={csrf}"),
+            &cookie,
+        ),
+    )
+    .await;
+    assert_eq!(html, "LOCATION /admin/agents", "refused with a message");
+    assert_eq!(t.st.db.list_enrollments().await.expect("l").len(), 2);
 }
 
 // ---- agent side ----
@@ -791,6 +974,7 @@ fn plan(
         code,
         name: Some("edge-1".into()),
         host_id: format!("{host:032x}"),
+        host_secret: Some(format!("{host:043}")),
         force: false,
         pin: None,
         ca_file: None,
@@ -1130,7 +1314,15 @@ async fn self_enroll_keeps_state_in_the_mounted_folder_only() {
         .map(|e| e.expect("e").file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    assert_eq!(names, ["agent_token", "host_id", "server_fingerprint"]);
+    assert_eq!(
+        names,
+        [
+            "agent_token",
+            "host_id",
+            "host_secret",
+            "server_fingerprint"
+        ]
+    );
     for n in &names {
         let m = std::fs::metadata(state.join(n))
             .expect("m")
@@ -1233,4 +1425,71 @@ async fn codes_use_only_base64url_a_dot_and_hex() {
         );
         assert_eq!(full.matches('.').count(), 1);
     }
+}
+
+/// `agent install` checks its files before it enrolls: a conflict must not spend the code.
+#[tokio::test]
+async fn install_checks_its_files_before_spending_the_code() {
+    use palisade::config::{AgentAction, AgentArgs, Command};
+    let srv = tls_server().await;
+    let secret = code(&srv.st, 1).await;
+    let root = srv.dir.join("host");
+    std::fs::create_dir_all(root.join("etc/palisade-agent")).expect("dir");
+    std::fs::write(
+        root.join("etc/palisade-agent/agent.env"),
+        "edited by hand\n",
+    )
+    .expect("w");
+    let code_file = srv.dir.join("enroll-code");
+    std::fs::write(
+        &code_file,
+        palisade::db::enrollments::full_code(&secret, Some(&srv.fp)),
+    )
+    .expect("code");
+    let run = |extra: &[&str]| {
+        let mut a = vec![
+            "palisade".to_owned(),
+            "agent".into(),
+            "install".into(),
+            "--prefix".into(),
+            root.display().to_string(),
+            "--init".into(),
+            "none".into(),
+            "--server".into(),
+            srv.url.clone(),
+            "--roots".into(),
+            "/data".into(),
+            "--bin".into(),
+            "/usr/local/bin/palisade".into(),
+            "--code-file".into(),
+            code_file.display().to_string(),
+        ];
+        a.extend(extra.iter().map(|s| (*s).to_owned()));
+        let cli = Cli::parse_from(a);
+        let Some(Command::Agent(AgentArgs {
+            action: Some(action @ AgentAction::Install(_)),
+        })) = cli.command
+        else {
+            panic!("not install");
+        };
+        (cli.config, action)
+    };
+    let (cfg, action) = run(&[]);
+    let code = palisade::agent::install::main(cfg, action).await;
+    assert_eq!(code, std::process::ExitCode::FAILURE);
+    assert_eq!(
+        uses_left(&srv.st, &secret).await,
+        1,
+        "the code was not spent"
+    );
+    assert!(!root.join("etc/palisade-agent/agent_token").exists());
+    assert!(srv.st.db.list_agents().await.expect("l").is_empty());
+    // With --force it enrolls and replaces the file, keeping a copy.
+    let (cfg, action) = run(&["--force"]);
+    let code = palisade::agent::install::main(cfg, action).await;
+    assert_eq!(code, std::process::ExitCode::SUCCESS);
+    assert_eq!(uses_left(&srv.st, &secret).await, 0);
+    assert!(root.join("etc/palisade-agent/agent.env.bak").is_file());
+    assert!(root.join("etc/palisade-agent/host_secret").is_file());
+    let _ = std::fs::remove_dir_all(&srv.dir);
 }

@@ -78,6 +78,11 @@ pub struct EnrollRequest {
     /// Replace the token of the agent this host already has.
     #[serde(default)]
     pub force: bool,
+    /// A random secret the agent made at its first enrollment and keeps (0600) next to
+    /// its host id; it proves a later `force` or a retry comes from the same host.
+    /// Same characters as a code (base64url). Older agents omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_secret: Option<String>,
 }
 
 /// 201 answer to an enrollment.

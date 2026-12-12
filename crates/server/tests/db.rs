@@ -1242,6 +1242,7 @@ async fn enrollment_uses_are_spent_once_on_every_backend() {
                 allow_hint: None,
                 created_by: "admin",
                 created_by_id: None,
+                agent_id: None,
             })
             .await
             .expect("create");
@@ -1255,15 +1256,47 @@ async fn enrollment_uses_are_spent_once_on_every_backend() {
         assert!(!db.take_enrollment_use(e.id).await.expect("4"), "{kind:?}");
         let host = new_id().replace('-', "");
         let (a, _) = db
-            .create_enrolled_agent(&format!("e-{}", &host[..8]), "admin", &host)
+            .create_enrolled_agent(
+                &format!("e-{}", &host[..8]),
+                "admin",
+                &host,
+                Some("s".repeat(43).as_str()),
+                e.id,
+            )
             .await
             .expect("agent");
         assert_eq!(
             db.agent_by_host(&host).await.expect("q").map(|x| x.id),
             Some(a.id)
         );
+        let es = db.agent_enrollment(a.id).await.expect("state");
+        assert_eq!(es.code_id, Some(e.id), "{kind:?}");
+        assert!(es.enrolled_at.is_some(), "{kind:?}");
+        let stored = es.host_secret_hash.expect("hash");
+        assert_eq!(stored, palisade::auth::token::hash_secret(&"s".repeat(43)));
+        // Re-enrolling keeps the stored secret unless the code was made for this agent.
+        db.re_enroll_agent(a.id, e.id, Some("t".repeat(43).as_str()), false)
+            .await
+            .expect("re")
+            .expect("token");
+        let es = db.agent_enrollment(a.id).await.expect("state");
+        assert_eq!(
+            es.host_secret_hash.as_deref(),
+            Some(stored.as_str()),
+            "{kind:?}"
+        );
+        db.re_enroll_agent(a.id, e.id, Some("t".repeat(43).as_str()), true)
+            .await
+            .expect("re")
+            .expect("token");
+        let es = db.agent_enrollment(a.id).await.expect("state");
+        assert_eq!(
+            es.host_secret_hash,
+            Some(palisade::auth::token::hash_secret(&"t".repeat(43))),
+            "{kind:?}"
+        );
         assert!(
-            db.create_enrolled_agent(&format!("f-{}", &host[..8]), "admin", &host)
+            db.create_enrolled_agent(&format!("f-{}", &host[..8]), "admin", &host, None, e.id)
                 .await
                 .is_err(),
             "one agent per host id, {kind:?}"

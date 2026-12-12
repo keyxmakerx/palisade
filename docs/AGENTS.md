@@ -111,7 +111,7 @@ It enrolls, then writes:
 
 It prints the commands that start the service; it never starts anything itself. Run it again and it changes nothing. If a file holds something else (you edited it), it stops and writes nothing; `--force` replaces it and keeps the old one as `.bak`.
 
-Options: `--init auto|systemd|openrc|none` (auto looks for `/run/systemd/system`, then OpenRC), `--clamd` (default: the distribution's usual socket, see below), `--allow` (default `scan,canaries,checks`), `--relay` (no clamd on this host, see [relay mode](#agents-without-their-own-clamd-relay-mode)), `--name`, `--bin`, and `--prefix DIR` to write under another root (for images and packages).
+Options: `--init auto|systemd|openrc|none` (auto looks for `/run/systemd/system`, then OpenRC), `--clamd` (default: the distribution's usual socket, see below), `--allow` (default `scan,canaries,checks`), `--relay` (no clamd on this host, see [relay mode](#agents-without-their-own-clamd-relay-mode)), `--name`, `--bin` (the binary the service runs: it must be owned by root, not writable by group or others, and not under `/tmp`, `/var/tmp`, `/dev/shm` or a home folder; `/usr/local/bin` is the place), and `--prefix DIR` to write under another root (for images and packages).
 
 Without `--code-file` it only writes the service files. Enroll later with:
 
@@ -122,7 +122,7 @@ sudo palisade agent enroll --server https://SERVER:8080 --code-file enroll-code 
 
 ### systemd
 
-The unit runs the agent as a throwaway user (`DynamicUser=yes`) with no capabilities, `NoNewPrivileges`, `ProtectSystem=strict`, home folders read-only, the scan roots in `ReadOnlyPaths`, a private `/tmp`, a system call filter and `MemoryMax=512M`. systemd hands the root-owned token to the service as a credential (`LoadCredential`), so the token file never has to be readable by the agent's user. State lives in `/var/lib/palisade-agent`.
+The unit runs the agent as a throwaway user (`DynamicUser=yes`) with no capabilities, `NoNewPrivileges`, `ProtectSystem=strict`, home folders read-only, the scan roots in `ReadOnlyPaths`, a private `/tmp`, a system call filter and `MemoryMax=512M`. systemd hands the root-owned token to the service as a credential (`LoadCredential`), so the token file never has to be readable by the agent's user. systemd before 247 (RHEL 8, Ubuntu 20.04) has no credentials: there the installer (it reads `systemctl --version`) writes a unit whose root-run `ExecStartPre` copies the token into the service's own `/run/palisade-agent` at mode 0600. State lives in `/var/lib/palisade-agent`.
 
 ```sh
 sudo systemctl daemon-reload && sudo systemctl enable --now palisade-agent
@@ -231,10 +231,16 @@ On Alpine without `sudo`, use `doas` or a root shell.
 
 ## Enrolling the same host again
 
-Each agent remembers a host id: a hash of `/etc/machine-id` on a normal host, or a random id kept next to the token (`host_id`) in a container. Enrolling again with the same host id finds the existing agent:
+Each agent remembers a host id: a hash of `/etc/machine-id` on a normal host, or a random id kept next to the token (`host_id`) in a container. At its first enrollment it also makes a random host secret and keeps it next to the host id (`host_secret`, mode 0600); the server keeps only its hash. Enrolling again with the same host id finds the existing agent:
 
 - Without `--force` the server answers that the host is already enrolled, and no use of the code is spent. Keep the token you have.
-- With `--force` the agent gets a new token and the old one stops working. The server refuses this while the old agent is still connected, so stop it first and wait two minutes.
+- With `--force` the agent gets a new token and the old one stops working, but only if it sends the same host secret. The host id alone is not proof: local users can read `/etc/machine-id` and cloned machines share it. The server also refuses while the old agent is still connected (stop it first and wait two minutes) and for a disabled agent.
+- If the host lost its `host_secret`, or the agent enrolled with a version before host secrets, use **Re-enroll code** on the agent's row in **Admin > Agents** (it needs a fresh confirmation). That code works once, only for that agent, and records the host's new secret.
+- If the answer to an enrollment was lost (a dropped connection), the agent may simply try again with the same code: while the new agent has not connected yet, the same host id and host secret get a fresh token and no other use is spent.
+
+### Enrollment request
+
+`POST /agent/v1/enroll` takes JSON: `code` (the part before the dot), `host_id` (16 to 64 letters, digits, `-` or `_`), and optionally `name`, `version`, `protocol`, `force` and `host_secret` (32 to 128 characters from the code's alphabet: letters, digits, `-` and `_`). It answers 201 with `agent_id`, `name`, `token` and `allow`; 401 for a wrong, expired, used-up or revoked code; 409 when the host is already enrolled or its agent is still connected; 403 when a forced re-enrollment is refused (wrong or missing host secret, disabled agent), with a `message` that says what to do.
 
 ## When an agent does not show up
 

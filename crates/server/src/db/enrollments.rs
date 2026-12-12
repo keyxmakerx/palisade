@@ -42,6 +42,8 @@ pub struct Enrollment {
     pub created_at: i64,
     pub last_used_at: Option<i64>,
     pub revoked_at: Option<i64>,
+    /// Made from an agent's row: only re-enrolls that agent, never makes a new one.
+    pub agent_id: Option<i64>,
 }
 
 impl Enrollment {
@@ -71,6 +73,8 @@ pub struct NewEnrollment<'a> {
     pub allow_hint: Option<&'a str>,
     pub created_by: &'a str,
     pub created_by_id: Option<&'a str>,
+    /// Bind the code to this agent (re-enrollment only).
+    pub agent_id: Option<i64>,
 }
 
 /// The secret part of a code (`pal_enroll_...`), without any `.fingerprint`.
@@ -113,6 +117,7 @@ fn from_row(r: &AnyRow) -> Result<Enrollment, DbError> {
         created_at: r.try_get("created_at")?,
         last_used_at: r.try_get("last_used_at")?,
         revoked_at: r.try_get("revoked_at")?,
+        agent_id: r.try_get("agent_id")?,
     })
 }
 
@@ -120,7 +125,7 @@ macro_rules! select {
     ($tail:literal) => {
         concat!(
             "SELECT id, code_hash, prefix, uses_total, uses_left, expires_at, name, allow_hint, ",
-            "created_by, created_by_id, created_at, last_used_at, revoked_at FROM agent_enrollments ",
+            "created_by, created_by_id, created_at, last_used_at, revoked_at, agent_id FROM agent_enrollments ",
             $tail
         )
     };
@@ -143,7 +148,7 @@ impl Db {
         let hash = hash_secret(&secret);
         sqlx::query(self.sql(
             "INSERT INTO agent_enrollments (code_hash, prefix, uses_total, uses_left, expires_at, name, \
-             allow_hint, created_by, created_by_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             allow_hint, created_by, created_by_id, created_at, agent_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         ))
         .bind(&hash)
         .bind(&prefix)
@@ -155,6 +160,7 @@ impl Db {
         .bind(e.created_by)
         .bind(e.created_by_id)
         .bind(now)
+        .bind(e.agent_id)
         .execute(self.pool())
         .await?;
         let row = sqlx::query(self.sql(select!("WHERE code_hash = ?")))

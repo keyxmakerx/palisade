@@ -648,6 +648,7 @@ pub async fn create_enrollment(
             allow: req.allow.as_deref(),
             created_by: &by,
             created_by_id: creator_id.as_deref(),
+            agent_id: None,
         },
     )
     .await;

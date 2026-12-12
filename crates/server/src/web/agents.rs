@@ -29,6 +29,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/admin/agents/{id}/delete", post(delete))
         .route("/admin/agents/{id}/rename", post(rename))
         .route("/admin/agents/{id}/relay", post(relay))
+        .route("/admin/agents/{id}/reenroll-code", post(reenroll_code))
         .route("/admin/agents/enrollments", post(create_code))
         .route("/admin/agents/enrollments/{id}/revoke", post(revoke_code))
 }
@@ -169,6 +170,8 @@ pub struct CodeReveal {
     install: String,
     /// One line that only fetches a token.
     enroll: String,
+    /// Made from an agent's row: re-enrolls only that agent.
+    for_agent: Option<String>,
 }
 
 async fn page(State(st): State<Arc<AppState>>, auth: Auth, headers: HeaderMap) -> Response {
@@ -908,15 +911,23 @@ async fn relay(
 // ---- enrollment codes ----
 
 /// The ready commands for a new code. The code itself only ever goes into a file.
-fn code_reveal(code: String, e: &crate::db::enrollments::Enrollment, c: &Choices) -> CodeReveal {
+fn code_reveal(
+    code: String,
+    e: &crate::db::enrollments::Enrollment,
+    c: &Choices,
+    for_agent: Option<&str>,
+) -> CodeReveal {
     let https = c.server.starts_with("https://");
     let pinned = code.contains('.');
     let roots = &c.folder;
-    let name = e
+    let mut name = e
         .name
         .as_deref()
         .map(|n| format!(" --name {n}"))
         .unwrap_or_default();
+    if for_agent.is_some() {
+        name.push_str(" --force");
+    }
     CodeReveal {
         expires: fmt_ts(e.expires_at),
         uses: e.uses_total,
@@ -933,6 +944,7 @@ fn code_reveal(code: String, e: &crate::db::enrollments::Enrollment, c: &Choices
             c.server
         ),
         code,
+        for_agent: for_agent.map(str::to_owned),
     }
 }
 
@@ -994,6 +1006,7 @@ async fn create_code(
             allow: Some(&allow),
             created_by: &me.username,
             created_by_id: Some(&me.id),
+            agent_id: None,
         },
     )
     .await;
@@ -1012,9 +1025,88 @@ async fn create_code(
                 ),
             )
             .await;
-            let reveal = code_reveal(code, &e, &choices);
+            let reveal = code_reveal(code, &e, &choices, None);
             let mut nav = Nav::new("agents", &s, &me);
             nav.success = Some("Enrollment code made. Copy it now: it is shown only once.".into());
+            show(&st, &headers, nav, &s, &me, None, Some(reveal)).await
+        }
+        Err(m) => result(&st, &s, &me, Some(m), None, None).await,
+    }
+}
+
+/// A one-use code that re-enrolls only this agent: for a host that lost its host
+/// secret, or an agent enrolled before host secrets existed. It mints a token, so it
+/// needs a fresh confirmation like any code.
+async fn reenroll_code(
+    State(st): State<Arc<AppState>>,
+    auth: Auth,
+    info: RequestInfo,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(f): Form<ActionForm>,
+) -> Response {
+    let (s, me) = match admin_post(auth, f.csrf.as_deref()) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let Ok(Some(a)) = (match id.parse::<i64>() {
+        Ok(id) => st.db.agent(id).await,
+        Err(_) => Ok(None),
+    }) else {
+        return result(&st, &s, &me, Some("Unknown agent.".into()), None, None).await;
+    };
+    if !super::mfa::is_confirmed(&st, &s) {
+        return result(&st, &s, &me, Some(CONFIRM_FIRST.into()), None, None).await;
+    }
+    if !a.enabled {
+        return result(
+            &st,
+            &s,
+            &me,
+            Some(format!(
+                "{} is disabled; enable it first, then make a re-enroll code.",
+                a.name
+            )),
+            None,
+            None,
+        )
+        .await;
+    }
+    let made = crate::agent::enroll::create_code(
+        &st,
+        crate::agent::enroll::CodeRequest {
+            uses: Some(1),
+            ttl_minutes: None,
+            name: None,
+            allow: None,
+            created_by: &me.username,
+            created_by_id: Some(&me.id),
+            agent_id: Some(a.id),
+        },
+    )
+    .await;
+    match made {
+        Ok((code, e)) => {
+            audit(
+                &st,
+                &me,
+                &info,
+                "AGENT_ENROLL_CODE_CREATE",
+                format!(
+                    "{}… for re-enrolling {} (until {})",
+                    e.prefix,
+                    a.name,
+                    fmt_ts(e.expires_at)
+                ),
+            )
+            .await;
+            let mut c = Choices::defaults(server_url(&st, &headers));
+            if let Some(r) = a.roots.first().and_then(|r| clean_folder(r)) {
+                c.folder = r;
+            }
+            let reveal = code_reveal(code, &e, &c, Some(&a.name));
+            let mut nav = Nav::new("agents", &s, &me);
+            nav.success = Some("Re-enroll code made. Copy it now: it is shown only once.".into());
             show(&st, &headers, nav, &s, &me, None, Some(reveal)).await
         }
         Err(m) => result(&st, &s, &me, Some(m), None, None).await,

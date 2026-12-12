@@ -577,6 +577,8 @@ pub struct EnrollPlan {
     pub code: String,
     pub name: Option<String>,
     pub host_id: String,
+    /// The secret kept next to the host id (`host_secret`); proves a forced re-enrollment.
+    pub host_secret: Option<String>,
     pub force: bool,
     /// A pin set on this host; it must agree with the code's.
     pub pin: Option<String>,
@@ -722,6 +724,7 @@ pub async fn enroll(plan: &EnrollPlan) -> Result<Enrolled, EnrollError> {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         protocol: Some(PROTOCOL),
         force: plan.force,
+        host_secret: plan.host_secret.clone(),
     };
     let r = http.post(url).json(&req).send().await.map_err(|e| {
         let detail = error_chain(&e);
@@ -767,6 +770,13 @@ pub async fn enroll(plan: &EnrollPlan) -> Result<Enrolled, EnrollError> {
             Err(EnrollError::Refused(message(
                 &body,
                 "this host is already enrolled; keep its token, or enroll again with --force",
+            )))
+        }
+        403 => {
+            let body: serde_json::Value = r.json().await.unwrap_or_default();
+            Err(EnrollError::Refused(message(
+                &body,
+                "the server refused to enroll this host again; ask an admin for a Re-enroll code from the agent's row",
             )))
         }
         426 => Err(EnrollError::Refused(
@@ -862,6 +872,27 @@ pub fn host_id(dir: &std::path::Path, machine_id: &std::path::Path) -> anyhow::R
     write_atomic(&file, format!("{id}\n").as_bytes(), 0o600)
         .map_err(|e| anyhow::anyhow!("cannot save the host id in {}: {e}", file.display()))?;
     Ok(id)
+}
+
+/// This host's enrollment secret: kept in `dir/host_secret` (0600, next to `host_id` and
+/// the token), made at random the first time. The server keeps only its hash and asks for
+/// it before it replaces this host's agent. A file that exists but cannot be read is an
+/// error, never replaced: a new secret would lock this host out of its own agent.
+pub fn host_secret(dir: &std::path::Path) -> anyhow::Result<String> {
+    let file = dir.join("host_secret");
+    match std::fs::read_to_string(&file) {
+        Ok(s) if super::enroll::valid_host_secret(s.trim()) => return Ok(s.trim().to_owned()),
+        Ok(_) => anyhow::bail!(
+            "{} does not hold a host secret; remove it to make a new one (the server then needs a Re-enroll code from the agent's row)",
+            file.display()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => anyhow::bail!("cannot read the host secret in {}: {e}", file.display()),
+    }
+    let secret = crate::auth::token::random_secret();
+    write_atomic(&file, format!("{secret}\n").as_bytes(), 0o600)
+        .map_err(|e| anyhow::anyhow!("cannot save the host secret in {}: {e}", file.display()))?;
+    Ok(secret)
 }
 
 /// This host's name, cut to what an agent name allows.
@@ -982,6 +1013,7 @@ async fn self_enroll(cfg: &mut Config) -> anyhow::Result<()> {
         code,
         name: cfg.agent_name.clone().or_else(host_name),
         host_id: host_id(&dir, std::path::Path::new("/etc/machine-id"))?,
+        host_secret: Some(host_secret(&dir)?),
         force: false,
         pin: configured_pin(cfg)?,
         ca_file: cfg.agent_ca_file.clone(),
