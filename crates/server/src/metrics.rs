@@ -133,15 +133,20 @@ fn failure_reason(message: &str) -> &'static str {
 impl Metrics {
     /// Count a finished job. `seconds` is run time, excluding queue time.
     pub fn record(&self, job: &jobs::Job, o: &jobs::Outcome, seconds: Option<f64>) {
+        self.record_kind(&job.kind, o, seconds);
+    }
+
+    /// [`Metrics::record`] for a scan of `job_kind` that has no job (most app scans).
+    pub fn record_kind(&self, job_kind: &str, o: &jobs::Outcome, seconds: Option<f64>) {
         let Ok(mut c) = self.counters.lock() else {
             return;
         };
-        let kind = job.kind.to_ascii_lowercase();
+        let kind = job_kind.to_ascii_lowercase();
         *c.scans
             .entry((kind.clone(), o.verdict.to_ascii_lowercase()))
             .or_default() += 1;
         *c.completed
-            .entry((job.kind.clone(), o.verdict.to_owned()))
+            .entry((job_kind.to_owned(), o.verdict.to_owned()))
             .or_default() += 1;
         if o.verdict == jobs::VIRUS_FOUND {
             c.detections += 1;
@@ -272,13 +277,13 @@ fn num(v: Option<f64>) -> String {
     }
 }
 
-struct Out(String);
+pub(crate) struct Out(pub(crate) String);
 
 impl Out {
-    fn head(&mut self, name: &str, kind: &str, help: &str) {
+    pub(crate) fn head(&mut self, name: &str, kind: &str, help: &str) {
         let _ = writeln!(self.0, "# HELP {name} {help}\n# TYPE {name} {kind}");
     }
-    fn line(&mut self, name: &str, labels: &[(&str, &str)], v: &str) {
+    pub(crate) fn line(&mut self, name: &str, labels: &[(&str, &str)], v: &str) {
         self.0.push_str(name);
         if !labels.is_empty() {
             self.0.push('{');
@@ -532,6 +537,7 @@ pub async fn render(st: &AppState) -> String {
         }
     }
     agent_gauges(st, &mut o).await;
+    crate::appscan::metrics(st, &mut o);
     o.head(
         "clamav_clamd_endpoint_info",
         "gauge",

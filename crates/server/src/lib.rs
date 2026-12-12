@@ -9,6 +9,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod agent;
 pub mod api;
 pub mod app;
+pub mod appscan;
 pub mod auth;
 pub mod canary;
 pub mod cancel;

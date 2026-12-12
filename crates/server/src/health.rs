@@ -230,6 +230,16 @@ fn relay_blocked_text(code: &str) -> &'static str {
     }
 }
 
+/// An app that uses this server as its clamd (shared clamd for apps).
+#[derive(Debug, Clone)]
+pub struct AppObs {
+    pub id: i64,
+    pub name: String,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub last_seen_at: Option<i64>,
+}
+
 /// Everything the checks read, gathered once.
 #[derive(Debug, Clone, Default)]
 pub struct Inputs {
@@ -247,6 +257,10 @@ pub struct Inputs {
     pub server_version: String,
     /// The endpoint relay agents' files go to (RELAY_ENDPOINT or the default), by name.
     pub relay_endpoint: Option<String>,
+    /// Apps using the shared clamd listener, whether it is on, and APP_CLAMD_SILENT_DAYS.
+    pub apps: Vec<AppObs>,
+    pub app_listener: bool,
+    pub app_silent_days: u64,
 }
 
 impl Inputs {
@@ -393,6 +407,22 @@ pub async fn gather(st: &AppState, now: i64) -> Inputs {
         runs,
         schedules,
         server_version: crate::VERSION.to_owned(),
+        apps: st
+            .db
+            .list_apps()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| AppObs {
+                id: a.id,
+                name: a.name,
+                enabled: a.enabled,
+                created_at: a.created_at,
+                last_seen_at: a.last_seen_at,
+            })
+            .collect(),
+        app_listener: st.cfg.app_clamd_listen.is_some(),
+        app_silent_days: st.cfg.app_clamd_silent_days,
         relay_endpoint: match st.cfg.relay_endpoint.as_deref().map(str::trim) {
             Some(n) if !n.is_empty() => Some(n.to_owned()),
             _ => st
@@ -872,6 +902,66 @@ fn run_checks(i: &Inputs, out: &mut Vec<Check>) {
     }
 }
 
+/// Apps that use this server as their clamd: informational, never a failure.
+/// An app silent for APP_CLAMD_SILENT_DAYS may have lost its settings, so it needs a look.
+fn app_checks(i: &Inputs, now: i64, out: &mut Vec<Check>) {
+    let limit = i64::try_from(i.app_silent_days)
+        .unwrap_or(365)
+        .saturating_mul(DAY);
+    for a in i.apps.iter().filter(|a| a.enabled) {
+        let key = format!("app:{}", a.id);
+        let c = if !i.app_listener {
+            Check::new(
+                key,
+                "app",
+                &a.name,
+                Level::Warn,
+                "The listener for apps is off (APP_CLAMD_LISTEN is not set), so this app cannot send its files here.",
+            )
+            .fix("/admin/apps")
+        } else {
+            match a.last_seen_at {
+                Some(t) if limit == 0 || now - t <= limit => Check::new(
+                    key,
+                    "app",
+                    &a.name,
+                    Level::Ok,
+                    format!("Last request {} ago.", ago(now, t)),
+                ),
+                Some(t) => Check::new(
+                    key,
+                    "app",
+                    &a.name,
+                    Level::Warn,
+                    format!(
+                        "No request in {}: check that the app still points at this server.",
+                        ago(now, t)
+                    ),
+                )
+                .since(Some(t))
+                .fix(format!("/admin/apps/{}", a.id)),
+                None if limit > 0 && now - a.created_at > limit => Check::new(
+                    key,
+                    "app",
+                    &a.name,
+                    Level::Warn,
+                    "Never sent a request since it was added: check its clamd host and port, and its address in Admin > Apps.",
+                )
+                .since(Some(a.created_at))
+                .fix(format!("/admin/apps/{}", a.id)),
+                None => Check::new(
+                    key,
+                    "app",
+                    &a.name,
+                    Level::Ok,
+                    "Waiting for its first request.",
+                ),
+            }
+        };
+        out.push(c);
+    }
+}
+
 /// Every check, from `Inputs` alone.
 pub fn compute(i: &Inputs, now: i64) -> Vec<Check> {
     let mut out = Vec::new();
@@ -884,6 +974,7 @@ pub fn compute(i: &Inputs, now: i64) -> Vec<Check> {
     }
     agent_checks(i, now, &mut out);
     run_checks(i, &mut out);
+    app_checks(i, now, &mut out);
     out
 }
 
@@ -1953,6 +2044,42 @@ mod tests {
         assert!(a.force_down("clamd:y", NOW));
         assert!(!a.force_down("clamd:y", NOW + 1), "already alerted");
         assert_eq!(a.observe("clamd:y", true, NOW + 2, 5 * MIN), None);
+    }
+
+    #[test]
+    fn silent_apps_need_a_look_but_never_fail() {
+        let mut i = healthy();
+        i.app_listener = true;
+        i.app_silent_days = 7;
+        let app = |id: i64, seen: Option<i64>, created: i64| AppObs {
+            id,
+            name: format!("app{id}"),
+            enabled: true,
+            created_at: created,
+            last_seen_at: seen,
+        };
+        i.apps = vec![
+            app(1, Some(NOW - DAY), NOW - 30 * DAY),
+            app(2, Some(NOW - 8 * DAY), NOW - 30 * DAY),
+            app(3, None, NOW - DAY),
+            app(4, None, NOW - 9 * DAY),
+        ];
+        let c = compute(&i, NOW);
+        assert_eq!(level(&c, "app:1"), Level::Ok);
+        assert_eq!(level(&c, "app:2"), Level::Warn);
+        assert_eq!(level(&c, "app:3"), Level::Ok, "a new app gets time");
+        assert_eq!(level(&c, "app:4"), Level::Warn);
+        assert_eq!(
+            head(&i),
+            Headline::Warnings,
+            "a silent app is not a problem"
+        );
+        i.app_silent_days = 0;
+        assert!(compute(&i, NOW).iter().all(|c| c.level == Level::Ok));
+        i.app_listener = false;
+        assert_eq!(level(&compute(&i, NOW), "app:1"), Level::Warn);
+        i.apps[0].enabled = false;
+        assert!(!compute(&i, NOW).iter().any(|c| c.key == "app:1"));
     }
 
     #[test]

@@ -442,9 +442,17 @@ pub async fn finish_from(st: &AppState, job: &Job, status: &str, ep: &str, o: Ou
     let secs = job
         .started_at
         .map(|s| (crate::db::now_ms() - s) as f64 / 1000.0);
-    st.metrics.record(job, &o, secs);
+    // App scans are counted as they happen, clean ones too (appscan), so not again here.
+    if job.kind != crate::appscan::KIND {
+        st.metrics.record(job, &o, secs);
+    }
     crate::health::notify_job(st, job, ep, event("scan.finished", job, ep, &o)).await;
-    if stored == Stored::Saved && !o.detections.is_empty() && job.kind != crate::quarantine::KIND {
+    // An app's file never touched this server's disk: nothing to quarantine.
+    if stored == Stored::Saved
+        && !o.detections.is_empty()
+        && job.kind != crate::quarantine::KIND
+        && job.kind != crate::appscan::KIND
+    {
         crate::quarantine::auto(st, &job.id).await;
     }
     stored
