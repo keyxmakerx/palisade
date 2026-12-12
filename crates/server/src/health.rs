@@ -265,6 +265,10 @@ pub struct Inputs {
     pub updates: Vec<crate::db::updates::Stored>,
     /// UPDATES_SECURITY_WARN_DAYS.
     pub updates_warn_days: u32,
+    /// Extra signature sets, the last apply on this server's clamd, and SIGNATURES_STALE_DAYS.
+    pub sigsets: Vec<crate::sigsets::SetHealth>,
+    pub sigsets_apply: crate::sigsets::Status,
+    pub sigsets_stale_days: u64,
 }
 
 impl Inputs {
@@ -429,6 +433,9 @@ pub async fn gather(st: &AppState, now: i64) -> Inputs {
         app_silent_days: st.cfg.app_clamd_silent_days,
         updates: st.db.list_updates().await.unwrap_or_default(),
         updates_warn_days: st.cfg.updates_security_warn_days,
+        sigsets: crate::sigsets::health_of(&st.db.list_sigsets().await.unwrap_or_default()),
+        sigsets_apply: st.sigsets.status(),
+        sigsets_stale_days: st.cfg.signatures_stale_days,
         relay_endpoint: match st.cfg.relay_endpoint.as_deref().map(str::trim) {
             Some(n) if !n.is_empty() => Some(n.to_owned()),
             _ => st
@@ -982,7 +989,55 @@ pub fn compute(i: &Inputs, now: i64) -> Vec<Check> {
     run_checks(i, &mut out);
     app_checks(i, now, &mut out);
     update_checks(i, now, &mut out);
+    sigset_checks(i, now, &mut out);
     out
+}
+
+/// Extra signature sets, informational: a warning when a set has failed to update for
+/// SIGNATURES_STALE_DAYS (its previous copy stays loaded), or when this server's clamd
+/// did not take the last change. Never a failure: the official signatures still work.
+fn sigset_checks(i: &Inputs, now: i64, out: &mut Vec<Check>) {
+    let stale = i64::try_from(i.sigsets_stale_days)
+        .unwrap_or(3)
+        .saturating_mul(DAY);
+    for s in i.sigsets.iter().filter(|s| s.enabled) {
+        if let (Some(e), Some(since)) = (&s.error, s.error_since)
+            && now - since >= stale
+        {
+            out.push(
+                Check::new(
+                    format!("extra_signatures:{}", s.name),
+                    "extra_signatures",
+                    s.name.clone(),
+                    Level::Warn,
+                    format!(
+                        "Has not updated for {}: {e} The previous copy stays in use.",
+                        ago(now, since)
+                    ),
+                )
+                .since(Some(since))
+                .fix("/admin/signatures"),
+            );
+        }
+    }
+    if let (Some(e), Some(since)) = (&i.sigsets_apply.error, i.sigsets_apply.error_since) {
+        let kept = if i.sigsets_apply.rolled_back {
+            " The last good set is loaded."
+        } else {
+            ""
+        };
+        out.push(
+            Check::new(
+                "extra_signatures:clamd",
+                "extra_signatures",
+                "",
+                Level::Warn,
+                format!("clamd did not take the latest change: {e}.{kept}"),
+            )
+            .since(Some(since))
+            .fix("/admin/signatures"),
+        );
+    }
 }
 
 /// Pending OS updates, informational: a warning when security updates have waited

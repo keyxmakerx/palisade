@@ -1,0 +1,96 @@
+{% extends "shell.html" %}
+{% block title %}{{ nav.t("Extra signatures · Palisade") }}{% endblock %}
+{% block content %}
+<div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Extra signatures") }}</h1>
+<p class="page-sub">{{ nav.t("Third-party and your own signature sets for clamd: Sanesecurity, URLhaus, .ndb files or YARA rules. clamd loads them itself; Palisade checks each file, installs it, confirms clamd loaded it and counts false positives per set and per rule.") }}</p></div></div>
+{% if let Some(d) = dir %}<div class="callout callout-info mt-3" role="status"><i class="fas fa-folder-open callout-icon" aria-hidden="true"></i><div class="callout-body">{{ nav.t("Sets go into clamd's signature folder") }} <code>{{ d }}</code>. {{ nav.t("Palisade only writes files named palisade-*. If clamd does not load a change, the last good sets are put back.") }}</div></div>
+{% else %}<div class="callout callout-warn mt-3" role="status"><i class="fas fa-power-off callout-icon" aria-hidden="true"></i><div class="callout-body">{{ nav.t("Not set up on this server: set SIGNATURES_DIR to clamd's signature folder, shared with the clamav container (docs/SIGNATURES.md). Sets added here still reach agents that set AGENT_SIGNATURES_DIR.") }}</div></div>{% endif %}
+{% include "_confirm.html" %}
+<details class="card add-panel mt-3" id="add-set"{% if sets.is_empty() || nav.error.is_some() %} open{% endif %}>
+<summary class="card-head"><h2 class="card-title"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Add a set") }}</h2><span class="card-sub">{{ nav.t("From an https:// URL, checked again every") }} {{ update_hours }} h, {{ nav.t("or a file you upload.") }}</span><i class="fas fa-chevron-down add-panel-chevron" aria-hidden="true"></i></summary>
+<div class="card-body">
+{% if can_add %}<form method="post" action="/admin/signatures/add" enctype="multipart/form-data" class="form-stack">
+<input type="hidden" name="_csrf" value="{{ nav.csrf }}">
+<div class="form-grid">
+<div class="field"><label class="form-label" for="sn">{{ nav.t("Name") }}</label><input class="form-control" id="sn" name="name" required maxlength="64" placeholder="My YARA rules" autocomplete="off"></div>
+<div class="field"><label class="form-label" for="sk">{{ nav.t("Type") }}</label><select class="form-select" id="sk" name="kind"><option value="auto">{{ nav.t("From the file name") }}</option>{% for (k, label) in kinds %}<option value="{{ k }}">{{ label }}</option>{% endfor %}</select></div>
+<div class="field field-wide"><label class="form-label" for="su">{{ nav.t("URL") }}</label><input class="form-control" id="su" name="url" type="url" maxlength="2048" placeholder="https://mirror.example.org/sanesecurity/phish.ndb" spellcheck="false" aria-describedby="su-help"><div class="form-text" id="su-help">{{ nav.t("https:// only, public addresses only, no redirects to anything else. Leave empty to upload a file.") }}</div></div>
+<div class="field field-wide"><label class="form-label" for="sp">{{ nav.t("Pinned SHA-256 (optional)") }}</label><input class="form-control" id="sp" name="pin" maxlength="64" pattern="[0-9a-fA-F]{64}" spellcheck="false" autocomplete="off" aria-describedby="sp-help"><div class="form-text" id="sp-help">{{ nav.t("Only this exact file is accepted. Leave it empty for sets that change, or the next update fails.") }}</div></div>
+<div class="field field-wide"><label class="form-label" for="sf">{{ nav.t("Or a file") }}</label><input class="form-control" id="sf" name="file" type="file" accept=".ndb,.hdb,.hsb,.mdb,.msb,.ldb,.cdb,.yar,.yara" aria-describedby="sf-help"><div class="form-text" id="sf-help">{{ nav.t("At most") }} {{ max_mb }} MiB. {{ nav.t("Only signature files that add detections are accepted: never allow lists, ignore files, certificates or archives. YARA rules may not use import or include.") }}</div></div>
+</div>
+<label class="form-check"><input class="form-check-input" type="checkbox" name="enabled" value="1" checked> {{ nav.t("Turn it on now") }}</label>
+<div class="form-actions"><button class="btn btn-primary" type="submit"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Check and add") }}</button></div>
+</form>
+{% else %}<p class="text-muted mb-0">{{ nav.t("The limit is reached; remove one to add another.") }}</p>{% endif %}
+</div></details>
+<section class="card mt-3">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-layer-group" aria-hidden="true"></i> {{ nav.t("Sets") }}</h2><p class="card-sub">{{ nav.t("False positives are detections someone marked as such under Detections.") }}</p></div>
+{% if sets.is_empty() %}<div class="card-body"><div class="empty-state"><i class="fas fa-fingerprint empty-state-icon" aria-hidden="true"></i><p class="empty-state-title">{{ nav.t("No extra sets.") }}</p><p class="empty-state-text">{{ nav.t("clamd uses the official ClamAV signatures only. Add a set above, or one of the free sets below.") }}</p></div></div>
+{% else %}<div class="table-responsive"><table class="table table-sm align-middle ops-table">
+<thead><tr><th>{{ nav.t("Set") }}</th><th>{{ nav.t("Signatures") }}</th><th>{{ nav.t("Updated") }}</th><th class="text-end">{{ nav.t("Hits") }}</th><th class="text-end">{{ nav.t("False positives") }}</th><th class="text-end">{{ nav.t("FP rate") }}</th><th><span class="visually-hidden">{{ nav.t("Actions") }}</span></th></tr></thead>
+<tbody>
+{% for x in sets %}<tr{% if x.error.is_some() && x.enabled %} class="row-warn"{% endif %}>
+<td><strong>{{ x.name }}</strong> {% if x.enabled %}<span class="badge badge-ok">{{ nav.t("on") }}</span>{% else %}<span class="badge badge-muted">{{ nav.t("off") }}</span>{% endif %}<div class="small text-muted"><code>{{ x.kind }}</code> · {% if x.host.is_empty() %}{{ nav.t("uploaded") }}{% else %}<span class="text-break" title="{{ x.url }}">{{ x.host }}</span>{% if x.pinned %} · {{ nav.t("pinned") }}{% endif %}{% endif %}</div></td>
+<td class="num">{% if let Some(n) = x.rules %}{{ n }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
+<td class="small">{% if x.updated.is_empty() %}<span class="text-muted">{{ nav.t("never") }}</span>{% else %}<span class="tabular">{{ x.updated }}</span>{% endif %}{% if let Some(e) = x.error %}<div class="text-warning"><i class="fas fa-exclamation-triangle" aria-hidden="true"></i> {{ nav.t("Update failed since") }} <span class="tabular">{{ x.error_since }}</span>: {{ e }} {{ nav.t("The previous copy stays in use.") }}</div>{% endif %}</td>
+<td class="text-end num">{{ x.hits }}</td>
+<td class="text-end num">{% if x.fps > 0 %}<span class="badge badge-warn">{{ x.fps }}</span>{% else %}0{% endif %}</td>
+<td class="text-end num">{{ x.rate }}</td>
+<td><div class="row-actions">
+<form class="d-inline" method="post" action="/admin/signatures/{{ x.id }}/enabled"><input type="hidden" name="_csrf" value="{{ nav.csrf }}">{% if x.enabled %}<input type="hidden" name="enabled" value="0"><button class="btn btn-sm btn-outline-secondary" type="submit">{{ nav.t("Turn off") }}</button>{% else %}<input type="hidden" name="enabled" value="1"><button class="btn btn-sm btn-outline-secondary" type="submit">{{ nav.t("Turn on") }}</button>{% endif %}</form>
+{% if !x.host.is_empty() %}<form class="d-inline" method="post" action="/admin/signatures/{{ x.id }}/refresh"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-outline-secondary" type="submit"><i class="fas fa-sync-alt" aria-hidden="true"></i> {{ nav.t("Update now") }}</button></form>{% endif %}
+<details class="confirm"><summary class="btn btn-sm btn-outline-danger">{{ nav.t("Remove") }}</summary><div class="confirm-box"><p>{{ nav.t("Remove this set? clamd stops using it in a moment; its past detections stay. This can't be undone.") }}</p><form method="post" action="/admin/signatures/{{ x.id }}/delete"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-danger" type="submit">{{ nav.t("Remove set") }}</button></form></div></details>
+</div></td>
+</tr>{% endfor %}
+</tbody></table></div>{% endif %}
+</section>
+<section class="card mt-3">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-list-ol" aria-hidden="true"></i> {{ nav.t("Rules that matched") }}</h2><p class="card-sub">{{ nav.t("Detections by third-party and YARA rules. Switching a rule off writes it to a local ignore file (.ign2); the set itself is never edited.") }}</p></div>
+{% if rules.is_empty() %}<div class="card-body"><p class="text-muted mb-0">{{ nav.t("No detections by extra rules yet.") }}</p></div>
+{% else %}<div class="table-responsive"><table class="table table-sm align-middle ops-table">
+<thead><tr><th>{{ nav.t("Rule") }}</th><th>{{ nav.t("Set") }}</th><th class="text-end">{{ nav.t("Hits") }}</th><th class="text-end">{{ nav.t("False positives") }}</th><th class="text-end">{{ nav.t("FP rate") }}</th><th>{{ nav.t("Last") }}</th><th><span class="visually-hidden">{{ nav.t("Actions") }}</span></th></tr></thead>
+<tbody>
+{% for r in rules %}<tr{% if r.fps > 0 && !r.ignored %} class="row-warn"{% endif %}>
+<td><a class="sig-text text-break" href="{{ r.href }}">{{ r.signature }}</a>{% if r.ignored %} <span class="badge badge-muted">{{ nav.t("switched off") }}</span>{% endif %}</td>
+<td class="small">{% if r.set.is_empty() %}<span class="text-muted">{{ nav.t("not in any set here") }}</span>{% else %}{{ r.set }}{% endif %}</td>
+<td class="text-end num">{{ r.hits }}</td>
+<td class="text-end num">{% if r.fps > 0 %}<span class="badge badge-warn">{{ r.fps }}</span>{% else %}0{% endif %}</td>
+<td class="text-end num">{{ r.rate }}</td>
+<td class="small tabular">{{ r.last }}</td>
+<td>{% if r.known && !r.ignored %}<details class="confirm"><summary class="btn btn-sm btn-outline-warning">{{ nav.t("Disable this rule") }}</summary><div class="confirm-box"><p>{{ nav.t("clamd stops reporting this rule on every host that uses these sets. Files it alone would catch are no longer detected. You can switch it on again below.") }}</p><form method="post" action="/admin/signatures/ignore"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><input type="hidden" name="signature" value="{{ r.signature }}"><label class="form-label" for="ir-{{ loop.index }}">{{ nav.t("Why (optional)") }}</label><input class="form-control form-control-sm" id="ir-{{ loop.index }}" name="reason" maxlength="255" autocomplete="off"><button class="btn btn-sm btn-warning mt-2" type="submit">{{ nav.t("Disable rule") }}</button></form></div></details>{% endif %}</td>
+</tr>{% endfor %}
+</tbody></table></div>{% endif %}
+</section>
+{% if !ignores.is_empty() %}<section class="card mt-3">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-ban" aria-hidden="true"></i> {{ nav.t("Switched-off rules") }}</h2><p class="card-sub">{{ nav.t("Listed in palisade-ignore.ign2 next to the sets.") }}</p></div>
+<div class="table-responsive"><table class="table table-sm align-middle ops-table">
+<thead><tr><th>{{ nav.t("Rule") }}</th><th>{{ nav.t("Why") }}</th><th>{{ nav.t("By") }}</th><th>{{ nav.t("When") }}</th><th><span class="visually-hidden">{{ nav.t("Actions") }}</span></th></tr></thead>
+<tbody>
+{% for i in ignores %}<tr><td><span class="sig-text text-break">{{ i.signature }}</span></td><td class="small">{{ i.reason }}</td><td class="small">{{ i.by }}</td><td class="small tabular">{{ i.at }}</td>
+<td><form class="d-inline" method="post" action="/admin/signatures/unignore"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><input type="hidden" name="signature" value="{{ i.signature }}"><button class="btn btn-sm btn-outline-secondary" type="submit">{{ nav.t("Switch on again") }}</button></form></td></tr>{% endfor %}
+</tbody></table></div>
+</section>{% endif %}
+<section class="card mt-3">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-network-wired" aria-hidden="true"></i> {{ nav.t("Where they are loaded") }}</h2><p class="card-sub">{{ nav.t("Agents install the same sets only when their host sets AGENT_SIGNATURES_DIR.") }}</p></div>
+<div class="table-responsive"><table class="table table-sm align-middle ops-table">
+<thead><tr><th>{{ nav.t("Host") }}</th><th>{{ nav.t("State") }}</th><th>{{ nav.t("When") }}</th></tr></thead>
+<tbody>
+{% for h in hosts %}<tr{% if h.state == "failed" %} class="row-warn"{% endif %}>
+<td>{% if h.name.is_empty() %}{{ nav.t("This server") }}{% else %}{{ h.name }}{% endif %}</td>
+<td class="small">{% if h.state == "applied" %}<span class="badge badge-ok">{{ nav.t("loaded") }}</span>{% else if h.state == "failed" %}<span class="badge badge-warn">{{ nav.t("not loaded") }}</span> {{ h.detail }}{% else if h.state == "waiting" %}<span class="badge badge-muted">{{ nav.t("waiting") }}</span>{% else if h.state == "relay" %}<span class="badge badge-muted">{{ nav.t("relay") }}</span> {{ nav.t("Uses this server's clamd.") }}{% else if h.state == "off" %}<span class="badge badge-muted">{{ nav.t("off") }}</span> {{ nav.t("SIGNATURES_DIR is not set.") }}{% else %}<span class="badge badge-muted">{{ nav.t("not applied on this host") }}</span> {{ nav.t("Its AGENT_SIGNATURES_DIR is not set.") }}{% endif %}</td>
+<td class="small tabular">{{ h.at }}</td>
+</tr>{% endfor %}
+</tbody></table></div>
+</section>
+<section class="card mt-3">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-gift" aria-hidden="true"></i> {{ nav.t("Free sets") }}</h2><p class="card-sub">{{ nav.t("Added switched off; turn one on when you have read its terms. Third-party sets flag more harmless files than the official signatures.") }}</p></div>
+<div class="table-responsive"><table class="table table-sm align-middle ops-table">
+<tbody>
+{% for p in presets %}<tr>
+<td><strong>{{ p.name }}</strong><div class="small text-muted text-break"><code>{{ p.url }}</code></div></td>
+<td class="small">{% if p.vendor == "sanesecurity" %}{{ nav.t("Free signatures from Sanesecurity, mostly for mail. Check their terms at sanesecurity.com, and download at most a few times a day.") }}{% else %}{{ nav.t("abuse.ch URLhaus: malware download URLs, CC0. Check urlhaus.abuse.ch if the download fails.") }}{% endif %}</td>
+<td>{% if p.added %}<span class="badge badge-muted">{{ nav.t("added") }}</span>{% else if can_add %}<form class="d-inline" method="post" action="/admin/signatures/preset"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><input type="hidden" name="key" value="{{ p.key }}"><button class="btn btn-sm btn-outline-secondary" type="submit"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Add") }}</button></form>{% endif %}</td>
+</tr>{% endfor %}
+</tbody></table></div>
+</section>
+{% endblock %}

@@ -943,6 +943,58 @@ pub struct Config {
         global = true
     )]
     pub app_clamd_silent_days: u64,
+
+    /// Extra signatures: clamd's database folder as this server sees it (a shared volume); off when unset.
+    #[arg(long, env = "SIGNATURES_DIR", global = true)]
+    pub signatures_dir: Option<std::path::PathBuf>,
+
+    /// Extra signatures: name of the clamd endpoint that reads SIGNATURES_DIR (default: the default endpoint).
+    #[arg(long, env = "SIGNATURES_ENDPOINT", global = true)]
+    pub signatures_endpoint: Option<String>,
+
+    /// Extra signatures: largest signature file, in MiB, downloaded or uploaded.
+    #[arg(
+        long,
+        env = "SIGNATURES_MAX_MB",
+        default_value_t = 32,
+        value_parser = clap::value_parser!(u64).range(1..=256),
+        global = true
+    )]
+    pub signatures_max_mb: u64,
+
+    /// Extra signatures: hours between downloads of each set that comes from a URL.
+    #[arg(
+        long,
+        env = "SIGNATURES_UPDATE_HOURS",
+        default_value_t = 24,
+        value_parser = clap::value_parser!(u64).range(1..=168),
+        global = true
+    )]
+    pub signatures_update_hours: u64,
+
+    /// Extra signatures: days a set may fail to update before Protection status shows it.
+    #[arg(
+        long,
+        env = "SIGNATURES_STALE_DAYS",
+        default_value_t = 3,
+        value_parser = clap::value_parser!(u64).range(1..=90),
+        global = true
+    )]
+    pub signatures_stale_days: u64,
+
+    /// Extra signatures: seconds clamd may take to load new signatures before the previous ones are put back.
+    #[arg(
+        long,
+        env = "SIGNATURES_RELOAD_SECS",
+        default_value_t = 300,
+        value_parser = clap::value_parser!(u64).range(10..=3600),
+        global = true
+    )]
+    pub signatures_reload_secs: u64,
+
+    /// Agent mode: this host's clamd database folder; set it to install the extra signatures enabled on the server here too.
+    #[arg(long, env = "AGENT_SIGNATURES_DIR", global = true)]
+    pub agent_signatures_dir: Option<std::path::PathBuf>,
 }
 
 /// A comma-separated list of TCP/UDP ports; empty is an empty list.

@@ -34,15 +34,15 @@
 </aside>
 <section class="card"><div class="table-responsive">
 <table class="table table-sm align-middle table-sticky ops-table">
-<thead><tr><th>{{ nav.t("Found") }}</th><th>{{ nav.t("File") }}</th><th>{{ nav.t("Signature") }}</th><th>{{ nav.t("Type") }}</th><th>{{ nav.t("Host") }}</th>{% if nav.is_admin %}<th><span class="visually-hidden">{{ nav.t("Actions") }}</span></th>{% endif %}</tr></thead>
+<thead><tr><th>{{ nav.t("Found") }}</th><th>{{ nav.t("File") }}</th><th>{{ nav.t("Signature") }}</th><th>{{ nav.t("Type") }}</th><th>{{ nav.t("Host") }}</th>{% if nav.is_operator %}<th><span class="visually-hidden">{{ nav.t("Actions") }}</span></th>{% endif %}</tr></thead>
 <tbody>
 {% for r in rows %}<tr>
 <td class="small text-nowrap"><a href="/jobs/{{ r.job_id }}">{{ r.at }}</a></td>
 <td class="small path">{{ crate::web::wbr(r.path)|safe }}</td>
-<td>{% let sv = r.sv %}{% include "_sig.html" %}</td>
+<td>{% let sv = r.sv %}{% include "_sig.html" %}{% if r.false_positive %} <span class="badge badge-muted">{{ nav.t("False positive") }}</span>{% endif %}</td>
 <td><span class="kind">{{ r.kind }}</span></td>
 <td class="small">{{ r.host }}</td>
-{% if nav.is_admin %}<td class="text-end">{% if r.kind != "APP" %}<form class="d-inline" method="post" action="/admin/quarantine"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><input type="hidden" name="detection" value="{{ r.id }}"><button class="btn btn-sm btn-outline-secondary" type="submit" title="{{ nav.t("Move this file into quarantine if clamd still finds it infected") }}"><i class="fas fa-box" aria-hidden="true"></i> {{ nav.t("quarantine") }}</button></form>{% endif %}</td>{% endif %}
+{% if nav.is_operator %}<td class="text-end"><div class="row-actions"><form class="d-inline" method="post" action="/detections/{{ r.id }}/false-positive"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><input type="hidden" name="back" value="/detections?{{ query_string }}">{% if r.false_positive %}<input type="hidden" name="fp" value="0"><button class="btn btn-sm btn-outline-secondary" type="submit" title="{{ nav.t("Count it as a real detection again") }}">{{ nav.t("Not a false positive") }}</button>{% else %}<input type="hidden" name="fp" value="1"><button class="btn btn-sm btn-outline-secondary" type="submit" title="{{ nav.t("Count this detection as a false positive for its rule; the file is not touched") }}"><i class="fas fa-flag" aria-hidden="true"></i> {{ nav.t("False positive") }}</button>{% endif %}</form>{% if nav.is_admin && r.kind != "APP" %}<form class="d-inline" method="post" action="/admin/quarantine"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><input type="hidden" name="detection" value="{{ r.id }}"><button class="btn btn-sm btn-outline-secondary" type="submit" title="{{ nav.t("Move this file into quarantine if clamd still finds it infected") }}"><i class="fas fa-box" aria-hidden="true"></i> {{ nav.t("quarantine") }}</button></form>{% endif %}</div></td>{% endif %}
 </tr>{% else %}<tr><td colspan="6"><div class="empty-state empty-state-sm"><i class="fas fa-shield-alt empty-state-icon" aria-hidden="true"></i><p class="empty-state-text">{{ nav.t("No detections match. That's good news.") }}</p></div></td></tr>{% endfor %}
 </tbody></table></div>
 {% if pages > 1 %}<nav aria-label="{{ nav.t("Pages") }}" class="pager">

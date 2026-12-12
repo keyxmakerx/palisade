@@ -37,6 +37,7 @@ pub mod scan;
 pub mod schedule;
 pub mod settings;
 pub mod signature;
+pub mod sigsets;
 pub mod timefmt;
 pub mod timeline;
 pub mod tls;

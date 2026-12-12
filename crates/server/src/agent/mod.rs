@@ -295,6 +295,13 @@ impl FromRequestParts<Arc<AppState>> for Caller {
     }
 }
 
+impl Caller {
+    /// The agent this request comes from.
+    pub fn agent(&self) -> &Agent {
+        &self.agent
+    }
+}
+
 /// The first characters of a presented token, as the Agents page shows them; never the whole token.
 fn token_prefix(secret: &str) -> String {
     secret
@@ -374,6 +381,9 @@ async fn poll(
     if let Some(u) = req.host_checks.clone() {
         st.host_units.set(Some(c.agent.id), u.cleaned());
     }
+    if let Some(r) = req.signatures.clone() {
+        st.sigsets.note_agent(c.agent.id, r);
+    }
     if let Some(u) = req.updates.clone() {
         let u = u.cleaned();
         crate::updates::log(&u, Some(&c.agent.name));
@@ -430,7 +440,11 @@ async fn poll(
             canaries,
             cancel,
             relay: grant,
-            features: vec![proto::FEATURE_UPDATES.to_owned()],
+            features: vec![
+                proto::FEATURE_UPDATES.to_owned(),
+                proto::FEATURE_SIGNATURES.to_owned(),
+            ],
+            signatures: st.sigsets.current_hash(),
         }),
     )
         .into_response()

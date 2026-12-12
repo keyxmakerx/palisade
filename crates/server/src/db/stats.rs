@@ -24,6 +24,8 @@ pub struct DetectionRow {
     pub agent_id: Option<i64>,
     /// SHA-256 of the file, when Palisade streamed its bytes (uploads, relay).
     pub sha256: Option<String>,
+    /// `false_positive` when someone marked it so.
+    pub triage: Option<String>,
 }
 
 /// Filters shared by the Detections page and its facet counts.
@@ -198,7 +200,7 @@ impl Db {
         limit: i64,
     ) -> Result<Vec<DetectionRow>, DbError> {
         let q = sqlx::query(self.sql(filtered!(
-            "SELECT id, job_id, found_at, path, signature, kind, endpoint_id, agent_id, sha256 FROM detections",
+            "SELECT id, job_id, found_at, path, signature, kind, endpoint_id, agent_id, sha256, triage FROM detections",
             "ORDER BY found_at DESC, id DESC LIMIT ? OFFSET ?"
         )));
         let rows = bind_filter!(q, f)
@@ -218,6 +220,7 @@ impl Db {
                     endpoint_id: r.try_get("endpoint_id")?,
                     agent_id: r.try_get("agent_id")?,
                     sha256: r.try_get("sha256")?,
+                    triage: r.try_get("triage")?,
                 })
             })
             .collect()
