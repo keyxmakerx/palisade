@@ -123,6 +123,8 @@ With `APP_CLAMD_LISTEN` set, Palisade speaks the clamd protocol to apps such as 
 
 - The check is read-only. It runs the host's package manager from a fixed path with fixed arguments, no shell, a cleared environment (`LANG=C`), a 2-minute timeout and an 8 MiB output cap. It never refreshes the index or changes a package.
 - Running as root it starts no package manager; it reads the apt files itself or reports nothing.
+- On Linux the package manager gets none of the agent's ambient capabilities (a relay unit's `CAP_DAC_READ_SEARCH`), runs from `/` in its own process group, and is the first process killed when memory runs short; its whole group is killed on a timeout. The agent unit has `OOMPolicy=continue`, so that kill never stops the agent.
+- The package list (names and versions) shows on Coverage to operators and admins; viewers see the counts only.
 - An agent sends the result only to a server that asks for it. The server clips every field and drops a result it cannot read without failing the heartbeat.
 - `agent install --refresh-updates` is off by default. It adds a daily root job that runs one fixed index-refresh command and installs nothing.
 
