@@ -66,7 +66,7 @@ impl Level {
 pub struct Check {
     /// Stable id, e.g. `clamd:default` or `agent:3`.
     pub key: String,
-    /// clamd, signatures, coverage, eicar, agent, agent_version or last_run.
+    /// clamd, signatures, coverage, eicar, agent, agent_version, last_run or updates.
     pub kind: &'static str,
     /// The endpoint, folder, host or schedule it is about.
     pub subject: String,
@@ -247,6 +247,10 @@ pub struct Inputs {
     pub server_version: String,
     /// The endpoint relay agents' files go to (RELAY_ENDPOINT or the default), by name.
     pub relay_endpoint: Option<String>,
+    /// The latest pending-updates check of each host.
+    pub updates: Vec<crate::db::updates::Stored>,
+    /// UPDATES_SECURITY_WARN_DAYS.
+    pub updates_warn_days: u32,
 }
 
 impl Inputs {
@@ -393,6 +397,8 @@ pub async fn gather(st: &AppState, now: i64) -> Inputs {
         runs,
         schedules,
         server_version: crate::VERSION.to_owned(),
+        updates: st.db.list_updates().await.unwrap_or_default(),
+        updates_warn_days: st.cfg.updates_security_warn_days,
         relay_endpoint: match st.cfg.relay_endpoint.as_deref().map(str::trim) {
             Some(n) if !n.is_empty() => Some(n.to_owned()),
             _ => st
@@ -884,7 +890,97 @@ pub fn compute(i: &Inputs, now: i64) -> Vec<Check> {
     }
     agent_checks(i, now, &mut out);
     run_checks(i, &mut out);
+    update_checks(i, now, &mut out);
     out
+}
+
+/// Pending OS updates, informational: a warning when security updates have waited
+/// longer than UPDATES_SECURITY_WARN_DAYS or the package index is that old; never a
+/// failure. Hosts where updates cannot be read, and reports older than two days
+/// (an agent away is its own check), get no row.
+pub fn update_check(
+    u: &crate::db::updates::Stored,
+    subject: &str,
+    warn_days: u32,
+    now: i64,
+) -> Option<Check> {
+    let s = &u.snapshot;
+    if s.state != crate::updates::OK || now - u.checked_at > 2 * DAY {
+        return None;
+    }
+    let key = format!(
+        "updates:{}",
+        u.agent_id
+            .map_or_else(|| "server".to_owned(), |id| id.to_string())
+    );
+    let warn_ms = i64::from(warn_days) * DAY;
+    let sec = s.security.unwrap_or(0);
+    if sec > 0
+        && let Some(since) = u.security_since
+        && now - since > warn_ms
+    {
+        return Some(
+            Check::new(
+                key,
+                "updates",
+                subject,
+                Level::Warn,
+                format!(
+                    "{sec} security update(s) have waited {}: install them with the host's package manager.",
+                    ago(now, since)
+                ),
+            )
+            .since(Some(since))
+            .fix("/coverage#updates"),
+        );
+    }
+    if let Some(at) = u.index_at()
+        && now - at > warn_ms
+    {
+        return Some(
+            Check::new(
+                key,
+                "updates",
+                subject,
+                Level::Warn,
+                format!(
+                    "The package index was last refreshed {} ago, so pending updates may be missing: refresh it (apt update, dnf makecache, ...) or install the agent with --refresh-updates.",
+                    ago(now, at)
+                ),
+            )
+            .since(Some(at))
+            .fix("/coverage#updates"),
+        );
+    }
+    let text = match (s.pending, s.security) {
+        (0, _) => "Up to date.".to_owned(),
+        (n, Some(0)) => format!("{n} update(s) waiting, none for security."),
+        (n, Some(k)) => format!("{n} update(s) waiting, {k} for security."),
+        (n, None) => format!(
+            "{n} update(s) waiting; {} does not say which fix security problems.",
+            s.manager
+        ),
+    };
+    Some(Check::new(key, "updates", subject, Level::Ok, text))
+}
+
+fn update_checks(i: &Inputs, now: i64, out: &mut Vec<Check>) {
+    for u in &i.updates {
+        let subject = match u.agent_id {
+            None => String::new(),
+            Some(id) => match i
+                .agents
+                .iter()
+                .find(|o| o.agent.id == id && o.agent.enabled)
+            {
+                Some(o) => o.agent.name.clone(),
+                None => continue,
+            },
+        };
+        if let Some(c) = update_check(u, &subject, i.updates_warn_days, now) {
+            out.push(c);
+        }
+    }
 }
 
 /// The protection status, cheap enough for every dashboard load.
@@ -1971,5 +2067,86 @@ mod tests {
         let e = health_event("health.agent_offline", "nas", "x");
         assert_eq!(title(&e), "Agent nas offline");
         assert!(e.is_alert());
+    }
+
+    fn upd(
+        state: &str,
+        pending: u32,
+        security: Option<u32>,
+        since: Option<i64>,
+        index_days: Option<u64>,
+    ) -> crate::db::updates::Stored {
+        crate::db::updates::Stored {
+            agent_id: Some(1),
+            snapshot: crate::updates::Snapshot {
+                state: state.into(),
+                manager: "apt".into(),
+                pending,
+                security,
+                index_age_secs: index_days.map(|d| d * 86_400),
+                ..Default::default()
+            },
+            checked_at: NOW - MIN,
+            security_since: since,
+        }
+    }
+
+    #[test]
+    fn pending_updates_are_informational() {
+        let c = update_check(
+            &upd("ok", 3, Some(1), Some(NOW - 2 * DAY), Some(1)),
+            "nas",
+            7,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!((c.kind, c.level), ("updates", Level::Ok));
+        assert!(c.reason.contains("1 for security"), "{c:?}");
+        // Security updates waiting longer than the setting: a warning, never a failure.
+        let c = update_check(
+            &upd("ok", 3, Some(1), Some(NOW - 8 * DAY), Some(1)),
+            "nas",
+            7,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(c.level, Level::Warn);
+        assert_eq!(c.fix, "/coverage#updates");
+        // An old index hides updates: warn about that.
+        let c = update_check(&upd("ok", 0, Some(0), None, Some(30)), "nas", 7, NOW).unwrap();
+        assert_eq!(c.level, Level::Warn);
+        assert!(c.reason.contains("package index"), "{c:?}");
+        // A manager that cannot tell security updates apart stays OK.
+        let c = update_check(&upd("ok", 5, None, None, Some(1)), "nas", 7, NOW).unwrap();
+        assert_eq!(c.level, Level::Ok);
+        // Hosts that cannot be read, and old reports, get no row at all.
+        for s in ["unsupported", "container", "error", "no_index"] {
+            assert!(update_check(&upd(s, 0, None, None, None), "nas", 7, NOW).is_none());
+        }
+        let mut old = upd("ok", 3, Some(3), Some(NOW - 30 * DAY), Some(1));
+        old.checked_at = NOW - 3 * DAY;
+        assert!(update_check(&old, "nas", 7, NOW).is_none());
+    }
+
+    #[test]
+    fn update_rows_follow_enabled_agents_and_keep_the_headline_off_problem() {
+        let mut i = healthy();
+        i.updates_warn_days = 7;
+        i.updates = vec![upd("ok", 3, Some(2), Some(NOW - 9 * DAY), Some(1))];
+        // Agent 1 unknown: no row.
+        assert!(compute(&i, NOW).iter().all(|c| c.kind != "updates"));
+        i.agents = vec![agent(1, Some(NOW - MIN), "1.0.0")];
+        let c = compute(&i, NOW);
+        assert_eq!(level(&c, "updates:1"), Level::Warn);
+        // Never a failure: the rows only ever add warnings.
+        assert!(
+            c.iter()
+                .filter(|c| c.kind == "updates")
+                .all(|c| c.level != Level::Fail)
+        );
+        let mut server = upd("ok", 0, Some(0), None, Some(1));
+        server.agent_id = None;
+        i.updates = vec![server];
+        assert_eq!(level(&compute(&i, NOW), "updates:server"), Level::Ok);
     }
 }

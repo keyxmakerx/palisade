@@ -60,8 +60,21 @@ pub struct PollRequest {
     pub relay: bool,
     /// Pending OS updates on this host, sent after each check and only to a server that
     /// lists [`FEATURE_UPDATES`]. Older agents omit it; older servers ignore it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// A snapshot this server cannot read is dropped, never the heartbeat with it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_updates"
+    )]
     pub updates: Option<crate::updates::Snapshot>,
+}
+
+fn lenient_updates<'de, D>(d: D) -> Result<Option<crate::updates::Snapshot>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.and_then(|v| serde_json::from_value(v).ok()))
 }
 
 /// In [`PollResponse::features`]: this server stores pending-updates snapshots.

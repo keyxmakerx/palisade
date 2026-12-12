@@ -424,6 +424,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     spawn_clamd_wait(state.clone());
     crate::web::setup::spawn_fs_refresh(state.clone());
     crate::health::spawn(state.clone());
+    crate::updates::spawn_local(state.clone());
     let watched = state.clone();
     let app = router(state, &cfg).into_make_service_with_connect_info::<std::net::SocketAddr>();
     let scheme = if cfg.tls_enabled() { "https" } else { "http" };
