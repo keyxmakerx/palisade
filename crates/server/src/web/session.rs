@@ -242,6 +242,7 @@ pub async fn check_host(
         path,
         "/healthz" | "/readyz" | "/metrics" | "/actuator/prometheus"
     ) || path.starts_with("/agent/")
+        || path.starts_with("/install/")
     {
         return next.run(req).await;
     }

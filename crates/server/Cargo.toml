@@ -39,6 +39,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 webpki-roots = "1"
 url = "2"
 ring = "0.17"
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std"] }
 ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 ciborium = { version = "0.2", default-features = false, features = ["std"] }

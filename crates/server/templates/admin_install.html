@@ -1,0 +1,63 @@
+{% extends "shell.html" %}
+{% block title %}{{ nav.t("Set up a host · Palisade") }}{% endblock %}
+{% block content %}
+<p class="small mb-1"><a href="/admin/agents">{{ nav.t("Agents") }}</a> /</p>
+<h1 class="h3">{{ nav.t("Set up a host") }}</h1>
+<p class="muted">{{ nav.t("Tick what this host should run. Palisade makes one script that installs it, enrolls the host as an agent and starts it. The script carries a one-use enrollment code, never a token, and prints neither.") }}</p>
+{% include "_confirm.html" %}
+{% if let Some(r) = ready %}<div class="alert alert-success" role="alert"><strong>{{ nav.t("Run this on") }} {{ r.name }} {{ nav.t("as root:") }}</strong>
+{% if let Some(c) = r.command %}<pre class="small mt-2 mb-2 user-select-all text-wrap text-break"><code>{{ c }}</code></pre>
+<div class="small">{{ nav.t("The link works once and expires in") }} {{ r.minutes }} {{ nav.t("minutes. The command pins this server's key, so it only runs a script that came from here. Use it or the download, not both.") }}</div>
+{% else %}<div class="small mt-2">{{ nav.t("This server uses plain HTTP, so there is no one-line command: the link would carry the enrollment code unencrypted. Download the script and copy it to the host over SSH.") }}</div>{% endif %}
+<div class="mt-2"><a class="btn btn-sm btn-outline-secondary" href="{{ r.download }}">{{ nav.t("Download the script instead") }}</a> <span class="small muted">{{ nav.t("then run") }} <code>sudo bash palisade-install-{{ r.name }}.sh</code> {{ nav.t("and delete the file.") }}</span></div>
+<div class="small mt-2">{{ nav.t("When it finishes, the host shows as online on") }} <a href="/admin/agents">{{ nav.t("Agents") }}</a>.</div></div>{% endif %}
+<form method="post" action="/admin/agents/install">
+<input type="hidden" name="_csrf" value="{{ nav.csrf }}">
+<section class="card mt-3"><div class="card-body row g-3">
+<h2 class="h5 col-12 mb-0">{{ nav.t("Host") }}</h2>
+<div class="col-md-4"><label class="form-label" for="in">{{ nav.t("Agent name") }}</label><input class="form-control" id="in" name="name" required maxlength="64" pattern="[A-Za-z0-9._-]+" placeholder="{{ nav.t("backup-nas") }}" value="{{ f.name }}" autocomplete="off"></div>
+<div class="col-md-5"><label class="form-label" for="is">{{ nav.t("This server, as the host reaches it") }}</label><input class="form-control" id="is" name="server" required maxlength="300" value="{{ f.server }}" autocomplete="off"></div>
+<div class="col-md-3 d-flex flex-column justify-content-end gap-1">
+{% if can_pin %}<label class="form-check-label small"><input class="form-check-input" type="checkbox" name="pin" value="1"{% if f.pin.is_some() %} checked{% endif %}> {{ nav.t("pin this server's certificate") }}</label>{% endif %}
+{% if existing || f.update.is_some() %}<label class="form-check-label small"><input class="form-check-input" type="checkbox" name="update" value="1"{% if f.update.is_some() %} checked{% endif %}> {{ nav.t("update this agent (its host keeps its token)") }}</label>{% endif %}
+</div>
+<div class="col-12"><label class="form-check-label"><input class="form-check-input" type="checkbox" name="docker" value="1"{% if f.docker.is_some() %} checked{% endif %}> {{ nav.t("Install Docker if it is missing") }}</label> <span class="small muted">{{ nav.t("(Docker's official get.docker.com script)") }}</span></div>
+</div></section>
+<section class="card mt-3"><div class="card-body row g-3">
+<h2 class="h5 col-12 mb-0">{{ nav.t("Scanning") }}</h2>
+<div class="col-md-6"><label class="form-check-label"><input class="form-check-input" type="checkbox" name="clamav" value="1"{% if f.clamav.is_some() %} checked{% endif %}> {{ nav.t("Run ClamAV on this host") }}</label> <span class="small muted">clamav/clamav:latest</span>
+<label class="form-label small mt-2" for="ie">{{ nav.t("or an existing clamd (when unticked)") }}</label><input class="form-control form-control-sm" id="ie" name="clamd_endpoint" maxlength="300" placeholder="tcp://10.0.0.2:3310" value="{{ f.clamd_endpoint }}" autocomplete="off"></div>
+<div class="col-md-6"><label class="form-label" for="ir">{{ nav.t("Folders to scan") }}</label><textarea class="form-control form-control-sm" id="ir" name="scan_roots" rows="2" maxlength="2200" required placeholder="/data">{{ f.scan_roots }}</textarea><div class="form-text">{{ nav.t("One per line. Mounted read-only unless quarantine is on.") }}</div></div>
+<div class="col-md-6"><label class="form-label" for="it">{{ nav.t("Scan new files at once in") }}</label><textarea class="form-control form-control-sm" id="it" name="realtime" rows="2" maxlength="2200" placeholder="/data/downloads">{{ f.realtime }}</textarea><div class="form-text">{{ nav.t("Optional; inside the folders above.") }}</div></div>
+<div class="col-md-6 d-flex flex-column gap-1 justify-content-center">
+<label class="form-check-label"><input class="form-check-input" type="checkbox" name="queue" value="1"{% if f.queue.is_some() %} checked{% endif %}> {{ nav.t("Keep unsent results across restarts") }}</label>
+<label class="form-check-label"><input class="form-check-input" type="checkbox" name="quarantine" value="1"{% if f.quarantine.is_some() %} checked{% endif %}> {{ nav.t("Allow quarantine") }} <span class="small muted">{{ nav.t("(mounts the folders read-write)") }}</span></label>
+</div>
+</div></section>
+<section class="card mt-3"><div class="card-body row g-3">
+<h2 class="h5 col-12 mb-0">{{ nav.t("Intrusion detection") }}</h2>
+<div class="col-md-6 d-flex flex-column gap-2">
+<label class="form-check-label"><input class="form-check-input" type="checkbox" name="aide" value="1"{% if f.aide.is_some() %} checked{% endif %}> {{ nav.t("AIDE file integrity checks") }} <span class="small muted">{{ nav.t("(builds a first baseline; takes minutes)") }}</span></label>
+<label class="form-check-label ms-4 small"><input class="form-check-input" type="checkbox" name="baseline" value="1"{% if f.baseline.is_some() %} checked{% endif %}> {{ nav.t("let admins accept a new AIDE baseline from the UI") }}</label>
+<label class="form-check-label"><input class="form-check-input" type="checkbox" name="rkhunter" value="1"{% if f.rkhunter.is_some() %} checked{% endif %}> {{ nav.t("rkhunter rootkit checks") }}</label>
+<label class="form-check-label"><input class="form-check-input" type="checkbox" name="falco" value="1"{% if f.falco.is_some() %} checked{% endif %}> {{ nav.t("Falco runtime alerts") }} <span class="small muted">{{ nav.t("(modern eBPF, from Falco's repository)") }}</span></label>
+</div>
+<div class="col-md-6"><label class="form-label" for="ic">{{ nav.t("Canary folders") }}</label><textarea class="form-control form-control-sm" id="ic" name="canary_dirs" rows="2" maxlength="2200" placeholder="/srv/finance">{{ f.canary_dirs }}</textarea><div class="form-text">{{ nav.t("Where Palisade may place decoy files; outside the scanned folders. Add the decoys on the Canaries page.") }}</div>
+<label class="form-check-label mt-2"><input class="form-check-input" type="checkbox" name="auditd" value="1"{% if f.auditd.is_some() %} checked{% endif %}> {{ nav.t("auditd, so canary alerts name who touched the file") }}</label></div>
+</div></section>
+<section class="card mt-3"><div class="card-body row g-3">
+<h2 class="h5 col-12 mb-0">{{ nav.t("Network") }}</h2>
+<div class="col-md-6"><label class="form-check-label"><input class="form-check-input" type="checkbox" name="firewall" value="1"{% if f.firewall.is_some() %} checked{% endif %}> {{ nav.t("Firewall page for this host") }} <span class="small muted">{{ nav.t("(nftables; plans only narrow access, and each apply is confirmed)") }}</span></label><div class="form-text">{{ nav.t("Applying firewall plans also needs Advanced features turned on in Settings.") }}</div></div>
+<div class="col-md-6"><label class="form-check-label"><input class="form-check-input" type="checkbox" name="crowdsec" value="1"{% if f.crowdsec.is_some() %} checked{% endif %}> {{ nav.t("CrowdSec with its firewall bouncer") }} <span class="small muted">{{ nav.t("(from CrowdSec's repository)") }}</span></label></div>
+</div></section>
+<div class="d-flex gap-2 mt-3 mb-3">
+<button class="btn btn-outline-secondary" type="submit" name="action" value="preview">{{ nav.t("Preview the script") }}</button>
+<button class="btn btn-primary" type="submit" name="action" value="create">{{ nav.t("Create the agent and script") }}</button>
+</div>
+</form>
+{% if let Some(p) = preview %}<section class="card mt-3"><div class="card-body">
+<h2 class="h5">{{ nav.t("Script preview") }}</h2>
+<p class="small muted">{{ nav.t("Nothing was created. The real script is the same, with a one-use enrollment code filled in.") }}</p>
+<pre class="small mb-0"><code>{{ p }}</code></pre>
+</div></section>{% endif %}
+{% endblock %}

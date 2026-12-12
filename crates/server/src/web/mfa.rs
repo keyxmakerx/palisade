@@ -271,6 +271,7 @@ pub(crate) fn confirm_next(raw: &str) -> &'static str {
         "/admin/users" => "/admin/users",
         "/admin/api-tokens" => "/admin/api-tokens",
         "/admin/agents" => "/admin/agents",
+        "/admin/agents/install" => "/admin/agents/install",
         "/admin/integrations" => "/admin/integrations",
         _ => "/account/security",
     }

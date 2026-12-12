@@ -11,6 +11,7 @@ pub mod csrf;
 pub mod detections;
 pub mod endpoints;
 pub mod firewall;
+pub mod install;
 pub mod integrations;
 pub mod integrity;
 pub mod jobcancel;
@@ -72,6 +73,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(jobcancel::routes())
         .merge(tokens::routes())
         .merge(agents::routes())
+        .merge(install::routes())
         .merge(clamdconf::routes())
         .merge(schedules::routes())
         .merge(watch::routes())

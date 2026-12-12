@@ -5,7 +5,7 @@ use std::sync::Arc;
 use askama::Template;
 use axum::Router;
 use axum::extract::{Form, Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::Response;
 use axum::routing::{get, post};
 use serde::Deserialize;
@@ -366,6 +366,11 @@ fn clean_server_url(raw: &str) -> Option<String> {
 
 /// The address agents should use: AGENT_PUBLIC_URL or PUBLIC_URL when set, else what the browser used to reach us.
 fn server_url(st: &AppState, h: &HeaderMap) -> String {
+    server_url_at(st, h, None)
+}
+
+/// `server_url`, also reading the URI's authority, which HTTP/2 sends instead of a Host header.
+pub(super) fn server_url_at(st: &AppState, h: &HeaderMap, uri: Option<&Uri>) -> String {
     let tls = st.cfg.tls_enabled();
     if let Some(u) = crate::agent::enroll::configured_url(&st.cfg)
         && let Some(s) = clean_server_url(u.as_str())
@@ -376,6 +381,7 @@ fn server_url(st: &AppState, h: &HeaderMap) -> String {
     let host = h
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
+        .or_else(|| uri.and_then(|u| u.authority()).map(|a| a.as_str()))
         .filter(|v| {
             !v.is_empty()
                 && v.chars()

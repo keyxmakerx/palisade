@@ -54,6 +54,8 @@ pub struct AppState {
     pub firewalls: crate::firewall::Snapshots,
     /// Passkey confirmations in flight: challenge handle to (user, host, action, expiry).
     pub stepups: std::sync::Mutex<std::collections::HashMap<String, Stepup>>,
+    /// One-time host install scripts, in memory only.
+    pub installs: crate::install::Pending,
     /// File-system facts for the Setup page and the sign-in hint.
     pub setup_fs: crate::web::setup::FsCache,
     /// "Advanced features" (firewall writes, CrowdSec ban editing); changes live from Settings.
@@ -150,6 +152,7 @@ impl AppState {
             host_units: crate::hostchecks::States::default(),
             firewalls: crate::firewall::Snapshots::default(),
             stepups: std::sync::Mutex::default(),
+            installs: crate::install::Pending::default(),
         }
     }
 

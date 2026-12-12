@@ -94,6 +94,10 @@ With `DATABASE_URL` pointing at PostgreSQL, MySQL or MariaDB, back up that datab
 
 ## Agents
 
+The quickest way: **Admin > Agents > Set up a host**. Tick what the host should run (ClamAV, AIDE, rkhunter, auditd, Falco, CrowdSec, the firewall page, canary folders) and Palisade makes one script that installs it, enrolls the host with a one-use code and starts the agent. Run it with the one-time `curl … | sudo bash` command the page shows, which pins this server's key, or download it. The script prints no secret. Hosts need Docker on x86_64 or aarch64, and apt, dnf or yum for the extras.
+
+By hand:
+
 1. Turn on HTTPS on the server (`TLS_SELF_SIGNED=true` is enough), then make an enrollment code under **Admin > Agents** (or add an agent there and copy its token). The page shows it once, with ready commands.
 2. On the other host, save the code in a file and either start the compose file the page gives (it brings its own clamd), or run `sudo palisade agent install --server https://SERVER:8080 --code-file enroll-code --roots /data` on a host without Docker (systemd, OpenRC or any supervisor), with the static `palisade-$(uname -m)` binary from the [latest release](https://github.com/keyxmakerx/palisade/releases/latest) (check it with its `.sha256` file). The agent swaps the code for its own token and logs `agent.connected` once it reaches the server.
 3. Choose the agent under **Run on** when you scan a path or add a schedule.

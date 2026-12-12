@@ -345,6 +345,7 @@ async fn route_table_by_role() {
         ("/admin/integrations", Role::Admin),
         ("/admin/settings", Role::Admin),
         ("/admin/agents", Role::Admin),
+        ("/admin/agents/install", Role::Admin),
         ("/admin/clamd-config", Role::Admin),
         ("/admin/firewall", Role::Admin),
         ("/admin/quarantine", Role::Admin),
@@ -391,6 +392,7 @@ async fn route_table_by_role() {
         ("/admin/settings/review", Role::Admin),
         ("/admin/settings/apply", Role::Admin),
         ("/admin/agents", Role::Admin),
+        ("/admin/agents/install", Role::Admin),
         ("/admin/agents/x/enabled", Role::Admin),
         ("/admin/agents/x/rotate", Role::Admin),
         ("/admin/agents/x/delete", Role::Admin),
@@ -2022,4 +2024,127 @@ async fn relay_is_labelled_and_allowing_it_needs_step_up() {
             .expect("a")
             .relay_allowed
     );
+}
+
+#[tokio::test]
+async fn installer_page_makes_a_one_time_script() {
+    let (app, st) = app().await;
+    let (c, t) = admin_cookie(&st).await;
+    let post = |b: String| {
+        let app = app.clone();
+        let c = c.clone();
+        async move {
+            send(app, form("/admin/agents/install", &b, Some(&c)))
+                .await
+                .expect("res")
+        }
+    };
+    let res = app
+        .clone()
+        .oneshot(get("/admin/agents/install", Some(&c)))
+        .await
+        .expect("res");
+    let html = body(res).await;
+    assert!(html.contains("Set up a host") && html.contains("name=\"falco\""));
+    let base = format!(
+        "_csrf={t}&name=edge-1&server=http%3A%2F%2F10.0.0.5%3A8080&docker=1&clamav=1&scan_roots=%2Fsrv%2Fmedia&queue=1&aide=1"
+    );
+
+    // Bad input is refused and nothing is created.
+    let res = post(format!(
+        "_csrf={t}&name=edge-1&server=http%3A%2F%2Fx&clamav=1&scan_roots=%2Fdata%3Bid&action=create"
+    ))
+    .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // A preview creates nothing and holds no credential.
+    let html = body(post(format!("{base}&action=preview")).await).await;
+    assert!(html.contains("Script preview") && html.contains("aideinit"));
+    assert!(!html.contains("pal_enroll_") && !html.contains("pal_agent_"));
+    assert!(st.db.list_enrollments().await.expect("list").is_empty());
+
+    // A new agent's code needs a fresh confirmation.
+    let res = post(format!("{base}&action=create")).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(st.db.list_enrollments().await.expect("list").is_empty());
+    confirm_admin(&app, &c, &t, "/admin/agents/install").await;
+
+    // Creating makes a one-use code; the page links the script but never shows it.
+    let html = body(post(format!("{base}&action=create")).await).await;
+    assert!(!html.contains("pal_enroll_"), "code stays off the page");
+    assert!(
+        html.contains("no one-line command"),
+        "plain HTTP gets no curl | bash"
+    );
+    let codes = st.db.list_enrollments().await.expect("list");
+    assert_eq!((codes.len(), codes[0].uses_total), (1, 1));
+    assert_eq!(codes[0].name.as_deref(), Some("edge-1"));
+    let start = html.find("/admin/agents/install/").expect("download link");
+    let link = &html[start..html[start..].find('"').expect("end") + start];
+    let code = link
+        .trim_start_matches("/admin/agents/install/")
+        .trim_end_matches("/script");
+
+    // A link previewer's GET does not use it up.
+    let res = app
+        .clone()
+        .oneshot(get(&format!("/install/{code}"), None))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    // The host fetches it once, without a session.
+    let res = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/install/{code}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let script = body(res).await;
+    assert!(script.starts_with("#!/usr/bin/env bash"));
+    assert!(
+        script.contains("CODE='pal_enroll_") && script.contains("\"/srv/media:/srv/media:ro\"")
+    );
+    assert!(!script.contains("pal_agent_"), "no token, only the code");
+    let res = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/install/{code}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert!(body(res).await.contains("exit 1"));
+    let res = app.clone().oneshot(get(link, Some(&c))).await.expect("res");
+    assert_eq!(
+        res.status(),
+        StatusCode::NOT_FOUND,
+        "the download shares the one use"
+    );
+
+    // Updating an existing agent mints nothing.
+    st.db.create_agent("edge-1", "admin").await.expect("agent");
+    let res = post(format!("{base}&action=create")).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let html = body(post(format!("{base}&action=create&update=1")).await).await;
+    assert!(html.contains("is ready to install"));
+    assert_eq!(st.db.list_enrollments().await.expect("list").len(), 1);
+    let start = html.find("/admin/agents/install/").expect("download link");
+    let link = &html[start..html[start..].find('"').expect("end") + start];
+    let res = app.clone().oneshot(get(link, Some(&c))).await.expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        res.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .expect("str")
+            .contains("palisade-install-edge-1.sh")
+    );
+    let script = body(res).await;
+    assert!(script.contains("CODE=''") && !script.contains("pal_enroll_"));
 }

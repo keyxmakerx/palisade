@@ -152,8 +152,8 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, data)
 }
 
-/// SHA-256 of the first certificate in a PEM file, as colon-separated hex.
-pub fn fingerprint(cert_pem: &Path) -> Option<String> {
+/// DER of the first certificate in a PEM file.
+fn first_der(cert_pem: &Path) -> Option<Vec<u8>> {
     let pem = std::fs::read_to_string(cert_pem).ok()?;
     let b64: String = pem
         .lines()
@@ -162,8 +162,25 @@ pub fn fingerprint(cert_pem: &Path) -> Option<String> {
         .take_while(|l| !l.starts_with("-----END"))
         .collect();
     use base64::Engine;
-    let der = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
-    let d = Sha256::digest(&der);
+    base64::engine::general_purpose::STANDARD.decode(b64).ok()
+}
+
+/// curl's `--pinnedpubkey` value for the first certificate in a PEM file: `sha256//` and the
+/// base64 SHA-256 of its public key.
+pub fn spki_pin(cert_pem: &Path) -> Option<String> {
+    let der = rustls::pki_types::CertificateDer::from(first_der(cert_pem)?);
+    let cert = webpki::EndEntityCert::try_from(&der).ok()?;
+    let spki = cert.subject_public_key_info();
+    use base64::Engine;
+    Some(format!(
+        "sha256//{}",
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(spki.as_ref()))
+    ))
+}
+
+/// SHA-256 of the first certificate in a PEM file, as colon-separated hex.
+pub fn fingerprint(cert_pem: &Path) -> Option<String> {
+    let d = Sha256::digest(first_der(cert_pem)?);
     Some(
         d.iter()
             .map(|b| format!("{b:02X}"))
@@ -288,6 +305,24 @@ mod tests {
         std::fs::write(dir.join("names"), "100.82.0.5,localhost,nas").expect("old stamp");
         self_signed(&dir, &["nas".into(), "100.82.0.5".into()]).expect("old format");
         assert_eq!(fingerprint(&c), fp2, "old-format stamp reused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spki_pin_is_the_key_curl_sees() {
+        let dir = std::env::temp_dir().join(format!("palisade-pin-{}", crate::db::new_id()));
+        let (c, k) = self_signed(&dir, &["nas".into()]).expect("gen");
+        let kp = rcgen::KeyPair::from_pem(&std::fs::read_to_string(&k).expect("key")).expect("kp");
+        let b64: String = kp
+            .public_key_pem()
+            .lines()
+            .filter(|l| !l.starts_with("-----"))
+            .collect();
+        use base64::Engine;
+        let b = base64::engine::general_purpose::STANDARD;
+        let spki = b.decode(b64).expect("spki");
+        let want = format!("sha256//{}", b.encode(Sha256::digest(spki)));
+        assert_eq!(spki_pin(&c), Some(want));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
