@@ -158,7 +158,7 @@ mod tests {
             ("https://user:pw@mirror.example.org/x.ndb", "password"),
             ("not a url", "valid"),
         ] {
-            let e = check_url(bad).unwrap_err();
+            let e = check_url(bad).expect_err("refused");
             assert!(e.contains(why), "{bad}: {e}");
             assert!(
                 !e.contains("example") && !e.contains("passwd"),
@@ -178,7 +178,7 @@ mod tests {
             "https://[fd00::1]/x.ndb",
             "https://localhost/x.ndb",
         ] {
-            let e = fetch(u, None, 1 << 20).await.unwrap_err();
+            let e = fetch(u, None, 1 << 20).await.expect_err("refused");
             assert!(e.contains("private or special"), "{u}: {e}");
         }
     }
@@ -192,7 +192,7 @@ mod tests {
         assert_eq!(out.len(), 4096);
         assert!(
             push_capped(&mut out, b"a", 4096)
-                .unwrap_err()
+                .expect_err("refused")
                 .contains("larger than")
         );
         assert_eq!(out.len(), 4096, "nothing past the cap is kept");
@@ -205,7 +205,7 @@ mod tests {
         assert!(check_pin(b"Local.A:0:*:4142\n", Some(&h.to_ascii_uppercase())).is_ok());
         assert!(
             check_pin(b"Local.B:0:*:4142\n", Some(&h))
-                .unwrap_err()
+                .expect_err("refused")
                 .contains("does not match")
         );
         assert!(check_pin(b"anything", None).is_ok());

@@ -414,42 +414,42 @@ mod tests {
             b"<!DOCTYPE html>\n<html><body>Not found</body></html>\n",
             MB,
         )
-        .unwrap_err();
+        .expect_err("refused");
         assert!(e.starts_with("Line 1:"), "{e}");
         assert!(
             validate("ndb", b"\x1f\x8b\x08\x00rest", MB)
-                .unwrap_err()
+                .expect_err("refused")
                 .contains("compressed")
         );
         assert!(
             validate("ndb", b"ClamAV-VDB:14 Nov 2026", MB)
-                .unwrap_err()
+                .expect_err("refused")
                 .contains("freshclam")
         );
         assert!(
             validate("ndb", b"MZ\x90\x00", MB)
-                .unwrap_err()
+                .expect_err("refused")
                 .contains("program")
         );
         assert!(
             validate("ndb", b"Local.A:0:*:41\x00\n", MB)
-                .unwrap_err()
+                .expect_err("refused")
                 .contains("control")
         );
         assert!(
             validate("ndb", b"# only comments\n\n", MB)
-                .unwrap_err()
+                .expect_err("refused")
                 .contains("no signatures")
         );
         assert!(
             validate("ndb", b"Local.\xc3\xa9:0:*:41\n", MB)
-                .unwrap_err()
+                .expect_err("refused")
                 .contains("ASCII")
         );
         // One bad line refuses the whole file.
         assert!(
             validate("ndb", b"Local.A:0:*:4142\nLocal.B:0:*:zz\n", MB)
-                .unwrap_err()
+                .expect_err("refused")
                 .starts_with("Line 2")
         );
         // Names clamd would choke on, or that Palisade keeps for itself.
@@ -460,7 +460,7 @@ mod tests {
                 format!("{}:5:Palisade.Marker.x\n", "a".repeat(64)).as_bytes(),
                 MB
             )
-            .unwrap_err()
+            .expect_err("refused")
             .contains("reserved")
         );
         // Types that could switch detections off are never accepted.
@@ -470,7 +470,7 @@ mod tests {
         let big = "Local.A:0:*:4142\n".repeat(70_000);
         assert!(
             validate("ndb", big.as_bytes(), MB)
-                .unwrap_err()
+                .expect_err("refused")
                 .contains("larger than 1 MiB")
         );
     }
@@ -491,17 +491,17 @@ mod tests {
                 b"import \"pe\"\nrule a { condition: pe.is_dll() }\n",
                 MB
             )
-            .unwrap_err()
+            .expect_err("refused")
             .contains("import")
         );
         assert!(
             validate("yara", b"include \"/etc/shadow\"\n", MB)
-                .unwrap_err()
+                .expect_err("refused")
                 .contains("include")
         );
         assert!(
             validate("yara", b"just some text\n", MB)
-                .unwrap_err()
+                .expect_err("refused")
                 .contains("no signatures")
         );
         assert!(validate("yara", b"rule Palisade_x { condition: true }\n", MB).is_err());

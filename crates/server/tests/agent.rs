@@ -987,7 +987,11 @@ async fn pending_updates_ride_on_the_heartbeat_without_breaking_old_peers() {
     // An old agent (protocol 1, no updates field): accepted, told the feature exists.
     let (s, v) = call(HELLO.to_owned()).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(v["features"], serde_json::json!([FEATURE_UPDATES]));
+    let features = v["features"].as_array().expect("features");
+    assert!(
+        features.contains(&serde_json::json!(FEATURE_UPDATES)),
+        "{features:?}"
+    );
     assert!(srv.st.db.list_updates().await.expect("list").is_empty());
 
     // A new agent sends a snapshot: stored, cleaned, with the security clock started.

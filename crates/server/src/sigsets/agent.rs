@@ -208,9 +208,7 @@ impl Sync {
             if let Some(h) = want {
                 let done = self.report().applied.as_deref() == Some(h.as_str())
                     && self.applier.confirmed_or_empty(&h).await;
-                let wait = if done {
-                    RECHECK
-                } else if self.run_once(&h).await.is_ok() {
+                let wait = if done || self.run_once(&h).await.is_ok() {
                     RECHECK
                 } else {
                     RETRY
