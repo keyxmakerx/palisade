@@ -168,6 +168,50 @@ fn copy_atomic(src: &Path, dst: &Path, mode: u32) -> std::io::Result<()> {
     crate::agent::client::write_atomic(dst, &data, mode)
 }
 
+/// Write `data` to `dst` in clamd's folder through a temporary file, readable by clamd
+/// (0644) whatever the umask (a systemd agent runs with 0077).
+fn put_readable(dst: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = dst.parent().unwrap_or(Path::new("."));
+    let name = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.{}.tmp", crate::db::new_id()));
+    let r = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(data)?;
+        readable(&f)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, dst)
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+#[cfg(unix)]
+fn readable(f: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    f.set_permissions(std::fs::Permissions::from_mode(0o644))
+}
+
+#[cfg(not(unix))]
+fn readable(_: &std::fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// A file already in place but left unreadable to clamd (an older umask) is opened up.
+fn keep_readable(p: &Path) {
+    if let Ok(f) = std::fs::File::open(p) {
+        let _ = readable(&f);
+    }
+}
+
 fn file_matches(path: &Path, sha: &str) -> bool {
     std::fs::read(path).is_ok_and(|b| sha256_hex(&b) == sha)
 }
@@ -289,8 +333,10 @@ impl Applier {
         let mut changed = false;
         for f in &g.files {
             let dst = self.dir.join(&f.name);
-            if !file_matches(&dst, &f.sha256) {
-                copy_atomic(&f.src, &dst, 0o644)?;
+            if file_matches(&dst, &f.sha256) {
+                keep_readable(&dst);
+            } else {
+                put_readable(&dst, &std::fs::read(&f.src)?)?;
                 if !file_matches(&dst, &f.sha256) {
                     return Err(std::io::Error::other(format!(
                         "{} changed while it was copied",
@@ -311,7 +357,7 @@ impl Applier {
             let (_, _, line) = g.marker();
             let dst = self.dir.join(MARKER_FILE);
             if !file_matches(&dst, &sha256_hex(line.as_bytes())) {
-                crate::agent::client::write_atomic(&dst, line.as_bytes(), 0o644)?;
+                put_readable(&dst, line.as_bytes())?;
                 changed = true;
             }
         }
@@ -609,6 +655,33 @@ pub(crate) mod tests {
                 .reason
                 .contains("SIGNATURES_DIR")
         );
+        for d in [dir, good, src] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn files_in_clamds_folder_are_readable_whatever_the_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, good, src) = (tmp("db"), tmp("good"), tmp("src"));
+        let (port, _) = loading_clamd(dir.clone()).await;
+        let ap = applier(&dir, &good, port);
+        let g = Generation::new(vec![file(&src, "palisade-set1.ndb", "Local.A:0:*:4142\n")]);
+        // Left behind at 0600 with the right content (an agent under UMask=0077).
+        std::fs::write(dir.join("palisade-set1.ndb"), "Local.A:0:*:4142\n").expect("w");
+        std::fs::set_permissions(
+            dir.join("palisade-set1.ndb"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .expect("chmod");
+        assert_eq!(ap.apply(&g).await, Ok(Outcome::Applied));
+        for n in ["palisade-set1.ndb", MARKER_FILE] {
+            let m = std::fs::metadata(dir.join(n))
+                .expect("meta")
+                .permissions()
+                .mode();
+            assert_eq!(m & 0o777, 0o644, "{n}");
+        }
         for d in [dir, good, src] {
             let _ = std::fs::remove_dir_all(d);
         }
