@@ -144,6 +144,9 @@ pub enum Manager {
     Xbps,
 }
 
+/// A package index folder: (folder under the root, how deep to look, file name test).
+type IndexDir = (&'static str, usize, fn(&str) -> bool);
+
 impl Manager {
     pub fn name(self) -> &'static str {
         match self {
@@ -171,7 +174,7 @@ impl Manager {
     }
 
     /// Package index files, relative to the root: (folder, how deep to look, file name test).
-    fn index(self) -> &'static [(&'static str, usize, fn(&str) -> bool)] {
+    fn index(self) -> &'static [IndexDir] {
         fn release(n: &str) -> bool {
             n.ends_with("Release") || n.ends_with("_Packages")
         }
@@ -616,7 +619,7 @@ fn apk_split(s: &str) -> Option<(&str, &str)> {
         return None;
     }
     let (name, ver) = rest.rsplit_once('-')?;
-    Some((name, &s[name.len() + 1..])).filter(|_| !ver.is_empty())
+    (!ver.is_empty()).then_some((name, &s[name.len() + 1..]))
 }
 
 /// `apk version -l '<'`: `name-1.2-r3  < 1.2-r5`.

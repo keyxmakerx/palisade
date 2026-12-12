@@ -368,7 +368,6 @@ fn host(
     version: String,
     roots: String,
     cells: Vec<Cell>,
-    updates: Option<UpdView>,
 ) -> Host {
     // A quiet sensor is neither a protection seen working nor a gap.
     let counted: Vec<&Cell> = cells.iter().filter(|c| c.state != "quiet").collect();
@@ -382,7 +381,7 @@ fn host(
         on: counted.iter().filter(|c| c.state == "ok").count(),
         of: counted.len(),
         items: THREATS.iter().map(|t| t.0).zip(cells).collect(),
-        updates,
+        updates: None,
     }
 }
 
@@ -574,8 +573,8 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
             .collect::<Vec<_>>()
             .join(", "),
         cells,
-        upd(None).map(|u| upd_view(u, now)),
     )];
+    hosts[0].updates = upd(None).map(|u| upd_view(u, now));
 
     // Every agent, from what it last reported.
     for a in &agents {
@@ -628,8 +627,10 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
             a.version.clone().unwrap_or_default(),
             a.roots.join(", "),
             cells,
-            upd(id).map(|u| upd_view(u, now)),
         ));
+        if let Some(h) = hosts.last_mut() {
+            h.updates = upd(id).map(|u| upd_view(u, now));
+        }
     }
 
     let threats = THREATS
@@ -672,7 +673,6 @@ mod tests {
             String::new(),
             String::new(),
             vec![cell("ok", "a"), set_up.clone()],
-            None,
         );
         assert_eq!((h.on, h.of), (1, 1), "quiet is neither on nor a gap");
         assert!(fix_for(6, &set_up, None, true).is_empty());

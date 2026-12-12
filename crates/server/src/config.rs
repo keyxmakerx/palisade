@@ -112,6 +112,9 @@ pub struct InstallArgs {
     /// With --relay: do not let the service read every file (CAP_DAC_READ_SEARCH); files it cannot read are reported as not scanned.
     #[arg(long, requires = "relay")]
     pub no_read_all: bool,
+    /// Also refresh the package index daily as root (systemd timer or OpenRC cron script), so pending-update checks stay current.
+    #[arg(long)]
+    pub refresh_updates: bool,
 }
 
 #[derive(Debug, Clone, Args)]

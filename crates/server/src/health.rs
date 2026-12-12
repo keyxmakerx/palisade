@@ -2099,7 +2099,7 @@ mod tests {
             7,
             NOW,
         )
-        .unwrap();
+        .expect("row");
         assert_eq!((c.kind, c.level), ("updates", Level::Ok));
         assert!(c.reason.contains("1 for security"), "{c:?}");
         // Security updates waiting longer than the setting: a warning, never a failure.
@@ -2109,15 +2109,15 @@ mod tests {
             7,
             NOW,
         )
-        .unwrap();
+        .expect("row");
         assert_eq!(c.level, Level::Warn);
         assert_eq!(c.fix, "/coverage#updates");
         // An old index hides updates: warn about that.
-        let c = update_check(&upd("ok", 0, Some(0), None, Some(30)), "nas", 7, NOW).unwrap();
+        let c = update_check(&upd("ok", 0, Some(0), None, Some(30)), "nas", 7, NOW).expect("row");
         assert_eq!(c.level, Level::Warn);
         assert!(c.reason.contains("package index"), "{c:?}");
         // A manager that cannot tell security updates apart stays OK.
-        let c = update_check(&upd("ok", 5, None, None, Some(1)), "nas", 7, NOW).unwrap();
+        let c = update_check(&upd("ok", 5, None, None, Some(1)), "nas", 7, NOW).expect("row");
         assert_eq!(c.level, Level::Ok);
         // Hosts that cannot be read, and old reports, get no row at all.
         for s in ["unsupported", "container", "error", "no_index"] {

@@ -117,7 +117,7 @@ It enrolls, then writes:
 
 It prints the commands that start the service; it never starts anything itself. Run it again and it changes nothing. If a file holds something else (you edited it), it stops and writes nothing; `--force` replaces it and keeps the old one as `.bak`.
 
-Options: `--init auto|systemd|openrc|none` (auto looks for `/run/systemd/system`, then OpenRC), `--clamd` (default: the distribution's usual socket, see below), `--allow` (default `scan,canaries,checks`), `--relay` (no clamd on this host, see [relay mode](#agents-without-their-own-clamd-relay-mode)), `--name`, `--bin` (the binary the service runs: it must be owned by root, not writable by group or others, and not under `/tmp`, `/var/tmp`, `/dev/shm` or a home folder; `/usr/local/bin` is the place), and `--prefix DIR` to write under another root (for images and packages).
+Options: `--init auto|systemd|openrc|none` (auto looks for `/run/systemd/system`, then OpenRC), `--clamd` (default: the distribution's usual socket, see below), `--allow` (default `scan,canaries,checks`), `--relay` (no clamd on this host, see [relay mode](#agents-without-their-own-clamd-relay-mode)), `--refresh-updates` (a daily package index refresh, see [pending OS updates](#pending-os-updates)), `--name`, `--bin` (the binary the service runs: it must be owned by root, not writable by group or others, and not under `/tmp`, `/var/tmp`, `/dev/shm` or a home folder; `/usr/local/bin` is the place), and `--prefix DIR` to write under another root (for images and packages).
 
 Without `--code-file` it only writes the service files. Enroll later with:
 
@@ -152,6 +152,29 @@ In a container, or with runit, s6 or supervisord, `--init none` writes only `age
 ```sh
 sh -c 'set -a; . /etc/palisade-agent/agent.env; set +a; exec /usr/local/bin/palisade agent'
 ```
+
+## Pending OS updates
+
+Every host checks its pending OS updates once an hour (`UPDATES_CHECK_MINUTES`) and sends the result with its heartbeat. The server checks itself the same way. Coverage shows each host's list and a row that warns when security updates wait longer than `UPDATES_SECURITY_WARN_DAYS`; Protection status shows the same as information, never as a failure.
+
+The check only reads. It runs the host's own package manager by a fixed path (`apt-get -s`, `dnf`/`yum check-update -C`, `zypper --no-refresh list-updates`, `apk version -l '<'`, `pacman -Qu`, `xbps-install -un`) with no shell, `LANG=C`, a 2-minute timeout and capped output. It never refreshes the package index, so it shows how old the index is and warns when it is older than the warn days. Running as root it starts no package manager at all: on Debian and Ubuntu it reads the dpkg status and apt lists itself, elsewhere it says it cannot tell. The agent units run as their own user, so this does not happen with `agent install`. Hosts with another package manager show "not supported here".
+
+dnf, yum and zypper say which updates fix security problems; apt does when the security archive is in the lists. apk, pacman and xbps do not, so there only the count shows.
+
+**In a container** the agent (or the server) sees its own image, not the host. On a Debian or Ubuntu host, mount the package database read-only and it reads the host's updates from the files:
+
+```yaml
+volumes:
+  - /var/lib/dpkg:/host/var/lib/dpkg:ro
+  - /var/lib/apt/lists:/host/var/lib/apt/lists:ro
+  - /etc/os-release:/host/etc/os-release:ro
+```
+
+Other hosts cannot be read from a container; Coverage says so instead of guessing. Install the agent on the host for those.
+
+**Refreshing the index** is up to the host. Debian, Ubuntu and Fedora usually do it themselves (`apt-daily.timer`, `dnf-makecache.timer`). Otherwise `palisade agent install --refresh-updates` also writes a daily root job that refreshes the index and installs nothing: `palisade-refresh-updates.service` and `.timer` with systemd (enable the timer), or a script in `/etc/periodic/daily` (Alpine) or `/etc/cron.daily` with OpenRC. pacman is refused, since `pacman -Sy` alone leads to partial upgrades.
+
+Older agents simply send no updates; older servers never ask for them.
 
 ## clamd must see the same paths
 

@@ -99,6 +99,13 @@ An agent host without clamd can send its files to this server's clamd ([how](AGE
 - A detection's SHA-256 is recorded only when Palisade streamed the file's bytes itself (uploads, relay mode, watched files with non-UTF-8 names), hashed in the same pass as the scan. A hash from an agent is kept only when it is 64 lowercase hex digits.
 - "Look up on VirusTotal" is a plain link to `https://www.virustotal.com/gui/file/<sha256>`, opened with `rel="noopener noreferrer"`. The server never contacts VirusTotal and never uploads a file. Clicking it tells VirusTotal the hash and the viewer's address; the page says so. `HIDE_VIRUSTOTAL_LINKS=true` (or Admin > Settings) removes the link.
 
+## Pending OS updates
+
+- The check is read-only. It runs the host's package manager from a fixed path with fixed arguments, no shell, a cleared environment (`LANG=C`), a 2-minute timeout and an 8 MiB output cap. It never refreshes the index or changes a package.
+- Running as root it starts no package manager; it reads the apt files itself or reports nothing.
+- An agent sends the result only to a server that asks for it. The server clips every field and drops a result it cannot read without failing the heartbeat.
+- `agent install --refresh-updates` is off by default. It adds a daily root job that runs one fixed index-refresh command and installs nothing.
+
 ## HTTP and host names
 
 - With `PUBLIC_URL` set, requests for any other host name get 421, which shuts out DNS rebinding. `localhost`, `127.0.0.1` and `[::1]` are always accepted; add other names (say the mesh IP your CLI uses) to `ALLOWED_HOSTS`. Health, metrics and agent routes are exempt.

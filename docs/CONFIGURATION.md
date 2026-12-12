@@ -178,7 +178,10 @@ Set these on the agent host. Setup steps, including enrollment codes and hosts w
 | `REALTIME_PATHS` | Folders inside `SCAN_ROOTS` scanned as soon as files are written; results show up as watch jobs on the server |
 | `AGENT_ALLOW(_FILE)` | What this host lets the server ask for: `scan`, `canaries`, `checks`, `timers`, `baseline`, `firewall`, `quarantine` or `all` (default `scan,canaries,checks`); set only on the agent host |
 | `AGENT_FIREWALL_PROTECT` | Comma-separated ports a firewall plan may never restrict on this host, besides the SSH port read from `sshd_config`; a plan that does fails with `FIREWALL_PROTECTED`. Set it when the agent cannot read `sshd_config`, or every plan fails with `FIREWALL_NO_SSHD` |
+| `UPDATES_CHECK_MINUTES` | How often this host checks its pending OS updates, read-only (default `60`; `0` turns it off). Also applies to the server itself ([details](AGENTS.md#pending-os-updates)) |
 | `AGENT_RELAY` | `true` for a host without clamd: files are sent over HTTPS to the server's clamd once an admin allows it ([relay mode](AGENTS.md#agents-without-their-own-clamd-relay-mode)); needs an `https://` server URL |
+
+`UPDATES_SECURITY_WARN_DAYS` (server, default `7`): Coverage and Protection status warn when a host's security updates, or its package index, are older than this many days.
 
 Relay mode limits, set on the server:
 
