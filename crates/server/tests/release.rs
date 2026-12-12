@@ -514,3 +514,35 @@ fn workflow_actions_are_pinned_by_sha() {
     }
     assert!(seen > 20, "found only {seen} actions");
 }
+
+/// No checkout leaves the job's token in `.git/config` for later steps to pick up.
+#[test]
+fn checkouts_do_not_keep_credentials() {
+    let dir = repo().join(".github/workflows");
+    let mut seen = 0;
+    for e in std::fs::read_dir(&dir).expect("workflows") {
+        let p = e.expect("entry").path();
+        let body = std::fs::read_to_string(&p).expect("read");
+        let lines: Vec<&str> = body.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            if !line.contains("uses: actions/checkout@") {
+                continue;
+            }
+            seen += 1;
+            let indent = line.len() - line.trim_start().len();
+            // The step's own lines: deeper than its `- uses:`.
+            let step: Vec<&str> = lines[i + 1..]
+                .iter()
+                .take_while(|l| l.len() - l.trim_start().len() > indent)
+                .copied()
+                .collect();
+            assert!(
+                step.iter().any(|l| l.trim() == "persist-credentials: false"),
+                "{}:{}: actions/checkout without persist-credentials: false",
+                p.display(),
+                i + 1
+            );
+        }
+    }
+    assert!(seen >= 10, "found only {seen} checkouts");
+}
