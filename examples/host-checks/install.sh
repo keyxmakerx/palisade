@@ -3,32 +3,63 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 uid=${PALISADE_UID:-10001}
-# Hosts set up before the rename to Palisade: remove the old clamv units, scripts and rule (only files with the old header).
-ours() { [ -f "$1" ] && [ ! -L "$1" ] && head -n 3 "$1" | grep -q "$2"; }
-old=/etc/systemd/system
-if ours "$old/clamv-firewall-remove.service" '^# clamv:'; then
+# --remove-legacy-firewall: also remove the firewall rules the pre-rename clamv units wrote (kept by default).
+remove_fw=; [ "${1:-}" = --remove-legacy-firewall ] && remove_fw=1
+# Hosts set up before the rename to Palisade: remove the old clamv units, scripts and rule (only files with an old header line).
+ours() { f=$1; shift; [ -f "$f" ] && [ ! -L "$f" ] || return 1; for h in "$@"; do head -n 3 "$f" | grep -qxF -- "$h" && return 0; done; return 1; }
+unit() { [ -f "$1" ] && [ ! -L "$1" ] && head -n 1 "$1" | grep -q '^# clamv: '; }
+old=/etc/systemd/system lx=/usr/local/libexec/clamv
+fw_unit=$old/clamv-firewall-remove.service
+fw_ok() { unit "$fw_unit" \
+  && ours $lx/firewall-remove "# Remove what clamv wrote to this host's firewall (its nft table, its ufw and firewalld rules), and nothing else." "# Remove clamv's own nftables table, and nothing else." \
+  && ours $lx/firewall-lib "# Shared by clamv's firewall units: write a checked plan through nftables, ufw or firewalld."; }
+keep_fw=
+if unit "$old/clamv-aide-check.timer" || unit "$old/clamv-rkhunter-check.timer"; then
   systemctl stop clamv-aide-check.timer clamv-rkhunter-check.timer 2>/dev/null || :
   systemctl disable clamv-aide-check.timer clamv-rkhunter-check.timer 2>/dev/null || :
-  # The old unit removes exactly what the old scripts wrote: the inet clamv table and its ufw and firewalld rules.
-  if ours /usr/local/libexec/clamv/firewall-remove clamv && systemctl start clamv-firewall-remove.service; then
-    echo "Removed the old inet clamv firewall rules; apply your plan again from the Firewall page if you used one."
+fi
+if fw_ok; then
+  keep_fw=1
+  if [ -n "$remove_fw" ]; then
+    # The old unit removes exactly what the old scripts wrote: the inet clamv table and its ufw and firewalld rules.
+    if systemctl start clamv-firewall-remove.service; then
+      keep_fw= && echo "Removed the old inet clamv firewall rules; apply your plan again from the Firewall page if you used one."
+    else
+      echo "clamv-firewall-remove.service failed, so the old firewall rules may still be in place; it and its scripts were kept (journalctl -u clamv-firewall-remove)" >&2
+      exit 1
+    fi
+  else
+    echo "Kept the old firewall rules (nft table inet clamv, ufw rules commented clamv, firewalld rules listed in /var/lib/clamv/firewall) and clamv-firewall-remove.service, so no port opens on upgrade. To remove them: $0 --remove-legacy-firewall"
   fi
+elif [ -n "$remove_fw" ]; then
+  echo "--remove-legacy-firewall: the old clamv-firewall-remove.service or its scripts are missing; if an old inet clamv table is still loaded, remove it with: nft delete table inet clamv"
 fi
 for u in clamv-timer-set.service clamv-aide-check.service clamv-aide-check.timer clamv-aide-accept.service \
          clamv-rkhunter-check.service clamv-rkhunter-check.timer clamv-rkhunter-propupd.service \
          clamv-firewall-snapshot.service clamv-firewall-apply.service clamv-firewall-remove.service; do
-  if ours "$old/$u" '^# clamv:'; then rm -f "$old/$u" && echo "removed $old/$u"; fi
+  [ -n "$keep_fw" ] && [ "$u" = clamv-firewall-remove.service ] && continue
+  if unit "$old/$u"; then rm -f "$old/$u" && echo "removed $old/$u"; fi
 done
 for t in aide rkhunter; do
-  if ours "$old/clamv-$t-check.timer.d/clamv-time.conf" '^\[Timer\]'; then rm -f "$old/clamv-$t-check.timer.d/clamv-time.conf"; fi
+  if ours "$old/clamv-$t-check.timer.d/clamv-time.conf" '[Timer]'; then rm -f "$old/clamv-$t-check.timer.d/clamv-time.conf"; fi
   rmdir "$old/clamv-$t-check.timer.d" 2>/dev/null || :
 done
-for s in aide-accept firewall-snapshot firewall-apply firewall-remove firewall-lib timer-set; do
-  if ours "/usr/local/libexec/clamv/$s" clamv; then rm -f "/usr/local/libexec/clamv/$s"; fi
-done
-rmdir /usr/local/libexec/clamv 2>/dev/null || :
-if ours /etc/polkit-1/rules.d/50-clamv-host-checks.rules '^// clamv'; then rm -f /etc/polkit-1/rules.d/50-clamv-host-checks.rules; fi
-if ours /etc/sysusers.d/clamv.conf clamv-webui; then rm -f /etc/sysusers.d/clamv.conf; fi
+ours $lx/aide-accept "# Rebuild AIDE's database and make it the baseline; handles plain and gzipped databases." && rm -f $lx/aide-accept
+ours $lx/timer-set "# Set when clamv's daily AIDE and rkhunter timers fire, from the times clamv asked for." && rm -f $lx/timer-set
+ours $lx/firewall-snapshot "# Write what this host's firewall looks like, for clamv to read; changes nothing." && rm -f $lx/firewall-snapshot
+ours $lx/firewall-apply "# Load clamv's checked plan through nftables, ufw or firewalld; refuse anything else; roll back unless clamv confirms." \
+  "# Load clamv's own nftables table from plan.nft; refuse anything else; roll back unless clamv confirms." && rm -f $lx/firewall-apply
+if [ -z "$keep_fw" ]; then
+  ours $lx/firewall-remove "# Remove what clamv wrote to this host's firewall (its nft table, its ufw and firewalld rules), and nothing else." \
+    "# Remove clamv's own nftables table, and nothing else." && rm -f $lx/firewall-remove
+  ours $lx/firewall-lib "# Shared by clamv's firewall units: write a checked plan through nftables, ufw or firewalld." && rm -f $lx/firewall-lib
+fi
+rmdir $lx 2>/dev/null || :
+if ours /etc/polkit-1/rules.d/50-clamv-host-checks.rules "// clamv may start its own host-check and firewall units and switch their timers, nothing else." \
+     "// clamv may start its own host-check units and switch their timers, nothing else."; then
+  rm -f /etc/polkit-1/rules.d/50-clamv-host-checks.rules
+fi
+if ours /etc/sysusers.d/clamv.conf "# clamv-webui's containers run as this uid; its polkit rule names this user."; then rm -f /etc/sysusers.d/clamv.conf; fi
 # The old service user becomes palisade with the same uid, so files it owns keep working.
 if ! id palisade >/dev/null 2>&1 && [ "$(id -u clamv 2>/dev/null)" = "$uid" ] \
    && [ "$(getent passwd clamv | cut -d: -f7)" = /usr/sbin/nologin ]; then

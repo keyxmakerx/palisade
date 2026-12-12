@@ -122,6 +122,9 @@ pub struct HostSetup {
     /// Take the units, scripts and polkit rule away again.
     #[arg(long)]
     pub remove: bool,
+    /// Also remove the firewall rules the pre-rename clamv units wrote (kept by default).
+    #[arg(long)]
+    pub remove_legacy_firewall: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
