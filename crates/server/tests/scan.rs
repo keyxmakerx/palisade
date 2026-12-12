@@ -1627,6 +1627,72 @@ async fn blind_clamd() -> u16 {
     port
 }
 
+/// A clamd that answers PING but drops the connection on every scan, as one
+/// that crashes on a file and restarts would. Counts the scans it was given.
+async fn crashing_clamd(scans: Arc<std::sync::atomic::AtomicUsize>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let scans = scans.clone();
+            tokio::spawn(async move {
+                let mut cmd = Vec::new();
+                let mut b = [0u8; 1];
+                while s.read_exact(&mut b).await.is_ok() && b[0] != 0 {
+                    cmd.push(b[0]);
+                }
+                if cmd.starts_with(b"zMULTISCAN ") {
+                    scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return; // dropped without a reply
+                }
+                let _ = s.write_all(b"PONG\0").await;
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn a_scan_that_keeps_crashing_clamd_fails_after_two_tries() {
+    let base = std::env::temp_dir().join(format!("palisade-crash-{}", palisade::db::new_id()));
+    let root = base.join("media");
+    std::fs::create_dir_all(root.join("tv")).expect("mkdir");
+    let roots = root.to_str().expect("utf8").to_owned();
+    let scans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (app, st, c, t) = app_on(
+        crashing_clamd(scans.clone()).await,
+        &["--scan-roots", &roots],
+    )
+    .await;
+    st.runner
+        .health
+        .set_timing(Duration::from_millis(20), Duration::from_millis(40));
+    palisade::scan::start(st.clone()).await;
+    let id = queue_scan(&app, &c, &t, &format!("{}/tv", root.display())).await;
+    let j = wait_finished(&st, &id).await;
+    assert_eq!(
+        j.error_code.as_deref(),
+        Some(palisade::scan::CLAMD_CRASHED),
+        "{j:?}"
+    );
+    assert_eq!(
+        scans.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "clamd was given the job twice, not ten times"
+    );
+    let page = get_text(&app, &format!("/jobs/{id}"), &c).await;
+    assert!(page.contains("a file here may crash it"), "{page}");
+    let res = app
+        .clone()
+        .oneshot(page_get(&format!("/api/v1/jobs/{id}"), &c))
+        .await
+        .expect("res");
+    let v: serde_json::Value = serde_json::from_str(&text(res).await).expect("json");
+    assert_eq!(v["error"]["code"], "SCAN_FAILED");
+    assert_eq!(v["error"]["reason"], "CLAMD_CRASHED");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[tokio::test]
 async fn final_clamd_errors_fail_at_once_with_their_reason() {
     let base = std::env::temp_dir().join(format!("palisade-blind-{}", palisade::db::new_id()));

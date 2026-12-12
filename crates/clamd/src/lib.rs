@@ -63,6 +63,10 @@ impl FromStr for Endpoint {
     }
 }
 
+/// What [`Error::Timeout`] names when clamd sent no reply to a scan it was given
+/// within the scan timeout. Final: retrying would hold clamd that long again.
+pub const SCAN_READ: &str = "scan reply";
+
 /// Client errors. None of them means "clean".
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -142,6 +146,9 @@ impl Error {
             Error::Closed => Fault::Disconnected,
             // The input source stalling is local, so not a clamd timeout.
             Error::Timeout("input read") => Fault::Final,
+            // clamd took the whole scan timeout over this request: the same data would
+            // only hold it that long again (it may hang on this very file).
+            Error::Timeout(SCAN_READ) => Fault::Final,
             Error::Timeout(_) => Fault::Timeout,
             Error::Clamd(m) | Error::Protocol(m) if is_loading(m) => Fault::Loading,
             Error::InvalidEndpoint
@@ -446,7 +453,7 @@ impl Client {
         loop {
             let n = timeout(idle, conn.read(&mut buf))
                 .await
-                .map_err(|_| Error::Timeout("read"))??;
+                .map_err(|_| Error::Timeout(SCAN_READ))??;
             if n == 0 {
                 break;
             }
@@ -812,6 +819,11 @@ mod tests {
         );
         assert_eq!(Error::Timeout("connect").fault(), Fault::Timeout);
         assert_eq!(Error::Timeout("read").fault(), Fault::Timeout);
+        assert_eq!(
+            Error::Timeout(SCAN_READ).fault(),
+            Fault::Final,
+            "a scan clamd sat on for the whole scan timeout is not tried again"
+        );
         assert_eq!(
             Error::Io(IoError::from(K::ConnectionReset)).fault(),
             Fault::Disconnected

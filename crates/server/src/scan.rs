@@ -61,6 +61,8 @@ pub const CLAMD_BAD_REPLY: &str = "CLAMD_BAD_REPLY";
 pub const PATH_MISSING: &str = "PATH_MISSING";
 /// A restart stopped the scan.
 pub const INTERRUPTED: &str = "INTERRUPTED";
+/// clamd dropped the connection twice while scanning this job: something in it likely crashes clamd.
+pub const CLAMD_CRASHED: &str = "CLAMD_CRASHED";
 /// Relay mode: an admin has not allowed this agent to relay files.
 pub const RELAY_NOT_ALLOWED: &str = "RELAY_NOT_ALLOWED";
 /// Relay mode: the link is not HTTPS, so file contents would travel unencrypted.
@@ -95,6 +97,9 @@ pub fn reason_text(code: &str) -> &'static str {
         }
         CLAMD_DENIED => "clamd is not allowed to read this path. Give clamd's user read access.",
         CLAMD_BAD_REPLY => "clamd sent a reply Palisade does not understand.",
+        CLAMD_CRASHED => {
+            "clamd stopped while scanning this; a file here may crash it. It was not tried again."
+        }
         PATH_MISSING => PATH_MISSING_TEXT,
         INTERRUPTED => "Interrupted by a restart.",
         RELAY_NOT_ALLOWED => {
@@ -117,9 +122,8 @@ pub fn reason_text(code: &str) -> &'static str {
 pub fn api_code(code: &str) -> &str {
     match code {
         CLAMD_REFUSED | CLAMD_UNREACHABLE | CLAMD_TIMEOUT | CLAMD_DISCONNECTED | CLAMD_LOADING
-        | CLAMD_GAVE_UP | CLAMD_PATH_HIDDEN | CLAMD_DENIED | CLAMD_BAD_REPLY | INTERRUPTED => {
-            SCAN_FAILED
-        }
+        | CLAMD_GAVE_UP | CLAMD_PATH_HIDDEN | CLAMD_DENIED | CLAMD_BAD_REPLY | CLAMD_CRASHED
+        | INTERRUPTED => SCAN_FAILED,
         PATH_MISSING | RELAY_NOT_ALLOWED | RELAY_PLAINTEXT => POLICY_REJECTED,
         RELAY_TOO_LARGE => LIMIT_EXCEEDED,
         RELAY_UNSUPPORTED => CONFIGURATION_UNAVAILABLE,
@@ -156,6 +160,7 @@ pub fn reason_of(e: &clamd::Error) -> &'static str {
                 CLAMD_DENIED
             }
             clamd::Error::InvalidEndpoint => CONFIGURATION_UNAVAILABLE,
+            clamd::Error::Timeout(_) => CLAMD_TIMEOUT,
             _ => SCAN_FAILED,
         },
     }
@@ -715,9 +720,17 @@ async fn run_path(st: &AppState, job: &Job) -> Stored {
         Err(e) if e.is_transient() => {
             let reason = st.runner.health.failed(ep.id, &e);
             tracing::warn!(job_id = %job.id, endpoint = %ep.name, error = %e, reason, attempt, "clamd unreachable for a path scan");
-            match wait_or_give_up(st, job, ep.id, reason, attempt) {
-                None => return requeue(st, job, &ep.name, reason, attempt).await,
-                Some(o) => o,
+            if e.fault() == clamd::Fault::Disconnected
+                && st.runner.health.disconnected(&job.id) >= crate::outage::MAX_DISCONNECTS
+            {
+                // Each try may take clamd down again: stop and say so.
+                tracing::warn!(event = "scan.clamd_crashed", job_id = %job.id, endpoint = %ep.name, scan_target = %job.target, "clamd dropped the connection again while scanning this; not trying it again");
+                failure(CLAMD_CRASHED, reason_text(CLAMD_CRASHED))
+            } else {
+                match wait_or_give_up(st, job, ep.id, reason, attempt) {
+                    None => return requeue(st, job, &ep.name, reason, attempt).await,
+                    Some(o) => o,
+                }
             }
         }
         Err(e) => {

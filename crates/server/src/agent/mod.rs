@@ -689,7 +689,8 @@ fn failure_outcome(f: &Failure) -> jobs::Outcome {
         | scan::CLAMD_LOADING
         | scan::CLAMD_PATH_HIDDEN
         | scan::CLAMD_DENIED
-        | scan::CLAMD_BAD_REPLY) => {
+        | scan::CLAMD_BAD_REPLY
+        | scan::CLAMD_CRASHED) => {
             let c = [
                 scan::CLAMD_REFUSED,
                 scan::CLAMD_UNREACHABLE,
@@ -699,6 +700,7 @@ fn failure_outcome(f: &Failure) -> jobs::Outcome {
                 scan::CLAMD_PATH_HIDDEN,
                 scan::CLAMD_DENIED,
                 scan::CLAMD_BAD_REPLY,
+                scan::CLAMD_CRASHED,
             ]
             .into_iter()
             .find(|k| *k == c)

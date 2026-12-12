@@ -314,8 +314,8 @@ impl Link {
             }
             // The server's clamd is down: wait and retry like a local outage.
             (503, Some(c)) if scan::is_unreachable(c) => return Err(unreachable(c)),
-            // The upload broke off on the way.
-            (400, Some(scan::SCAN_FAILED)) => return Err(clamd::Error::Closed),
+            // The upload broke off on the way: the network, not clamd, so not a clamd crash.
+            (400, Some(scan::SCAN_FAILED)) => return Err(link_broke()),
             (502, Some(c)) => Verdict::Failed(c),
             // Token refused or agent disabled: the poll loop says why; wait like for a server outage.
             (401 | 403, _) => {
@@ -324,7 +324,7 @@ impl Link {
                 )));
             }
             // A proxy or the server itself is in trouble.
-            (500..=599, _) => return Err(clamd::Error::Closed),
+            (500..=599, _) => return Err(link_broke()),
             _ => Verdict::Failed(scan::SCAN_FAILED),
         }))
     }
@@ -345,6 +345,7 @@ fn known(code: &str) -> Option<&'static str> {
         scan::CLAMD_LOADING,
         scan::CLAMD_BAD_REPLY,
         scan::CLAMD_DENIED,
+        scan::CLAMD_CRASHED,
         scan::LIMIT_EXCEEDED,
         scan::CONFIGURATION_UNAVAILABLE,
         scan::SCAN_FAILED,
@@ -365,6 +366,12 @@ fn unreachable(code: &str) -> clamd::Error {
     }
 }
 
+/// The link to the server broke (not the server's clamd): waited out like an
+/// unreachable clamd, never counted as clamd dropping a scan.
+fn link_broke() -> clamd::Error {
+    clamd::Error::Connect(std::io::Error::from(std::io::ErrorKind::ConnectionAborted))
+}
+
 /// A failed request: reading the file is final, the network passes.
 fn send_error(e: &reqwest::Error) -> clamd::Error {
     use std::io::{Error, ErrorKind};
@@ -383,7 +390,7 @@ fn send_error(e: &reqwest::Error) -> clamd::Error {
             Error::other("cannot reach the server")
         });
     }
-    clamd::Error::Io(Error::from(ErrorKind::ConnectionReset))
+    link_broke()
 }
 
 /// A file sent in [`CHUNK`]-sized frames, exactly `len` bytes: never held whole in memory.
@@ -539,6 +546,12 @@ pub async fn scan_tree(
                     );
                 }
                 Err(Failed::GaveUp(reason)) => return Err(reason),
+                // This file takes the server's clamd down: say so and go on with the rest.
+                Err(Failed::Crashed) => note(
+                    &mut rep,
+                    &f,
+                    scan::reason_text(scan::CLAMD_CRASHED).to_owned(),
+                ),
                 Err(Failed::Final(clamd::Error::StreamTooLarge(_))) => {
                     note(&mut rep, &f, too_large(max))
                 }
@@ -676,6 +689,7 @@ pub async fn realtime(
         }
         Ok(Verdict::Refused(code) | Verdict::Failed(code)) => (None, failure(code)),
         Err(Failed::GaveUp(reason)) => (None, failure(reason)),
+        Err(Failed::Crashed) => (None, failure(scan::CLAMD_CRASHED)),
         Err(Failed::Final(e)) => {
             tracing::warn!(event = "scan.failed", path = %key, relay = true, error = %e, "relayed real-time scan failed");
             (None, failure(scan::reason_of(&e)))
@@ -746,6 +760,14 @@ mod tests {
             assert!(e.is_transient(), "{c}");
             assert_eq!(h.reason(0, &e), c);
         }
+        // A broken link to the server is waited out, but never read as clamd crashing on a file.
+        assert!(link_broke().is_transient());
+        assert_ne!(link_broke().fault(), clamd::Fault::Disconnected);
+        assert_eq!(
+            unreachable(scan::CLAMD_DISCONNECTED).fault(),
+            clamd::Fault::Disconnected
+        );
+        assert_eq!(known("CLAMD_CRASHED"), Some(scan::CLAMD_CRASHED));
         assert_eq!(known("RELAY_NOT_ALLOWED"), Some(scan::RELAY_NOT_ALLOWED));
         assert_eq!(known("<script>"), None);
     }

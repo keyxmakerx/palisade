@@ -807,6 +807,7 @@
   "clamd refused the connection: it is not running, or is still starting.": "clamd a refuzat conexiunea: nu rulează sau încă pornește.",
   "clamd sent a reply Palisade does not understand.": "clamd a trimis un răspuns pe care Palisade nu îl înțelege.",
   "clamd status": "Stare clamd",
+  "clamd stopped while scanning this; a file here may crash it. It was not tried again.": "clamd s-a oprit în timp ce scana acest lucru; un fișier de aici îl poate bloca. Nu s-a mai încercat din nou.",
   "could not be checked": "nu a putut fi verificat",
   "done": "gata",
   "expired": "expirat",

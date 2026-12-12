@@ -23,6 +23,13 @@ pub const MAX_WAIT: Duration = Duration::from_secs(600);
 const STARTING_MS: i64 = 20 * 60_000;
 /// A job is tried at most this many times before it gives up, even if clamd keeps coming back.
 pub const MAX_ATTEMPTS: u32 = 10;
+/// clamd dropping the connection this many times while scanning one job means the
+/// job itself likely crashes it: the job fails with `CLAMD_CRASHED` instead of
+/// taking clamd down again and again.
+pub const MAX_DISCONNECTS: u32 = 2;
+/// Timeouts after the request was sent (a stalled write, a relay that never
+/// answered) are tried again once, then the job gives up.
+pub const MAX_LATE_TIMEOUTS: u32 = 2;
 
 /// One endpoint clamd that is down right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +76,8 @@ pub struct ClamdHealth {
     answered: Mutex<HashSet<i64>>,
     /// Tries per job id, so a job cannot loop forever on a clamd that flaps.
     attempts: Mutex<HashMap<String, u32>>,
+    /// Times clamd dropped the connection while scanning each job.
+    disconnects: Mutex<HashMap<String, u32>>,
     timing: Mutex<Timing>,
     born_ms: i64,
     /// Woken when an endpoint goes down, so the prober picks it up at once.
@@ -81,6 +90,7 @@ impl Default for ClamdHealth {
             down: Mutex::default(),
             answered: Mutex::default(),
             attempts: Mutex::default(),
+            disconnects: Mutex::default(),
             timing: Mutex::new(Timing {
                 first: FIRST_WAIT,
                 max: MAX_WAIT,
@@ -314,9 +324,25 @@ impl ClamdHealth {
             .unwrap_or(0)
     }
 
+    /// Count one more time clamd dropped the connection while scanning `job`; returns the count.
+    pub fn disconnected(&self, job: &str) -> u32 {
+        let Ok(mut g) = self.disconnects.lock() else {
+            return 1;
+        };
+        if g.len() > 10_000 {
+            g.clear();
+        }
+        let n = g.entry(job.to_owned()).or_insert(0);
+        *n = n.saturating_add(1);
+        *n
+    }
+
     /// Forget the try count of a job that finished.
     pub fn forget(&self, job: &str) {
         if let Ok(mut g) = self.attempts.lock() {
+            g.remove(job);
+        }
+        if let Ok(mut g) = self.disconnects.lock() {
             g.remove(job);
         }
     }
@@ -376,14 +402,38 @@ pub async fn down_endpoints(st: &crate::app::AppState) -> Vec<EndpointDown> {
 pub enum Failed {
     /// A final error: clamd answered, or the problem is local.
     Final(clamd::Error),
-    /// clamd stayed unreachable for the whole wait; the last reason code.
+    /// clamd stayed unreachable for the whole wait, or the tries ran out; the last reason code.
     GaveUp(&'static str),
+    /// clamd dropped the connection [`MAX_DISCONNECTS`] times on this job: it likely
+    /// crashes on what it is given (`CLAMD_CRASHED`).
+    Crashed,
 }
 
-/// Run `f` until it succeeds, fails for good, or clamd stays unreachable for
-/// `max_wait`. Waits back off on the shared outage of `id`, so concurrent
-/// callers wait together and a give-up holds until clamd answers again.
-/// Used where a job cannot go back to a queue (the agent's own scans).
+impl Failed {
+    /// The reason code to report for it.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::GaveUp(reason) => reason,
+            Self::Final(e) => scan::reason_of(e),
+            Self::Crashed => scan::CLAMD_CRASHED,
+        }
+    }
+}
+
+/// Whether a transient error happened after the request reached clamd, so the
+/// request itself may be what clamd chokes on.
+fn late_timeout(e: &clamd::Error) -> bool {
+    matches!(e, clamd::Error::Timeout(w) if *w != "connect")
+}
+
+/// Run `f` (one job's request) until it succeeds, fails for good, or gives up:
+/// clamd unreachable for `max_wait` (counted from the shared outage of `id` or
+/// from this call, whichever began first, so another job's success does not
+/// restart the clock), [`MAX_ATTEMPTS`] tries, [`MAX_LATE_TIMEOUTS`] timeouts
+/// after the request was sent, or [`MAX_DISCONNECTS`] dropped connections
+/// (then [`Failed::Crashed`]). Waits back off on the shared outage, so
+/// concurrent callers wait together and a give-up holds until clamd answers again.
+/// Used where a job cannot go back to a queue (the agent's own scans, relay).
 pub async fn with_retry<T, F, Fut>(
     h: &ClamdHealth,
     id: i64,
@@ -395,7 +445,10 @@ where
     Fut: std::future::Future<Output = Result<T, clamd::Error>>,
 {
     let max_ms = i64::try_from(max_wait.as_millis()).unwrap_or(i64::MAX);
+    let started = now_ms();
+    let (mut tries, mut drops, mut late) = (0u32, 0u32, 0u32);
     loop {
+        tries += 1;
         match f().await {
             Ok(v) => {
                 h.answered(id);
@@ -403,10 +456,25 @@ where
             }
             Err(e) if e.is_transient() => {
                 let reason = h.failed(id, &e);
+                if e.fault() == clamd::Fault::Disconnected {
+                    drops += 1;
+                    if drops >= MAX_DISCONNECTS {
+                        return Err(Failed::Crashed);
+                    }
+                }
+                if late_timeout(&e) {
+                    late += 1;
+                    if late >= MAX_LATE_TIMEOUTS {
+                        return Err(Failed::GaveUp(reason));
+                    }
+                }
+                if tries >= MAX_ATTEMPTS {
+                    return Err(Failed::GaveUp(reason));
+                }
                 let Some(o) = h.outage(id) else {
                     return Err(Failed::GaveUp(reason));
                 };
-                let left = max_ms - (now_ms() - o.since_ms);
+                let left = max_ms - (now_ms() - o.since_ms.min(started));
                 if left <= 0 {
                     return Err(Failed::GaveUp(reason));
                 }
@@ -513,13 +581,87 @@ mod tests {
         );
     }
 
+    /// A file that crashes or hangs clamd is not fed to it forever.
+    #[tokio::test]
+    async fn retry_stops_on_a_job_that_keeps_breaking_clamd() {
+        let h = ClamdHealth::default();
+        h.set_timing(Duration::from_millis(1), Duration::from_millis(2));
+        h.answered(0);
+        // Two dropped connections on the same job: it crashed clamd, stop.
+        let mut n = 0;
+        let r: Result<(), Failed> = with_retry(&h, 0, Duration::from_secs(60), || {
+            n += 1;
+            async { Err(clamd::Error::Closed) }
+        })
+        .await;
+        assert!(matches!(r, Err(Failed::Crashed)), "{r:?}");
+        assert_eq!(n, 2);
+        assert_eq!(Failed::Crashed.code(), scan::CLAMD_CRASHED);
+        // A timeout after the request was sent: one more try, then give up.
+        h.answered(0);
+        let mut n = 0;
+        let r: Result<(), Failed> = with_retry(&h, 0, Duration::from_secs(60), || {
+            n += 1;
+            async { Err(clamd::Error::Timeout("write")) }
+        })
+        .await;
+        assert!(
+            matches!(r, Err(Failed::GaveUp(scan::CLAMD_TIMEOUT))),
+            "{r:?}"
+        );
+        assert_eq!(n, 2);
+        // A scan clamd sat on for the whole scan timeout is final at once.
+        let mut n = 0;
+        let r: Result<(), Failed> = with_retry(&h, 0, Duration::from_secs(60), || {
+            n += 1;
+            async { Err(clamd::Error::Timeout(clamd::SCAN_READ)) }
+        })
+        .await;
+        assert!(matches!(r, Err(Failed::Final(_))), "{r:?}");
+        assert_eq!(n, 1);
+        // Connection refusals interleaved with other jobs' successes: the tries
+        // still run out, though every success ends the shared outage.
+        h.answered(0);
+        let mut n = 0;
+        let r: Result<(), Failed> = with_retry(&h, 0, Duration::from_secs(60), || {
+            n += 1;
+            h.answered(0);
+            async { Err(refused()) }
+        })
+        .await;
+        assert!(
+            matches!(r, Err(Failed::GaveUp(scan::CLAMD_REFUSED))),
+            "{r:?}"
+        );
+        assert_eq!(n, MAX_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn another_jobs_success_does_not_restart_the_clock() {
+        let h = ClamdHealth::default();
+        h.set_timing(Duration::from_millis(20), Duration::from_millis(20));
+        h.answered(0);
+        let t = Instant::now();
+        let r: Result<(), Failed> = with_retry(&h, 0, Duration::from_millis(100), || {
+            // Someone else's scan succeeds between our tries.
+            h.answered(0);
+            async { Err(refused()) }
+        })
+        .await;
+        assert!(matches!(r, Err(Failed::GaveUp(_))));
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    }
+
     #[test]
     fn attempts_are_counted_per_job() {
         let h = ClamdHealth::default();
         assert_eq!(h.attempt("a"), 1);
         assert_eq!(h.attempt("a"), 2);
         assert_eq!(h.attempts("b"), 0);
+        assert_eq!(h.disconnected("a"), 1);
+        assert_eq!(h.disconnected("a"), 2);
         h.forget("a");
         assert_eq!(h.attempts("a"), 0);
+        assert_eq!(h.disconnected("a"), 1, "forgotten with the job");
     }
 }

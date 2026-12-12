@@ -807,6 +807,7 @@
   "clamd refused the connection: it is not running, or is still starting.": "clamd відхилив з'єднання: він не запущений або ще запускається.",
   "clamd sent a reply Palisade does not understand.": "clamd надіслав відповідь, яку Palisade не розуміє.",
   "clamd status": "Стан clamd",
+  "clamd stopped while scanning this; a file here may crash it. It was not tried again.": "clamd зупинився під час сканування цього; файл тут може його аварійно завершувати. Повторної спроби не було.",
   "could not be checked": "не вдалося перевірити",
   "done": "виконано",
   "expired": "прострочений",

@@ -807,6 +807,7 @@
   "clamd refused the connection: it is not running, or is still starting.": "clamd hat die Verbindung abgelehnt: Er läuft nicht oder startet noch.",
   "clamd sent a reply Palisade does not understand.": "clamd hat eine Antwort gesendet, die Palisade nicht versteht.",
   "clamd status": "clamd-Status",
+  "clamd stopped while scanning this; a file here may crash it. It was not tried again.": "clamd hat sich beim Prüfen hiervon beendet; eine Datei hier bringt es möglicherweise zum Absturz. Es wurde nicht erneut versucht.",
   "could not be checked": "konnte nicht geprüft werden",
   "done": "erledigt",
   "expired": "abgelaufen",

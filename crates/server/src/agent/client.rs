@@ -1433,10 +1433,7 @@ async fn quarantine_job(a: &Agent, j: &Assignment) -> ResultRequest {
 
 /// The failure code an agent reports for a scan that got no report.
 fn failed_code(f: &crate::outage::Failed) -> &'static str {
-    match f {
-        crate::outage::Failed::GaveUp(reason) => reason,
-        crate::outage::Failed::Final(e) => scan::reason_of(e),
-    }
+    f.code()
 }
 
 async fn scan_path(a: &Agent, j: &Assignment) -> ResultRequest {
