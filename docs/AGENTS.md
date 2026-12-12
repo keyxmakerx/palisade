@@ -79,7 +79,7 @@ It enrolls, then writes:
 
 It prints the commands that start the service; it never starts anything itself. Run it again and it changes nothing. If a file holds something else (you edited it), it stops and writes nothing; `--force` replaces it and keeps the old one as `.bak`.
 
-Options: `--init auto|systemd|openrc|none` (auto looks for `/run/systemd/system`, then OpenRC), `--clamd` (default: the distribution's usual socket, see below), `--allow` (default `scan,canaries,checks`), `--name`, `--bin`, and `--prefix DIR` to write under another root (for images and packages).
+Options: `--init auto|systemd|openrc|none` (auto looks for `/run/systemd/system`, then OpenRC), `--clamd` (default: the distribution's usual socket, see below), `--allow` (default `scan,canaries,checks`), `--relay` (no clamd on this host, see [relay mode](#agents-without-their-own-clamd-relay-mode)), `--name`, `--bin`, and `--prefix DIR` to write under another root (for images and packages).
 
 Without `--code-file` it only writes the service files. Enroll later with:
 
@@ -118,6 +118,25 @@ sh -c 'set -a; . /etc/palisade-agent/agent.env; set +a; exec /usr/local/bin/pali
 ## clamd must see the same paths
 
 The agent asks its clamd to scan a path, so clamd has to read that path by the same name, with its own user (often `clamav` or `clamscan`). With Docker, mount the folder at the same path in both containers. Without Docker, make sure clamd's user can read the folders, and that any AppArmor or SELinux policy lets it.
+
+## Agents without their own clamd (relay mode)
+
+A clamd needs 1 to 2 GiB of memory, too much for a Raspberry Pi or a 1 GB VM. Such a host can run the agent alone and send its files to the server's clamd instead.
+
+1. On the agent host, set `AGENT_RELAY=true` and leave out clamd: with Docker, uncomment `AGENT_RELAY` in the agent compose file and remove its `clamav` service; without Docker, add `--relay` to `palisade agent install`. `AGENT_SERVER_URL` must be `https://`; the agent refuses relay over plain HTTP even with `AGENT_ALLOW_PLAINTEXT`.
+2. The host shows up in **Admin > Agents** with a **relay** label. Its scans are refused (`RELAY_NOT_ALLOWED`) until an admin confirms it is them and clicks **Allow relay** on that row. The server never turns relay on for a host by itself.
+
+How it works:
+
+- The agent still checks every path against its own `SCAN_ROOTS` and `AGENT_ALLOW`. For a path scan or a schedule it walks the folder itself and sends one regular file at a time. It does not follow symlinks and skips devices and pipes. Real-time folders (`REALTIME_PATHS`), the EICAR self-test and quarantine checks go the same way.
+- Each file travels over the agent's own pinned HTTPS link to `POST /agent/v1/relay/scan`. The server streams it into its clamd in 64 KiB pieces. Nothing is written to disk and no content is logged. clamd's port 3310 stays closed to the network.
+- Files go to the default clamd endpoint, or the one named in `RELAY_ENDPOINT` on the server.
+- Files over `RELAY_MAX_FILE_MB` (default 100) are not sent. They show on the job as not scanned (`RELAY_TOO_LARGE`), never as clean.
+- The server takes at most `RELAY_AGENT_CONCURRENCY` files at once from one agent (default 2), `RELAY_CONCURRENCY` from all agents together (default 4), and `RELAY_AGENT_RATE_MB` MiB/s from one agent (default 20, `0` for no limit), so relays cannot starve local scans.
+- When the server's clamd is down, the server pauses that endpoint as usual and the agent waits and retries, up to `CLAMD_RETRY_MAX_MINUTES`, as it would for its own clamd.
+- On the dashboard, a relay host's scanner check follows the server's clamd. Prometheus gets `clamav_agent_relay`, `clamav_agent_relay_allowed`, `clamav_agent_relay_files_total`, `clamav_agent_relay_bytes_total` and `clamav_agent_relay_refusals_total`.
+
+What the server learns: the contents of every file the host scans, for as long as the scan takes. Allow relay only for hosts whose files may be seen by this server. See [Security](SECURITY.md#relay-mode).
 
 ## Distribution notes
 
