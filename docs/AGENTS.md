@@ -210,7 +210,9 @@ What the server learns: the contents of every file the host scans, for as long a
 
 ## Signed jobs
 
-A host can refuse risky jobs unless a person approved them with a key the host itself trusts. Then a compromised server or database alone cannot make the agent move, delete or restore files, change the firewall, accept a baseline or switch timers. It is off by default and set only on the agent host; the server cannot turn it on, off or widen it.
+A host can refuse risky jobs unless a person approved them with a key the host itself trusts. Then a stolen or edited database, or a stolen admin session or token, cannot make the agent move, delete or restore files, change the firewall, accept a baseline or switch timers.
+
+**When the server itself is the threat, use offline keys only.** A passkey signs an opaque hash in the browser, on a page the server serves: someone who runs code on the server can show you one set of jobs and have your passkey sign another. `palisade sign-job` reads the jobs on your own machine before it signs. It is off by default and set only on the agent host; the server cannot turn it on, off or widen it.
 
 1. Collect the approvers' public keys in one file. **Admin > Agents > Approver keys** shows a line for each admin's passkey. For an offline key, run `palisade sign-job --new-key --key approver.pem` on your own machine: it writes the private key (mode 0600) and prints its line. A key file from `openssl genpkey -algorithm ed25519` works too (`palisade sign-job --public --key FILE` prints its line).
 2. On the agent host, point `AGENT_TRUSTED_KEYS_FILE` at that file. With passkeys in it, also set `AGENT_APPROVAL_ORIGIN` to the address users open Palisade at. `AGENT_REQUIRE_SIGNED` picks the actions (default `timers,baseline,firewall,quarantine`; plain scans stay unsigned unless you add `scan`). Without Docker: `sudo palisade agent install ... --require-signed-jobs approvers --approval-origin https://palisade.example.com`.
@@ -219,7 +221,7 @@ A host can refuse risky jobs unless a person approved them with a key the host i
 On that page an admin approves every waiting job at once:
 
 - **With a passkey.** The challenge is the SHA-256 of the jobs, so the passkey signs exactly them. The browser must be on `AGENT_APPROVAL_ORIGIN`.
-- **With an offline key.** *Prepare payload* shows a payload; run `palisade sign-job --key approver.pem` on your own machine, paste it, read the jobs it lists, type `yes`, and paste the `pal_sig1.` line it prints back into the page. Works without JavaScript.
+- **With an offline key.** *Prepare payload* shows a payload; run `palisade sign-job --key approver.pem` on your own machine, paste it, read the jobs it lists, check that its `Agent:` binding is the one in the host's `agent.signing binding=` log line, type `yes`, and paste the `pal_sig1.` line it prints back into the page. Works without JavaScript.
 
 The agent checks each approval itself: the signature against its own keys, that it names this agent and this job (id, kind and target), the validity window (2 hours, at most a day, 5 minutes of clock difference), user presence and verification, origin and relying party for passkeys, and that it was not used before (remembered in `DATA_DIR/approvals-used` across restarts; a damaged file stops the agent). Anything else fails the job with `AGENT_UNSIGNED`, `AGENT_APPROVAL_REFUSED` or `AGENT_APPROVAL_EXPIRED`, shown on the job and the Agents page, and logged on the host as `agent.approval_refused` with the reason. Jobs nobody approves within a day are dropped.
 

@@ -635,7 +635,7 @@ pub fn new_key(path: &Path) -> anyhow::Result<String> {
 /// A readable summary of a payload, for the person about to sign it.
 pub fn describe(p: &Payload) -> String {
     let mut s = format!(
-        "Agent: {}\nValid: {} to {}\nJobs ({}):\n",
+        "Agent: {}\n  (compare with `agent.signing binding=` in that agent's log)\nValid: {} to {}\nJobs ({}):\n",
         p.agent,
         crate::timefmt::rfc3339(p.nbf.saturating_mul(1000)),
         crate::timefmt::rfc3339(p.exp.saturating_mul(1000)),
@@ -1023,6 +1023,10 @@ mod tests {
         let (read, bytes) = read_payload(&pasted).expect("read");
         assert_eq!(read, p);
         assert!(describe(&read).contains("QUARANTINE"));
+        // The binding is printed next to where to find it on the host.
+        let d = describe(&read);
+        assert!(d.contains(&format!("Agent: {}\n", read.agent)), "{d}");
+        assert!(d.contains("agent.signing binding="), "{d}");
         let token = sign(&k, &bytes);
         let a = Approval {
             payload: pasted,
