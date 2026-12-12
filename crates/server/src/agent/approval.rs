@@ -495,6 +495,8 @@ impl Signing {
         let kinds = super::policy::parse(&cfg.agent_require_signed).map_err(|e| {
             anyhow::anyhow!("AGENT_REQUIRE_SIGNED: {}", e.replace("AGENT_ALLOW ", ""))
         })?;
+        // Where used approvals are remembered; a write error below says what is wrong.
+        let _ = std::fs::create_dir_all(&cfg.data_dir);
         let used = cfg.data_dir.join(USED_FILE);
         Self::new(
             kinds,
