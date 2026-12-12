@@ -675,6 +675,10 @@ fn failure_outcome(f: &Failure) -> jobs::Outcome {
             crate::firewall::PROTECTED,
             "The agent refused the plan: it would close the host's SSH port (from its sshd_config) to everyone or restrict a port in AGENT_FIREWALL_PROTECT. Nothing changed.",
         ),
+        crate::firewall::NO_SSHD => scan::failure(
+            crate::firewall::NO_SSHD,
+            "The agent refused the plan: it cannot read its host's sshd_config, so it cannot tell which port SSH uses. Mount /etc/ssh/sshd_config and /etc/ssh/sshd_config.d into the agent read-only, or set AGENT_FIREWALL_PROTECT. Nothing changed.",
+        ),
         // The agent checks the path against its own roots, so "missing" is only said inside them.
         scan::PATH_MISSING => scan::failure(scan::PATH_MISSING, scan::PATH_MISSING_TEXT),
         // The agent waited out CLAMD_RETRY_MAX_MINUTES itself; this is the last reason.

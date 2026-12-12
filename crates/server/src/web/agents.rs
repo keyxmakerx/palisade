@@ -511,6 +511,15 @@ fn compose(c: &Choices, cred: Cred, fingerprint: Option<&str>, plaintext: bool) 
     }
     if c.allows("firewall") {
         vols.push("      - /var/lib/palisade/firewall:/var/lib/palisade/firewall".to_owned());
+        // Without it the agent cannot tell the SSH port and refuses every plan.
+        vols.push(
+            "      - /etc/ssh/sshd_config:/etc/ssh/sshd_config:ro  # the agent keeps this host's SSH port open"
+                .to_owned(),
+        );
+        vols.push(
+            "      - /etc/ssh/sshd_config.d:/etc/ssh/sshd_config.d:ro  # Port lines in drop-ins"
+                .to_owned(),
+        );
     }
     if c.allows("timers") {
         vols.push("      - /var/lib/palisade/timers:/var/lib/palisade/timers".to_owned());
@@ -1281,6 +1290,7 @@ mod tests {
         assert!(y.contains("AGENT_ALLOW: scan,canaries,checks "));
         assert!(y.contains("- /data:/data:ro"));
         assert!(!y.contains("AGENT_ALLOW_PLAINTEXT") && !y.contains("QUARANTINE_DIR"));
+        assert!(!y.contains("sshd_config"), "only when firewall is allowed");
         assert!(
             !y.contains("pal_agent_"),
             "the token never goes in the compose"
@@ -1293,6 +1303,14 @@ mod tests {
         assert!(y.contains("QUARANTINE_DIR: /quarantine"));
         assert!(y.contains("- /srv/media:/srv/media  # read-write"));
         assert!(y.contains("system_bus_socket") && y.contains("/var/lib/palisade/firewall"));
+        assert!(
+            y.contains("- /etc/ssh/sshd_config:/etc/ssh/sshd_config:ro"),
+            "{y}"
+        );
+        assert!(
+            y.contains("- /etc/ssh/sshd_config.d:/etc/ssh/sshd_config.d:ro"),
+            "{y}"
+        );
         assert!(!y.contains("/var/lib/palisade/timers"));
         assert!(!y.contains("AGENT_SERVER_FINGERPRINT"));
     }

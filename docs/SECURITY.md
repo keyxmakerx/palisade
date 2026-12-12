@@ -65,7 +65,7 @@ What counts as confirmation: a current authenticator code (if you have one), els
 ## Firewall and CrowdSec bans
 
 - Changing the firewall plan, applying it, removing Palisade's table and adding or removing CrowdSec decisions are Advanced features, off by default (`ADVANCED_FEATURES` or Admin > Settings). With them off, those actions are hidden and refused with HTTP 403; the read-only views stay.
-- The 90 s rollback protects only this server, where the confirmation comes from your browser. On an agent's host it does not: the agent confirms over its own outgoing connection, which inbound rules never block. Instead the agent refuses any plan that closes its real SSH port (read from its `sshd_config`) to everyone, or touches a port in `AGENT_FIREWALL_PROTECT`.
+- The 90 s rollback protects only this server, where the confirmation comes from your browser. On an agent's host it does not: the agent confirms over its own outgoing connection, which inbound rules never block. Instead the agent refuses any plan that closes its real SSH port (read from its `sshd_config`) to everyone, or touches a port in `AGENT_FIREWALL_PROTECT`. If it cannot read `sshd_config` and `AGENT_FIREWALL_PROTECT` is not set, it refuses every plan.
 - "Protect this server" and "Protect this host" are admin-only form posts with the form token, and each press is audited (`PROTECT_SERVER`, `PROTECT_HOST`). They only add schedules and a watched folder inside `SCAN_ROOTS`. The watched folder is only the one the page offered; any other posted path is ignored.
 
 ## Agent enrollment

@@ -792,6 +792,34 @@ async fn firewall_jobs_go_through_the_fixed_units_only() {
             .contains("AGENT_FIREWALL_PROTECT")
     );
     handle.abort();
+    // Without an sshd_config to read (a container without the mounts) and no
+    // AGENT_FIREWALL_PROTECT, the agent cannot tell the SSH port and refuses.
+    if !std::path::Path::new("/etc/ssh/sshd_config").exists() {
+        let blind = queue(
+            &srv.st,
+            "FIREWALL",
+            r#"{"op":"apply","rules":[{"port":80,"proto":"tcp","allow":[]}]}"#,
+            agent.id,
+        )
+        .await;
+        let cli = agent_cli_with(
+            &srv.url,
+            &token,
+            clamd,
+            &root_s,
+            &["--agent-allow", "scan,checks,firewall"],
+        );
+        let handle = tokio::spawn(palisade::agent::client::run(cli.config));
+        let j = wait_done(&srv.st, &blind.id).await;
+        assert_eq!(j.error_code.as_deref(), Some("FIREWALL_NO_SSHD"), "{j:?}");
+        assert!(
+            j.error_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("sshd_config")
+        );
+        handle.abort();
+    }
     // A snapshot an agent sends is kept for that agent.
     let call = |uri: &'static str, body: String| {
         Request::post(uri)
