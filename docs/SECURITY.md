@@ -45,6 +45,7 @@ A stolen session cookie alone cannot add its own sign-in method or make a new ad
 
 `POST /api/v1/tokens` with HTTP Basic needs no separate confirmation: the password on that request is the proof, and Basic is refused for accounts with a second factor anyway.
 - adding, changing or removing an alert destination (it receives detection details).
+- adding, changing or removing an app for the shared clamd (listing a network lets whatever runs there use the scanner).
 
 What counts as confirmation: a current authenticator code (if you have one), else your password, else your directory password (LDAP). SSO users sign in again at the provider, which is asked for a fresh login (`prompt=login`, `max_age=0`) and must return a recent `auth_time`. Confirmations are kept in memory, so a restart forgets them.
 
@@ -92,6 +93,18 @@ An agent host without clamd can send its files to this server's clamd ([how](AGE
 - The server streams each file into clamd in small pieces and keeps it in memory only: never on disk, never in a log. Logs name the agent, the size and any signature, not the contents.
 - Caps bound what one agent can cost: file size, files at once per agent and overall, a byte rate per agent, and a lowest upload pace (`RELAY_MIN_KBPS`), so a trickle cannot hold a slot. A cut or oversized upload never yields a verdict. Only clamd being unreachable pauses the endpoint; one agent's file that clamd drops does not.
 - clamd's port 3310 is never exposed: files go agent to Palisade over HTTPS, then Palisade to clamd.
+
+## Shared clamd for apps
+
+With `APP_CLAMD_LISTEN` set, Palisade speaks the clamd protocol to apps such as Nextcloud and mailcow ([how](APPS.md)). The clamd protocol has no authentication and no encryption, so:
+
+- The listener is off by default. Keep it on a private Docker network or LAN, and never publish port 3310 to the internet. With Docker, do not add it to `ports:`; apps on the same network reach it by name. A published port can make every client look like the network's gateway, so apps could no longer be told apart.
+- Apps are known only by their source address. An admin lists each app's addresses or networks in Admin > Apps, after "Confirm it's you"; changes are audited (`APP_CREATE`, `APP_UPDATE`, `APP_DELETE`) and apply at once. A connection from any other address is closed without a reply and logged once per address every 10 minutes (`appscan.refused`). Until the app list has been read, every connection is refused.
+- A network wider than an IPv4 /8 or an IPv6 /32 is refused, so "anyone" cannot be allowed by mistake. Two apps cannot list the same network. The most specific network names the app; a disabled app still claims its own addresses.
+- Only `PING`, `VERSION`, `VERSIONCOMMANDS` and `INSTREAM` are served. Path scans (`SCAN`, `CONTSCAN`, `MULTISCAN`, `ALLMATCHSCAN`, `FILDES`) are refused, because they would let an app read any file clamd can see; so are `STATS`, `RELOAD`, `SHUTDOWN` and sessions.
+- Each stream goes to clamd in small pieces and stays in memory only: never on disk, never in a log. Palisade keeps the size, verdict, signature and duration, and for a detection the file's SHA-256 on its job. The clamd protocol carries no file names.
+- Caps: a largest file per app (never above `CLAMD_MAX_STREAM_MB`), requests per minute and connections at once per app, `APP_CLAMD_MAX_CONNECTIONS` overall, 30 s to send a command, 60 s between pieces of a stream and 30 minutes per scan. A stream over its cap gets clamd's own `INSTREAM size limit exceeded. ERROR`. A cut, stalled or oversized stream never gets `OK`, and neither does anything clamd did not answer.
+- Anyone who can send from a listed address can use the scanner and fill that app's history. Give each app the narrowest address you can, ideally the container's own.
 
 ## HTTP and host names
 

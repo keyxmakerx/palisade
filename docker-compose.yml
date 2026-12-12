@@ -12,6 +12,7 @@ services:
         condition: service_started  # not service_healthy: Palisade starts at once; scans queued before clamd is ready wait and then run
     environment:
       SCAN_ROOTS: /scan  # path scans, schedules and watched folders stay inside these folders
+      # APP_CLAMD_LISTEN: 0.0.0.0:3310  # shared clamd for apps on this Docker network (Admin > Apps, docs/APPS.md); never publish 3310
     ports:
       - "8080:8080"  # use "127.0.0.1:8080:8080" to reach it from this machine only
     read_only: true

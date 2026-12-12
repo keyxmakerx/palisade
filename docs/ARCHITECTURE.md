@@ -72,7 +72,7 @@ Every option is a flag or an environment variable (`crates/server/src/config.rs`
 |---|---|
 | HTTP | `app` (state, router, security headers), `web/*` (pages), `api` and `api/agents` (JSON API), `agent` (agent endpoints), `metrics` |
 | Auth | `auth/*`: `login` (the one password check), `lockout`, `ratelimit`, `password` (Argon2id; bcrypt verify-and-rehash), `totp`, `webauthn`, `oidc`, `ldap`, `external`, `sealed` (AES-256-GCM for stored seeds), `token`, `bootstrap`; `web/session` and `web/csrf` |
-| Scanning | `scan` (path policy, runner, results), `cancel`, `schedule` + `cron`, `watch` + `fsevents` (inotify), `clamdconf` (ExcludePath), `quarantine` |
+| Scanning | `scan` (path policy, runner, results), `cancel`, `schedule` + `cron`, `watch` + `fsevents` (inotify), `clamdconf` (ExcludePath), `quarantine`, `appscan` (clamd-protocol listener for apps, [APPS.md](APPS.md)) |
 | Host sensors | `canary`, `integrity` (AIDE, rkhunter), `hostchecks` (managed units), `falco`, `crowdsec`, `firewall`, `timeline` (incidents) |
 | Plumbing | `db/*`, `settings`, `config`, `tls`, `webhook`, `logging`, `i18n`, `timefmt`, `update` |
 
@@ -100,6 +100,7 @@ Everything that scans or acts on a host is a row in `scan_jobs`.
 | `PATH` | Path scan, schedule run | Local runner, or the agent named on the job |
 | `WATCH` | Watched folder or real-time event | Local runner, or reported by an agent |
 | `CONTROL` | Schedule with the EICAR control on | Streams EICAR first; a clamd that misses it fails the run |
+| `APP` | A detection in a file an app sent to the shared clamd listener | Finished at once; clean app scans are rows in `app_scans`, not jobs |
 | `HOSTCHECK`, `FIREWALL`, `QUARANTINE_*` | Admin actions on a host | That host's agent (or the server for itself), within its `AGENT_ALLOW` |
 
 Status goes `QUEUED → RUNNING → FINISHED`, with a verdict of `OK`, `VIRUS_FOUND` or `ERROR` plus an error code. Two codes matter beyond display: `CANCELLED` (an operator stopped it; late results are refused) and `AGENT_LOST` (the server gave up on an offline agent; a late result reopens and finishes it).
