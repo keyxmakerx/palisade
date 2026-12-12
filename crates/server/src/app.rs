@@ -484,11 +484,14 @@ fn listen_error(addr: std::net::SocketAddr, e: &std::io::Error) -> anyhow::Error
 /// Adopt the database an install from before the rename left in DATA_DIR (A5).
 fn adopt_legacy_database(cfg: &Config) -> anyhow::Result<()> {
     match cfg.adopt_legacy_database() {
-        Ok(true) => {
+        Ok(Some(aside)) => {
+            for p in aside {
+                tracing::warn!(event = "db.stale_sidecar", file = %p.display(), "set aside a palisade.db-wal or -shm that had no palisade.db, so it cannot be replayed into the adopted database");
+            }
             tracing::warn!(event = "db.adopted", data_dir = %cfg.data_dir.display(), "found clamv-webui.db from before the rename to Palisade and renamed it to palisade.db; your data is kept");
             Ok(())
         }
-        Ok(false) => Ok(()),
+        Ok(None) => Ok(()),
         Err(e) => anyhow::bail!(
             "DATA_DIR {} holds clamv-webui.db from before the rename, but renaming it to palisade.db failed ({e}); rename it by hand, with any -wal and -shm files, while Palisade is stopped",
             cfg.data_dir.display()

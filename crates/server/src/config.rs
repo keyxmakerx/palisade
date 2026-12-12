@@ -877,15 +877,47 @@ pub fn parse_ports(s: &str) -> Result<Ports, String> {
 const DB_FILE: &str = "palisade.db";
 const LEGACY_DB_FILE: &str = "clamv-webui.db";
 
+/// Written before the sidecars move and removed after the main file has, so a
+/// restart can tell an interrupted adoption from leftovers of an older palisade.db.
+const ADOPT_MARKER: &str = "palisade.db-adopting";
+
 /// Rename `clamv-webui.db` (and its -wal and -shm files) to `palisade.db` in `dir`
 /// when only the old database exists. The sidecars move first and the main file
 /// last, each with an atomic rename, so an interrupted start retries cleanly: the
 /// old main file, the one that decides, stays until everything else has moved.
-pub fn adopt_legacy_db(dir: &std::path::Path) -> std::io::Result<bool> {
+///
+/// A `palisade.db-wal` or `-shm` with no `palisade.db` and no adoption under way
+/// belongs to some other, deleted database: SQLite would replay it into the old
+/// one. Such files are renamed aside (`<name>.stale-<ms>`) first and returned.
+/// Returns None when nothing was adopted.
+pub fn adopt_legacy_db(dir: &std::path::Path) -> std::io::Result<Option<Vec<std::path::PathBuf>>> {
     let new = dir.join(DB_FILE);
     let old = dir.join(LEGACY_DB_FILE);
-    if new.symlink_metadata().is_ok() || !old.symlink_metadata().is_ok_and(|m| m.is_file()) {
-        return Ok(false);
+    let marker = dir.join(ADOPT_MARKER);
+    if new.symlink_metadata().is_ok() {
+        if marker.symlink_metadata().is_ok() {
+            // The main file moved last; only the marker was left.
+            std::fs::remove_file(&marker)?;
+        }
+        return Ok(None);
+    }
+    if !old.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Ok(None);
+    }
+    let sync_dir = || std::fs::File::open(dir).and_then(|d| d.sync_all());
+    let mut set_aside = Vec::new();
+    if marker.symlink_metadata().is_err() {
+        let stamp = crate::db::now_ms();
+        for ext in ["-wal", "-shm"] {
+            let stale = dir.join(format!("{DB_FILE}{ext}"));
+            if stale.symlink_metadata().is_ok() {
+                let to = dir.join(format!("{DB_FILE}{ext}.stale-{stamp}"));
+                std::fs::rename(&stale, &to)?;
+                set_aside.push(to);
+            }
+        }
+        std::fs::File::create(&marker)?.sync_all()?;
+        sync_dir()?;
     }
     for ext in ["-wal", "-shm"] {
         let from = dir.join(format!("{LEGACY_DB_FILE}{ext}"));
@@ -894,7 +926,9 @@ pub fn adopt_legacy_db(dir: &std::path::Path) -> std::io::Result<bool> {
         }
     }
     std::fs::rename(&old, &new)?;
-    Ok(true)
+    sync_dir()?;
+    std::fs::remove_file(&marker)?;
+    Ok(Some(set_aside))
 }
 
 impl Config {
@@ -915,10 +949,10 @@ impl Config {
 
     /// Upgrades from before the rename: with the default database, adopt
     /// DATA_DIR/clamv-webui.db as palisade.db when only the old file is there.
-    /// Returns true when it did. Never touches an existing palisade.db.
-    pub fn adopt_legacy_database(&self) -> std::io::Result<bool> {
+    /// Returns what it set aside when it did. Never touches an existing palisade.db.
+    pub fn adopt_legacy_database(&self) -> std::io::Result<Option<Vec<std::path::PathBuf>>> {
         if self.database_url.is_some() || self.database_url_file.is_some() {
-            return Ok(false);
+            return Ok(None);
         }
         adopt_legacy_db(&self.data_dir)
     }
@@ -1074,19 +1108,20 @@ mod tests {
         let d = temp("adopt");
         std::fs::create_dir_all(&d).expect("dir");
         let c = cfg(&["--data-dir", d.to_str().expect("utf8")]);
-        assert!(!c.adopt_legacy_database().expect("nothing there"));
+        assert!(c.adopt_legacy_database().expect("nothing there").is_none());
         std::fs::write(d.join("clamv-webui.db"), b"old").expect("db");
         std::fs::write(d.join("clamv-webui.db-wal"), b"wal").expect("wal");
-        assert!(c.adopt_legacy_database().expect("adopt"));
+        assert_eq!(c.adopt_legacy_database().expect("adopt"), Some(vec![]));
         assert_eq!(std::fs::read(d.join("palisade.db")).expect("db"), b"old");
         assert_eq!(
             std::fs::read(d.join("palisade.db-wal")).expect("wal"),
             b"wal"
         );
         assert!(!d.join("clamv-webui.db").exists() && !d.join("palisade.db-shm").exists());
+        assert!(!d.join("palisade.db-adopting").exists());
         // An existing palisade.db always wins; the old file is left alone.
         std::fs::write(d.join("clamv-webui.db"), b"stale").expect("db");
-        assert!(!c.adopt_legacy_database().expect("kept"));
+        assert!(c.adopt_legacy_database().expect("kept").is_none());
         assert_eq!(std::fs::read(d.join("palisade.db")).expect("db"), b"old");
         assert!(d.join("clamv-webui.db").exists());
         // A configured DATABASE_URL is never second-guessed.
@@ -1097,8 +1132,45 @@ mod tests {
             "--database-url",
             "sqlite::memory:",
         ]);
-        assert!(!other.adopt_legacy_database().expect("explicit url"));
+        assert!(other.adopt_legacy_database().expect("explicit url").is_none());
         assert!(d.join("clamv-webui.db").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stale_sidecars_never_meet_the_adopted_database() {
+        let d = temp("adopt-stale");
+        std::fs::create_dir_all(&d).expect("dir");
+        // A deleted palisade.db left its WAL behind; the old database has none.
+        std::fs::write(d.join("clamv-webui.db"), b"old").expect("db");
+        std::fs::write(d.join("palisade.db-wal"), b"stale wal").expect("wal");
+        std::fs::write(d.join("palisade.db-shm"), b"stale shm").expect("shm");
+        let aside = adopt_legacy_db(&d).expect("adopt").expect("adopted");
+        assert_eq!(aside.len(), 2, "{aside:?}");
+        assert_eq!(std::fs::read(d.join("palisade.db")).expect("db"), b"old");
+        assert!(!d.join("palisade.db-wal").exists() && !d.join("palisade.db-shm").exists());
+        for p in &aside {
+            assert!(p.to_string_lossy().contains(".stale-"), "{p:?}");
+            assert!(std::fs::read(p).expect("kept").starts_with(b"stale"));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+
+        // An adoption cut short after its sidecars moved keeps them on the next start.
+        let d = temp("adopt-resume");
+        std::fs::create_dir_all(&d).expect("dir");
+        std::fs::write(d.join("clamv-webui.db"), b"old").expect("db");
+        std::fs::write(d.join("palisade.db-wal"), b"moved wal").expect("wal");
+        std::fs::write(d.join("palisade.db-adopting"), b"").expect("marker");
+        assert_eq!(adopt_legacy_db(&d).expect("adopt"), Some(vec![]));
+        assert_eq!(
+            std::fs::read(d.join("palisade.db-wal")).expect("wal"),
+            b"moved wal"
+        );
+        assert!(!d.join("palisade.db-adopting").exists());
+        // A marker left after the main file moved is cleared.
+        std::fs::write(d.join("palisade.db-adopting"), b"").expect("marker");
+        assert!(adopt_legacy_db(&d).expect("done").is_none());
+        assert!(!d.join("palisade.db-adopting").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 
