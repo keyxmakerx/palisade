@@ -1132,7 +1132,12 @@ mod tests {
             "--database-url",
             "sqlite::memory:",
         ]);
-        assert!(other.adopt_legacy_database().expect("explicit url").is_none());
+        assert!(
+            other
+                .adopt_legacy_database()
+                .expect("explicit url")
+                .is_none()
+        );
         assert!(d.join("clamv-webui.db").exists());
         let _ = std::fs::remove_dir_all(&d);
     }

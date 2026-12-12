@@ -83,8 +83,10 @@ const MAX_REJECTIONS_PER_SOURCE: usize = 3;
 
 /// Who a refusal is counted against: an IPv4 address, or the /64 of an IPv6 one.
 fn rejection_source(ip: &str) -> String {
-    ip.parse::<std::net::IpAddr>()
-        .map_or_else(|_| ip.to_owned(), |a| crate::auth::lockout::ip_key(a).to_string())
+    ip.parse::<std::net::IpAddr>().map_or_else(
+        |_| ip.to_owned(),
+        |a| crate::auth::lockout::ip_key(a).to_string(),
+    )
 }
 
 impl Default for Hub {
