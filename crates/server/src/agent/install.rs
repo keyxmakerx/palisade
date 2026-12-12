@@ -19,6 +19,17 @@ pub const ETC: &str = "/etc/palisade-agent";
 pub const STATE: &str = "/var/lib/palisade-agent";
 /// The service and user name.
 pub const SERVICE: &str = "palisade-agent";
+/// systemd's name for the CPU this binary runs on. Not `native`, which is systemd's own: on a
+/// 32-bit OS with a 64-bit kernel (Raspberry Pi OS) that would block every call this binary makes.
+pub const SYSTEMD_ARCH: &str = if cfg!(target_arch = "aarch64") {
+    "arm64"
+} else if cfg!(target_arch = "x86_64") {
+    "x86-64"
+} else if cfg!(target_arch = "arm") {
+    "arm"
+} else {
+    "native"
+};
 /// Loopback port for the agent's health check, out of the way of common services.
 const HEALTH_ADDR: &str = "127.0.0.1:18080";
 
@@ -359,7 +370,7 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
-SystemCallArchitectures=native
+SystemCallArchitectures={SYSTEMD_ARCH}
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged
 
@@ -698,6 +709,13 @@ mod tests {
             assert!(unit.contains(want), "missing {want:?}");
         }
         assert!(!unit.contains("SupplementaryGroups"));
+        // The binary's own system call ABI, which is not systemd's on a 32-bit OS with a 64-bit kernel.
+        let arch = format!("SystemCallArchitectures={SYSTEMD_ARCH}\n");
+        assert!(unit.contains(&arch), "{unit}");
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(SYSTEMD_ARCH, "x86-64");
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(SYSTEMD_ARCH, "arm64");
         // A second run changes nothing.
         let again = write_files(&plan, &root, false).expect("again");
         assert!(again.iter().all(|(_, s)| *s == Written::Unchanged));
