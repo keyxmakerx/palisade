@@ -228,8 +228,11 @@ async fn inside(roots: &[PathBuf], real: &Path) -> bool {
     false
 }
 
-/// True if `input` (absolute, missing) has no `.`/`..` parts and its nearest
-/// existing ancestor, symlinks resolved, is inside a root.
+/// True if `input` (absolute, missing) has no `.`/`..` parts, no existing part
+/// below a root is a symlink, and its nearest existing ancestor, symlinks
+/// resolved, is inside a root. A symlink on the way (a dangling one, or one
+/// whose target is gone) gets the generic answer, so whether something exists
+/// outside the roots never shows (S9).
 async fn missing_inside(roots: &[PathBuf], input: &Path) -> bool {
     use std::path::Component;
     if input
@@ -237,6 +240,20 @@ async fn missing_inside(roots: &[PathBuf], input: &Path) -> bool {
         .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
     {
         return false;
+    }
+    // Walk down from / with lstat: a root may itself be a link (as configured), nothing below it.
+    let mut prefix = PathBuf::new();
+    for c in input.components() {
+        prefix.push(c);
+        if roots.iter().any(|r| r.starts_with(&prefix)) {
+            continue;
+        }
+        match tokio::fs::symlink_metadata(&prefix).await {
+            Ok(m) if m.file_type().is_symlink() => return false,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => return false,
+        }
     }
     let mut at = input.parent();
     while let Some(dir) = at {
@@ -1072,6 +1089,32 @@ mod tests {
             Err(PATH_REJECTED),
             "a missing file behind a symlink that leaves the roots"
         );
+        // A link inside a root to something missing outside answers the same as a link
+        // to something that exists outside: no existence oracle (S9).
+        #[cfg(unix)]
+        {
+            std::fs::write(outside.join("there"), b"x").expect("w");
+            std::os::unix::fs::symlink(outside.join("there"), root.join("to-there"))
+                .expect("link");
+            std::os::unix::fs::symlink(outside.join("not-there"), root.join("to-nothing"))
+                .expect("link");
+            std::os::unix::fs::symlink(outside.join("no-dir"), root.join("to-no-dir"))
+                .expect("link");
+            for p in ["to-there", "to-nothing", "to-no-dir/child"] {
+                assert_eq!(
+                    resolve_path(&roots, &format!("{}/{p}", root.display())).await,
+                    Err(PATH_REJECTED),
+                    "{p}"
+                );
+            }
+            // Even a link that stays inside the roots but leads nowhere is not described.
+            std::os::unix::fs::symlink(root.join("sub/none"), root.join("to-inside-nothing"))
+                .expect("link");
+            assert_eq!(
+                resolve_path(&roots, &format!("{}/to-inside-nothing", root.display())).await,
+                Err(PATH_REJECTED)
+            );
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
