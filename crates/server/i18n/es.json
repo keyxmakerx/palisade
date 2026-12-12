@@ -6,6 +6,7 @@
   "(builds a first baseline; takes minutes)": "(crea una primera línea base; tarda unos minutos)",
   "(default)": "(predeterminado)",
   "(from CrowdSec's repository)": "(del repositorio de CrowdSec)",
+  "(guessed from index file dates)": "(estimado a partir de las fechas de los archivos del índice)",
   "(its own table, inet palisade)": "(su propia tabla, inet palisade)",
   "(modern eBPF, from Falco's repository)": "(eBPF moderno, del repositorio de Falco)",
   "(mount them read-only) and report each new run.": "(móntelos en solo lectura) e informa de cada nueva ejecución.",

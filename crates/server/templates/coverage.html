@@ -17,7 +17,7 @@
 <li><span class="label">{{ nav.t("Package manager") }}</span><span>{% if u.manager.is_empty() %}{{ nav.t("none found") }}{% else %}<code>{{ u.manager }}</code>{% endif %}{% if !u.os.is_empty() %} · {{ u.os }}{% endif %}</span></li>
 <li><span class="label">{{ nav.t("Read from") }}</span><span>{% if u.source == "files" %}{{ nav.t("mounted package database (read-only)") }}{% else if u.source == "command" %}{{ nav.t("package manager, without refreshing") }}{% else %}{{ nav.t("nothing") }}{% endif %}{% if !u.host.is_empty() %} · <code>{{ u.host }}</code>{% endif %}</span></li>
 <li><span class="label">{{ nav.t("Checked") }}</span><span>{{ u.checked }}</span></li>
-<li><span class="label">{{ nav.t("Package index refreshed") }}</span><span>{% if u.index.is_empty() %}{{ nav.t("unknown") }}{% else %}{{ u.index }}{% endif %}</span></li>
+<li><span class="label">{{ nav.t("Package index refreshed") }}</span><span>{% if u.index.is_empty() %}{{ nav.t("unknown") }}{% else %}{{ u.index }}{% if u.index_guessed %} <span class="text-muted small">{{ nav.t("(guessed from index file dates)") }}</span>{% endif %}{% endif %}</span></li>
 {% if u.state == "ok" %}<li><span class="label">{{ nav.t("Waiting") }}</span><span>{{ u.pending }}</span></li>
 <li><span class="label">{{ nav.t("For security") }}</span><span>{% if u.security.is_empty() %}{{ nav.t("this package manager cannot tell") }}{% else %}{{ u.security }}{% endif %}</span></li>{% endif %}
 {% if !u.message.is_empty() %}<li><span class="label">{{ nav.t("Note") }}</span><span class="small">{{ u.message }}</span></li>{% endif %}

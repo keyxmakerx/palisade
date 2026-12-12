@@ -6,6 +6,7 @@
   "(builds a first baseline; takes minutes)": "(creează o primă referință; durează câteva minute)",
   "(default)": "(implicit)",
   "(from CrowdSec's repository)": "(din depozitul CrowdSec)",
+  "(guessed from index file dates)": "(estimat după datele fișierelor de index)",
   "(its own table, inet palisade)": "(tabel propriu, inet palisade)",
   "(modern eBPF, from Falco's repository)": "(eBPF modern, din depozitul Falco)",
   "(mount them read-only) and report each new run.": "(montați-le doar în citire) și raportează fiecare rulare nouă.",

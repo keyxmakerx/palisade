@@ -6,6 +6,7 @@
   "(builds a first baseline; takes minutes)": "(builds a first baseline; takes minutes)",
   "(default)": "(default)",
   "(from CrowdSec's repository)": "(from CrowdSec's repository)",
+  "(guessed from index file dates)": "(guessed from index file dates)",
   "(its own table, inet palisade)": "(its own table, inet palisade)",
   "(modern eBPF, from Falco's repository)": "(modern eBPF, from Falco's repository)",
   "(mount them read-only) and report each new run.": "(mount them read-only) and report each new run.",

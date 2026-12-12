@@ -273,6 +273,78 @@ fn debian_root() -> PathBuf {
     r
 }
 
+/// Set `p`'s modification time to `days` ago (files and folders alike).
+fn age(p: &Path, days: u64) {
+    let t = SystemTime::now() - Duration::from_secs(days * 86_400);
+    std::fs::File::open(p)
+        .and_then(|f| f.set_modified(t))
+        .expect("mtime");
+}
+
+fn days_of(i: Option<(SystemTime, IndexSource)>) -> (u64, IndexSource) {
+    let (t, src) = i.expect("index time");
+    ((age_secs(t) + 3_600) / 86_400, src)
+}
+
+#[test]
+fn index_age_prefers_refresh_stamps_over_apt_file_dates() {
+    let r = debian_root();
+    let lists = r.join("var/lib/apt/lists");
+    // apt keeps a mirror's own date on files that did not change: 30 days.
+    for e in std::fs::read_dir(&lists).expect("lists").flatten() {
+        if e.path().is_file() {
+            age(&e.path(), 30);
+        }
+    }
+    // The lists folder changed 20 days ago, on the last update that fetched something.
+    age(&lists.join("partial"), 20);
+    age(&lists, 20);
+    assert_eq!(
+        days_of(index_time(&r, Manager::Apt)),
+        (20, IndexSource::Refreshed)
+    );
+    // apt-daily's success stamp: 2 days.
+    let periodic = r.join("var/lib/apt/periodic");
+    std::fs::create_dir_all(&periodic).expect("periodic");
+    std::fs::write(periodic.join("update-success-stamp"), "").expect("stamp");
+    age(&periodic.join("update-success-stamp"), 2);
+    assert_eq!(
+        days_of(index_time(&r, Manager::Apt)),
+        (2, IndexSource::Refreshed)
+    );
+    // Palisade's own refresh job stamp, newest: it wins.
+    let stamp = r.join(REFRESH_STAMP.trim_start_matches('/'));
+    std::fs::create_dir_all(stamp.parent().expect("dir")).expect("stamp dir");
+    std::fs::write(&stamp, "").expect("stamp");
+    assert_eq!(
+        days_of(index_time(&r, Manager::Apt)),
+        (0, IndexSource::Refreshed)
+    );
+    // An older stamp never hides a newer refresh.
+    age(&stamp, 9);
+    assert_eq!(days_of(index_time(&r, Manager::Apt)).0, 2);
+
+    // Other managers: the stamp, or their own index files.
+    let p = tmp("pacman-stamp");
+    std::fs::create_dir_all(p.join("var/lib/pacman/sync")).expect("sync");
+    std::fs::write(p.join("var/lib/pacman/sync/core.db"), "x").expect("db");
+    age(&p.join("var/lib/pacman/sync/core.db"), 12);
+    assert_eq!(
+        days_of(index_time(&p, Manager::Pacman)),
+        (12, IndexSource::Refreshed)
+    );
+    let stamp = p.join(REFRESH_STAMP.trim_start_matches('/'));
+    std::fs::create_dir_all(stamp.parent().expect("dir")).expect("stamp dir");
+    std::fs::write(&stamp, "").expect("stamp");
+    age(&stamp, 1);
+    assert_eq!(days_of(index_time(&p, Manager::Pacman)).0, 1);
+
+    // An empty lists folder is no index, whatever its time.
+    let e = tmp("apt-empty");
+    std::fs::create_dir_all(e.join("var/lib/apt/lists/partial")).expect("lists");
+    assert!(index_time(&e, Manager::Apt).is_none());
+}
+
 #[test]
 fn apt_files_without_apt() {
     let r = debian_root();

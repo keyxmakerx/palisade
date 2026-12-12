@@ -1025,7 +1025,9 @@ pub fn update_check(
             .fix("/coverage#updates"),
         );
     }
+    // An age guessed from index file times is shown, never warned about.
     if let Some(at) = u.index_at()
+        && !s.index_guessed
         && now - at > warn_ms
     {
         return Some(
@@ -2266,6 +2268,11 @@ mod tests {
         let c = update_check(&upd("ok", 0, Some(0), None, Some(30)), "nas", 7, NOW).expect("row");
         assert_eq!(c.level, Level::Warn);
         assert!(c.reason.contains("package index"), "{c:?}");
+        // The same age guessed from apt's file dates: shown, never a warning.
+        let mut guessed = upd("ok", 0, Some(0), None, Some(30));
+        guessed.snapshot.index_guessed = true;
+        let c = update_check(&guessed, "nas", 7, NOW).expect("row");
+        assert_eq!(c.level, Level::Ok, "{c:?}");
         // A manager that cannot tell security updates apart stays OK.
         let c = update_check(&upd("ok", 5, None, None, Some(1)), "nas", 7, NOW).expect("row");
         assert_eq!(c.level, Level::Ok);

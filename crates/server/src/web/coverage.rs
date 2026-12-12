@@ -120,6 +120,8 @@ pub struct UpdView {
     pub checked: String,
     /// "3 days ago", or empty when not known.
     pub index: String,
+    /// The age is guessed from index file times.
+    pub index_guessed: bool,
     pub pending: u32,
     /// The count, or empty when the manager cannot tell.
     pub security: String,
@@ -149,6 +151,7 @@ fn upd_view(u: &crate::db::updates::Stored, now: i64, packages: bool) -> UpdView
         host: s.host.clone(),
         checked: ago(now, u.checked_at),
         index: u.index_at().map(|t| ago(now, t)).unwrap_or_default(),
+        index_guessed: s.index_guessed,
         pending: s.pending,
         security: s.security.map(|n| n.to_string()).unwrap_or_default(),
         more: s
@@ -190,6 +193,7 @@ pub fn updates_cell(u: Option<&crate::db::updates::Stored>, warn_days: u32, now:
         );
     }
     if let Some(at) = u.index_at()
+        && !s.index_guessed
         && now - at > warn_ms
     {
         return cell("warn", format!("package index refreshed {}", ago(now, at)));
@@ -753,6 +757,10 @@ mod tests {
             updates_cell(Some(&st("ok", Some(0), None, 9)), 7, now).state,
             "warn"
         );
+        // An age guessed from apt's file dates is shown, not warned about.
+        let mut guessed = st("ok", Some(0), None, 9);
+        guessed.snapshot.index_guessed = true;
+        assert_eq!(updates_cell(Some(&guessed), 7, now).state, "ok");
         assert_eq!(
             updates_cell(Some(&st("ok", None, None, 1)), 7, now).state,
             "ok"

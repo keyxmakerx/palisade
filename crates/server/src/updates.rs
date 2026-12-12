@@ -52,6 +52,10 @@ pub struct Snapshot {
     /// Seconds since the package index was last refreshed, when known.
     #[serde(default)]
     pub index_age_secs: Option<u64>,
+    /// True when that age is only guessed from index file times (apt keeps a
+    /// mirror's own date on files that did not change), so it never warns.
+    #[serde(default)]
+    pub index_guessed: bool,
     /// Updates waiting.
     #[serde(default)]
     pub pending: u32,
@@ -303,8 +307,54 @@ fn rolling_suse(root: &Path) -> bool {
     })
 }
 
+/// Touched by the `--refresh-updates` job after each successful refresh: root
+/// writes it, the agent only reads its time.
+pub const REFRESH_STAMP: &str = "/var/lib/palisade/updates-refreshed";
+
+/// How the index age was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexSource {
+    /// A refresh stamp or folder time that changes on every refresh.
+    Refreshed,
+    /// Only index file times, which may keep a mirror's date: a guess.
+    Guessed,
+}
+
+fn mtime(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// When the package index was last refreshed, if anything says so: the newest of
+/// Palisade's own refresh stamp and, for apt, its periodic stamps and the lists
+/// folder times (apt changes them on each update), so a stamp left behind by a
+/// job that no longer runs never hides a newer refresh. Other managers add their
+/// index files. apt's Release and Packages file times keep a mirror's own date,
+/// so they are only a last resort, a guess.
+pub fn index_time(root: &Path, m: Manager) -> Option<(SystemTime, IndexSource)> {
+    let files = index_files(root, m);
+    let mut sure = vec![mtime(&root.join(REFRESH_STAMP.trim_start_matches('/')))];
+    if m == Manager::Apt {
+        // apt's hook stamp, and apt-daily's own after a successful update.
+        for f in ["update-success-stamp", "update-stamp"] {
+            sure.push(mtime(&root.join("var/lib/apt/periodic").join(f)));
+        }
+        // Only once apt has fetched something: an empty lists folder is no index.
+        if files.is_some() {
+            let lists = root.join("var/lib/apt/lists");
+            sure.push(mtime(&lists.join("partial")));
+            sure.push(mtime(&lists));
+        }
+    } else {
+        sure.push(files);
+    }
+    match sure.into_iter().flatten().max() {
+        Some(t) => Some((t, IndexSource::Refreshed)),
+        None => files.map(|t| (t, IndexSource::Guessed)),
+    }
+}
+
 /// Newest modification time among the manager's index files, if any.
-pub fn index_time(root: &Path, m: Manager) -> Option<SystemTime> {
+fn index_files(root: &Path, m: Manager) -> Option<SystemTime> {
     fn walk(
         dir: &Path,
         depth: usize,
@@ -339,15 +389,13 @@ pub fn index_time(root: &Path, m: Manager) -> Option<SystemTime> {
     for (dir, depth, test) in m.index() {
         walk(&root.join(dir), *depth, *test, &mut best, &mut seen);
     }
-    // apt also stamps a successful `apt update` here.
-    if m == Manager::Apt
-        && let Ok(t) = std::fs::metadata(root.join("var/lib/apt/periodic/update-success-stamp"))
-            .and_then(|m| m.modified())
-        && best.is_none_or(|b| t > b)
-    {
-        best = Some(t);
-    }
     best
+}
+
+/// Fill the snapshot's index age from [`index_time`].
+fn set_index(s: &mut Snapshot, index: Option<(SystemTime, IndexSource)>) {
+    s.index_age_secs = index.map(|(t, _)| age_secs(t));
+    s.index_guessed = matches!(index, Some((_, IndexSource::Guessed)));
 }
 
 fn age_secs(t: SystemTime) -> u64 {
@@ -932,7 +980,7 @@ pub async fn check_mounted(root: &Path) -> Snapshot {
             };
             s.manager = "apt".into();
             s.source = "files".into();
-            s.index_age_secs = index.map(age_secs);
+            set_index(&mut s, index);
             s
         }
         Some(m) => {
@@ -997,7 +1045,7 @@ async fn check_root_as(root: &Path, root_user: bool) -> Snapshot {
             };
             s.manager = m.name().into();
             s.source = "command".into();
-            s.index_age_secs = index.map(age_secs);
+            set_index(&mut s, index);
             s
         }
     };

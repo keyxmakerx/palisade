@@ -260,6 +260,13 @@ pub fn refresh_command(m: crate::updates::Manager, bin: &str) -> anyhow::Result<
     Ok(format!("{bin} {args}"))
 }
 
+/// The folder of [`crate::updates::REFRESH_STAMP`].
+fn stamp_dir() -> &'static str {
+    crate::updates::REFRESH_STAMP
+        .rsplit_once('/')
+        .map_or("/", |(d, _)| d)
+}
+
 /// systemd's credentials (`LoadCredential=`, `%d`) arrived in 247.
 pub const CREDENTIALS_SINCE: u32 = 247;
 
@@ -616,6 +623,9 @@ After=network-online.target
 [Service]
 Type=oneshot
 ExecStart={cmd}
+# After a successful refresh only: the agent reads this stamp's time as the index age.
+ExecStartPost=/bin/mkdir -p {stamp_dir}
+ExecStartPost=/bin/touch {stamp}
 TimeoutStartSec=30min
 Nice=19
 IOSchedulingClass=idle
@@ -631,7 +641,9 @@ ProtectHostname=yes
 RestrictRealtime=yes
 LockPersonality=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
-"
+",
+            stamp = crate::updates::REFRESH_STAMP,
+            stamp_dir = stamp_dir(),
         )
     }
 
@@ -665,8 +677,13 @@ WantedBy=timers.target
         format!(
             "#!/bin/sh
 # Palisade: refresh the package index only (never upgrades), so pending-update checks stay current.
-exec nice -n 19 {cmd} >/dev/null
-"
+umask 022
+nice -n 19 {cmd} >/dev/null || exit $?
+# After a successful refresh only: the agent reads this stamp's time as the index age.
+mkdir -p {stamp_dir} && touch {stamp}
+",
+            stamp = crate::updates::REFRESH_STAMP,
+            stamp_dir = stamp_dir(),
         )
     }
 
@@ -1333,6 +1350,10 @@ mod tests {
             .1;
         assert!(svc.contains("\nExecStart=/usr/bin/apt-get -q -q update\n"));
         assert!(svc.contains("\nType=oneshot\n") && svc.contains("\nProtectHome=yes\n"));
+        // ExecStartPost runs only once ExecStart succeeded.
+        assert!(svc.contains(
+            "\nExecStartPost=/bin/mkdir -p /var/lib/palisade\nExecStartPost=/bin/touch /var/lib/palisade/updates-refreshed\n"
+        ));
         assert!(
             files
                 .iter()
@@ -1348,7 +1369,13 @@ mod tests {
         let a = Plan::new(&args(&root, &["--init", "openrc", "--refresh-updates"])).expect("plan");
         let (path, body, mode) = a.files().pop().expect("script");
         assert!(path.ends_with(REFRESH) && mode == 0o755);
-        assert!(body.contains("exec nice -n 19 /usr/bin/apt-get -q -q update >/dev/null"));
+        let run = body
+            .find("nice -n 19 /usr/bin/apt-get -q -q update >/dev/null || exit $?\n")
+            .expect("refresh, stopping on failure");
+        let stamp = body
+            .find("touch /var/lib/palisade/updates-refreshed")
+            .expect("stamp");
+        assert!(run < stamp, "the stamp follows a successful refresh only");
         // Without a service manager there is nothing to schedule it with.
         assert!(Plan::new(&args(&root, &["--init", "none", "--refresh-updates"])).is_err());
         // pacman: refreshing alone is unsafe, so it is refused.

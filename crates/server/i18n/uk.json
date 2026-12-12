@@ -6,6 +6,7 @@
   "(builds a first baseline; takes minutes)": "(створює першу базову лінію; триває кілька хвилин)",
   "(default)": "(типово)",
   "(from CrowdSec's repository)": "(з репозиторію CrowdSec)",
+  "(guessed from index file dates)": "(оцінено за датами файлів індексу)",
   "(its own table, inet palisade)": "(власна таблиця, inet palisade)",
   "(modern eBPF, from Falco's repository)": "(сучасний eBPF, з репозиторію Falco)",
   "(mount them read-only) and report each new run.": "(змонтуйте їх лише для читання) і повідомляє про кожен новий запуск.",
