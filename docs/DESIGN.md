@@ -90,9 +90,12 @@ Setup fix partial). Don't hide content that must be announced; clip it with `.vi
 
 **Operations** (`ops.css`, `charts.rs`): `.ops-page` gives a 16px rhythm (no `mt-*` spacers); long pages split
 into `section.ops-section` with an anchor `.seg` in the head.
-- *Dashboard answers "is everything OK?" first:* `.dash-status.is-ok|warn|danger` headline ("All clear" / "N checks
-  need attention") with `.dash-checks` tiles (scanners, detections, failed scans, EICAR control, agents; tiles link
-  only where the role may go), then latest detections, the "Trends" KPIs, the activity chart and top lists.
+- *Dashboard answers "is everything OK?" first:* `.dash-status.is-ok|warn|danger` protection headline from
+  `health::evaluate` ("Not protected yet" / "Problem" / "Protected with warnings" / "Protected"; only "Protected" is
+  green), a `.health-list` of the checks that are not OK (each with a "Fix" link for admins), the
+  `details.protect-panel` "Protect this server" confirm panel while nothing is protected (admins), then `.dash-checks`
+  tiles (scanners, detections, failed scans, EICAR control, agents; tiles link only where the role may go), latest
+  detections, the "Trends" KPIs, the activity chart and top lists.
 - *Verdicts:* OK `badge-ok`, VIRUS_FOUND `badge-danger`, ERROR `badge-warn`, pending `badge-muted` (+ `.live-dot`
   while running). Sensors: ClamAV danger, Canary warn, Integrity info, CrowdSec accent, Falco muted. Signatures are
   `.sig-text` (mono, danger colour); job types/tools `.kind`; bad rows `.row-danger`/`.row-warn` (3px inset bar).
@@ -104,7 +107,8 @@ into `section.ops-section` with an anchor `.seg` in the head.
   reaches it), hover/focus band + value label, others dim. Bars grow once from the baseline (`.chart-grow`, added
   only on full page loads, never on refresh swaps). Attack map: one focusable `<a>` per dot.
 - *Coverage:* host cards (score, coloured rule, per-protection list in `details#cov-host-N`), then the threat ×
-  host matrix (state by colour and shape). *Timeline:* incidents as `section.card.incident` with an `ol.tl-list`
+  host matrix (state by colour and shape; `cov-quiet` is a hollow grey dot for a sensor that is set up but silent;
+  every cell that is not OK carries a "Fix" link for admins). *Timeline:* incidents as `section.card.incident` with an `ol.tl-list`
   rail, then the full table with linked rows tinted.
 
 **Administration and account** (`admin.css`):

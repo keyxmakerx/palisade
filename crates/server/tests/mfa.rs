@@ -45,6 +45,10 @@ async fn app(extra: &[&str]) -> (Router, Arc<AppState>) {
         .await
         .expect("clear");
     let st = Arc::new(AppState::new(cli.config.clone(), db));
+    st.sealer
+        .prepare(&st.db, &std::env::temp_dir(), false)
+        .await
+        .expect("key");
     (router(st.clone(), &cli.config), st)
 }
 
@@ -811,6 +815,9 @@ async fn host_check_baselines_need_a_fresh_passkey() {
     }
 
     // Firewall plans need the same passkey; a plan that closes SSH to everyone is refused.
+    // Firewall writes are an Advanced feature (off by default).
+    st.advanced
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     use palisade::firewall::{Proto, Rule};
     let stepup = |host: String| {
         let app = app.clone();

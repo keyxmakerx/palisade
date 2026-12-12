@@ -159,6 +159,29 @@ pub async fn move_in(
     id: &str,
     path: &str,
 ) -> Result<Held, &'static str> {
+    let check = |real: PathBuf| async move {
+        let f = tokio::fs::File::open(&real).await.map_err(|_| ())?;
+        match clamd.instream(f).await {
+            Ok(r) => Ok(!r.detections.is_empty()),
+            Err(_) => Err(()),
+        }
+    };
+    move_in_checked(check, roots, dir, id, path).await
+}
+
+/// [`move_in`] with the infection check given: `Ok(true)` still infected, `Err` could not tell.
+/// A relay agent checks through the server's clamd.
+pub async fn move_in_checked<F, Fut>(
+    still_infected: F,
+    roots: &[PathBuf],
+    dir: Option<&Path>,
+    id: &str,
+    path: &str,
+) -> Result<Held, &'static str>
+where
+    F: FnOnce(PathBuf) -> Fut,
+    Fut: std::future::Future<Output = Result<bool, ()>>,
+{
     let dir = dir.filter(|d| d.is_dir()).ok_or(OFF)?;
     let dest = stored(dir, id).ok_or(REJECTED)?;
     let real = crate::scan::resolve_path(roots, path)
@@ -170,11 +193,11 @@ pub async fn move_in(
     if !meta.is_file() {
         return Err(REJECTED);
     }
-    let f = tokio::fs::File::open(&real).await.map_err(|_| REJECTED)?;
-    match clamd.instream(f).await {
-        Ok(r) if !r.detections.is_empty() => {}
-        Ok(_) => return Err(NOT_INFECTED),
-        Err(_) => return Err(FAILED),
+    tokio::fs::File::open(&real).await.map_err(|_| REJECTED)?;
+    match still_infected(real.clone()).await {
+        Ok(true) => {}
+        Ok(false) => return Err(NOT_INFECTED),
+        Err(()) => return Err(FAILED),
     }
     // Refuse early when the file cannot be removed, before copying a large file for nothing.
     let parent = real.parent().ok_or(REJECTED)?;

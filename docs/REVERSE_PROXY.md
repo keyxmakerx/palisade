@@ -15,7 +15,8 @@ The proxy must:
 - pass the original `Host` header (the app checks that form posts come from the same host);
 - set `X-Forwarded-For` and `X-Forwarded-Proto`;
 - allow request bodies of at least `CLAMD_MAX_STREAM_MB` (1 GB by default) for uploads;
-- allow responses to take at least 60 seconds on `/agent/` (agents long-poll for 25 s) and on scans.
+- allow responses to take at least 60 seconds on `/agent/` (agents long-poll for 25 s) and on scans;
+- for [relay mode](AGENTS.md#agents-without-their-own-clamd-relay-mode), allow bodies of `RELAY_MAX_FILE_MB` on `/agent/v1/relay/`, stream them (no request buffering), and wait up to 30 minutes for the answer: clamd answers only after the whole file arrived, and a big archive takes a while. A proxy that gives up first answers 502 or 504, and that file is reported as not scanned.
 
 With `TRUSTED_PROXIES` set, the client address in the audit log, the sign-in lockout and the logs is the one the proxy reports. Requests from any other peer are judged by their own address, so a client cannot spoof it by sending the headers itself. Keep port 8080 reachable only from the proxy.
 
@@ -31,7 +32,7 @@ clamav.example.com {
     }
     reverse_proxy palisade:8080 {
         transport http {
-            read_timeout 120s
+            read_timeout 1800s  # relay mode: clamd answers once a whole file arrived
         }
     }
 }
@@ -53,7 +54,7 @@ Caddy passes `Host` and sets `X-Forwarded-For` and `X-Forwarded-Proto` by itself
       - traefik.http.services.clamav.loadbalancer.server.port=8080
 ```
 
-Traefik has no body size limit by default. Raise `respondingTimeouts.readTimeout` on the entry point if long uploads are cut off.
+Traefik has no body size limit by default. Raise `respondingTimeouts.readTimeout` on the entry point if long uploads are cut off; for relay mode, set it to `30m`.
 
 ## nginx
 
@@ -76,6 +77,17 @@ server {
         proxy_read_timeout 120s;
         proxy_request_buffering off;
     }
+
+    # Relay mode: files stream through, and clamd answers once it has the whole file.
+    location /agent/v1/relay/ {
+        proxy_pass http://palisade:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 1800s;
+        proxy_send_timeout 1800s;
+        proxy_request_buffering off;
+    }
 }
 ```
 
@@ -86,3 +98,5 @@ Point `clamctl` and the MCP server at the public HTTPS URL. API tokens work thro
 ## Agents
 
 Agents can reach the server through the proxy (`AGENT_SERVER_URL=https://clamav.example.com`) or directly over the mesh. Through the proxy, the certificate is checked against the system roots, or pin it with `AGENT_SERVER_FINGERPRINT`.
+
+Relay mode sends file contents through the proxy to `/agent/v1/relay/scan`. Let the proxy stream them instead of saving them to a temporary file: `proxy_request_buffering off` in nginx, as above. The server only treats the link as encrypted when the proxy is in `TRUSTED_PROXIES` and sends `X-Forwarded-Proto: https`.

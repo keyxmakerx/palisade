@@ -516,6 +516,9 @@ async fn stepup_options(
     if quarantine.is_some() && (b.item.is_empty() || b.item.len() > 64) {
         return jerr(StatusCode::BAD_REQUEST, "Unknown item.");
     }
+    if act_name.starts_with("firewall.") && !st.advanced() {
+        return jerr(StatusCode::FORBIDDEN, super::settings::ADVANCED_OFF);
+    }
     let host = match super::integrity::parse_host(&st, &b.host).await {
         Ok(h) => h,
         Err(m) => return jerr(StatusCode::BAD_REQUEST, &m),
@@ -667,6 +670,10 @@ async fn stepup(
     let Some(act) = crate::hostchecks::action(p.action) else {
         return jerr(StatusCode::BAD_REQUEST, "Unknown action.");
     };
+    // Checked again here: the switch may have gone off since the options call.
+    if act.name.starts_with("firewall.") && !st.advanced() {
+        return jerr(StatusCode::FORBIDDEN, super::settings::ADVANCED_OFF);
+    }
     if act.name == "firewall.apply" {
         return match super::firewall::apply_plan(&st, &u, &info, p.host).await {
             Ok(msg) => {

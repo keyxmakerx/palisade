@@ -321,6 +321,9 @@ async fn assets_and_404() {
 async fn route_table_by_role() {
     use palisade::auth::{Role, password};
     let (app, st) = app().await;
+    // Role gates only; the Advanced switch has its own tests.
+    st.advanced
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let pages: &[(&str, Role)] = &[
         ("/dashboard", Role::Viewer),
         ("/clamd", Role::Viewer),
@@ -381,12 +384,17 @@ async fn route_table_by_role() {
         ("/admin/watch/x/delete", Role::Admin),
         ("/admin/watch/x/scan", Role::Admin),
         ("/admin/integrations/webhook/test", Role::Admin),
+        ("/admin/integrations/alerts", Role::Admin),
+        ("/admin/integrations/alerts/x", Role::Admin),
+        ("/admin/integrations/alerts/x/delete", Role::Admin),
+        ("/admin/integrations/alerts/x/test", Role::Admin),
         ("/admin/settings/review", Role::Admin),
         ("/admin/settings/apply", Role::Admin),
         ("/admin/agents", Role::Admin),
         ("/admin/agents/x/enabled", Role::Admin),
         ("/admin/agents/x/rotate", Role::Admin),
         ("/admin/agents/x/delete", Role::Admin),
+        ("/admin/agents/x/relay", Role::Admin),
         ("/admin/setup/dismiss", Role::Admin),
     ];
     for role in [Role::Viewer, Role::Operator, Role::Admin] {
@@ -557,10 +565,48 @@ async fn endpoints_are_validated_and_allowlisted() {
     assert!(html.contains("unreachable") && html.contains("no response"));
 }
 
+/// "Confirm it's you" with the admin's password, as the step-up box on the page does.
+async fn confirm_admin(app: &Router, c: &str, t: &str, next: &str) {
+    let res = app
+        .clone()
+        .oneshot(form(
+            "/account/confirm",
+            &format!("_csrf={t}&next={next}&proof={}", urlencode(pw())),
+            Some(c),
+        ))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(res.headers()[header::LOCATION], next);
+}
+
 #[tokio::test]
 async fn admin_issues_and_revokes_tokens() {
     let (app, st) = app().await;
     let (c, t) = admin_cookie(&st).await;
+    // A new credential needs a fresh "Confirm it's you" first (step-up).
+    let html = body(
+        app.clone()
+            .oneshot(get("/admin/api-tokens", Some(&c)))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(html.contains("Confirm it") && html.contains("issuing an API token"));
+    let res = send(
+        app.clone(),
+        form(
+            "/admin/api-tokens",
+            &format!("_csrf={t}&label=ci&scope=jobs%3Aread"),
+            Some(&c),
+        ),
+    )
+    .await
+    .expect("res");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(body(res).await.contains("s you first"));
+    assert!(st.db.list_tokens().await.expect("list").is_empty());
+    confirm_admin(&app, &c, &t, "/admin/api-tokens").await;
     let res = send(
         app.clone(),
         form(
@@ -619,6 +665,13 @@ async fn admin_adds_an_agent_and_targets_it() {
         let c = c.clone();
         async move { send(app, form(&uri, &b, Some(&c))).await.expect("res") }
     };
+    // Adding an agent creates a credential: refused until "Confirm it's you" (step-up).
+    let res = post("/admin/agents".into(), format!("_csrf={t}&name=nas-2")).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let html = body(res).await;
+    assert!(html.contains("s you first") && html.contains("adding an agent"));
+    assert!(st.db.list_agents().await.expect("list").is_empty());
+    confirm_admin(&app, &c, &t, "/admin/agents").await;
     let res = post("/admin/agents".into(), format!("_csrf={t}&name=bad%20name")).await;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     let res = post("/admin/agents".into(), format!("_csrf={t}&name=nas-2")).await;
@@ -713,6 +766,26 @@ async fn admin_adds_an_agent_and_targets_it() {
         "EICAR control goes to the agent"
     );
 
+    // A new token is a new credential too: another session that has not confirmed is refused.
+    let (c2, t2) = admin_cookie(&st).await;
+    let before = st.db.agent(a.id).await.expect("q").expect("agent").prefix;
+    let res = send(
+        app.clone(),
+        form(
+            &format!("/admin/agents/{}/rotate", a.id),
+            &format!("_csrf={t2}"),
+            Some(&c2),
+        ),
+    )
+    .await
+    .expect("res");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(body(res).await.contains("s you first"));
+    assert_eq!(
+        st.db.agent(a.id).await.expect("q").expect("agent").prefix,
+        before,
+        "token unchanged"
+    );
     let res = post(
         format!("/admin/agents/{}/rotate", a.id),
         format!("_csrf={t}"),
@@ -763,6 +836,7 @@ async fn agent_setup_uses_public_url_https_and_the_ticked_permissions() {
     );
     assert!(!html.contains("Agents need HTTPS."));
     assert!(html.contains("name=\"allow\" value=\"firewall\""));
+    confirm_admin(&app, &c, &t, "/admin/agents").await;
 
     let res = app
         .clone()
@@ -892,6 +966,25 @@ async fn settings_are_reviewed_then_saved() {
     .await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(st.db.list_settings().await.expect("list").len(), 1);
+    // "Advanced features" applies at once, without a restart.
+    assert!(!st.advanced());
+    let rev = palisade::db::settings::revision(&st.db.list_settings().await.expect("list"));
+    let res = post(
+        "/admin/settings/apply",
+        format!("_csrf={t}&_revision={rev}&ADVANCED_FEATURES=true"),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(body(res).await.contains("It applies now."));
+    assert!(st.advanced());
+    let rev = palisade::db::settings::revision(&st.db.list_settings().await.expect("list"));
+    let res = post(
+        "/admin/settings/apply",
+        format!("_csrf={t}&_revision={rev}&ADVANCED_FEATURES="),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(!st.advanced(), "back to the default: off");
 }
 
 #[tokio::test]
@@ -1114,7 +1207,7 @@ async fn this_servers_aide_report_is_read_and_shown() {
     );
     let cov = body(app.oneshot(get("/coverage", Some(&c))).await.expect("res")).await;
     assert!(cov.contains("aide: 1 added"));
-    assert!(cov.contains("no Falco alerts in 30 days"));
+    assert!(cov.contains("no Falco reports from this host"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1127,6 +1220,53 @@ async fn firewall_plan_is_checked_and_previewed() {
         let c = c.clone();
         async move { send(app, form(uri, &body, Some(&c))).await.expect("res") }
     };
+    // Off by default: the page is read-only and writes are refused with where to turn them on.
+    let html = body(
+        app.clone()
+            .oneshot(get("/admin/firewall", Some(&c)))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(html.contains("this page is read-only") && html.contains("/admin/settings"));
+    assert!(!html.contains("Add to plan") && !html.contains("data-stepup=\"firewall.apply\""));
+    assert!(html.contains("Read now"), "reading stays");
+    assert!(
+        html.contains("which inbound rules never block"),
+        "honest rollback text"
+    );
+    for (uri, b) in [
+        ("/admin/firewall/rules", "port=2049&proto=tcp&allow="),
+        ("/admin/firewall/rules/delete", "port=2049&proto=tcp"),
+    ] {
+        let res = post(uri, format!("_csrf={t}&host=&{b}")).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{uri}");
+        assert!(body(res).await.contains("Advanced features"));
+    }
+    let res = app
+        .clone()
+        .oneshot(
+            Request::post("/integrity/confirm/options")
+                .header(header::COOKIE, &c)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    "{{\"csrf\":\"{t}\",\"host\":\"\",\"action\":\"firewall.apply\"}}"
+                )))
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::FORBIDDEN, "apply refused too");
+    assert!(
+        st.db
+            .firewall_plan(None)
+            .await
+            .expect("plan")
+            .rules
+            .is_empty()
+    );
+    st.advanced
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let res = post(
         "/admin/firewall/rules",
         format!("_csrf={t}&host=&port=2049&proto=tcp&allow=100.82.0.0%2F16%2C+10.0.0.0%2F8"),
@@ -1479,13 +1619,12 @@ async fn session_as(st: &AppState, role: palisade::auth::Role) -> (String, Strin
 async fn setup_page_shows_what_works_and_how_to_fix_the_rest() {
     let metrics = palisade::auth::token::random_secret();
     let watcher = palisade::auth::token::random_secret();
+    // `--flag=value`: a random secret may start with '-'.
     let (app, st) = app_with(&[
-        "--metrics-token",
-        &metrics,
+        &format!("--metrics-token={metrics}"),
         "--crowdsec-lapi-url",
         "http://127.0.0.1:1",
-        "--crowdsec-password",
-        &watcher,
+        &format!("--crowdsec-password={watcher}"),
         "--scan-roots",
         "/nonexistent-palisade-root",
     ])
@@ -1789,4 +1928,98 @@ async fn unconfigured_features_explain_how_to_turn_them_on() {
         html.contains("Not set up yet: CrowdSec") && html.contains("An admin can turn this on")
     );
     assert!(!html.contains("CROWDSEC_LAPI_URL: http") && !html.contains("/admin/setup"));
+}
+
+#[tokio::test]
+async fn relay_is_labelled_and_allowing_it_needs_step_up() {
+    let (app, st) = app().await;
+    let (c, t) = admin_cookie(&st).await;
+    let (a, _) = st.db.create_agent("pi", "admin").await.expect("agent");
+    let page = || async {
+        body(
+            app.clone()
+                .oneshot(get("/admin/agents", Some(&c)))
+                .await
+                .expect("res"),
+        )
+        .await
+    };
+    // A host that does not relay shows no relay controls.
+    assert!(!page().await.contains("Allow relay"));
+    st.db.set_agent_relay_mode(a.id, true).await.expect("relay");
+    let html = page().await;
+    assert!(
+        html.contains(&format!("id=\"agent-{}-relay\"", a.id)),
+        "relay label"
+    );
+    assert!(html.contains("relay is off, so its scans are refused"));
+    assert!(html.contains("Allow relay") && html.contains("in memory only"));
+    // Allowing it lets file contents through this server: refused until "Confirm it's you".
+    let relay = |b: String| {
+        let app = app.clone();
+        let c = c.clone();
+        let uri = format!("/admin/agents/{}/relay", a.id);
+        async move { send(app, form(&uri, &b, Some(&c))).await.expect("res") }
+    };
+    let res = relay(format!("_csrf={t}&allowed=1")).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(body(res).await.contains("s you first"));
+    assert!(
+        !st.db
+            .agent(a.id)
+            .await
+            .expect("q")
+            .expect("a")
+            .relay_allowed
+    );
+    confirm_admin(&app, &c, &t, "/admin/agents").await;
+    let res = relay(format!("_csrf={t}&allowed=1")).await;
+    assert!(body(res).await.contains("may now send its files"));
+    assert!(
+        st.db
+            .agent(a.id)
+            .await
+            .expect("q")
+            .expect("a")
+            .relay_allowed
+    );
+    let html = page().await;
+    assert!(html.contains("Turn relay off") && html.contains("scanned by this server"));
+    let res = relay(format!("_csrf={t}")).await;
+    assert!(body(res).await.contains("may no longer send"));
+    assert!(
+        !st.db
+            .agent(a.id)
+            .await
+            .expect("q")
+            .expect("a")
+            .relay_allowed
+    );
+    let (rows, _) = st.db.audit_page(0, 20).await.expect("audit");
+    assert_eq!(
+        rows.iter().filter(|r| r.action == "AGENT_RELAY").count(),
+        2,
+        "both changes audited"
+    );
+    // Another session that has not confirmed cannot change it either.
+    let (c2, t2) = admin_cookie(&st).await;
+    let res = send(
+        app.clone(),
+        form(
+            &format!("/admin/agents/{}/relay", a.id),
+            &format!("_csrf={t2}&allowed=1"),
+            Some(&c2),
+        ),
+    )
+    .await
+    .expect("res");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        !st.db
+            .agent(a.id)
+            .await
+            .expect("q")
+            .expect("a")
+            .relay_allowed
+    );
 }

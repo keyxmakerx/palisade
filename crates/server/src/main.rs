@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-use palisade::config::{Cli, Command};
+use palisade::config::{AgentArgs, Cli, Command};
 use palisade::{app, healthcheck, logging};
 
 #[tokio::main]
@@ -32,7 +32,10 @@ async fn main() -> ExitCode {
                 }
             }
         }
-        Command::Agent => {
+        Command::Agent(AgentArgs {
+            action: Some(action),
+        }) => palisade::agent::install::main(cli.config, action).await,
+        Command::Agent(_) => {
             logging::init(&cli.config);
             match palisade::agent::client::run(cli.config).await {
                 Ok(()) => ExitCode::SUCCESS,

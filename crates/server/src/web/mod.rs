@@ -17,6 +17,7 @@ pub mod jobcancel;
 pub mod mfa;
 pub mod oidc;
 pub mod passkeys;
+pub mod protect;
 pub mod quarantine;
 pub mod scan;
 pub mod schedules;
@@ -88,6 +89,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(firewall::routes())
         .merge(quarantine::routes())
         .merge(setup::routes())
+        .merge(protect::routes())
         .route(
             "/{*path}",
             get(asset).layer(tower_http::compression::CompressionLayer::new()),
@@ -691,6 +693,10 @@ struct DashboardPage {
     agents_online: usize,
     agents_enabled: usize,
     agents_total: usize,
+    /// The protection status headline and its checks.
+    health: crate::health::Report,
+    /// Admins, while nothing is protected: what "Protect this server" would add.
+    protect: Option<protect::Plan>,
 }
 
 impl DashboardPage {
@@ -755,39 +761,6 @@ impl DashboardPage {
 
     fn agents_tone(&self) -> &'static str {
         if self.agents_online < self.agents_enabled {
-            "warn"
-        } else {
-            "ok"
-        }
-    }
-
-    fn tones(&self) -> Vec<&'static str> {
-        let mut v = vec![
-            self.scanner_tone(),
-            self.hits_tone(),
-            self.failed_tone(),
-            self.control_tone(),
-        ];
-        if self.agents_total > 0 {
-            v.push(self.agents_tone());
-        }
-        v
-    }
-
-    /// Tiles that need a look.
-    fn issues(&self) -> usize {
-        self.tones()
-            .iter()
-            .filter(|t| matches!(**t, "warn" | "danger"))
-            .count()
-    }
-
-    /// The worst tile tone, for the summary headline.
-    fn overall(&self) -> &'static str {
-        let t = self.tones();
-        if t.contains(&"danger") {
-            "danger"
-        } else if t.contains(&"warn") {
             "warn"
         } else {
             "ok"
@@ -1122,6 +1095,12 @@ async fn dashboard(
             controls.push((sc.name.clone(), admin::fmt_ts(j.submitted_at), ok));
         }
     }
+    let health = crate::health::evaluate(&st).await;
+    let protect = if u.role.allows(Role::Admin) && !health.protected() {
+        Some(protect::plan_server(&st).await)
+    } else {
+        None
+    };
     render(
         StatusCode::OK,
         &DashboardPage {
@@ -1147,6 +1126,8 @@ async fn dashboard(
             agents_online: online,
             agents_enabled: agents.iter().filter(|a| a.enabled).count(),
             agents_total: agents.len(),
+            health,
+            protect,
         },
     )
 }

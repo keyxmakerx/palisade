@@ -27,11 +27,164 @@ pub const SCAN_FAILED: &str = "SCAN_FAILED";
 /// The path matches an ExcludePath rule in the mounted clamd.conf.
 pub const PATH_EXCLUDED: &str = "That path is excluded by ExcludePath in clamd.conf.";
 
-/// One generic answer for "outside the roots" and "does not exist" (no existence oracle, S9).
+/// One generic answer for "outside the roots" and anything that does not
+/// resolve inside them, so nothing outside the roots can be probed (S9).
 pub const PATH_REJECTED: &str = "That path is not allowed or does not exist.";
+
+/// A missing path whose nearest existing folder is inside the roots. Only
+/// then is "does not exist" said apart from [`PATH_REJECTED`].
+pub const PATH_MISSING_TEXT: &str = "That path does not exist inside the allowed folders.";
+
+// Reason codes for a scan clamd could not do (B3), stored in `error_code`
+// with the fixed text from `reason_text` in `error_message`. The API maps
+// them to its documented codes with `api_code` and adds them as `reason`.
+
+/// clamd refused the connection (not running, or still starting).
+pub const CLAMD_REFUSED: &str = "CLAMD_REFUSED";
+/// The clamd host could not be reached (name lookup, route).
+pub const CLAMD_UNREACHABLE: &str = "CLAMD_UNREACHABLE";
+/// clamd did not answer in time.
+pub const CLAMD_TIMEOUT: &str = "CLAMD_TIMEOUT";
+/// clamd closed the connection before replying.
+pub const CLAMD_DISCONNECTED: &str = "CLAMD_DISCONNECTED";
+/// clamd is still loading its signatures.
+pub const CLAMD_LOADING: &str = "CLAMD_LOADING";
+/// A queued scan waited `CLAMD_RETRY_MAX_MINUTES` for clamd and gave up.
+pub const CLAMD_GAVE_UP: &str = "CLAMD_GAVE_UP";
+/// clamd says the path does not exist while Palisade can see it: not the same mount.
+pub const CLAMD_PATH_HIDDEN: &str = "CLAMD_PATH_HIDDEN";
+/// clamd may not read the path.
+pub const CLAMD_DENIED: &str = "CLAMD_DENIED";
+/// clamd sent something that is not a scan reply.
+pub const CLAMD_BAD_REPLY: &str = "CLAMD_BAD_REPLY";
+/// The path is gone (inside the roots).
+pub const PATH_MISSING: &str = "PATH_MISSING";
+/// A restart stopped the scan.
+pub const INTERRUPTED: &str = "INTERRUPTED";
+/// clamd dropped the connection twice while scanning this job: something in it likely crashes clamd.
+pub const CLAMD_CRASHED: &str = "CLAMD_CRASHED";
+/// Relay mode: an admin has not allowed this agent to relay files.
+pub const RELAY_NOT_ALLOWED: &str = "RELAY_NOT_ALLOWED";
+/// Relay mode: the link is not HTTPS, so file contents would travel unencrypted.
+pub const RELAY_PLAINTEXT: &str = "RELAY_PLAINTEXT";
+/// Relay mode: the file is larger than the server's RELAY_MAX_FILE_MB; not scanned.
+pub const RELAY_TOO_LARGE: &str = "RELAY_TOO_LARGE";
+/// Relay mode: the server does not take relayed files (too old).
+pub const RELAY_UNSUPPORTED: &str = "RELAY_UNSUPPORTED";
+/// Relay mode: the server stayed busy with other relayed files for too long.
+pub const RELAY_BUSY: &str = "RELAY_BUSY";
+
+/// The fixed English text for a reason code; empty for codes without one.
+/// Templates translate by code (`_reason.html`).
+pub fn reason_text(code: &str) -> &'static str {
+    match code {
+        CLAMD_REFUSED => "clamd refused the connection: it is not running, or is still starting.",
+        CLAMD_UNREACHABLE => {
+            "clamd could not be reached: check the endpoint address and the network."
+        }
+        CLAMD_TIMEOUT => "clamd did not answer in time.",
+        CLAMD_DISCONNECTED => {
+            "clamd closed the connection before it replied; it may have restarted."
+        }
+        CLAMD_LOADING => {
+            "clamd is not answering yet: it is still starting or loading its signatures."
+        }
+        CLAMD_GAVE_UP => {
+            "Gave up: clamd stayed unreachable for longer than CLAMD_RETRY_MAX_MINUTES."
+        }
+        CLAMD_PATH_HIDDEN => {
+            "clamd can't see this path. clamd opens files itself, so mount the same folder into the clamd container at the same path."
+        }
+        CLAMD_DENIED => "clamd is not allowed to read this path. Give clamd's user read access.",
+        CLAMD_BAD_REPLY => "clamd sent a reply Palisade does not understand.",
+        CLAMD_CRASHED => {
+            "clamd stopped while scanning this; a file here may crash it. It was not tried again."
+        }
+        PATH_MISSING => PATH_MISSING_TEXT,
+        INTERRUPTED => "Interrupted by a restart.",
+        RELAY_NOT_ALLOWED => {
+            "This host has no clamd of its own and relay is off for it: allow relay for this agent in Admin > Agents, or run clamd on the host."
+        }
+        RELAY_PLAINTEXT => {
+            "Relay needs HTTPS between the agent and this server: file contents would travel unencrypted."
+        }
+        RELAY_TOO_LARGE => {
+            "The file is larger than the server's RELAY_MAX_FILE_MB, so it was not scanned."
+        }
+        RELAY_UNSUPPORTED => "This server does not take relayed files: update the server.",
+        RELAY_BUSY => "The server stayed busy relaying other files for too long.",
+        _ => "",
+    }
+}
+
+/// The documented `/api/v1` code for a stored code; new reasons fall back
+/// to the code an older client already handles.
+pub fn api_code(code: &str) -> &str {
+    match code {
+        CLAMD_REFUSED | CLAMD_UNREACHABLE | CLAMD_TIMEOUT | CLAMD_DISCONNECTED | CLAMD_LOADING
+        | CLAMD_GAVE_UP | CLAMD_PATH_HIDDEN | CLAMD_DENIED | CLAMD_BAD_REPLY | CLAMD_CRASHED
+        | INTERRUPTED => SCAN_FAILED,
+        PATH_MISSING | RELAY_NOT_ALLOWED | RELAY_PLAINTEXT => POLICY_REJECTED,
+        RELAY_TOO_LARGE => LIMIT_EXCEEDED,
+        RELAY_UNSUPPORTED => CONFIGURATION_UNAVAILABLE,
+        RELAY_BUSY => SCAN_FAILED,
+        other => other,
+    }
+}
+
+/// True for the codes of a clamd that could not be reached (a requeued job carries one).
+pub fn is_unreachable(code: &str) -> bool {
+    matches!(
+        code,
+        CLAMD_REFUSED | CLAMD_UNREACHABLE | CLAMD_TIMEOUT | CLAMD_DISCONNECTED | CLAMD_LOADING
+    )
+}
+
+/// The reason code for any clamd error, without the endpoint's history.
+pub fn reason_of(e: &clamd::Error) -> &'static str {
+    use clamd::Fault;
+    match e.fault() {
+        Fault::Refused => CLAMD_REFUSED,
+        Fault::Unreachable => CLAMD_UNREACHABLE,
+        Fault::Timeout => CLAMD_TIMEOUT,
+        Fault::Disconnected => CLAMD_DISCONNECTED,
+        Fault::Loading => CLAMD_LOADING,
+        Fault::Final => match e {
+            clamd::Error::StreamTooLarge(_) => LIMIT_EXCEEDED,
+            clamd::Error::Clamd(_) | clamd::Error::Protocol(_) | clamd::Error::ResponseTooLarge => {
+                CLAMD_BAD_REPLY
+            }
+            clamd::Error::Input(io) | clamd::Error::Io(io)
+                if io.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                CLAMD_DENIED
+            }
+            clamd::Error::InvalidEndpoint => CONFIGURATION_UNAVAILABLE,
+            clamd::Error::Timeout(_) => CLAMD_TIMEOUT,
+            _ => SCAN_FAILED,
+        },
+    }
+}
+
+/// A whole-job failure for a clamd error, with its reason code and fixed text.
+pub fn clamd_failure(code: &'static str, max_stream_mb: u64) -> Outcome {
+    match code {
+        LIMIT_EXCEEDED => failure(
+            LIMIT_EXCEEDED,
+            &format!("The file is larger than the {max_stream_mb} MiB stream limit."),
+        ),
+        CONFIGURATION_UNAVAILABLE => failure(code, "Endpoint address is invalid."),
+        SCAN_FAILED => failure(SCAN_FAILED, "clamd did not complete the scan."),
+        c => failure(c, reason_text(c)),
+    }
+}
 
 /// Resolve `input` to a real path inside one of `roots`, following symlinks.
 /// Called when a job is submitted and again right before it runs (S5).
+///
+/// Fails with [`PATH_MISSING_TEXT`] only when the path is missing and its
+/// nearest existing folder resolves inside a root, so the answer says nothing
+/// about places outside the roots (S9); every other failure is [`PATH_REJECTED`].
 pub async fn resolve_path(roots: &[PathBuf], input: &str) -> Result<PathBuf, &'static str> {
     if input.is_empty()
         || input.len() > 4096
@@ -47,17 +200,70 @@ pub async fn resolve_os_path(roots: &[PathBuf], input: &Path) -> Result<PathBuf,
     if !input.is_absolute() {
         return Err(PATH_REJECTED);
     }
-    let real = tokio::fs::canonicalize(input)
-        .await
-        .map_err(|_| PATH_REJECTED)?;
+    let real = match tokio::fs::canonicalize(input).await {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(if missing_inside(roots, input).await {
+                PATH_MISSING_TEXT
+            } else {
+                PATH_REJECTED
+            });
+        }
+        Err(_) => return Err(PATH_REJECTED),
+    };
+    if inside(roots, &real).await {
+        return Ok(real);
+    }
+    Err(PATH_REJECTED)
+}
+
+async fn inside(roots: &[PathBuf], real: &Path) -> bool {
     for root in roots {
         if let Ok(r) = tokio::fs::canonicalize(root).await
             && real.starts_with(&r)
         {
-            return Ok(real);
+            return true;
         }
     }
-    Err(PATH_REJECTED)
+    false
+}
+
+/// True if `input` (absolute, missing) has no `.`/`..` parts, no existing part
+/// below a root is a symlink, and its nearest existing ancestor, symlinks
+/// resolved, is inside a root. A symlink on the way (a dangling one, or one
+/// whose target is gone) gets the generic answer, so whether something exists
+/// outside the roots never shows (S9).
+async fn missing_inside(roots: &[PathBuf], input: &Path) -> bool {
+    use std::path::Component;
+    if input
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return false;
+    }
+    // Walk down from / with lstat: a root may itself be a link (as configured), nothing below it.
+    let mut prefix = PathBuf::new();
+    for c in input.components() {
+        prefix.push(c);
+        if roots.iter().any(|r| r.starts_with(&prefix)) {
+            continue;
+        }
+        match tokio::fs::symlink_metadata(&prefix).await {
+            Ok(m) if m.file_type().is_symlink() => return false,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => return false,
+        }
+    }
+    let mut at = input.parent();
+    while let Some(dir) = at {
+        match tokio::fs::canonicalize(dir).await {
+            Ok(real) => return real.is_dir() && inside(roots, &real).await,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => at = dir.parent(),
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// Turn a clamd report into a stored outcome.
@@ -115,6 +321,37 @@ pub fn outcome(report: clamd::ScanReport) -> Outcome {
     }
 }
 
+/// [`outcome`] for a path scan. When clamd could not open the scanned path
+/// itself because it does not exist there (Palisade just saw it, so the two
+/// do not share the mount), or every failure is a permission problem, the
+/// job says so instead of "could not be scanned".
+pub fn path_outcome(report: clamd::ScanReport, base: &str) -> Outcome {
+    let missing = |m: &str| m.contains("No such file") || m.contains("does not exist");
+    let denied = |m: &str| m.contains("Permission denied") || m.contains("Access denied");
+    let only_root = report.detections.is_empty()
+        && report.ok == 0
+        && report.errors.len() == 1
+        && report.errors[0].path.trim_end_matches('/') == base.trim_end_matches('/');
+    let hidden =
+        only_root && !denied(&report.errors[0].message) && missing(&report.errors[0].message);
+    let all_denied = !report.errors.is_empty() && report.errors.iter().all(|e| denied(&e.message));
+    let mut o = outcome(report);
+    if o.verdict == jobs::ERROR && o.error_code == Some(SCAN_FAILED) {
+        let code = if hidden {
+            Some(CLAMD_PATH_HIDDEN)
+        } else if all_denied {
+            Some(CLAMD_DENIED)
+        } else {
+            None
+        };
+        if let Some(c) = code {
+            o.error_code = Some(c);
+            o.error_message = Some(reason_text(c).to_owned());
+        }
+    }
+    o
+}
+
 /// A whole-job failure (clamd down, policy, limits) with a fixed public message.
 pub fn failure(code: &'static str, message: &str) -> Outcome {
     Outcome {
@@ -133,6 +370,8 @@ pub enum Stored {
     AlreadyFinished,
     /// The database refused every attempt; the result is only in the log.
     Failed,
+    /// clamd could not be reached; the job is queued again and waits.
+    Requeued,
 }
 
 /// Waits between attempts to store a result while the database is down.
@@ -142,10 +381,10 @@ const STORE_RETRIES_MS: [u64; 4] = [500, 1_500, 4_000, 10_000];
 const STORE_RETRIES_MS: [u64; 4] = [1, 1, 1, 1];
 
 /// Store an outcome, retrying for about 15 s if the database is briefly down.
-async fn store(st: &AppState, job: &Job, o: &Outcome) -> Stored {
+async fn store(st: &AppState, job: &Job, status: &str, o: &Outcome) -> Stored {
     let mut waits = STORE_RETRIES_MS.iter();
     loop {
-        match st.db.finish_job_if(&job.id, jobs::RUNNING, o).await {
+        match st.db.finish_job_if(&job.id, status, o).await {
             Ok(true) => return Stored::Saved,
             Ok(false) => return Stored::AlreadyFinished,
             Err(e) => match waits.next() {
@@ -166,7 +405,15 @@ async fn store(st: &AppState, job: &Job, o: &Outcome) -> Stored {
 /// metrics and call the webhook. A job someone else already finished is left
 /// alone. `ep` names where it ran (endpoint or agent) for logs.
 pub async fn finish(st: &AppState, job: &Job, ep: &str, o: Outcome) -> Stored {
-    let stored = store(st, job, &o).await;
+    finish_from(st, job, jobs::RUNNING, ep, o).await
+}
+
+/// [`finish`] for a job still in `status` (QUEUED when a waiting job gives up).
+pub async fn finish_from(st: &AppState, job: &Job, status: &str, ep: &str, o: Outcome) -> Stored {
+    let stored = store(st, job, status, &o).await;
+    if stored != Stored::Failed {
+        st.runner.health.forget(&job.id);
+    }
     if stored == Stored::AlreadyFinished {
         tracing::warn!(job_id = %job.id, "job already finished; result ignored");
         return stored;
@@ -196,7 +443,7 @@ pub async fn finish(st: &AppState, job: &Job, ep: &str, o: Outcome) -> Stored {
         .started_at
         .map(|s| (crate::db::now_ms() - s) as f64 / 1000.0);
     st.metrics.record(job, &o, secs);
-    st.notifier.notify(event("scan.finished", job, ep, &o));
+    crate::health::notify_job(st, job, ep, event("scan.finished", job, ep, &o)).await;
     if stored == Stored::Saved && !o.detections.is_empty() && job.kind != crate::quarantine::KIND {
         crate::quarantine::auto(st, &job.id).await;
     }
@@ -267,7 +514,8 @@ pub fn event(name: &'static str, job: &Job, endpoint: &str, o: &Outcome) -> crat
         detections: o.detections.clone(),
         files_scanned: o.files_scanned,
         file_errors: o.errors.len(),
-        error_code: o.error_code.map(str::to_owned),
+        // The documented code; the message names the exact reason.
+        error_code: o.error_code.map(|c| api_code(c).to_owned()),
         error: o.error_message.clone(),
         finished_at: crate::timefmt::rfc3339(crate::db::now_ms()),
     }
@@ -289,6 +537,8 @@ pub async fn pick_endpoint(st: &AppState, id: Option<i64>) -> Option<Endpoint> {
 
 /// Runs queued path jobs, at most `SCAN_CONCURRENCY` at once.
 pub struct Runner {
+    /// clamd endpoints that are down, and when to try them again (A1).
+    pub health: crate::outage::ClamdHealth,
     wake: Notify,
     permits: Arc<Semaphore>,
     /// Stops a running local job when it is cancelled.
@@ -298,6 +548,7 @@ pub struct Runner {
 impl Runner {
     pub fn new(concurrency: usize) -> Self {
         Self {
+            health: crate::outage::ClamdHealth::default(),
             wake: Notify::new(),
             permits: Arc::new(Semaphore::new(concurrency.max(1))),
             stops: std::sync::Mutex::default(),
@@ -322,20 +573,24 @@ impl Runner {
     }
 }
 
-/// Start the dispatcher. Jobs left RUNNING by a crash are marked interrupted first.
+/// Start the dispatcher and the clamd prober. Path scans left RUNNING by a
+/// restart are queued again once; a scan interrupted twice, and any other
+/// kind, is marked interrupted.
 pub async fn start(st: Arc<AppState>) {
     match st.db.interrupt_running_jobs().await {
-        Ok(n) if n > 0 => {
+        Ok((requeued, failed)) if requeued + failed > 0 => {
             tracing::warn!(
                 event = "scan.interrupted",
-                jobs = n,
-                "jobs interrupted by restart"
+                requeued,
+                failed,
+                "jobs interrupted by restart: path scans queued again, the rest failed"
             )
         }
         Ok(_) => {}
         Err(e) => tracing::error!(error = %e, "could not reset running jobs"),
     }
     crate::quarantine::spawn_settler(st.clone());
+    spawn_prober(st.clone());
     tokio::spawn(async move {
         loop {
             dispatch(&st).await;
@@ -347,18 +602,36 @@ pub async fn start(st: Arc<AppState>) {
     });
 }
 
+/// The endpoint a queued job will run on: its own, or the default.
+fn job_endpoint_id(endpoint_id: Option<i64>, default_id: Option<i64>) -> Option<i64> {
+    endpoint_id.or(default_id)
+}
+
 async fn dispatch(st: &Arc<AppState>) {
-    let ids = match st.db.queued_jobs(50).await {
-        Ok(ids) => ids,
+    let paused = st.runner.health.paused();
+    let default_id = match st.db.default_endpoint().await {
+        Ok(e) => e.map(|e| e.id),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not look up the default endpoint");
+            return;
+        }
+    };
+    // Jobs for a paused endpoint stay queued; the rest are not held up behind them.
+    let list = match st.db.queued_jobs_except(50, default_id, &paused).await {
+        Ok(l) => l,
         Err(e) => {
             tracing::warn!(error = %e, "could not list queued jobs");
             return;
         }
     };
-    for id in ids {
+    for (id, endpoint_id) in list {
         let Ok(permit) = st.runner.permits.clone().acquire_owned().await else {
             return;
         };
+        // It may have gone down while this waited for a slot.
+        if job_endpoint_id(endpoint_id, default_id).is_some_and(|e| st.runner.health.is_down(e)) {
+            continue;
+        }
         match st.db.claim_job(&id).await {
             Ok(true) => {
                 let (tx, rx) = tokio::sync::oneshot::channel();
@@ -442,6 +715,7 @@ async fn run_path(st: &AppState, job: &Job) -> Stored {
     } else {
         None
     };
+    let attempt = st.runner.health.attempt(&job.id);
     let result = if raw.is_some() {
         // clamd's reply names files as text; stream the file so the name never matters.
         stream_file(st, addr, &path, &job.target).await
@@ -449,20 +723,204 @@ async fn run_path(st: &AppState, job: &Job) -> Stored {
         st.clamd(addr).multiscan(&path).await
     };
     let o = match result {
-        Ok(report) => outcome(report),
+        Ok(report) => {
+            st.runner.health.answered(ep.id);
+            match path.to_str() {
+                Some(base) if raw.is_none() => path_outcome(report, base),
+                _ => outcome(report),
+            }
+        }
         Err(clamd::Error::StreamTooLarge(_)) => failure(
             LIMIT_EXCEEDED,
             "The file is larger than CLAMD_MAX_STREAM_MB.",
         ),
+        Err(e) if e.is_transient() => {
+            let reason = st.runner.health.failed(ep.id, &e);
+            tracing::warn!(job_id = %job.id, endpoint = %ep.name, error = %e, reason, attempt, "clamd unreachable for a path scan");
+            if e.fault() == clamd::Fault::Disconnected
+                && st.runner.health.disconnected(&job.id) >= crate::outage::MAX_DISCONNECTS
+            {
+                // Each try may take clamd down again: stop and say so.
+                tracing::warn!(event = "scan.clamd_crashed", job_id = %job.id, endpoint = %ep.name, scan_target = %job.target, "clamd dropped the connection again while scanning this; not trying it again");
+                failure(CLAMD_CRASHED, reason_text(CLAMD_CRASHED))
+            } else {
+                match wait_or_give_up(st, job, ep.id, reason, attempt) {
+                    None => return requeue(st, job, &ep.name, reason, attempt).await,
+                    Some(o) => o,
+                }
+            }
+        }
         Err(e) => {
+            if matches!(e, clamd::Error::Clamd(_) | clamd::Error::Protocol(_)) {
+                st.runner.health.answered(ep.id);
+            }
             tracing::warn!(job_id = %job.id, endpoint = %ep.name, error = %e, "clamd path scan failed");
-            failure(SCAN_FAILED, "clamd did not complete the scan.")
+            clamd_failure(reason_of(&e), st.cfg.clamd_max_stream_mb)
         }
     };
     if let Some((mtime, size)) = seen {
         crate::watch::record(st, &job.target, mtime, size, &o).await;
     }
     finish(st, job, &ep.name, o).await
+}
+
+/// `None` while `job` may keep waiting for its endpoint; otherwise the final
+/// outcome: right away when retries are off, else after `CLAMD_RETRY_MAX_MINUTES`
+/// of waiting or [`crate::outage::MAX_ATTEMPTS`] tries.
+fn wait_or_give_up(
+    st: &AppState,
+    job: &Job,
+    endpoint_id: i64,
+    reason: &'static str,
+    attempt: u32,
+) -> Option<Outcome> {
+    let max = st.cfg.clamd_retry_max();
+    if max.is_zero() {
+        return Some(failure(reason, reason_text(reason)));
+    }
+    let since = st
+        .runner
+        .health
+        .outage(endpoint_id)
+        .map_or(crate::db::now_ms(), |o| o.since_ms);
+    let waited = crate::db::now_ms() - since.max(job.submitted_at);
+    let max_ms = i64::try_from(max.as_millis()).unwrap_or(i64::MAX);
+    if waited >= max_ms || attempt >= crate::outage::MAX_ATTEMPTS {
+        return Some(gave_up(reason));
+    }
+    None
+}
+
+/// The final outcome of a job that waited too long; the message keeps the last reason.
+pub fn gave_up(last: &'static str) -> Outcome {
+    failure(CLAMD_GAVE_UP, reason_text(last))
+}
+
+/// How many times the requeue is retried while the database is down.
+const REQUEUE_TRIES: usize = 4;
+
+/// Put a RUNNING job back in the queue with its reason. Nothing is recorded
+/// for a watched file, so it is not marked as handled.
+async fn requeue(st: &AppState, job: &Job, ep: &str, reason: &'static str, attempt: u32) -> Stored {
+    for (i, ms) in STORE_RETRIES_MS.iter().enumerate().take(REQUEUE_TRIES) {
+        match st
+            .db
+            .requeue_job(&job.id, reason, reason_text(reason))
+            .await
+        {
+            Ok(true) => {
+                tracing::warn!(event = "scan.requeued", job_id = %job.id, kind = %job.kind, endpoint = ep, scan_target = %job.target, reason, attempt, "clamd unreachable; scan queued again and waits for it");
+                return Stored::Requeued;
+            }
+            // Cancelled meanwhile: nothing to do.
+            Ok(false) => return Stored::AlreadyFinished,
+            Err(e) if i + 1 < REQUEUE_TRIES => {
+                tracing::warn!(job_id = %job.id, error = %e, retry_in_ms = ms, "could not requeue scan; retrying");
+                tokio::time::sleep(Duration::from_millis(*ms)).await;
+            }
+            Err(e) => {
+                // Still RUNNING: the next start queues it again.
+                tracing::error!(event = "scan.store_failed", job_id = %job.id, error = %e, "could not requeue scan");
+            }
+        }
+    }
+    Stored::Failed
+}
+
+/// PING paused endpoints when their backoff is due, resume the queue when one
+/// answers, and fail jobs that waited longer than `CLAMD_RETRY_MAX_MINUTES`.
+fn spawn_prober(st: Arc<AppState>) {
+    tokio::spawn(async move {
+        loop {
+            let wait = st
+                .runner
+                .health
+                .next_due()
+                .unwrap_or(Duration::from_secs(30))
+                .min(Duration::from_secs(30));
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = st.runner.health.wake.notified() => {}
+            }
+            for id in st.runner.health.due() {
+                probe(&st, id).await;
+            }
+            give_up_waiting(&st).await;
+        }
+    });
+}
+
+/// One probe of a paused endpoint.
+async fn probe(st: &AppState, id: i64) {
+    let ep = match st.db.endpoint(id).await {
+        Ok(Some(ep)) if ep.enabled => ep,
+        Ok(_) => {
+            // Removed or disabled: its jobs fail with a clear reason when they run.
+            st.runner.health.answered(id);
+            st.runner.poke();
+            return;
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "could not look up a paused endpoint");
+            let reason = st
+                .runner
+                .health
+                .outage(id)
+                .map_or(CLAMD_REFUSED, |o| o.reason);
+            st.runner.health.failed_with(id, reason);
+            return;
+        }
+    };
+    let Ok(addr) = ep.parsed() else {
+        st.runner.health.answered(id);
+        st.runner.poke();
+        return;
+    };
+    let r = tokio::time::timeout(Duration::from_secs(15), st.clamd(addr).ping()).await;
+    match r {
+        // Anything clamd says, even an odd reply, means it is there again.
+        Ok(Ok(())) | Ok(Err(clamd::Error::Protocol(_) | clamd::Error::Clamd(_))) => {
+            if let Some(o) = st.runner.health.answered(id) {
+                let waiting = st.db.queued_for_endpoint(id).await.unwrap_or(0);
+                let down_s = (crate::db::now_ms() - o.since_ms) / 1000;
+                tracing::info!(event = "clamd.recovered", endpoint = %ep.name, down_s, waiting, "clamd answers again; queued scans resume");
+            }
+            st.runner.poke();
+        }
+        Ok(Err(e)) => {
+            let reason = st.runner.health.failed(id, &e);
+            tracing::debug!(endpoint = %ep.name, reason, error = %e, "clamd still unreachable");
+        }
+        Err(_) => st.runner.health.failed_with(id, CLAMD_TIMEOUT),
+    }
+}
+
+/// Fail queued jobs of endpoints that have been down longer than the retry limit.
+async fn give_up_waiting(st: &AppState) {
+    let max = st.cfg.clamd_retry_max();
+    let max_ms = i64::try_from(max.as_millis()).unwrap_or(i64::MAX);
+    let now = crate::db::now_ms();
+    for o in st.runner.health.outages() {
+        if now - o.since_ms < max_ms {
+            continue;
+        }
+        let Ok(list) = st
+            .db
+            .queued_jobs_for_endpoint(o.endpoint_id, now - max_ms, 200)
+            .await
+        else {
+            continue;
+        };
+        let name = match st.db.endpoint(o.endpoint_id).await {
+            Ok(Some(e)) => e.name,
+            _ => "-".to_owned(),
+        };
+        for j in list {
+            if finish_from(st, &j, jobs::QUEUED, &name, gave_up(o.reason)).await == Stored::Saved {
+                tracing::warn!(event = "scan.gave_up", job_id = %j.id, endpoint = %name, reason = o.reason, "clamd stayed unreachable; queued scan gave up");
+            }
+        }
+    }
 }
 
 /// Scan one file by streaming it; results are named `display`.
@@ -474,7 +932,7 @@ async fn stream_file(
 ) -> Result<clamd::ScanReport, clamd::Error> {
     let f = tokio::fs::File::open(path)
         .await
-        .map_err(clamd::Error::Io)?;
+        .map_err(clamd::Error::Input)?;
     let mut r = st
         .clamd(addr)
         .instream(tokio::io::BufReader::new(f))
@@ -605,6 +1063,150 @@ mod tests {
             resolve_path(&[], root.to_str().expect("utf8")).await,
             Err(PATH_REJECTED)
         );
+        // "Does not exist" only for a missing path inside the roots (S9).
+        let gone = root.join("sub").join("gone").join("deeper");
+        assert_eq!(
+            resolve_path(&roots, gone.to_str().expect("utf8")).await,
+            Err(PATH_MISSING_TEXT)
+        );
+        assert_eq!(
+            resolve_path(&roots, outside.join("nope").to_str().expect("utf8")).await,
+            Err(PATH_REJECTED),
+            "nothing is said about places outside the roots"
+        );
+        assert_eq!(
+            resolve_path(
+                &roots,
+                &format!("{}/sub/../../outside/nope", root.display())
+            )
+            .await,
+            Err(PATH_REJECTED),
+            "dot-dot is never judged lexically"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            resolve_path(&roots, &format!("{}/link/nope", root.display())).await,
+            Err(PATH_REJECTED),
+            "a missing file behind a symlink that leaves the roots"
+        );
+        // A link inside a root to something missing outside answers the same as a link
+        // to something that exists outside: no existence oracle (S9).
+        #[cfg(unix)]
+        {
+            std::fs::write(outside.join("there"), b"x").expect("w");
+            std::os::unix::fs::symlink(outside.join("there"), root.join("to-there")).expect("link");
+            std::os::unix::fs::symlink(outside.join("not-there"), root.join("to-nothing"))
+                .expect("link");
+            std::os::unix::fs::symlink(outside.join("no-dir"), root.join("to-no-dir"))
+                .expect("link");
+            for p in ["to-there", "to-nothing", "to-no-dir/child"] {
+                assert_eq!(
+                    resolve_path(&roots, &format!("{}/{p}", root.display())).await,
+                    Err(PATH_REJECTED),
+                    "{p}"
+                );
+            }
+            // Even a link that stays inside the roots but leads nowhere is not described.
+            std::os::unix::fs::symlink(root.join("sub/none"), root.join("to-inside-nothing"))
+                .expect("link");
+            assert_eq!(
+                resolve_path(&roots, &format!("{}/to-inside-nothing", root.display())).await,
+                Err(PATH_REJECTED)
+            );
+        }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clamd_not_seeing_the_path_is_named() {
+        let o = path_outcome(
+            report(
+                &[],
+                &[(
+                    "/scan/tv",
+                    "File path check failure: No such file or directory.",
+                )],
+                0,
+            ),
+            "/scan/tv",
+        );
+        assert_eq!(o.error_code, Some(CLAMD_PATH_HIDDEN));
+        assert!(
+            o.error_message
+                .as_deref()
+                .is_some_and(|m| m.contains("same path"))
+        );
+        let o = path_outcome(
+            report(
+                &[],
+                &[("/scan/tv", "lstat() failed: Permission denied.")],
+                0,
+            ),
+            "/scan/tv",
+        );
+        assert_eq!(o.error_code, Some(CLAMD_DENIED));
+        // A missing file deep inside is an ordinary per-file error.
+        let o = path_outcome(
+            report(&[], &[("/scan/tv/a", "No such file or directory")], 3),
+            "/scan/tv",
+        );
+        assert_eq!(o.error_code, Some(SCAN_FAILED));
+        // Detections always win.
+        let o = path_outcome(
+            report(
+                &[("/scan/tv/x", "Eicar")],
+                &[("/scan/tv/y", "Permission denied")],
+                0,
+            ),
+            "/scan/tv",
+        );
+        assert_eq!(o.verdict, jobs::VIRUS_FOUND);
+    }
+
+    #[test]
+    fn reasons_map_to_documented_api_codes() {
+        for c in [
+            CLAMD_REFUSED,
+            CLAMD_UNREACHABLE,
+            CLAMD_TIMEOUT,
+            CLAMD_DISCONNECTED,
+            CLAMD_LOADING,
+            CLAMD_GAVE_UP,
+            CLAMD_PATH_HIDDEN,
+            CLAMD_DENIED,
+            CLAMD_BAD_REPLY,
+            PATH_MISSING,
+            INTERRUPTED,
+            RELAY_NOT_ALLOWED,
+            RELAY_PLAINTEXT,
+            RELAY_BUSY,
+        ] {
+            assert!(!reason_text(c).is_empty(), "{c}");
+            // The stored text is the translation key, so a gave-up job's last reason translates too.
+            let partial = include_str!("../templates/_reason.html");
+            assert!(
+                c == CLAMD_GAVE_UP || partial.contains(&format!("nav.t(\"{}\")", reason_text(c))),
+                "{c}: text and _reason.html differ"
+            );
+            assert!([SCAN_FAILED, POLICY_REJECTED].contains(&api_code(c)), "{c}");
+        }
+        assert_eq!(api_code(LIMIT_EXCEEDED), LIMIT_EXCEEDED);
+        assert_eq!(api_code(RELAY_TOO_LARGE), LIMIT_EXCEEDED);
+        assert_eq!(api_code(RELAY_UNSUPPORTED), CONFIGURATION_UNAVAILABLE);
+        let partial = include_str!("../templates/_reason.html");
+        for c in [RELAY_TOO_LARGE, RELAY_UNSUPPORTED] {
+            assert!(
+                partial.contains(&format!("nav.t(\"{}\")", reason_text(c))),
+                "{c}"
+            );
+        }
+        let refused =
+            clamd::Error::Connect(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert_eq!(reason_of(&refused), CLAMD_REFUSED);
+        assert_eq!(reason_of(&clamd::Error::StreamTooLarge(1)), LIMIT_EXCEEDED);
+        assert_eq!(
+            reason_of(&clamd::Error::Protocol("x".into())),
+            CLAMD_BAD_REPLY
+        );
     }
 }

@@ -99,3 +99,74 @@ async fn upgrades_a_first_release_database() {
     db.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 0003 ties each existing API token to its creator's user id, but only to a
+/// user who already existed when the token was made (a recreated name is not the
+/// same admin). Tokens it cannot tie stay unowned, and unowned tokens are refused.
+#[tokio::test]
+async fn token_creators_are_backfilled_by_id() {
+    let dir = std::env::temp_dir().join(format!("palisade-0003-{}", new_id()));
+    let before = dir.join("m");
+    std::fs::create_dir_all(&before).expect("dir");
+    for f in ["0001_initial.sql", "0002_results_and_schedules.sql"] {
+        std::fs::copy(root().join("migrations/sqlite").join(f), before.join(f)).expect("copy");
+    }
+    let url = format!("sqlite://{}?mode=rwc", dir.join("old.db").display());
+    let old = Db::connect(&url, 1).await.expect("connect");
+    sqlx::migrate::Migrator::new(before.as_path())
+        .await
+        .expect("migrator")
+        .run(old.pool())
+        .await
+        .expect("0001-0002");
+    for (id, name, created) in [("u-alice", "alice", 100_i64), ("u-bob2", "bob", 900)] {
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, role, enabled, must_change_password, created_at) \
+             VALUES (?, ?, 'x', 'ADMIN', 1, 0, ?)",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(created)
+        .execute(old.pool())
+        .await
+        .expect("user");
+    }
+    // alice made hers after she existed; "bob" made his before today's bob was created; carol is gone.
+    for (hash, by, at) in [
+        ("h1", "alice", 200_i64),
+        ("h2", "bob", 500),
+        ("h3", "carol", 300),
+    ] {
+        sqlx::query(
+            "INSERT INTO api_tokens (label, token_hash, prefix, scopes, created_by, created_at) \
+             VALUES ('t', ?, 'pal_x', 'jobs:read', ?, ?)",
+        )
+        .bind(hash)
+        .bind(by)
+        .bind(at)
+        .execute(old.pool())
+        .await
+        .expect("token");
+    }
+    old.close().await;
+
+    let db = Db::open(&url, 1).await.expect("upgrade");
+    let mut owners: Vec<(String, Option<String>)> = db
+        .list_tokens()
+        .await
+        .expect("list")
+        .into_iter()
+        .map(|t| (t.created_by.unwrap_or_default(), t.created_by_user_id))
+        .collect();
+    owners.sort();
+    assert_eq!(
+        owners,
+        vec![
+            ("alice".to_owned(), Some("u-alice".to_owned())),
+            ("bob".to_owned(), None),
+            ("carol".to_owned(), None),
+        ]
+    );
+    db.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

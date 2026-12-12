@@ -56,6 +56,10 @@ pub struct AppState {
     pub stepups: std::sync::Mutex<std::collections::HashMap<String, Stepup>>,
     /// File-system facts for the Setup page and the sign-in hint.
     pub setup_fs: crate::web::setup::FsCache,
+    /// "Advanced features" (firewall writes, CrowdSec ban editing); changes live from Settings.
+    pub advanced: std::sync::atomic::AtomicBool,
+    /// Protection-status "since" times and the health alert debouncer.
+    pub health: crate::health::State,
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +116,8 @@ impl AppState {
                 .filter_map(|c| crate::webhook::Cidr::parse(c).ok())
                 .collect(),
             setup_fs: crate::web::setup::FsCache::new(&cfg),
+            advanced: std::sync::atomic::AtomicBool::new(cfg.advanced_features),
+            health: crate::health::State::new(&cfg),
             sealer: crate::auth::sealed::Sealer::new(
                 cfg.secret_key_file
                     .clone()
@@ -147,6 +153,11 @@ impl AppState {
         }
     }
 
+    /// Whether "Advanced features" is on right now.
+    pub fn advanced(&self) -> bool {
+        self.advanced.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// True if the mounted clamd.conf excludes `path` (ExcludePath).
     pub fn excluded(&self, path: &str) -> bool {
         self.clamd_conf
@@ -159,6 +170,7 @@ impl AppState {
     pub fn clamd(&self, ep: clamd::Endpoint) -> clamd::Client {
         let limits = clamd::Limits {
             max_stream_bytes: self.cfg.clamd_max_stream_mb.saturating_mul(1024 * 1024),
+            scan_timeout: self.cfg.clamd_scan_timeout(),
             ..clamd::Limits::default()
         };
         clamd::Client::new(ep, limits)
@@ -241,9 +253,21 @@ pub fn router(state: Arc<AppState>, cfg: &Config) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             crate::agent::POLL_HOLD + std::time::Duration::from_secs(30),
         ));
+    // Relay mode: one file per request, streamed to clamd; capped at RELAY_MAX_FILE_MB.
+    let relay_limit =
+        usize::try_from(crate::agent::relay::max_bytes(cfg).saturating_add(64 * 1024))
+            .unwrap_or(usize::MAX);
+    let relay = crate::agent::relay::routes()
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(relay_limit))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            crate::agent::relay::TIMEOUT,
+        ));
     let mut app = pages
         .merge(uploads)
         .merge(agents)
+        .merge(relay)
         .with_state(state.clone())
         .layer(axum::middleware::from_fn(crate::web::csrf::same_origin))
         .layer(axum::middleware::from_fn(crate::i18n::layer))
@@ -267,6 +291,7 @@ pub fn router(state: Arc<AppState>, cfg: &Config) -> Router {
 /// `reset-admin` subcommand: open the database and reset the admin account.
 pub async fn reset_admin(cfg: &Config) -> anyhow::Result<std::path::PathBuf> {
     prepare_data_dir(&cfg.data_dir)?;
+    adopt_legacy_database(cfg)?;
     let url = cfg.database_url()?;
     let db = Db::open(&url, 1)
         .await
@@ -328,6 +353,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     if let Some(w) = crate::quarantine::prepare_dir(cfg.quarantine_dir.as_deref()) {
         tracing::warn!(event = "config.warning", "{w}");
     }
+    adopt_legacy_database(&cfg)?;
     let url = cfg.database_url()?;
     let db = Db::open(&url, cfg.database_max_connections)
         .await
@@ -363,6 +389,11 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     bootstrap_file_cleanup(&db, &cfg.data_dir, true).await;
     seed_endpoint(&db, &cfg).await?;
     let state = Arc::new(AppState::new(cfg.clone(), db.clone()));
+    state
+        .sealer
+        .prepare(&state.db, &cfg.data_dir, cfg.sealed_key_reset)
+        .await?;
+    crate::webhook::reload(&state).await;
     spawn_housekeeping(state.clone());
     crate::scan::start(state.clone()).await;
     crate::schedule::spawn(state.clone());
@@ -381,6 +412,8 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     crate::firewall::spawn(state.clone());
     spawn_clamd_wait(state.clone());
     crate::web::setup::spawn_fs_refresh(state.clone());
+    crate::health::spawn(state.clone());
+    let watched = state.clone();
     let app = router(state, &cfg).into_make_service_with_connect_info::<std::net::SocketAddr>();
     let scheme = if cfg.tls_enabled() { "https" } else { "http" };
     tracing::info!(listen = %cfg.listen, scheme, clamd = %cfg.clamd_endpoint, data_dir = %cfg.data_dir.display(), version = env!("CARGO_PKG_VERSION"), "started");
@@ -406,7 +439,8 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
             shutdown().await;
             h.graceful_shutdown(Some(std::time::Duration::from_secs(10)));
         });
-        axum_server::bind_rustls(cfg.listen, tls)
+        axum_server::bind(cfg.listen)
+            .acceptor(crate::tls::WatchedAcceptor::new(tls, watched))
             .handle(handle)
             .serve(app)
             .await
@@ -447,6 +481,24 @@ fn listen_error(addr: std::net::SocketAddr, e: &std::io::Error) -> anyhow::Error
 }
 
 /// Create DATA_DIR and make it private: it holds the database and secrets.
+/// Adopt the database an install from before the rename left in DATA_DIR (A5).
+fn adopt_legacy_database(cfg: &Config) -> anyhow::Result<()> {
+    match cfg.adopt_legacy_database() {
+        Ok(Some(aside)) => {
+            for p in aside {
+                tracing::warn!(event = "db.stale_sidecar", file = %p.display(), "set aside a palisade.db-wal or -shm that had no palisade.db, so it cannot be replayed into the adopted database");
+            }
+            tracing::warn!(event = "db.adopted", data_dir = %cfg.data_dir.display(), "found clamv-webui.db from before the rename to Palisade and renamed it to palisade.db; your data is kept");
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(e) => anyhow::bail!(
+            "DATA_DIR {} holds clamv-webui.db from before the rename, but renaming it to palisade.db failed ({e}); rename it by hand, with any -wal and -shm files, while Palisade is stopped",
+            cfg.data_dir.display()
+        ),
+    }
+}
+
 pub fn prepare_data_dir(dir: &std::path::Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir).map_err(|e| {
         anyhow::anyhow!(

@@ -202,9 +202,10 @@ impl Db {
     ) -> Result<u64, DbError> {
         let r = sqlx::query(self.sql(
             "UPDATE api_tokens SET revoked_at = ? WHERE revoked_at IS NULL \
-             AND created_by = (SELECT username FROM users WHERE id = ?)",
+             AND (created_by_user_id = ? OR created_by = (SELECT username FROM users WHERE id = ?))",
         ))
         .bind(now_ms())
+        .bind(user_id)
         .bind(user_id)
         .execute(&mut **tx)
         .await?;

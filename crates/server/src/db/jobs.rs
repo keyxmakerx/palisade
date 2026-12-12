@@ -274,6 +274,94 @@ impl Db {
         .await?)
     }
 
+    /// Oldest queued (id, endpoint id) pairs for this server, leaving out jobs
+    /// for `paused` endpoints; a job without an endpoint runs on `default_id`.
+    pub async fn queued_jobs_except(
+        &self,
+        limit: i64,
+        default_id: Option<i64>,
+        paused: &[i64],
+    ) -> Result<Vec<(String, Option<i64>)>, DbError> {
+        // A fixed list keeps the SQL static; more paused endpoints than slots are filtered below.
+        const SLOTS: usize = 8;
+        let mut q = sqlx::query(self.sql(
+            "SELECT id, endpoint_id FROM scan_jobs WHERE status = 'QUEUED' AND agent_id IS NULL \
+             AND COALESCE(endpoint_id, ?) NOT IN (?, ?, ?, ?, ?, ?, ?, ?) \
+             ORDER BY submitted_at, id LIMIT ?",
+        ))
+        .bind(default_id.unwrap_or(0));
+        for i in 0..SLOTS {
+            q = q.bind(paused.get(i).copied().unwrap_or(-1));
+        }
+        let extra = paused.len().saturating_sub(SLOTS);
+        let rows = q
+            .bind(limit.saturating_add(i64::try_from(extra).unwrap_or(0) * limit))
+            .fetch_all(self.pool())
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let id: String = r.try_get("id")?;
+            let ep: Option<i64> = r.try_get("endpoint_id")?;
+            if ep.or(default_id).is_some_and(|e| paused.contains(&e)) {
+                continue;
+            }
+            out.push((id, ep));
+        }
+        out.truncate(usize::try_from(limit).unwrap_or(0));
+        Ok(out)
+    }
+
+    /// Queued jobs of this server that run on endpoint `id` (their own or, if
+    /// none is set, the default) and were submitted before `before_ms`.
+    pub async fn queued_jobs_for_endpoint(
+        &self,
+        id: i64,
+        before_ms: i64,
+        limit: i64,
+    ) -> Result<Vec<Job>, DbError> {
+        let rows = sqlx::query(self.sql(select!(
+            "WHERE status = 'QUEUED' AND agent_id IS NULL AND submitted_at <= ? \
+             AND (endpoint_id = ? OR (endpoint_id IS NULL AND EXISTS \
+             (SELECT 1 FROM endpoints e WHERE e.id = ? AND e.is_default = 1 AND e.enabled = 1))) \
+             ORDER BY submitted_at, id LIMIT ?"
+        )))
+        .bind(before_ms)
+        .bind(id)
+        .bind(id)
+        .bind(limit)
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(from_row).collect()
+    }
+
+    /// How many queued jobs of this server wait for endpoint `id`.
+    pub async fn queued_for_endpoint(&self, id: i64) -> Result<i64, DbError> {
+        Ok(sqlx::query_scalar(self.sql(
+            "SELECT COUNT(*) FROM scan_jobs WHERE status = 'QUEUED' AND agent_id IS NULL \
+             AND (endpoint_id = ? OR (endpoint_id IS NULL AND EXISTS \
+             (SELECT 1 FROM endpoints e WHERE e.id = ? AND e.is_default = 1 AND e.enabled = 1)))",
+        ))
+        .bind(id)
+        .bind(id)
+        .fetch_one(self.pool())
+        .await?)
+    }
+
+    /// Put a RUNNING job back in the queue with the reason it could not run;
+    /// false if it is no longer RUNNING (cancelled meanwhile).
+    pub async fn requeue_job(&self, id: &str, code: &str, message: &str) -> Result<bool, DbError> {
+        let r = sqlx::query(self.sql(
+            "UPDATE scan_jobs SET status = 'QUEUED', started_at = NULL, error_code = ?, error_message = ? \
+             WHERE id = ? AND status = 'RUNNING'",
+        ))
+        .bind(code)
+        .bind(message)
+        .bind(id)
+        .execute(self.pool())
+        .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
     /// True if this caller won the job.
     pub async fn claim_job(&self, id: &str) -> Result<bool, DbError> {
         let r = sqlx::query(self.sql(
@@ -406,18 +494,29 @@ impl Db {
         Ok(r.rows_affected() == 1)
     }
 
-    /// After a restart, RUNNING jobs did not finish. Mark them failed instead
-    /// of re-running hours of work blindly (N5). Returns how many.
-    pub async fn interrupt_running_jobs(&self) -> Result<u64, DbError> {
-        let r = sqlx::query(self.sql(
+    /// After a restart, this server's RUNNING jobs did not finish. Path and
+    /// watched-file scans are queued again once, marked INTERRUPTED; one that
+    /// was already interrupted, and every other kind (an upload is gone), is
+    /// failed, so a scan that brings the server down cannot loop (N5).
+    /// Returns (queued again, failed).
+    pub async fn interrupt_running_jobs(&self) -> Result<(u64, u64), DbError> {
+        let requeued = sqlx::query(self.sql(
+            "UPDATE scan_jobs SET status = 'QUEUED', started_at = NULL, \
+             error_code = 'INTERRUPTED', error_message = 'Interrupted by a restart; queued again.' \
+             WHERE status = 'RUNNING' AND agent_id IS NULL AND kind IN ('PATH', 'WATCH') \
+             AND (error_code IS NULL OR error_code <> 'INTERRUPTED')",
+        ))
+        .execute(self.pool())
+        .await?;
+        let failed = sqlx::query(self.sql(
             "UPDATE scan_jobs SET status = 'FINISHED', verdict = 'ERROR', finished_at = ?, \
-             error_code = 'SCAN_FAILED', error_message = 'Interrupted by a restart.' \
+             error_code = 'INTERRUPTED', error_message = 'Interrupted by a restart.' \
              WHERE status = 'RUNNING' AND agent_id IS NULL",
         ))
         .bind(now_ms())
         .execute(self.pool())
         .await?;
-        Ok(r.rows_affected())
+        Ok((requeued.rows_affected(), failed.rows_affected()))
     }
 
     /// Newest first, with the total count for paging.

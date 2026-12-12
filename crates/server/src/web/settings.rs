@@ -16,7 +16,7 @@ use super::{Nav, RequestInfo, error_page, render};
 use crate::app::AppState;
 use crate::auth::Role;
 use crate::db::settings::{Setting, revision};
-use crate::settings::{FIELDS, Field, Kind, field, locked, normalize};
+use crate::settings::{ADVANCED_FEATURES, FIELDS, Field, Kind, field, locked, normalize};
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -151,7 +151,11 @@ async fn show(st: &AppState, nav: Nav) -> Response {
     for f in FIELDS {
         let value = stored.get(f.env).cloned().unwrap_or_default();
         let lock = locked(f);
-        let running = (f.current)(&st.cfg);
+        let running = if f.env == ADVANCED_FEATURES {
+            st.advanced().to_string()
+        } else {
+            (f.current)(&st.cfg)
+        };
         let (kind, min, max, options) = match f.kind {
             Kind::Bool => ("bool", 0, 0, Vec::new()),
             Kind::Number { min, max } => ("number", min, max, Vec::new()),
@@ -361,10 +365,32 @@ async fn apply(
         )
         .await;
     }
+    let mut later = 0;
+    for (f, v) in &ch {
+        if f.env == ADVANCED_FEATURES {
+            let on = v.as_deref() == Some("true");
+            st.advanced.store(on, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(event = "settings.advanced", on, by = %me.username, "advanced features switched");
+        } else {
+            later += 1;
+        }
+    }
     tracing::info!(event = "settings.saved", count = ch.len(), by = %me.username, "settings saved; restart to apply");
-    nav.success = Some(format!(
-        "Saved {} setting(s). Restart the container to apply them.",
-        ch.len()
-    ));
+    nav.success = Some(if later == 0 {
+        "Saved. It applies now.".to_owned()
+    } else {
+        format!(
+            "Saved {} setting(s). Restart the container to apply them.",
+            ch.len()
+        )
+    });
     show(&st, nav).await
+}
+
+/// Firewall writes and CrowdSec ban editing are refused while "Advanced features" is off.
+pub const ADVANCED_OFF: &str = "Firewall changes and CrowdSec ban editing are Advanced features, which are off. An admin can turn them on under Admin > Settings > Advanced features.";
+
+/// A 403 page when "Advanced features" is off, else None.
+pub fn advanced_refusal(st: &AppState) -> Option<Response> {
+    (!st.advanced()).then(|| error_page(StatusCode::FORBIDDEN, ADVANCED_OFF))
 }

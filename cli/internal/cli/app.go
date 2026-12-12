@@ -743,6 +743,8 @@ Health and scanning:
   clamctl scan upload FILE... [--wait] [--json]
   clamctl scan path SERVER_PATH [--wait] [--endpoint ID | --agent NAME]
   clamctl agents list
+  clamctl agents enroll-code --out FILE [--uses 1] [--ttl 60] [--name NAME] [--allow LIST]
+  clamctl agents codes | revoke-code ID
   clamctl jobs list [--status RUNNING] [--verdict VIRUS_FOUND] [--limit 25] [--page 0]
   clamctl jobs get JOB_ID
   clamctl jobs watch JOB_ID [--interval 2s] [--timeout 30m] [--json]

@@ -11,6 +11,26 @@ pub const EICAR: &[u8] = br"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS
 pub async fn fake_clamd() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("addr").port();
+    serve_fake_clamd(listener);
+    port
+}
+
+/// A free port nobody listens on yet: clamd there refuses connections.
+pub async fn free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    l.local_addr().expect("addr").port()
+}
+
+/// Start the fake clamd on `port` later, e.g. once it "finished loading".
+pub async fn fake_clamd_on(port: u16) {
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .await
+        .expect("bind again");
+    serve_fake_clamd(listener);
+}
+
+/// Serve [`fake_clamd`]'s replies on `listener`.
+pub fn serve_fake_clamd(listener: TcpListener) {
     tokio::spawn(async move {
         while let Ok((mut s, _)) = listener.accept().await {
             tokio::spawn(async move {
@@ -67,7 +87,6 @@ pub async fn fake_clamd() -> u16 {
             });
         }
     });
-    port
 }
 
 /// A clamd that accepts and reads but never answers.

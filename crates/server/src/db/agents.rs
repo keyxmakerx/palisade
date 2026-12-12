@@ -25,6 +25,18 @@ pub struct Agent {
     pub slots: i64,
     /// Last known state, used to log transitions once.
     pub online: bool,
+    /// The host has no clamd of its own and relays files to this server (its AGENT_RELAY).
+    pub relay_mode: bool,
+    /// An admin lets this agent relay files to this server's clamd. Off by default.
+    pub relay_allowed: bool,
+}
+
+/// How an agent last enrolled (all empty for agents made by hand or before 0008).
+#[derive(Debug, Clone, Default)]
+pub struct EnrollState {
+    pub host_secret_hash: Option<String>,
+    pub code_id: Option<i64>,
+    pub enrolled_at: Option<i64>,
 }
 
 /// What an agent reports on each poll.
@@ -54,6 +66,8 @@ fn from_row(r: &AnyRow) -> Result<Agent, DbError> {
             .unwrap_or_default(),
         slots: r.try_get("slots")?,
         online: r.try_get::<i64, _>("online")? != 0,
+        relay_mode: r.try_get::<i64, _>("relay_mode")? != 0,
+        relay_allowed: r.try_get::<i64, _>("relay_allowed")? != 0,
     })
 }
 
@@ -61,7 +75,7 @@ macro_rules! select {
     ($tail:literal) => {
         concat!(
             "SELECT id, name, prefix, enabled, created_at, created_by, last_seen_at, last_ip, version, ",
-            "clamd_version, roots_json, slots, online FROM agents ",
+            "clamd_version, roots_json, slots, online, relay_mode, relay_allowed FROM agents ",
             $tail
         )
     };
@@ -118,11 +132,109 @@ impl Db {
         Ok((from_row(&row)?, secret))
     }
 
-    /// Replace an agent's secret; the old one stops working at once.
+    /// The agent that enrolled from this host (the stable id it sent), if any.
+    pub async fn agent_by_host(&self, host_id: &str) -> Result<Option<Agent>, DbError> {
+        let row = sqlx::query(self.sql(select!("WHERE host_id = ?")))
+            .bind(host_id)
+            .fetch_optional(self.pool())
+            .await?;
+        row.as_ref().map(from_row).transpose()
+    }
+
+    /// Create an agent for a host that enrolled with a code. Fails if the name or host id is taken.
+    /// `host_secret` is the secret the agent keeps next to its host id; only its hash is stored.
+    pub async fn create_enrolled_agent(
+        &self,
+        name: &str,
+        created_by: &str,
+        host_id: &str,
+        host_secret: Option<&str>,
+        code_id: i64,
+    ) -> Result<(Agent, String), DbError> {
+        let secret = format!("{SECRET_PREFIX}{}", random_secret());
+        let prefix: String = secret.chars().take(SECRET_PREFIX.len() + 4).collect();
+        let now = now_ms();
+        sqlx::query(self.sql(
+            "INSERT INTO agents (name, token_hash, prefix, enabled, created_at, created_by, slots, online, host_id, \
+             host_secret_hash, enroll_code_id, enrolled_at) VALUES (?, ?, ?, 1, ?, ?, 0, 0, ?, ?, ?, ?)",
+        ))
+        .bind(name)
+        .bind(hash_secret(&secret))
+        .bind(&prefix)
+        .bind(now)
+        .bind(created_by)
+        .bind(host_id)
+        .bind(host_secret.map(hash_secret))
+        .bind(code_id)
+        .bind(now)
+        .execute(self.pool())
+        .await?;
+        let row = sqlx::query(self.sql(select!("WHERE name = ?")))
+            .bind(name)
+            .fetch_one(self.pool())
+            .await?;
+        Ok((from_row(&row)?, secret))
+    }
+
+    /// How an agent last enrolled: its host secret's hash, the code and when.
+    pub async fn agent_enrollment(&self, id: i64) -> Result<EnrollState, DbError> {
+        let row =
+            sqlx::query(self.sql(
+                "SELECT host_secret_hash, enroll_code_id, enrolled_at FROM agents WHERE id = ?",
+            ))
+            .bind(id)
+            .fetch_optional(self.pool())
+            .await?;
+        Ok(match row {
+            Some(r) => EnrollState {
+                host_secret_hash: r.try_get("host_secret_hash")?,
+                code_id: r.try_get("enroll_code_id")?,
+                enrolled_at: r.try_get("enrolled_at")?,
+            },
+            None => EnrollState::default(),
+        })
+    }
+
+    /// Give an agent a new token because it enrolled again with `code_id`, with relay
+    /// off until an admin allows it again. A host
+    /// secret is recorded when the agent has none yet (enrolled before they existed).
+    /// With `replace_secret` (a code made for this agent) the host secret sent replaces the stored one.
+    pub async fn re_enroll_agent(
+        &self,
+        id: i64,
+        code_id: i64,
+        host_secret: Option<&str>,
+        replace_secret: bool,
+    ) -> Result<Option<String>, DbError> {
+        let secret = format!("{SECRET_PREFIX}{}", random_secret());
+        let prefix: String = secret.chars().take(SECRET_PREFIX.len() + 4).collect();
+        let r = sqlx::query(self.sql(if replace_secret {
+            "UPDATE agents SET token_hash = ?, prefix = ?, enroll_code_id = ?, enrolled_at = ?, \
+             relay_allowed = 0, host_secret_hash = ? WHERE id = ?"
+        } else {
+            "UPDATE agents SET token_hash = ?, prefix = ?, enroll_code_id = ?, enrolled_at = ?, \
+             relay_allowed = 0, host_secret_hash = COALESCE(host_secret_hash, ?) WHERE id = ?"
+        }))
+        .bind(hash_secret(&secret))
+        .bind(&prefix)
+        .bind(code_id)
+        .bind(now_ms())
+        .bind(host_secret.map(hash_secret))
+        .bind(id)
+        .execute(self.pool())
+        .await?;
+        Ok((r.rows_affected() == 1).then_some(secret))
+    }
+
+    /// Replace an agent's secret; the old one stops working at once. Relay is turned
+    /// off with it: whoever holds the new token must be allowed again.
     pub async fn rotate_agent_secret(&self, id: i64) -> Result<Option<String>, DbError> {
         let secret = format!("{SECRET_PREFIX}{}", random_secret());
         let prefix: String = secret.chars().take(SECRET_PREFIX.len() + 4).collect();
-        let r = sqlx::query(self.sql("UPDATE agents SET token_hash = ?, prefix = ? WHERE id = ?"))
+        let r =
+            sqlx::query(self.sql(
+                "UPDATE agents SET token_hash = ?, prefix = ?, relay_allowed = 0 WHERE id = ?",
+            ))
             .bind(hash_secret(&secret))
             .bind(&prefix)
             .bind(id)
@@ -166,6 +278,29 @@ impl Db {
         .execute(self.pool())
         .await?;
         Ok(())
+    }
+
+    /// Record whether the host says it relays; true if it changed (so the caller logs once).
+    pub async fn set_agent_relay_mode(&self, id: i64, on: bool) -> Result<bool, DbError> {
+        let r = sqlx::query(
+            self.sql("UPDATE agents SET relay_mode = ? WHERE id = ? AND relay_mode = ?"),
+        )
+        .bind(i64::from(on))
+        .bind(id)
+        .bind(i64::from(!on))
+        .execute(self.pool())
+        .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    /// Let an agent relay files to this server's clamd, or stop it.
+    pub async fn set_agent_relay_allowed(&self, id: i64, on: bool) -> Result<bool, DbError> {
+        let r = sqlx::query(self.sql("UPDATE agents SET relay_allowed = ? WHERE id = ?"))
+            .bind(i64::from(on))
+            .bind(id)
+            .execute(self.pool())
+            .await?;
+        Ok(r.rows_affected() == 1)
     }
 
     /// Record the online flag; true if it changed (so the caller logs once).

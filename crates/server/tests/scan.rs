@@ -253,6 +253,70 @@ async fn dropped_upload_does_not_stay_running() {
     );
 }
 
+/// A clamd that takes a whole stream, then hangs up without a verdict.
+async fn hang_up_clamd() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut b = [0u8; 1];
+                while s.read_exact(&mut b).await.is_ok() && b[0] != 0 {}
+                loop {
+                    let mut len = [0u8; 4];
+                    if s.read_exact(&mut len).await.is_err() {
+                        return;
+                    }
+                    let n = u32::from_be_bytes(len) as usize;
+                    if n == 0 {
+                        return; // dropped without a reply
+                    }
+                    let mut chunk = vec![0u8; n];
+                    if s.read_exact(&mut chunk).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+/// One upload that breaks after clamd took it fails on its own; it does not
+/// pause the endpoint for every other scan.
+#[tokio::test]
+async fn a_broken_upload_does_not_pause_the_endpoint() {
+    let (app, st, c, t) = app_on(hang_up_clamd().await, &[]).await;
+    let ep = st
+        .db
+        .default_endpoint()
+        .await
+        .expect("q")
+        .expect("default")
+        .id;
+    let res = app
+        .clone()
+        .oneshot(upload(&c, multipart(Some(&t), &[("a.txt", b"hello")])))
+        .await
+        .expect("res");
+    let id = res.headers()[header::LOCATION]
+        .to_str()
+        .expect("loc")
+        .trim_start_matches("/jobs/")
+        .to_owned();
+    let j = wait_finished(&st, &id).await;
+    assert_eq!(j.verdict.as_deref(), Some("ERROR"));
+    assert!(
+        matches!(
+            j.error_code.as_deref(),
+            Some(palisade::scan::CLAMD_DISCONNECTED | palisade::scan::CLAMD_LOADING)
+        ),
+        "{j:?}"
+    );
+    assert!(!st.runner.health.is_down(ep), "not paused by one upload");
+    assert!(palisade::outage::down_endpoints(&st).await.is_empty());
+}
+
 #[tokio::test]
 async fn huge_results_are_capped_when_stored() {
     let base = std::env::temp_dir().join(format!("palisade-many-{}", palisade::db::new_id()));
@@ -543,7 +607,11 @@ async fn eicar_control_failure_is_recorded() {
         .expect("q")
         .expect("job");
     assert_eq!(j.verdict.as_deref(), Some("ERROR"));
-    assert_eq!(j.error_code.as_deref(), Some("SCAN_FAILED"));
+    assert_eq!(
+        j.error_code.as_deref(),
+        Some("CLAMD_REFUSED"),
+        "the real reason, not a generic failure"
+    );
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -1442,4 +1510,465 @@ async fn endpoint_test_checks_eicar_detection() {
         html.contains("flagged the EICAR test file (Eicar-Test-Signature)"),
         "{html}"
     );
+}
+
+/// Queue one path scan through the form; returns the job id.
+async fn queue_scan(app: &Router, c: &str, t: &str, path: &str) -> String {
+    let res = app
+        .clone()
+        .oneshot(form("/scan/path", &format!("_csrf={t}&path={path}"), c))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::SEE_OTHER, "{path}");
+    res.headers()[header::LOCATION]
+        .to_str()
+        .expect("loc")
+        .trim_start_matches("/jobs/")
+        .to_owned()
+}
+
+/// Wait until `f` holds for the job, up to about 5 s.
+async fn wait_job(
+    st: &AppState,
+    id: &str,
+    f: impl Fn(&palisade::db::jobs::Job) -> bool,
+) -> palisade::db::jobs::Job {
+    for _ in 0..100 {
+        let j = st.db.job(id).await.expect("q").expect("job");
+        if f(&j) {
+            return j;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("job {id} never reached the expected state");
+}
+
+async fn get_text(app: &Router, uri: &str, c: &str) -> String {
+    let res = app.clone().oneshot(page_get(uri, c)).await.expect("res");
+    assert_eq!(res.status(), StatusCode::OK, "{uri}");
+    text(res).await
+}
+
+#[tokio::test]
+async fn scans_wait_out_a_clamd_outage_and_then_run() {
+    let base = std::env::temp_dir().join(format!("palisade-outage-{}", palisade::db::new_id()));
+    let root = base.join("media");
+    std::fs::create_dir_all(root.join("tv")).expect("mkdir");
+    let roots = root.to_str().expect("utf8").to_owned();
+    // clamd is still loading: nothing listens on its port yet.
+    let port = common::free_port().await;
+    let (app, st, c, t) = app_on(port, &["--scan-roots", &roots]).await;
+    st.runner
+        .health
+        .set_timing(Duration::from_millis(30), Duration::from_millis(120));
+    palisade::scan::start(st.clone()).await;
+    let ep = st
+        .db
+        .default_endpoint()
+        .await
+        .expect("q")
+        .expect("default")
+        .id;
+    let tv = format!("{}/tv", root.display());
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        ids.push(queue_scan(&app, &c, &t, &tv).await);
+    }
+    let first = wait_job(&st, &ids[0], |j| {
+        j.status == "QUEUED" && j.error_code.is_some()
+    })
+    .await;
+    assert_eq!(
+        first.error_code.as_deref(),
+        Some(palisade::scan::CLAMD_LOADING)
+    );
+    assert!(st.runner.health.is_down(ep), "the endpoint is paused");
+    // Several probe rounds later nothing has failed, and the pause kept the
+    // queue from trying every job.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut tried = Vec::new();
+    for id in &ids {
+        let j = st.db.job(id).await.expect("q").expect("job");
+        assert_eq!(j.status, "QUEUED", "no job is lost while clamd is down");
+        if j.error_code.is_some() {
+            tried.push(j.id);
+        }
+    }
+    assert!(
+        (1..=2).contains(&tried.len()),
+        "only the scans already running (SCAN_CONCURRENCY) tried: {tried:?}"
+    );
+    assert!(
+        st.runner.health.outage(ep).expect("down").failures > 1,
+        "probed"
+    );
+    // Every page says why.
+    let page = get_text(&app, &format!("/jobs/{}", tried[0]), &c).await;
+    assert!(page.contains("Waiting to run again:"), "{page}");
+    assert!(page.contains("loading its signatures"), "{page}");
+    assert!(
+        page.contains("This scan waits and starts by itself"),
+        "{page}"
+    );
+    assert!(
+        get_text(&app, "/jobs", &c)
+            .await
+            .contains("loading its signatures")
+    );
+    let scan = get_text(&app, "/scan", &c).await;
+    assert!(scan.contains("is not answering."), "warned before queueing");
+    assert!(scan.contains("they wait and start once clamd answers"));
+    let down = palisade::outage::down_endpoints(&st).await;
+    assert_eq!(down.len(), 1);
+    assert!(down[0].paused && down[0].waiting == 4, "{down:?}");
+    // An upload cannot wait: it fails at once, with the reason.
+    let res = app
+        .clone()
+        .oneshot(upload(&c, multipart(Some(&t), &[("a.txt", b"hello")])))
+        .await
+        .expect("res");
+    let up = res.headers()[header::LOCATION]
+        .to_str()
+        .expect("loc")
+        .trim_start_matches("/jobs/")
+        .to_owned();
+    let up = wait_finished(&st, &up).await;
+    assert_eq!(
+        up.error_code.as_deref(),
+        Some(palisade::scan::CLAMD_LOADING)
+    );
+    // A waiting job can still be cancelled, and then never runs.
+    let res = app
+        .clone()
+        .oneshot(form(
+            &format!("/jobs/{}/cancel", ids[3]),
+            &format!("_csrf={t}"),
+            &c,
+        ))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+
+    // clamd has loaded its signatures.
+    common::fake_clamd_on(port).await;
+    for id in &ids[..3] {
+        let j = wait_finished(&st, id).await;
+        assert_eq!(j.verdict.as_deref(), Some("VIRUS_FOUND"), "{id}");
+        assert_eq!(j.error_code, None, "the waiting reason is cleared");
+        assert_eq!(j.detections.len(), 1);
+    }
+    let cancelled = st.db.job(&ids[3]).await.expect("q").expect("job");
+    assert_eq!(cancelled.error_code.as_deref(), Some("CANCELLED"));
+    assert!(!st.runner.health.is_down(ep));
+    assert!(palisade::outage::down_endpoints(&st).await.is_empty());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A clamd that answers PING and reports every scanned path as missing.
+async fn blind_clamd() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut cmd = Vec::new();
+                let mut b = [0u8; 1];
+                while s.read_exact(&mut b).await.is_ok() && b[0] != 0 {
+                    cmd.push(b[0]);
+                }
+                let reply = match cmd.strip_prefix(b"zMULTISCAN ") {
+                    Some(p) => format!(
+                        "{}: File path check failure: No such file or directory. ERROR\0",
+                        String::from_utf8_lossy(p)
+                    )
+                    .into_bytes(),
+                    None => b"PONG\0".to_vec(),
+                };
+                let _ = s.write_all(&reply).await;
+            });
+        }
+    });
+    port
+}
+
+/// A clamd that answers PING but drops the connection on every scan, as one
+/// that crashes on a file and restarts would. Counts the scans it was given.
+async fn crashing_clamd(scans: Arc<std::sync::atomic::AtomicUsize>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let scans = scans.clone();
+            tokio::spawn(async move {
+                let mut cmd = Vec::new();
+                let mut b = [0u8; 1];
+                while s.read_exact(&mut b).await.is_ok() && b[0] != 0 {
+                    cmd.push(b[0]);
+                }
+                if cmd.starts_with(b"zMULTISCAN ") {
+                    scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return; // dropped without a reply
+                }
+                let _ = s.write_all(b"PONG\0").await;
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn a_scan_that_keeps_crashing_clamd_fails_after_two_tries() {
+    let base = std::env::temp_dir().join(format!("palisade-crash-{}", palisade::db::new_id()));
+    let root = base.join("media");
+    std::fs::create_dir_all(root.join("tv")).expect("mkdir");
+    let roots = root.to_str().expect("utf8").to_owned();
+    let scans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (app, st, c, t) = app_on(
+        crashing_clamd(scans.clone()).await,
+        &["--scan-roots", &roots],
+    )
+    .await;
+    st.runner
+        .health
+        .set_timing(Duration::from_millis(20), Duration::from_millis(40));
+    palisade::scan::start(st.clone()).await;
+    let id = queue_scan(&app, &c, &t, &format!("{}/tv", root.display())).await;
+    let j = wait_finished(&st, &id).await;
+    assert_eq!(
+        j.error_code.as_deref(),
+        Some(palisade::scan::CLAMD_CRASHED),
+        "{j:?}"
+    );
+    assert_eq!(
+        scans.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "clamd was given the job twice, not ten times"
+    );
+    let page = get_text(&app, &format!("/jobs/{id}"), &c).await;
+    assert!(page.contains("a file here may crash it"), "{page}");
+    let res = app
+        .clone()
+        .oneshot(page_get(&format!("/api/v1/jobs/{id}"), &c))
+        .await
+        .expect("res");
+    let v: serde_json::Value = serde_json::from_str(&text(res).await).expect("json");
+    assert_eq!(v["error"]["code"], "SCAN_FAILED");
+    assert_eq!(v["error"]["reason"], "CLAMD_CRASHED");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn final_clamd_errors_fail_at_once_with_their_reason() {
+    let base = std::env::temp_dir().join(format!("palisade-blind-{}", palisade::db::new_id()));
+    let root = base.join("media");
+    std::fs::create_dir_all(root.join("tv")).expect("mkdir");
+    let roots = root.to_str().expect("utf8").to_owned();
+    let (app, st, c, t) = app_on(blind_clamd().await, &["--scan-roots", &roots]).await;
+    palisade::scan::start(st.clone()).await;
+    let id = queue_scan(&app, &c, &t, &format!("{}/tv", root.display())).await;
+    let j = wait_finished(&st, &id).await;
+    assert_eq!(j.verdict.as_deref(), Some("ERROR"));
+    assert_eq!(
+        j.error_code.as_deref(),
+        Some(palisade::scan::CLAMD_PATH_HIDDEN)
+    );
+    assert!(st.runner.health.outages().is_empty(), "clamd answered");
+    let page = get_text(&app, &format!("/jobs/{id}"), &c).await;
+    assert!(
+        page.contains("mount the same folder into the clamd container"),
+        "{page}"
+    );
+    // The API keeps its documented code and adds the exact reason.
+    let res = app
+        .clone()
+        .oneshot(page_get(&format!("/api/v1/jobs/{id}"), &c))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&text(res).await).expect("json");
+    assert_eq!(v["error"]["code"], "SCAN_FAILED");
+    assert_eq!(v["error"]["reason"], "CLAMD_PATH_HIDDEN");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn waiting_scans_give_up_after_the_limit() {
+    let base = std::env::temp_dir().join(format!("palisade-giveup-{}", palisade::db::new_id()));
+    let root = base.join("media");
+    std::fs::create_dir_all(root.join("tv")).expect("mkdir");
+    let roots = root.to_str().expect("utf8").to_owned();
+    let port = common::free_port().await;
+    let (app, st, c, t) = app_on(
+        port,
+        &["--scan-roots", &roots, "--clamd-retry-max-minutes", "1"],
+    )
+    .await;
+    st.runner
+        .health
+        .set_timing(Duration::from_millis(30), Duration::from_millis(60));
+    palisade::scan::start(st.clone()).await;
+    let ep = st
+        .db
+        .default_endpoint()
+        .await
+        .expect("q")
+        .expect("default")
+        .id;
+    let id = queue_scan(&app, &c, &t, &format!("{}/tv", root.display())).await;
+    wait_job(&st, &id, |j| j.status == "QUEUED" && j.error_code.is_some()).await;
+    // Pretend both the job and the outage are older than the limit.
+    sqlx::query(
+        st.db
+            .sql("UPDATE scan_jobs SET submitted_at = submitted_at - 120000 WHERE id = ?"),
+    )
+    .bind(&id)
+    .execute(st.db.pool())
+    .await
+    .expect("backdate");
+    st.runner.health.backdate(ep, Duration::from_secs(120));
+    let j = wait_finished(&st, &id).await;
+    assert_eq!(j.error_code.as_deref(), Some(palisade::scan::CLAMD_GAVE_UP));
+    assert_eq!(
+        j.error_message.as_deref(),
+        Some(palisade::scan::reason_text(palisade::scan::CLAMD_LOADING)),
+        "the last reason is kept"
+    );
+    let page = get_text(&app, &format!("/jobs/{id}"), &c).await;
+    assert!(page.contains("Last problem:"), "{page}");
+    assert!(page.contains("loading its signatures"), "{page}");
+    // A scan queued now still gets its own full wait.
+    let fresh = queue_scan(&app, &c, &t, &format!("{}/tv", root.display())).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let f = st.db.job(&fresh).await.expect("q").expect("job");
+    assert_eq!(f.status, "QUEUED");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn with_retries_off_a_scan_fails_at_once_with_its_reason() {
+    let base = std::env::temp_dir().join(format!("palisade-noretry-{}", palisade::db::new_id()));
+    let root = base.join("media");
+    std::fs::create_dir_all(root.join("tv")).expect("mkdir");
+    let roots = root.to_str().expect("utf8").to_owned();
+    let (app, st, c, t) = app_on(
+        common::free_port().await,
+        &["--scan-roots", &roots, "--clamd-retry-max-minutes", "0"],
+    )
+    .await;
+    palisade::scan::start(st.clone()).await;
+    let id = queue_scan(&app, &c, &t, &format!("{}/tv", root.display())).await;
+    let j = wait_finished(&st, &id).await;
+    assert_eq!(j.error_code.as_deref(), Some(palisade::scan::CLAMD_LOADING));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn interrupted_path_scans_run_again_after_a_restart() {
+    let base = std::env::temp_dir().join(format!("palisade-restart-{}", palisade::db::new_id()));
+    let root = base.join("media");
+    std::fs::create_dir_all(root.join("tv")).expect("mkdir");
+    let roots = root.to_str().expect("utf8").to_owned();
+    let (_app, st, _c, _t) = app(&["--scan-roots", &roots]).await;
+    let target = format!("{}/tv", root.display());
+    fn new<'a>(kind: &'a str, target: &'a str) -> palisade::db::jobs::NewJob<'a> {
+        palisade::db::jobs::NewJob {
+            kind,
+            target,
+            endpoint_id: None,
+            schedule_id: None,
+            agent_id: None,
+            submitted_by: None,
+            transport: "UI",
+            running: true,
+        }
+    }
+    // Left RUNNING by a crash.
+    let path = st.db.create_job(new("PATH", &target)).await.expect("job");
+    let up = st.db.create_job(new("UPLOAD", "a.txt")).await.expect("job");
+    palisade::scan::start(st.clone()).await;
+    let path = wait_finished(&st, &path.id).await;
+    assert_eq!(path.verdict.as_deref(), Some("VIRUS_FOUND"), "ran again");
+    let up = st.db.job(&up.id).await.expect("q").expect("job");
+    assert_eq!(
+        up.error_code.as_deref(),
+        Some("INTERRUPTED"),
+        "an upload is gone"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn missing_paths_are_named_only_inside_the_roots() {
+    let base = std::env::temp_dir().join(format!("palisade-missing-{}", palisade::db::new_id()));
+    let root = base.join("media");
+    std::fs::create_dir_all(&root).expect("mkdir");
+    std::fs::create_dir_all(base.join("other")).expect("mkdir");
+    let roots = root.to_str().expect("utf8").to_owned();
+    let (app, _st, c, t) = app(&["--scan-roots", &roots]).await;
+    let try_path = |p: String| {
+        let app = app.clone();
+        let (c, t) = (c.clone(), t.clone());
+        async move {
+            let res = app
+                .oneshot(form("/scan/path", &format!("_csrf={t}&path={p}"), &c))
+                .await
+                .expect("res");
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            text(res).await
+        }
+    };
+    let inside = try_path(format!("{}/nope", root.display())).await;
+    assert!(
+        inside.contains("does not exist inside the allowed folders"),
+        "{inside}"
+    );
+    for outside in [
+        format!("{}/other/nope", base.display()),
+        format!("{}/../other/nope", root.display()),
+        format!("{}/other", base.display()),
+    ] {
+        let page = try_path(outside.clone()).await;
+        assert!(page.contains("not allowed or does not exist"), "{outside}");
+        assert!(!page.contains("inside the allowed folders"), "{outside}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn a_successful_endpoint_test_resumes_waiting_scans() {
+    let base = std::env::temp_dir().join(format!("palisade-resume-{}", palisade::db::new_id()));
+    let root = base.join("media");
+    std::fs::create_dir_all(root.join("tv")).expect("mkdir");
+    let roots = root.to_str().expect("utf8").to_owned();
+    let port = common::free_port().await;
+    let (app, st, c, t) = app_on(port, &["--scan-roots", &roots]).await;
+    // A long backoff: only the admin's test can bring the queue back soon.
+    st.runner
+        .health
+        .set_timing(Duration::from_secs(60), Duration::from_secs(60));
+    palisade::scan::start(st.clone()).await;
+    let ep = st
+        .db
+        .default_endpoint()
+        .await
+        .expect("q")
+        .expect("default")
+        .id;
+    let id = queue_scan(&app, &c, &t, &format!("{}/tv", root.display())).await;
+    wait_job(&st, &id, |j| j.status == "QUEUED" && j.error_code.is_some()).await;
+    common::fake_clamd_on(port).await;
+    let res = app
+        .clone()
+        .oneshot(form(
+            &format!("/admin/endpoints/{ep}/test"),
+            &format!("_csrf={t}"),
+            &c,
+        ))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    let j = wait_finished(&st, &id).await;
+    assert_eq!(j.verdict.as_deref(), Some("VIRUS_FOUND"));
+    assert!(!st.runner.health.is_down(ep));
+    let _ = std::fs::remove_dir_all(&base);
 }

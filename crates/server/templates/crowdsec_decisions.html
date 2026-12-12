@@ -16,7 +16,7 @@
 <div class="cs-add-reason"><label class="form-label" for="dr">{{ nav.t("Reason") }}</label><input class="form-control" id="dr" name="reason" required maxlength="120" placeholder="{{ nav.t("probing /wp-login") }}" autocomplete="off"></div>
 <div class="cs-add-submit"><button class="btn btn-danger" type="submit"><i class="fas fa-ban" aria-hidden="true"></i> {{ nav.t("Add") }}</button></div>
 </form>
-</div></section>{% endif %}
+</div></section>{% else if editing_off %}<div class="callout callout-info" role="status"><i class="fas fa-lock callout-icon" aria-hidden="true"></i><div class="callout-body">{{ nav.t("Adding and removing decisions is an Advanced feature and is off; this list is read-only. Turn on Advanced features under") }} <a href="/admin/settings">{{ nav.t("Settings") }}</a>.</div></div>{% endif %}
 <form method="get" action="/crowdsec/decisions" class="filter-bar">
 <div class="filter-search"><i class="fas fa-search" aria-hidden="true"></i>
 <input class="form-control" type="search" name="q" value="{{ q }}" maxlength="512" placeholder="{{ nav.t("Search: ip:203.0.113  origin=cscli  type=captcha  country=CN") }}" aria-label="{{ nav.t("Search decisions") }}"></div>

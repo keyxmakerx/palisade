@@ -14,6 +14,8 @@ pub struct Cli {
     pub config: Config,
 }
 
+// Parsed once at start, so the size of the largest variant does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// Run the web server (default).
@@ -23,9 +25,93 @@ pub enum Command {
     /// Give `admin` a new one-time password in DATA_DIR/bootstrap-admin-password.
     ResetAdmin,
     /// Run as a remote agent: take scan jobs from AGENT_SERVER_URL and scan with the local clamd.
-    Agent,
+    Agent(AgentArgs),
     /// Install the host-check and firewall units on the host mounted at --root; run once as root.
     HostSetup(HostSetup),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct AgentArgs {
+    #[command(subcommand)]
+    pub action: Option<AgentAction>,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum AgentAction {
+    /// Trade an enrollment code (Admin > Agents) for this agent's token; prints nothing secret.
+    Enroll(EnrollArgs),
+    /// Set this agent up as a service on a host without Docker (systemd, OpenRC or any supervisor).
+    Install(InstallArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct EnrollArgs {
+    /// The server, as this host reaches it (default: AGENT_SERVER_URL).
+    #[arg(long)]
+    pub server: Option<url::Url>,
+    /// File holding the enrollment code, or - for stdin (default: AGENT_ENROLL_CODE_FILE).
+    #[arg(long)]
+    pub code_file: Option<std::path::PathBuf>,
+    /// Name to ask for; a name set on the code wins (default: AGENT_NAME, else the host name).
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Where to write the token, mode 0600 (default: AGENT_TOKEN_FILE, else DATA_DIR/agent_token).
+    #[arg(long)]
+    pub token_file: Option<std::path::PathBuf>,
+    /// Where to keep the server certificate fingerprint from the code (default: AGENT_SERVER_FINGERPRINT_FILE, else next to the token).
+    #[arg(long)]
+    pub fingerprint_file: Option<std::path::PathBuf>,
+    /// Replace the token of the agent this host already has.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum InitSystem {
+    Auto,
+    Systemd,
+    Openrc,
+    None,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct InstallArgs {
+    /// Service manager to write for; auto picks systemd or OpenRC from the running host.
+    #[arg(long, value_enum, default_value = "auto")]
+    pub init: InitSystem,
+    /// Write under this folder instead of / (for packaging and tests).
+    #[arg(long, default_value = "/")]
+    pub prefix: std::path::PathBuf,
+    /// The server, as this host reaches it (https://).
+    #[arg(long)]
+    pub server: url::Url,
+    /// Folders this agent may scan, comma-separated; clamd must see the same paths.
+    #[arg(long, value_delimiter = ',', required = true)]
+    pub roots: Vec<std::path::PathBuf>,
+    /// This host's clamd (default: the usual socket for the distribution).
+    #[arg(long)]
+    pub clamd: Option<clamd::Endpoint>,
+    /// What this host lets the server ask for (AGENT_ALLOW).
+    #[arg(long, default_value = "scan,canaries,checks")]
+    pub allow: String,
+    /// The palisade binary the service runs (default: this one).
+    #[arg(long)]
+    pub bin: Option<std::path::PathBuf>,
+    /// Enroll first with the code in this file (- for stdin), writing /etc/palisade-agent/agent_token.
+    #[arg(long)]
+    pub code_file: Option<std::path::PathBuf>,
+    /// Name to ask for when enrolling.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Replace files that differ from what would be written, and the token when enrolling.
+    #[arg(long)]
+    pub force: bool,
+    /// No clamd on this host: send files over HTTPS to the server's clamd (AGENT_RELAY=true).
+    #[arg(long)]
+    pub relay: bool,
+    /// With --relay: do not let the service read every file (CAP_DAC_READ_SEARCH); files it cannot read are reported as not scanned.
+    #[arg(long, requires = "relay")]
+    pub no_read_all: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -39,6 +125,9 @@ pub struct HostSetup {
     /// Take the units, scripts and polkit rule away again.
     #[arg(long)]
     pub remove: bool,
+    /// Also remove the firewall rules the pre-rename clamv units wrote (kept by default).
+    #[arg(long)]
+    pub remove_legacy_firewall: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -84,13 +173,21 @@ pub struct Config {
     #[arg(long, env = "DATA_DIR", default_value = "./data", global = true)]
     pub data_dir: std::path::PathBuf,
 
-    /// Key that encrypts stored secrets (2FA seeds); created in DATA_DIR/secret.key when unset.
+    /// Key that encrypts stored secrets (2FA seeds, alert URLs); made in DATA_DIR/secret.key only for a fresh database.
     #[arg(long, env = "SECRET_KEY_FILE", global = true)]
     pub secret_key_file: Option<std::path::PathBuf>,
+
+    /// Lost secret key: make a new one and delete every sealed value. Remove after one start.
+    #[arg(long, env = "SEALED_KEY_RESET", default_value_t = false, global = true)]
+    pub sealed_key_reset: bool,
 
     /// Address users open, e.g. https://clamav.example.com; passkeys are bound to its host name.
     #[arg(long, env = "PUBLIC_URL", global = true)]
     pub public_url: Option<url::Url>,
+
+    /// Address agents use to reach this server, when it differs from PUBLIC_URL (e.g. a VPN address).
+    #[arg(long, env = "AGENT_PUBLIC_URL", global = true)]
+    pub agent_public_url: Option<url::Url>,
 
     /// Database URL: sqlite://, postgres://, mysql:// or mariadb://. Defaults to SQLite in DATA_DIR.
     #[arg(long, env = "DATABASE_URL", hide_env_values = true, global = true)]
@@ -135,6 +232,26 @@ pub struct Config {
         global = true
     )]
     pub clamd_max_stream_mb: u64,
+
+    /// Longest wait for clamd's verdict on one scan, in minutes; a hung clamd holds a scan slot this long.
+    #[arg(
+        long,
+        env = "CLAMD_SCAN_TIMEOUT_MINUTES",
+        default_value_t = 1440,
+        value_parser = clap::value_parser!(u64).range(1..=10080),
+        global = true
+    )]
+    pub clamd_scan_timeout_minutes: u64,
+
+    /// How long a queued scan waits for an unreachable clamd before it fails, in minutes.
+    #[arg(
+        long,
+        env = "CLAMD_RETRY_MAX_MINUTES",
+        default_value_t = 360,
+        value_parser = clap::value_parser!(u64).range(0..=10080),
+        global = true
+    )]
+    pub clamd_retry_max_minutes: u64,
 
     /// Comma-separated directories path scans may target. Empty disables path scans.
     #[arg(long, env = "SCAN_ROOTS", value_delimiter = ',', global = true)]
@@ -181,6 +298,15 @@ pub struct Config {
     /// Which finished scans call the webhook.
     #[arg(long, env = "WEBHOOK_EVENTS", value_enum, default_value_t = WebhookEvents::Alerts, global = true)]
     pub webhook_events: WebhookEvents,
+
+    /// Seconds a health problem (clamd down, stale signatures, agent offline) must last before it alerts; recoveries alert at once.
+    #[arg(
+        long,
+        env = "HEALTH_ALERT_DELAY_SECS",
+        default_value_t = 300,
+        global = true
+    )]
+    pub health_alert_delay_secs: u64,
 
     /// AIDE --check output on this host (mounted read-only); new runs are read every 5 minutes.
     #[arg(
@@ -544,6 +670,16 @@ pub struct Config {
     #[arg(long, env = "SSO_SESSION_MINUTES", default_value_t = 60, global = true)]
     pub sso_session_minutes: u32,
 
+    /// API tokens made by an SSO or LDAP user stop working this many days after that user's last sign-in.
+    #[arg(
+        long,
+        env = "SSO_TOKEN_IDLE_DAYS",
+        default_value_t = 30,
+        value_parser = clap::value_parser!(u32).range(1..=365),
+        global = true
+    )]
+    pub sso_token_idle_days: u32,
+
     /// Admins with a local password must set up an authenticator app or passkey before using the app.
     #[arg(
         long,
@@ -552,6 +688,15 @@ pub struct Config {
         global = true
     )]
     pub require_admin_2fa: bool,
+
+    /// Show and allow firewall writes and CrowdSec ban editing (off: those pages are read-only).
+    #[arg(
+        long,
+        env = "ADVANCED_FEATURES",
+        default_value_t = false,
+        global = true
+    )]
+    pub advanced_features: bool,
 
     /// Refuse HTTP Basic API sign-in over plain HTTP (the Java app always did).
     #[arg(
@@ -618,6 +763,16 @@ pub struct Config {
     )]
     pub agent_allow: Vec<String>,
 
+    /// Agent mode: ports a firewall plan may never restrict, besides the SSH port read from sshd_config.
+    #[arg(
+        long,
+        env = "AGENT_FIREWALL_PROTECT",
+        value_parser = parse_ports,
+        default_value = "",
+        global = true
+    )]
+    pub agent_firewall_protect: Ports,
+
     /// Agent mode: a file with the same list as AGENT_ALLOW; wins over it.
     #[arg(long, env = "AGENT_ALLOW_FILE", global = true)]
     pub agent_allow_file: Option<std::path::PathBuf>,
@@ -643,6 +798,150 @@ pub struct Config {
     /// Agent mode: folder that keeps unsent results across agent restarts; without it they are held in memory.
     #[arg(long, env = "AGENT_QUEUE_DIR", global = true)]
     pub agent_queue_dir: Option<std::path::PathBuf>,
+
+    /// Agent mode: file with the server certificate SHA-256 to pin; wins over AGENT_SERVER_FINGERPRINT. Enrollment writes it.
+    #[arg(long, env = "AGENT_SERVER_FINGERPRINT_FILE", global = true)]
+    pub agent_server_fingerprint_file: Option<std::path::PathBuf>,
+
+    /// Agent mode: file with an enrollment code; used on first start when there is no token yet.
+    #[arg(long, env = "AGENT_ENROLL_CODE_FILE", global = true)]
+    pub agent_enroll_code_file: Option<std::path::PathBuf>,
+
+    /// Agent mode: name to ask for when enrolling (default: the host name).
+    #[arg(long, env = "AGENT_NAME", global = true)]
+    pub agent_name: Option<String>,
+
+    /// Agent mode: no clamd on this host; send file contents over the HTTPS link to the server's clamd.
+    #[arg(
+        long,
+        env = "AGENT_RELAY",
+        default_value_t = false,
+        action = clap::ArgAction::Set,
+        global = true
+    )]
+    pub agent_relay: bool,
+
+    /// Relay mode: largest file an agent may send, in MiB; larger files are reported as not scanned.
+    #[arg(
+        long,
+        env = "RELAY_MAX_FILE_MB",
+        default_value_t = 100,
+        value_parser = clap::value_parser!(u64).range(1..=4096),
+        global = true
+    )]
+    pub relay_max_file_mb: u64,
+
+    /// Relay mode: files relayed at once from all agents together.
+    #[arg(
+        long,
+        env = "RELAY_CONCURRENCY",
+        default_value_t = 4,
+        value_parser = clap::value_parser!(u32).range(1..=64),
+        global = true
+    )]
+    pub relay_concurrency: u32,
+
+    /// Relay mode: files relayed at once from one agent.
+    #[arg(
+        long,
+        env = "RELAY_AGENT_CONCURRENCY",
+        default_value_t = 2,
+        value_parser = clap::value_parser!(u32).range(1..=16),
+        global = true
+    )]
+    pub relay_agent_concurrency: u32,
+
+    /// Relay mode: most MiB per second one agent may send; 0 is no limit.
+    #[arg(long, env = "RELAY_AGENT_RATE_MB", default_value_t = 20, global = true)]
+    pub relay_agent_rate_mb: u64,
+
+    /// Relay mode: slowest average upload, in KiB/s, before a relayed file is dropped.
+    #[arg(
+        long,
+        env = "RELAY_MIN_KBPS",
+        default_value_t = 64,
+        value_parser = clap::value_parser!(u64).range(1..=1_048_576),
+        global = true
+    )]
+    pub relay_min_kbps: u64,
+
+    /// Relay mode: name of the clamd endpoint relayed files go to (default: the default endpoint).
+    #[arg(long, env = "RELAY_ENDPOINT", global = true)]
+    pub relay_endpoint: Option<String>,
+}
+
+/// A comma-separated list of TCP/UDP ports; empty is an empty list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ports(pub Vec<u16>);
+
+/// Parse `22, 2222`; a word or 0 is an error, so a typo fails the start instead of protecting nothing.
+pub fn parse_ports(s: &str) -> Result<Ports, String> {
+    let mut v = Vec::new();
+    for p in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        match p.parse::<u16>() {
+            Ok(n) if n > 0 => v.push(n),
+            _ => return Err(format!("{p:?} is not a port (1 to 65535)")),
+        }
+    }
+    Ok(Ports(v))
+}
+
+/// The default SQLite file in DATA_DIR, and its name before the rename to Palisade.
+const DB_FILE: &str = "palisade.db";
+const LEGACY_DB_FILE: &str = "clamv-webui.db";
+
+/// Written before the sidecars move and removed after the main file has, so a
+/// restart can tell an interrupted adoption from leftovers of an older palisade.db.
+const ADOPT_MARKER: &str = "palisade.db-adopting";
+
+/// Rename `clamv-webui.db` (and its -wal and -shm files) to `palisade.db` in `dir`
+/// when only the old database exists. The sidecars move first and the main file
+/// last, each with an atomic rename, so an interrupted start retries cleanly: the
+/// old main file, the one that decides, stays until everything else has moved.
+///
+/// A `palisade.db-wal` or `-shm` with no `palisade.db` and no adoption under way
+/// belongs to some other, deleted database: SQLite would replay it into the old
+/// one. Such files are renamed aside (`<name>.stale-<ms>`) first and returned.
+/// Returns None when nothing was adopted.
+pub fn adopt_legacy_db(dir: &std::path::Path) -> std::io::Result<Option<Vec<std::path::PathBuf>>> {
+    let new = dir.join(DB_FILE);
+    let old = dir.join(LEGACY_DB_FILE);
+    let marker = dir.join(ADOPT_MARKER);
+    if new.symlink_metadata().is_ok() {
+        if marker.symlink_metadata().is_ok() {
+            // The main file moved last; only the marker was left.
+            std::fs::remove_file(&marker)?;
+        }
+        return Ok(None);
+    }
+    if !old.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Ok(None);
+    }
+    let sync_dir = || std::fs::File::open(dir).and_then(|d| d.sync_all());
+    let mut set_aside = Vec::new();
+    if marker.symlink_metadata().is_err() {
+        let stamp = crate::db::now_ms();
+        for ext in ["-wal", "-shm"] {
+            let stale = dir.join(format!("{DB_FILE}{ext}"));
+            if stale.symlink_metadata().is_ok() {
+                let to = dir.join(format!("{DB_FILE}{ext}.stale-{stamp}"));
+                std::fs::rename(&stale, &to)?;
+                set_aside.push(to);
+            }
+        }
+        std::fs::File::create(&marker)?.sync_all()?;
+        sync_dir()?;
+    }
+    for ext in ["-wal", "-shm"] {
+        let from = dir.join(format!("{LEGACY_DB_FILE}{ext}"));
+        if from.symlink_metadata().is_ok() {
+            std::fs::rename(&from, dir.join(format!("{DB_FILE}{ext}")))?;
+        }
+    }
+    std::fs::rename(&old, &new)?;
+    sync_dir()?;
+    std::fs::remove_file(&marker)?;
+    Ok(Some(set_aside))
 }
 
 impl Config {
@@ -657,8 +956,28 @@ impl Config {
         }
         Ok(format!(
             "sqlite://{}",
-            self.data_dir.join("palisade.db").display()
+            self.data_dir.join(DB_FILE).display()
         ))
+    }
+
+    /// Upgrades from before the rename: with the default database, adopt
+    /// DATA_DIR/clamv-webui.db as palisade.db when only the old file is there.
+    /// Returns what it set aside when it did. Never touches an existing palisade.db.
+    pub fn adopt_legacy_database(&self) -> std::io::Result<Option<Vec<std::path::PathBuf>>> {
+        if self.database_url.is_some() || self.database_url_file.is_some() {
+            return Ok(None);
+        }
+        adopt_legacy_db(&self.data_dir)
+    }
+
+    /// The clamd scan timeout as a duration.
+    pub fn clamd_scan_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.clamd_scan_timeout_minutes.saturating_mul(60))
+    }
+
+    /// How long scans wait for an unreachable clamd before failing.
+    pub fn clamd_retry_max(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.clamd_retry_max_minutes.saturating_mul(60))
     }
 
     /// The scrape token, if one is configured and non-empty.
@@ -784,6 +1103,93 @@ mod tests {
 
     fn temp(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("palisade-cfg-{name}-{}", crate::db::new_id()))
+    }
+
+    #[test]
+    fn protected_ports_parse_strictly() {
+        assert_eq!(cfg(&[]).agent_firewall_protect, Ports::default());
+        assert_eq!(
+            cfg(&["--agent-firewall-protect", " 8443, 2222 ,"]).agent_firewall_protect,
+            Ports(vec![8443, 2222])
+        );
+        assert!(Cli::try_parse_from(["palisade", "--agent-firewall-protect", "ssh"]).is_err());
+        assert!(Cli::try_parse_from(["palisade", "--agent-firewall-protect", "0"]).is_err());
+    }
+
+    #[test]
+    fn the_pre_rename_database_is_adopted_once() {
+        let d = temp("adopt");
+        std::fs::create_dir_all(&d).expect("dir");
+        let c = cfg(&["--data-dir", d.to_str().expect("utf8")]);
+        assert!(c.adopt_legacy_database().expect("nothing there").is_none());
+        std::fs::write(d.join("clamv-webui.db"), b"old").expect("db");
+        std::fs::write(d.join("clamv-webui.db-wal"), b"wal").expect("wal");
+        assert_eq!(c.adopt_legacy_database().expect("adopt"), Some(vec![]));
+        assert_eq!(std::fs::read(d.join("palisade.db")).expect("db"), b"old");
+        assert_eq!(
+            std::fs::read(d.join("palisade.db-wal")).expect("wal"),
+            b"wal"
+        );
+        assert!(!d.join("clamv-webui.db").exists() && !d.join("palisade.db-shm").exists());
+        assert!(!d.join("palisade.db-adopting").exists());
+        // An existing palisade.db always wins; the old file is left alone.
+        std::fs::write(d.join("clamv-webui.db"), b"stale").expect("db");
+        assert!(c.adopt_legacy_database().expect("kept").is_none());
+        assert_eq!(std::fs::read(d.join("palisade.db")).expect("db"), b"old");
+        assert!(d.join("clamv-webui.db").exists());
+        // A configured DATABASE_URL is never second-guessed.
+        std::fs::remove_file(d.join("palisade.db")).expect("rm");
+        let other = cfg(&[
+            "--data-dir",
+            d.to_str().expect("utf8"),
+            "--database-url",
+            "sqlite::memory:",
+        ]);
+        assert!(
+            other
+                .adopt_legacy_database()
+                .expect("explicit url")
+                .is_none()
+        );
+        assert!(d.join("clamv-webui.db").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stale_sidecars_never_meet_the_adopted_database() {
+        let d = temp("adopt-stale");
+        std::fs::create_dir_all(&d).expect("dir");
+        // A deleted palisade.db left its WAL behind; the old database has none.
+        std::fs::write(d.join("clamv-webui.db"), b"old").expect("db");
+        std::fs::write(d.join("palisade.db-wal"), b"stale wal").expect("wal");
+        std::fs::write(d.join("palisade.db-shm"), b"stale shm").expect("shm");
+        let aside = adopt_legacy_db(&d).expect("adopt").expect("adopted");
+        assert_eq!(aside.len(), 2, "{aside:?}");
+        assert_eq!(std::fs::read(d.join("palisade.db")).expect("db"), b"old");
+        assert!(!d.join("palisade.db-wal").exists() && !d.join("palisade.db-shm").exists());
+        for p in &aside {
+            assert!(p.to_string_lossy().contains(".stale-"), "{p:?}");
+            assert!(std::fs::read(p).expect("kept").starts_with(b"stale"));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+
+        // An adoption cut short after its sidecars moved keeps them on the next start.
+        let d = temp("adopt-resume");
+        std::fs::create_dir_all(&d).expect("dir");
+        std::fs::write(d.join("clamv-webui.db"), b"old").expect("db");
+        std::fs::write(d.join("palisade.db-wal"), b"moved wal").expect("wal");
+        std::fs::write(d.join("palisade.db-adopting"), b"").expect("marker");
+        assert_eq!(adopt_legacy_db(&d).expect("adopt"), Some(vec![]));
+        assert_eq!(
+            std::fs::read(d.join("palisade.db-wal")).expect("wal"),
+            b"moved wal"
+        );
+        assert!(!d.join("palisade.db-adopting").exists());
+        // A marker left after the main file moved is cleared.
+        std::fs::write(d.join("palisade.db-adopting"), b"").expect("marker");
+        assert!(adopt_legacy_db(&d).expect("done").is_none());
+        assert!(!d.join("palisade.db-adopting").exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

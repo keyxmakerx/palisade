@@ -1,37 +1,47 @@
 # Agent: scans this host's folders with its own clamd and reports to a Palisade server.
-# Admin > Agents on the server shows the token once and a ready-made copy of this file; save the token as ./agent_token.
+# Admin > Agents on the server gives a ready-made copy of this file with a token or an enrollment code.
 services:
   palisade-agent:
     image: ghcr.io/keyxmakerx/palisade:latest
     container_name: palisade-agent
     command: agent
     restart: unless-stopped
-    mem_limit: 256m  # caps memory if sign-ins or scans spike
+    mem_limit: 256m  # caps memory if scans spike
+    depends_on:
+      clamav:
+        condition: service_healthy  # remove this block when using an external clamd
     environment:
       AGENT_SERVER_URL: https://100.82.0.5:8080  # the server as this host reaches it; http:// is refused
       AGENT_TOKEN_FILE: /run/secrets/agent_token  # token from Admin > Agents
       AGENT_SERVER_FINGERPRINT: AB:CD:EF:...  # server certificate SHA-256 from Admin > Agents; or AGENT_CA_FILE for a private CA
+      # AGENT_ENROLL_CODE_FILE: /run/secrets/enroll_code  # enrollment code instead of a token; used once, on first start
+      # AGENT_TOKEN_FILE: /app/data/agent_token  # with a code: where the agent keeps the token it gets
+      # AGENT_SERVER_FINGERPRINT_FILE: /app/data/server_fingerprint  # with a code: where it keeps the pin from the code
+      # AGENT_NAME: backup-nas  # name in Admin > Agents when enrolling; default: the code's name or the host name
       # AGENT_ALLOW_PLAINTEXT: "true"  # accept http:// (token unencrypted); only on a private VPN or mesh
       AGENT_QUEUE_DIR: /app/data/queue  # keeps unsent results across agent restarts (in the volume below)
-      CLAMD_ENDPOINT: tcp://clamav:3310  # this host's clamd
+      CLAMD_ENDPOINT: tcp://clamav:3310  # the clamd below
+      # CLAMD_ENDPOINT: tcp://192.168.1.20:3310  # an external clamd instead; it must see the same paths
       SCAN_ROOTS: /data  # folders this agent may scan; clamd must see the same paths
       # REALTIME_PATHS: /data/downloads  # scan files here as soon as they are written
       # CANARY_FILES: /srv/secrets/passwords.kdbx  # decoy; any access alerts (mount it read-only)
       # CANARY_DIRS: /srv/secrets  # folders where the server may write decoys; elsewhere it can only watch
       # AGENT_ALLOW: scan,canaries,checks  # what this host lets the server ask for; add firewall, baseline, timers, quarantine
+      # AGENT_FIREWALL_PROTECT: "8443"  # ports a firewall plan may never restrict here; sshd's ports come from the sshd_config mounts below
       # QUARANTINE_DIR: /quarantine  # opt-in; needs a writable volume and read-write scan roots
+      # AGENT_RELAY: "true"  # no clamd here: files go over HTTPS to the server's clamd once an admin allows it; drop the clamav service and depends_on
       LOG_FORMAT: json  # one JSON object per line for log shippers
     secrets:
       - agent_token
-    networks:
-      - media  # the network this host's clamd is on
+      # - enroll_code  # with an enrollment code instead of a token
+    # network_mode: host  # an external clamd on this host's loopback; drop the clamav service then
     read_only: true
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
     volumes:
-      - agent-data:/app/data  # unsent results; starts owned by the app's UID 10001
+      - agent-data:/app/data  # unsent results and agent state; starts owned by the app's UID 10001
       - /data:/data:ro  # the folders in SCAN_ROOTS; clamd must see the same paths
       # - /var/log/aide:/var/log/aide:ro  # AIDE reports, read every 5 min
       # - /var/log/rkhunter.log:/var/log/rkhunter.log:ro  # rkhunter report
@@ -39,15 +49,30 @@ services:
       # - /var/log/falco:/var/log/falco:ro  # Falco JSON alerts (json_output + file_output)
       # - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket:ro  # managed AIDE/rkhunter and firewall (after host-setup)
       # - /var/lib/palisade/firewall:/var/lib/palisade/firewall  # firewall snapshots and plans (after host-setup)
+      # - /etc/ssh/sshd_config:/etc/ssh/sshd_config:ro  # with firewall allowed: the SSH port to keep open; without it plans are refused
+      # - /etc/ssh/sshd_config.d:/etc/ssh/sshd_config.d:ro  # the same, for Port lines in drop-ins
       # - /var/lib/palisade/timers:/var/lib/palisade/timers  # AIDE/rkhunter timer times (after host-setup)
+
+  clamav:  # this host's clamd; remove it to use an external one
+    image: clamav/clamav:latest  # first start downloads signatures (a few minutes)
+    container_name: palisade-agent-clamav
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "clamdcheck.sh"]  # healthy once clamd has loaded its signatures
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 10m
+    volumes:
+      - clamav-db:/var/lib/clamav  # signatures survive restarts
+      - /data:/data:ro  # the same folders, by the same paths, as the agent
 
 secrets:
   agent_token:
     file: ./agent_token  # token from Admin > Agents; on the host: sudo chown 10001 agent_token && sudo chmod 600 agent_token
+  # enroll_code:
+  #   file: ./enroll-code  # enrollment code from Admin > Agents; sudo chown 10001 enroll-code; delete once the agent is online
 
 volumes:
   agent-data:
-
-networks:
-  media:
-    external: true
+  clamav-db:

@@ -190,6 +190,75 @@ pub async fn config(cfg: &Config) -> anyhow::Result<(RustlsConfig, PathBuf)> {
     Ok((rc, cert))
 }
 
+/// The TLS acceptor, noting handshakes the client refused (an agent with a stale
+/// pin sends an alert) so Admin > Agents can say why that host never connects.
+#[derive(Clone)]
+pub struct WatchedAcceptor {
+    inner: axum_server::tls_rustls::RustlsAcceptor,
+    hub: std::sync::Arc<crate::app::AppState>,
+}
+
+impl WatchedAcceptor {
+    pub fn new(tls: RustlsConfig, hub: std::sync::Arc<crate::app::AppState>) -> Self {
+        Self {
+            inner: axum_server::tls_rustls::RustlsAcceptor::new(tls),
+            hub,
+        }
+    }
+}
+
+/// What a TLS alert from the client means for the operator, if it is about our certificate.
+pub fn refused_certificate(e: &std::io::Error) -> Option<&'static str> {
+    use rustls::AlertDescription as A;
+    let rustls::Error::AlertReceived(alert) = e.get_ref()?.downcast_ref::<rustls::Error>()? else {
+        return None;
+    };
+    match alert {
+        A::HandshakeFailure => Some(
+            "Refused this server's certificate: most likely an agent whose AGENT_SERVER_FINGERPRINT (or enrollment code) is for another certificate. Give it the fingerprint shown on this page.",
+        ),
+        A::UnknownCA | A::BadCertificate | A::CertificateUnknown => Some(
+            "Did not trust this server's certificate: an agent without AGENT_SERVER_FINGERPRINT or AGENT_CA_FILE, or a browser that has not accepted it yet.",
+        ),
+        _ => None,
+    }
+}
+
+impl<S> axum_server::accept::Accept<tokio::net::TcpStream, S> for WatchedAcceptor
+where
+    S: Send + 'static,
+{
+    type Stream = <axum_server::tls_rustls::RustlsAcceptor as axum_server::accept::Accept<
+        tokio::net::TcpStream,
+        S,
+    >>::Stream;
+    type Service = <axum_server::tls_rustls::RustlsAcceptor as axum_server::accept::Accept<
+        tokio::net::TcpStream,
+        S,
+    >>::Service;
+    type Future = std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::io::Result<(Self::Stream, Self::Service)>> + Send,
+        >,
+    >;
+
+    fn accept(&self, stream: tokio::net::TcpStream, service: S) -> Self::Future {
+        let peer = stream.peer_addr().ok().map(|a| a.ip());
+        let fut = self.inner.accept(stream, service);
+        let hub = self.hub.clone();
+        Box::pin(async move {
+            let r = fut.await;
+            if let (Err(e), Some(ip)) = (&r, peer)
+                && let Some(what) = refused_certificate(e)
+            {
+                tracing::debug!(event = "tls.client_refused", ip = %ip, "client refused the server certificate");
+                hub.agents.note_rejection(ip.to_string(), what);
+            }
+            r
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

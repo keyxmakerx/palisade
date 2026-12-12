@@ -13,12 +13,13 @@ Back to the [README](../README.md). How the parts fit together: [ARCHITECTURE.md
 - `DATA_DIR /app/data is not writable`: use the named volume from `docker-compose.yml`, or run `sudo chown -R 10001:10001 <data folder>` on the host.
 - `cannot read METRICS_TOKEN_FILE ...`: the file is not mounted at that path, or UID 10001 cannot read it.
 - `cannot listen on 0.0.0.0:8080`: another program has the port; free it or set `LISTEN_ADDR`.
+- `the secret key ... is missing, but the database holds ...`: restore `secret.key` from your `DATA_DIR` backup (or point `SECRET_KEY_FILE` at it). Lost for good: see [SECURITY.md](SECURITY.md#lost-secret-key).
 
 Problems that do not stop Palisade are logged once at start as `config.warning`, such as a `SCAN_ROOTS` folder that is not mounted. A browser that gets "Palisade does not answer to this host name" is using a name outside `PUBLIC_URL`; open that address or add the name to `ALLOWED_HOSTS`.
 
 ## Data volume and backups
 
-`DATA_DIR` (`/app/data`, the `palisade-data` volume in the compose files) holds the SQLite database, `secret.key`, the self-signed certificate in `tls/`, the quarantine folder if you use the suggested path, and a one-time `bootstrap-admin-password` until `admin` sets its own password. A fresh named volume starts owned by UID 10001, so it needs no `chown`. To back it up, stop Palisade and run `docker compose cp palisade:/app/data ./palisade-backup`. Keep the copy private: `secret.key` decrypts stored 2FA secrets. An external database needs its own backup.
+`DATA_DIR` (`/app/data`, the `palisade-data` volume in the compose files) holds the SQLite database, `secret.key`, the self-signed certificate in `tls/`, the quarantine folder if you use the suggested path, and a one-time `bootstrap-admin-password` until `admin` sets its own password. A fresh named volume starts owned by UID 10001, so it needs no `chown`. Before the rename to Palisade the database was `clamv-webui.db`; on start, if `palisade.db` is missing and the old file is there, Palisade renames it (with its `-wal` and `-shm` files) and logs `db.adopted` once. A `palisade.db-wal` or `-shm` left there without a `palisade.db` is renamed to `<name>.stale-<time>` first and logged as `db.stale_sidecar`, so SQLite cannot replay it into the old database. It never touches an existing `palisade.db`. To back it up, stop Palisade and run `docker compose cp palisade:/app/data ./palisade-backup`. Keep the copy private: `secret.key` decrypts stored 2FA secrets and alert destination URLs. An external database needs its own backup, and `secret.key` must be backed up with it: Palisade refuses to start with a database whose sealed values its key cannot open.
 
 ## Core
 
@@ -41,6 +42,8 @@ Problems that do not stop Palisade are logged once at start as `config.warning`,
 | `CLAMD_ENDPOINT` | `tcp://clamav:3310` | Default endpoint (`tcp://host:port` or `unix:///path`), created on first start only; change it later under **Admin > clamd Endpoints** |
 | `CLAMD_HOST_ALLOWLIST` | empty | Hosts admins may add endpoints for; empty allows only the host of `CLAMD_ENDPOINT` |
 | `CLAMD_MAX_STREAM_MB` | `1024` | Upload size limit; raise clamd's `StreamMaxLength` to match (see below) |
+| `CLAMD_SCAN_TIMEOUT_MINUTES` | `1440` | Longest wait for clamd's verdict on one scan (1 to 10080). A hung clamd holds a scan slot this long, once: the scan then fails and is not retried |
+| `CLAMD_RETRY_MAX_MINUTES` | `360` | How long a queued scan waits for an unreachable clamd before it fails; `0` fails at once (see below) |
 | `SCAN_ROOTS` | empty | Comma-separated paths that path scans, schedules and watches may use; clamd must see them at the same paths. A missing folder is logged at start, not fatal |
 | `SCAN_CONCURRENCY` | `2` | Path scans running at once |
 | `SCHEDULE_TZ` | `TZ`, else `UTC` | Default time zone for schedules (IANA name, e.g. `Europe/Berlin`); each schedule can set its own |
@@ -51,6 +54,8 @@ Problems that do not stop Palisade are logged once at start as `config.warning`,
 | `JOB_RETENTION_DAYS` | `90` | `0` keeps jobs forever |
 | `AUDIT_RETENTION_DAYS` | `365` | `0` keeps audit events forever |
 | `DETECTION_RETENTION_DAYS` | `365` | Jobs that found malware are kept at least this long; `0` keeps them forever |
+
+When clamd cannot be reached (refused, timed out, closed the connection, or still loading signatures), a path, scheduled or watched-file scan is not failed. It goes back to the queue, its endpoint is paused so other scans for it wait too, and Palisade PINGs clamd after 15 s, then 30 s, doubling up to 10 minutes. Scans resume once clamd answers. A scan gives up after `CLAMD_RETRY_MAX_MINUTES` of waiting, or after 10 tries if clamd keeps dropping out. If clamd drops the connection twice while scanning the same job, the job fails with `CLAMD_CRASHED` (a file in it may crash clamd), so it does not take clamd down again and again. A scan clamd does not answer within `CLAMD_SCAN_TIMEOUT_MINUTES` fails at once (`CLAMD_TIMEOUT`); it is not retried. Agents, relay mode included, follow the same rules inside the job. Uploads cannot wait, so they fail with the reason; an upload pauses the endpoint only when clamd could not be reached at all, not when one upload breaks off. The scan page warns when clamd is down. Errors clamd actually reports (it can't see the path, permission denied, size limit) fail at once. After a restart, a path scan that was running is queued again once.
 
 clamd refuses streams over its `StreamMaxLength` (100 MB in the official image, 25 MB in older releases), so set it to at least `CLAMD_MAX_STREAM_MB` in clamd.conf, e.g. `StreamMaxLength 1024M`, and keep `MaxFileSize` and `MaxScanSize` at or above it. The official image takes these as `CLAMD_CONF_StreamMaxLength` and so on, which the bundled compose file sets to 1024M. Files with names that are not UTF-8 in watched folders are streamed to clamd, so they are scanned too.
 
@@ -72,6 +77,8 @@ To have alerts name who touched a canary, add the auditd rule the page shows (`-
 | `COOKIE_SECURE` | `false` | Always on with TLS; leave off only on plain HTTP over a private network |
 | `SESSION_IDLE_MINUTES` / `SESSION_MAX_HOURS` | `30` / `12` | Session lifetime |
 | `SSO_SESSION_MINUTES` | `60` | SSO and LDAP sessions end sooner, so role changes at the provider apply |
+| `SSO_TOKEN_IDLE_DAYS` | `30` | API tokens made by an SSO or LDAP admin stop working once that admin has not signed in there for this many days (1 to 365) |
+| `ADVANCED_FEATURES` | `false` | Firewall changes and CrowdSec ban editing; see [below](#advanced-features). Can also be switched under Admin > Settings, which applies at once |
 | `REQUIRE_ADMIN_2FA` | `false` | Admins with a local password must add an authenticator app or passkey first |
 | `API_BASIC_HTTPS_ONLY` | `false` | Refuse HTTP Basic on the API over plain HTTP (tokens still work) |
 | `REQUEST_TIMEOUT_SECS` | `60` | Per-request timeout for UI and API calls |
@@ -80,20 +87,32 @@ To have alerts name who touched a canary, add the auditd rule the page shows (`-
 | `TRUSTED_PROXIES` | empty | Reverse proxies (CIDRs) whose `X-Forwarded-For`/`-Proto` are believed; see [REVERSE_PROXY.md](REVERSE_PROXY.md) |
 | `PUBLIC_URL` | unset | The address users open, e.g. `https://clamav.example.com`; passkeys are tied to its host name, and other host names are refused |
 | `ALLOWED_HOSTS` | empty | Extra host names accepted when `PUBLIC_URL` is set (localhost always is) |
-| `SECRET_KEY_FILE` | `DATA_DIR/secret.key` | Key that encrypts stored 2FA secrets; created on first use. Back it up with the database |
+| `AGENT_PUBLIC_URL` | unset | The address agents use to reach this server when it differs from `PUBLIC_URL` (say a VPN address); used in the Admin > Agents commands and the enrollment API |
+| `SECRET_KEY_FILE` | `DATA_DIR/secret.key` | Key that encrypts stored 2FA secrets and alert destinations (works as a Docker secret). Made only for a database without encrypted values. Back it up with the database |
+| `SEALED_KEY_RESET` | `false` | Only after the key is lost for good: start once with a new key and delete the encrypted values, then remove it. See [SECURITY.md](SECURITY.md#lost-secret-key) |
 
 ## Alerts (webhook, ntfy, Gotify, Slack, Discord)
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `WEBHOOK_URL(_FILE)` | unset | Up to 5 comma-separated destinations, see below |
+| `WEBHOOK_URL(_FILE)` | unset | Up to 5 comma-separated destinations, see below. When set, it replaces the destinations added in the UI |
 | `WEBHOOK_IGNORE_SIGNATURES` | empty | Signature prefixes that never notify on their own, e.g. `PUA.` (still logged and listed) |
 | `WEBHOOK_EVENTS` | `alerts` | `alerts` (detections, failures, clamd down, stale signatures) or `all` |
 | `WEBHOOK_ALLOWED_CIDRS` | empty | Private ranges the receiver may resolve to, e.g. `100.82.0.0/16` |
 | `WEBHOOK_ALLOW_PRIVATE` | `false` | Allow any private address (cloud metadata stays blocked) |
+| `HEALTH_ALERT_DELAY_SECS` | `300` | How long clamd down, stale signatures, an offline agent or a version mismatch must last before it alerts; `0` alerts at once |
 
 Destinations: a plain `https://…` URL gets the JSON event, and Discord webhook URLs get a chat message. Put a prefix in front for the others:
 `ntfy+https://ntfy.sh/<topic>` (add `?auth=…` for a protected topic), `gotify+https://gotify.example/?token=<app token>`, `slack+https://…` (Slack or Mattermost incoming webhook). Canary hits are sent at the highest priority, malware and failed EICAR checks at high.
+
+Destinations can also be added in **Admin > Integrations** (up to 5): pick the kind, paste the URL, optionally a bearer token (JSON, ntfy, Gotify), and choose what each one gets (detections, clean scans, intrusion signals, service health; new kinds of alerts count as service health). The URL and token are stored encrypted with `SECRET_KEY_FILE` and never shown again. Changes apply at once, without a restart. Each destination has a **Send test** button that sends one marked test message and shows the answer (HTTP status or error), at most 5 a minute. Adding, changing or removing one needs "Confirm it's you" and is audited without the URL or token.
+
+Precedence: if `WEBHOOK_URL` or `WEBHOOK_URL_FILE` is set, only those destinations are used. They show as "set by environment" and cannot be edited in the UI, and destinations added in the UI are kept but not used (and cannot be added or edited) until the variable is removed. `WEBHOOK_EVENTS` applies to environment destinations. `WEBHOOK_IGNORE_SIGNATURES`, `WEBHOOK_ALLOWED_CIDRS` and `WEBHOOK_ALLOW_PRIVATE` apply to all of them. The address checks run when a destination is saved and again on every send.
+Health alerts go to the same destinations when a state changes: `health.clamd_down` / `health.clamd_up`, `health.signatures_stale` / `health.signatures_fresh`, `health.agent_offline` / `health.agent_online`, `health.agent_version_mismatch` / `health.agent_version_ok`, and `eicar.control_failed` / `health.eicar_passing`.
+- A problem alerts once it has lasted `HEALTH_ALERT_DELAY_SECS`. Its recovery alerts at once. The same state never alerts twice, also not after a restart.
+- An EICAR failure alerts on the first failed run for that host, not on every run.
+- While clamd is down, failed scans on it are held back (down means the 30 s check saw it fail, or the scan runner paused the endpoint): one `health.clamd_down` says how many jobs wait, and the recovery says how many failure alerts were held.
+- Each change is also logged once, with the event name in the `event` field.
 
 ## CrowdSec
 
@@ -104,12 +123,12 @@ Destinations: a plain `https://…` URL gets the JSON event, and Discord webhook
 | `CROWDSEC_PASSWORD(_FILE)` | unset | That watcher's password |
 | `CROWDSEC_CA_FILE` | unset | Extra CA for an https LAPI |
 | `CROWDSEC_INCLUDE_CAPI` | `false` | Also show the community blocklist (large) |
-| `CROWDSEC_READ_ONLY` | `false` | Hide the ban and unban buttons |
+| `CROWDSEC_READ_ONLY` | `false` | Hide the ban and unban buttons, even with Advanced features on |
 | `CROWDSEC_LOOKBACK_HOURS` | `168` | Hours of alerts kept in memory (nothing is stored in the database) |
 
 `docker-compose.full.yml` sets this up for you: a one-shot `secrets-init` service writes a random password into a volume, and the CrowdSec container registers the watcher `palisade` with it on every start (its `AGENT_USERNAME` and `AGENT_PASSWORD` variables). For a CrowdSec you already run, make a password file with `openssl rand -hex 24 > crowdsec_password`, mount it into your CrowdSec container and set `AGENT_USERNAME=palisade` and `AGENT_PASSWORD` from it there (see the `crowdsec` service in `docker-compose.full.yml`), or on a host install run `sudo cscli machines add palisade --password "$(cat crowdsec_password)" -f /dev/null` once (`-f /dev/null` keeps cscli from printing or overwriting credentials), then `sudo chown 10001 crowdsec_password` and point `CROWDSEC_PASSWORD_FILE` at it.
 
-Palisade refreshes every minute and re-reads the whole window hourly. Bans are sent the way `cscli decisions add` sends them, so every bouncer applies them. Deleting alerts needs CrowdSec's `trusted_ips`, so Palisade doesn't offer it. A LAPI that stops answering is logged (`crowdsec.lapi_down`) and notified, and so is its recovery.
+Adding and removing decisions is an [Advanced feature](#advanced-features); with it off, the CrowdSec pages are read-only. Palisade refreshes every minute and re-reads the whole window hourly. Bans are sent the way `cscli decisions add` sends them, so every bouncer applies them. Deleting alerts needs CrowdSec's `trusted_ips`, so Palisade doesn't offer it. A LAPI that stops answering is logged (`crowdsec.lapi_down`) and notified, and so is its recovery.
 
 ## Managed host checks and firewall
 
@@ -119,11 +138,17 @@ Docker alone covers scans, canaries, CrowdSec and reading reports. Managed AIDE 
 docker run --rm --user 0 -v /:/host ghcr.io/keyxmakerx/palisade:latest host-setup
 ```
 
-It adds a `palisade` user with the containers' uid (10001, or `--uid`), the units `palisade-aide-check`, `palisade-aide-accept`, `palisade-rkhunter-check`, `palisade-rkhunter-propupd`, `palisade-firewall-snapshot`, `palisade-firewall-apply`, `palisade-firewall-remove` and `palisade-timer-set` (each one fixed script, read-only system, no network, few capabilities), daily timers, `/var/lib/palisade/firewall` and `/var/lib/palisade/timers`, and a polkit rule that lets `palisade` start those units and switch the two timers, and nothing else. It refuses hosts with polkit older than 0.106, which then stay on report reading, and ends with a note for anything else the host lacks (AIDE, rkhunter, nftables). Hosts set up before this release need `host-setup` again. `host-setup --remove` takes it away again. Without Docker, `sudo examples/host-checks/install.sh` does the same. AIDE and rkhunter themselves are host packages.
+It adds a `palisade` user with the containers' uid (10001, or `--uid`), the units `palisade-aide-check`, `palisade-aide-accept`, `palisade-rkhunter-check`, `palisade-rkhunter-propupd`, `palisade-firewall-snapshot`, `palisade-firewall-apply`, `palisade-firewall-remove` and `palisade-timer-set` (each one fixed script, read-only system, no network, few capabilities), daily timers, `/var/lib/palisade/firewall` and `/var/lib/palisade/timers`, and a polkit rule that lets `palisade` start those units and switch the two timers, and nothing else. It refuses hosts with polkit older than 0.106, which then stay on report reading, and ends with a note for anything else the host lacks (AIDE, rkhunter, nftables). Hosts set up before this release need `host-setup` again. On hosts set up before the rename to Palisade, it first removes the old `clamv-*` units, timers, scripts and polkit rule, and renames the old `clamv` user to `palisade` with the same uid by running the host's own `usermod` and `groupmod` (stop Palisade's containers first; usermod refuses while the user runs processes). It touches only files that still carry one of the old project's exact header lines. The old firewall rules (the `inet clamv` table and the old project's ufw and firewalld rules) stay in place, with the old `clamv-firewall-remove` unit and its scripts, so an upgrade never opens a port; `host-setup --remove-legacy-firewall` (or `install.sh --remove-legacy-firewall`) runs that unit, and deletes it only once it succeeded. Then apply your plan again from the Firewall page if you used one. `/var/lib/clamv` is left for you to remove. `host-setup --remove` takes it away again. Without Docker, `sudo examples/host-checks/install.sh` does the same. AIDE and rkhunter themselves are host packages.
 
 Then mount `/run/dbus/system_bus_socket` read-only and `/var/lib/palisade/firewall` and `/var/lib/palisade/timers` read-write into the Palisade or agent container. The Integrity page then sets each timer's daily time (HH:MM, or empty for a random time). Reports still reach Palisade through `AIDE_LOG` and `RKHUNTER_LOG`.
 
 The firewall plan only narrows: each rule lets the listed networks reach a port and drops everyone else. On a host running ufw, Palisade adds rules commented `palisade` above the host's own; with firewalld, rich rules in the default zone, saved once confirmed; otherwise its own `inet palisade` table at priority -5, after established traffic and loopback. It removes only what it added. Ports published by Docker go through Docker's own chains first and are best limited in compose. Palisade refuses a plan that closes SSH to everyone or blocks its own port for your address, and iptables-legacy rules, which nftables cannot override, are flagged.
+
+On this server, an apply rolls back after 90 s unless your browser can still reach Palisade over a new connection. On an agent's host that rollback does not protect you: the agent confirms over its own outgoing connection, which inbound rules never block, so a plan that locks you out of SSH stays until you remove it. The agent therefore checks each plan itself. It refuses a plan that closes, to everyone, a port its sshd listens on, and any plan that touches a port in `AGENT_FIREWALL_PROTECT`. It reads `/etc/ssh/sshd_config` the way sshd does: every `Port` (22 if none), the port of each `ListenAddress host:port`, keywords in any case, `Port=2222`, quoted values and `Include` files; `Match` blocks are skipped. If it cannot read `sshd_config` and `AGENT_FIREWALL_PROTECT` is not set, it refuses every plan (`FIREWALL_NO_SSHD`) rather than guess. An agent in a container sees only its own `/etc/ssh`: mount the host's `sshd_config` and `sshd_config.d` read-only (the compose from Admin > Agents does this when firewall is allowed; not the whole folder, which holds host keys), or set `AGENT_FIREWALL_PROTECT` (22 stays guarded too).
+
+### Advanced features
+
+Changing the firewall plan, applying it and removing Palisade's table, on this server and on agents, need **Advanced features** (`ADVANCED_FEATURES`, or Admin > Settings). It is off by default. With it off, the Firewall page still shows each host's rules and the saved plan, read-only, and those actions are refused (HTTP 403 naming the switch). Rules already loaded on a host stay as they are; a plan waiting to be confirmed still gets its confirmation. If you already use the firewall, turn the switch on after upgrading.
 
 ## Quarantine
 
@@ -131,23 +156,39 @@ Off until `QUARANTINE_DIR` is set (on the server, or on an agent that also allow
 
 ## Agents
 
-Set these on the agent host. Setup steps are in the [README](../README.md#agents).
+Set these on the agent host. Setup steps, including enrollment codes and hosts without Docker, are in [Agents](AGENTS.md).
 
 | Variable | Purpose |
 |---|---|
 | `AGENT_SERVER_URL` | The server, as the agent host reaches it; must be `https://` |
 | `AGENT_TOKEN(_FILE)` | The agent's token |
 | `AGENT_SERVER_FINGERPRINT` | SHA-256 of the server certificate (logged at server start); trust exactly that certificate |
+| `AGENT_SERVER_FINGERPRINT_FILE` | A file holding that SHA-256 instead; wins over `AGENT_SERVER_FINGERPRINT`. Enrollment writes it. A missing file counts as unset |
 | `AGENT_CA_FILE` | Or: a PEM CA bundle for the server certificate |
+| `AGENT_ENROLL_CODE_FILE` | A file with an enrollment code. When `AGENT_TOKEN_FILE` is missing or empty, the agent enrolls on start, writes its token there (mode 0600), then deletes the code file if it can |
+| `AGENT_NAME` | The name asked for when enrolling (default: the code's name, else the host name) |
 | `AGENT_ALLOW_PLAINTEXT` | `true` accepts an `http://` server URL (token and results unencrypted); only for a private VPN or mesh |
 | `AGENT_QUEUE_DIR` | Writable folder that keeps unsent results across agent restarts (default: memory; up to 5,000 items or 64 MB) |
 | `CANARY_DIRS` | Folders where the server may have the agent write decoys; elsewhere a canary is only watched |
 | `REALTIME_PATHS` | Folders inside `SCAN_ROOTS` scanned as soon as files are written; results show up as watch jobs on the server |
 | `AGENT_ALLOW(_FILE)` | What this host lets the server ask for: `scan`, `canaries`, `checks`, `timers`, `baseline`, `firewall`, `quarantine` or `all` (default `scan,canaries,checks`); set only on the agent host |
+| `AGENT_FIREWALL_PROTECT` | Comma-separated ports a firewall plan may never restrict on this host, besides the SSH port read from `sshd_config`; a plan that does fails with `FIREWALL_PROTECTED`. Set it when the agent cannot read `sshd_config`, or every plan fails with `FIREWALL_NO_SSHD` |
+| `AGENT_RELAY` | `true` for a host without clamd: files are sent over HTTPS to the server's clamd once an admin allows it ([relay mode](AGENTS.md#agents-without-their-own-clamd-relay-mode)); needs an `https://` server URL |
+
+Relay mode limits, set on the server:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `RELAY_MAX_FILE_MB` | `100` | Largest file an agent may relay; larger files are reported as not scanned (`RELAY_TOO_LARGE`). Never above `CLAMD_MAX_STREAM_MB` |
+| `RELAY_AGENT_CONCURRENCY` | `2` | Files one agent may relay at once |
+| `RELAY_CONCURRENCY` | `4` | Files all agents together may relay at once |
+| `RELAY_AGENT_RATE_MB` | `20` | MiB per second one agent may send; `0` is no limit |
+| `RELAY_MIN_KBPS` | `64` | Slowest average upload, in KiB per second over 30 s, before a relayed file is dropped (never above `RELAY_AGENT_RATE_MB`) |
+| `RELAY_ENDPOINT` | default endpoint | Name of the clamd endpoint relayed files go to |
 
 The agent writes its own JSON line for every job it runs (`agent.action`) or refuses (`agent.action_refused`), and limits each kind per hour (scans 600, canaries and checks 60, timers 20, firewall 6, baseline 4, quarantine 120); a refused or limited job fails with `AGENT_REFUSED` or `AGENT_RATE_LIMITED`. Firewall applies and baseline accepts stay off until that host enables them.
 
-`CLAMD_ENDPOINT`, `SCAN_ROOTS`, `SCAN_CONCURRENCY`, `CLAMD_MAX_STREAM_MB`, `CLAMD_CONF_FILE` (its `ExcludePath` rules), `CANARY_FILES`, `QUARANTINE_DIR`, `WATCH_REALTIME` and `LOG_*` apply to the agent as they do to the server. Changing `TLS_SELF_SIGNED_NAMES` makes a new certificate; the server logs `tls.cert_replaced` and Admin > Agents shows the new fingerprint every agent needs. Prometheus gets `clamav_agent_up`, `clamav_agent_last_seen_timestamp`, `clamav_agent_jobs_queued` and friends, one series per agent.
+`CLAMD_ENDPOINT`, `SCAN_ROOTS`, `SCAN_CONCURRENCY`, `CLAMD_MAX_STREAM_MB`, `CLAMD_SCAN_TIMEOUT_MINUTES`, `CLAMD_RETRY_MAX_MINUTES` (the agent waits for its own clamd inside the job), `CLAMD_CONF_FILE` (its `ExcludePath` rules), `CANARY_FILES`, `QUARANTINE_DIR`, `WATCH_REALTIME` and `LOG_*` apply to the agent as they do to the server. Changing `TLS_SELF_SIGNED_NAMES` makes a new certificate; the server logs `tls.cert_replaced` and Admin > Agents shows the new fingerprint every agent needs. Prometheus gets `clamav_agent_up`, `clamav_agent_last_seen_timestamp`, `clamav_agent_jobs_queued` and friends, one series per agent.
 
 ## Metrics
 
@@ -176,7 +217,7 @@ The agent writes its own JSON line for every job it runs (`agent.action`) or ref
 
 ## Settings page
 
-The Settings page (Admin) can change the scan, retention, watch, webhook-policy and session tunables at runtime. A value set by an environment variable or flag is locked there. Changes are audited.
+The Settings page (Admin) can change the scan, retention, watch, webhook-policy and session tunables at runtime; they apply after a restart, except Advanced features, which applies at once. A value set by an environment variable or flag is locked there. Changes are audited.
 
 ## Languages
 
@@ -209,8 +250,10 @@ cargo test                 # SQLite; set TEST_DATABASE_URLS to also test other d
 docker build -t palisade .
 ```
 
-CI builds and tests on every push, checks dependencies with `cargo deny`, runs CodeQL and Trivy, starts the image once, and publishes `ghcr.io/keyxmakerx/palisade:latest` (amd64) plus a short commit tag for rollback.
+CI builds and tests on every push, checks dependencies with `cargo deny`, runs CodeQL and Trivy, starts the image once, and publishes `ghcr.io/keyxmakerx/palisade:latest` (amd64 and arm64) plus a short commit tag for rollback.
 
 Releases: set `version` in `Cargo.toml`, merge, then push a tag `vX.Y.Z` on that commit. CI checks the tag matches, publishes `:X.Y.Z` and `:X.Y`, and creates the GitHub release that the dashboard's update notice looks for. Compose files stay on `:latest`.
+
+Binaries: CI cross-compiles static musl binaries with `cargo zigbuild` for `x86_64`, `aarch64` and `armv7l`, checks they need no libraries, and starts each one over HTTPS (the ARM ones under qemu-user). The `amd64` and `arm64` images copy these same files (checked against their `.sha256`), so nothing is emulated during the build; `docker build .` still compiles from source for the local platform. Releases carry `palisade-x86_64`, `palisade-aarch64`, `palisade-armv7l` and their `.sha256` files; every other run keeps them as build artifacts. To build one yourself: `pip install ziglang cargo-zigbuild`, `rustup target add aarch64-unknown-linux-musl`, then `cargo zigbuild --release --target aarch64-unknown-linux-musl -p palisade`.
 
 Schema changes go in a new numbered file under `crates/server/migrations/<backend>/` with a line in `crates/server/migrations.sha256`; files already on `main` never change (CI refuses it).

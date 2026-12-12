@@ -12,18 +12,18 @@
 <div class="card-body">
 <progress class="host-progress" value="{{ h.on }}" max="{{ h.of }}" aria-label="{{ nav.t("protections on") }}">{{ h.on }}/{{ h.of }}</progress>
 <p class="host-meta">{{ nav.t("Seen") }} {{ h.seen }}{% if !h.version.is_empty() %} · {{ h.version }}{% endif %}{% if !h.roots.is_empty() %}<br>{{ nav.t("Scans") }} <span class="mono">{{ h.roots }}</span>{% endif %}</p>
-<details class="host-details" id="cov-host-{{ loop.index }}"><summary>{{ nav.t("Each protection") }}</summary><ul class="host-items">{% for (label, c) in h.items %}<li><span class="label">{{ label }}</span><span class="cov cov-{{ c.state }}">{{ c.text }}</span></li>{% endfor %}</ul></details>
+<details class="host-details" id="cov-host-{{ loop.index }}"><summary>{{ nav.t("Each protection") }}</summary><ul class="host-items">{% for (label, c) in h.items %}<li><span class="label">{{ label }}</span><span><span class="cov cov-{{ c.state }}">{{ c.text }}</span>{% if nav.is_admin && !c.fix.is_empty() %} <a class="small cov-fix" href="{{ c.fix }}">{{ nav.t("Fix") }}</a>{% endif %}</span></li>{% endfor %}</ul></details>
 </div></section>{% endfor %}
 </div>
 <section class="card">
 <div class="card-head"><h2 class="card-title">{{ nav.t("Threats by host") }}</h2>
-<div class="card-actions cov-legend small"><span class="cov cov-ok">{{ nav.t("on") }}</span> <span class="cov cov-warn">{{ nav.t("needs a look") }}</span> <span class="cov cov-off">{{ nav.t("not covered") }}</span></div></div>
+<div class="card-actions cov-legend small"><span class="cov cov-ok">{{ nav.t("on") }}</span> <span class="cov cov-warn">{{ nav.t("needs a look") }}</span> <span class="cov cov-off">{{ nav.t("not covered") }}</span> <span class="cov cov-quiet">{{ nav.t("quiet") }}</span></div></div>
 <div class="table-responsive">
 <table class="table table-sm cov-table align-top mb-0">
 <thead><tr><th scope="col">{{ nav.t("Threat") }}</th>{% for h in hosts %}<th scope="col">{{ h.name }}</th>{% endfor %}</tr></thead>
 <tbody>
 {% for t in threats %}<tr><th class="cov-threat" scope="row">{{ t.name }}<small>{{ t.what }}</small></th>
-{% for c in t.cells %}<td class="cov-cell cov-cell-{{ c.state }}"><span class="cov cov-{{ c.state }}">{{ c.text }}</span>{% if loop.first && nav.is_admin && c.state != "ok" && !t.setup.is_empty() %} <a class="small cov-fix" href="/admin/setup#{{ t.setup }}">Set up</a>{% endif %}</td>{% endfor %}</tr>
+{% for c in t.cells %}<td class="cov-cell cov-cell-{{ c.state }}"><span class="cov cov-{{ c.state }}">{{ c.text }}</span>{% if nav.is_admin && !c.fix.is_empty() %} <a class="small cov-fix" href="{{ c.fix }}">{{ nav.t("Fix") }}</a>{% endif %}</td>{% endfor %}</tr>
 {% endfor %}</tbody></table>
 </div></section>
 </div>

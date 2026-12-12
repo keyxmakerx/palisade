@@ -344,6 +344,10 @@ pub const GUIDES: &[Guide] = &[
         ],
         steps: &[
             (
+                "Or skip the file: add the destination in Admin > Integrations (stored encrypted, applies at once).",
+                "",
+            ),
+            (
                 "Put the URL in that file (readable by UID 10001). Discord is detected; prefix ntfy+, gotify+ or slack+ for those.",
                 "./secrets/webhook_url",
             ),
@@ -654,6 +658,11 @@ impl FsFacts {
             audit: c(),
             integrity: c(),
         }
+    }
+
+    /// FALCO_EVENTS exists and can be read, so Falco is set up on this server.
+    pub fn falco_readable(&self) -> bool {
+        self.falco.0 == Health::Ok
     }
 
     /// Read everything once. Blocking: call it from a thread or `spawn_blocking`.
@@ -1684,6 +1693,8 @@ struct SetupPage {
     attention: usize,
     ok: usize,
     off: usize,
+    /// While nothing is scheduled or watched: what "Protect this server" would add.
+    protect: Option<super::protect::Plan>,
 }
 
 impl SetupPage {
@@ -1733,6 +1744,11 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth, headers: HeaderMap) -
         .iter()
         .filter(|r| r.health == Health::Off)
         .count();
+    let protect = if crate::health::protects_anything(&st).await {
+        None
+    } else {
+        Some(super::protect::plan_server(&st).await)
+    };
     render(
         StatusCode::OK,
         &SetupPage {
@@ -1741,6 +1757,7 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth, headers: HeaderMap) -
             attention,
             ok,
             off,
+            protect,
         },
     )
 }

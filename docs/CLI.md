@@ -39,6 +39,11 @@ precedence, private CA support, credential storage and CI exit-code semantics.
   the `schedules:read` and `schedules:write` scopes (admins have both). Tokens
   limited to endpoints or path roots never reach agents. `clamctl agents list`,
   `scan path --agent`, `jobs cancel` and `schedules ...` use them.
+- Enrollment codes: `POST|GET /api/v1/agent-enrollments` and
+  `DELETE /api/v1/agent-enrollments/{id}` with the `agents:enroll` scope.
+  `clamctl agents enroll-code --out FILE [--uses N] [--ttl MINUTES] [--name NAME]`
+  writes the code to a new file at mode 0600 and never prints it;
+  `clamctl agents codes` lists codes by prefix and `agents revoke-code ID` revokes one.
 
 These are response additions and authenticated helper routes. No database schema,
 Maven dependency, endpoint, identity configuration or existing scan engine change

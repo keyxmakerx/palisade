@@ -53,6 +53,27 @@ struct ScanPage {
     max_mb: u64,
     max_files: usize,
     path: String,
+    /// Endpoints whose clamd is down right now: queued scans wait for them.
+    down: Vec<DownView>,
+}
+
+/// A down endpoint as the scan and job pages show it.
+pub(crate) struct DownView {
+    pub name: String,
+    pub reason: String,
+    pub since: String,
+    pub next_try: String,
+    pub waiting: i64,
+}
+
+pub(crate) fn down_view(d: &crate::outage::EndpointDown) -> DownView {
+    DownView {
+        name: d.name.clone(),
+        reason: d.reason.to_owned(),
+        since: d.since_ms.map(fmt_ts).unwrap_or_default(),
+        next_try: d.next_try_ms.map(fmt_ts).unwrap_or_default(),
+        waiting: d.waiting,
+    }
 }
 
 async fn scan_page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
@@ -136,6 +157,11 @@ async fn show_scan(st: &AppState, nav: Nav, path: String) -> Response {
             max_mb: st.cfg.clamd_max_stream_mb,
             max_files: st.cfg.upload_max_files,
             path,
+            down: crate::outage::down_endpoints(st)
+                .await
+                .iter()
+                .map(down_view)
+                .collect(),
         },
     )
 }
@@ -447,6 +473,7 @@ pub(crate) async fn scan_field(
     };
     let mut o = match scanned {
         Ok(mut report) => {
+            st.runner.health.answered(ep.id);
             for d in &mut report.detections {
                 d.path = name.to_owned();
             }
@@ -455,16 +482,19 @@ pub(crate) async fn scan_field(
             }
             scan::outcome(report)
         }
-        Err(clamd::Error::StreamTooLarge(_)) => scan::failure(
-            scan::LIMIT_EXCEEDED,
-            &format!(
-                "The file is larger than the {} MiB stream limit.",
-                st.cfg.clamd_max_stream_mb
-            ),
-        ),
         Err(e) => {
-            tracing::warn!(file = %name, endpoint = %ep.name, error = %e, "clamd stream scan failed");
-            scan::failure(scan::SCAN_FAILED, "clamd did not complete the scan.")
+            // An upload cannot wait in the queue. Only a clamd that could not be reached
+            // pauses the endpoint; a break during this one upload says nothing about the
+            // rest, so it is recorded on the upload alone.
+            let code = if e.is_transient() && crate::outage::connect_phase(&e) {
+                st.runner.health.failed(ep.id, &e)
+            } else if e.is_transient() {
+                st.runner.health.reason(ep.id, &e)
+            } else {
+                scan::reason_of(&e)
+            };
+            tracing::warn!(file = %name, endpoint = %ep.name, error = %e, reason = code, "clamd stream scan failed");
+            scan::clamd_failure(code, st.cfg.clamd_max_stream_mb)
         }
     };
     o.sha256 = sha;
@@ -592,6 +622,9 @@ pub struct JobRow {
     pub duration: String,
     pub signatures: String,
     pub problems: usize,
+    /// Stored reason code and text (B3); `_reason.html` translates known codes.
+    pub code: String,
+    pub message: String,
 }
 
 pub(crate) fn badge(verdict: &str) -> &'static str {
@@ -693,6 +726,8 @@ pub(crate) fn row(j: &Job, names: &Names) -> JobRow {
         duration: fmt_duration(j.duration_ms()),
         signatures: j.signatures().join(", "),
         problems: j.errors.len(),
+        code: j.error_code.clone().unwrap_or_default(),
+        message: j.error_message.clone().unwrap_or_default(),
     }
 }
 
@@ -934,6 +969,10 @@ struct JobDetail {
     refresh: bool,
     /// Shows the Cancel button.
     cancellable: bool,
+    /// The job's endpoint, when it is down and the job waits for it.
+    down: Option<DownView>,
+    /// Tries of this job since the server started.
+    attempts: u32,
 }
 
 impl JobDetail {
@@ -956,6 +995,20 @@ async fn job_page(State(st): State<Arc<AppState>>, auth: Auth, Path(id): Path<St
         }
     };
     let names = endpoint_names(&st).await;
+    // A local job still waiting: is its endpoint (its own, or the default) down?
+    let down = if job.status == jobs::QUEUED && job.agent_id.is_none() {
+        let id = match job.endpoint_id {
+            Some(id) => Some(id),
+            None => st.db.default_endpoint().await.ok().flatten().map(|e| e.id),
+        };
+        crate::outage::down_endpoints(&st)
+            .await
+            .iter()
+            .find(|d| Some(d.endpoint_id) == id)
+            .map(down_view)
+    } else {
+        None
+    };
     const SHOW: usize = 1000;
     // Detection ids, so an admin can quarantine a file from here.
     let ids: std::collections::HashMap<(String, String), i64> = if u.role.allows(Role::Admin) {
@@ -1003,6 +1056,8 @@ async fn job_page(State(st): State<Arc<AppState>>, auth: Auth, Path(id): Path<St
             refresh: job.status != jobs::FINISHED,
             cancellable: crate::cancel::refuse(&job).is_none(),
             can_rescan: can_rescan(&job),
+            down,
+            attempts: st.runner.health.attempts(&job.id),
         },
     )
 }

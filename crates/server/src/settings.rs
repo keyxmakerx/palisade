@@ -1,5 +1,6 @@
 //! Settings an admin may change from the UI. Precedence: env or flag, then
-//! the UI store, then the default. Stored values apply on the next start.
+//! the UI store, then the default. Stored values apply on the next start,
+//! except ADVANCED_FEATURES, which applies at once.
 //! Secrets and security boundaries (scan roots, clamd allowlist, TLS,
 //! database) stay deployment-only.
 
@@ -174,7 +175,18 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Number { min: 5, max: 3600 },
         current: |c| c.request_timeout_secs.to_string(),
     },
+    Field {
+        env: ADVANCED_FEATURES,
+        section: "Advanced",
+        label: "Advanced features",
+        help: "Firewall changes (plan, apply, remove) and CrowdSec ban editing. Off: those pages are read-only. Applies at once.",
+        kind: Kind::Bool,
+        current: |c| c.advanced_features.to_string(),
+    },
 ];
+
+/// The one setting that applies at once, without a restart.
+pub const ADVANCED_FEATURES: &str = "ADVANCED_FEATURES";
 
 pub fn field(env: &str) -> Option<&'static Field> {
     FIELDS.iter().find(|f| f.env == env)
@@ -316,6 +328,7 @@ fn copy(env: &str, dst: &mut Config, src: &Config) {
         "SSO_SESSION_MINUTES" => dst.sso_session_minutes = src.sso_session_minutes,
         "REQUIRE_ADMIN_2FA" => dst.require_admin_2fa = src.require_admin_2fa,
         "REQUEST_TIMEOUT_SECS" => dst.request_timeout_secs = src.request_timeout_secs,
+        ADVANCED_FEATURES => dst.advanced_features = src.advanced_features,
         _ => {}
     }
 }
