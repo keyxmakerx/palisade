@@ -105,11 +105,25 @@ With `APP_CLAMD_LISTEN` set, Palisade speaks the clamd protocol to apps such as 
 - Each stream goes to clamd in small pieces and stays in memory only: never on disk, never in a log. Palisade keeps the size, verdict, signature and duration, and for a detection the file's SHA-256 on its job. The clamd protocol carries no file names.
 - Caps: a largest file per app (never above `CLAMD_MAX_STREAM_MB`), requests per minute and connections at once per app, `APP_CLAMD_MAX_CONNECTIONS` overall, 30 s to send a command, 60 s between pieces of a stream and 30 minutes per scan. A stream over its cap gets clamd's own `INSTREAM size limit exceeded. ERROR`. A cut, stalled or oversized stream never gets `OK`, and neither does anything clamd did not answer.
 - Anyone who can send from a listed address can use the scanner and fill that app's history. Give each app the narrowest address you can, ideally the container's own.
+
 ## Weekly digest and last visit
 
 - The digest uses the alert destinations, with the same address checks, pinned addresses, no redirects and sealed URLs and tokens. Turning it on, changing it and **Send a digest now** are admin-only, need the form's CSRF token and are audited; "Send a digest now" shares the limit of 5 test sends a minute.
 - It carries counts, names and check reasons, never file paths, file contents, URLs or tokens. In its text, names are cleaned of bidirectional control characters and backticks.
 - Each user's last-seen time is stored on their user row. The "Since your last visit" panel shows only what that user's role already sees on the dashboard, and links only to pages the role may open.
+
+## Signature explainer and VirusTotal links
+
+- Signature names are explained offline, from the name alone; nothing is looked up.
+- A detection's SHA-256 is recorded only when Palisade streamed the file's bytes itself (uploads, relay mode, watched files with non-UTF-8 names), hashed in the same pass as the scan. A hash from an agent is kept only when it is 64 lowercase hex digits.
+- "Look up on VirusTotal" is a plain link to `https://www.virustotal.com/gui/file/<sha256>`, opened with `rel="noopener noreferrer"`. The server never contacts VirusTotal and never uploads a file. Clicking it tells VirusTotal the hash and the viewer's address; the page says so. `HIDE_VIRUSTOTAL_LINKS=true` (or Admin > Settings) removes the link.
+
+## Pending OS updates
+
+- The check is read-only. It runs the host's package manager from a fixed path with fixed arguments, no shell, a cleared environment (`LANG=C`), a 2-minute timeout and an 8 MiB output cap. It never refreshes the index or changes a package.
+- Running as root it starts no package manager; it reads the apt files itself or reports nothing.
+- An agent sends the result only to a server that asks for it. The server clips every field and drops a result it cannot read without failing the heartbeat.
+- `agent install --refresh-updates` is off by default. It adds a daily root job that runs one fixed index-refresh command and installs nothing.
 
 ## HTTP and host names
 

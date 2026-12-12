@@ -1,6 +1,6 @@
 //! Settings an admin may change from the UI. Precedence: env or flag, then
 //! the UI store, then the default. Stored values apply on the next start,
-//! except ADVANCED_FEATURES, which applies at once.
+//! except ADVANCED_FEATURES and HIDE_VIRUSTOTAL_LINKS, which apply at once.
 //! Secrets and security boundaries (scan roots, clamd allowlist, TLS,
 //! database) stay deployment-only.
 
@@ -176,6 +176,14 @@ pub const FIELDS: &[Field] = &[
         current: |c| c.request_timeout_secs.to_string(),
     },
     Field {
+        env: HIDE_VIRUSTOTAL_LINKS,
+        section: "Detections",
+        label: "Hide VirusTotal links",
+        help: "Detections show a file's SHA-256 with a link to look it up on VirusTotal (nothing is uploaded). Yes hides the link. Applies at once.",
+        kind: Kind::Bool,
+        current: |c| c.hide_virustotal_links.to_string(),
+    },
+    Field {
         env: ADVANCED_FEATURES,
         section: "Advanced",
         label: "Advanced features",
@@ -185,8 +193,9 @@ pub const FIELDS: &[Field] = &[
     },
 ];
 
-/// The one setting that applies at once, without a restart.
+/// Settings that apply at once, without a restart.
 pub const ADVANCED_FEATURES: &str = "ADVANCED_FEATURES";
+pub const HIDE_VIRUSTOTAL_LINKS: &str = "HIDE_VIRUSTOTAL_LINKS";
 
 pub fn field(env: &str) -> Option<&'static Field> {
     FIELDS.iter().find(|f| f.env == env)
@@ -329,6 +338,7 @@ fn copy(env: &str, dst: &mut Config, src: &Config) {
         "REQUIRE_ADMIN_2FA" => dst.require_admin_2fa = src.require_admin_2fa,
         "REQUEST_TIMEOUT_SECS" => dst.request_timeout_secs = src.request_timeout_secs,
         ADVANCED_FEATURES => dst.advanced_features = src.advanced_features,
+        HIDE_VIRUSTOTAL_LINKS => dst.hide_virustotal_links = src.hide_virustotal_links,
         _ => {}
     }
 }

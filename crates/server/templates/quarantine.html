@@ -18,7 +18,7 @@
 {% for e in entries %}<tr>
 <td class="small path"><span class="path-text">{{ crate::web::wbr(e.path)|safe }}</span>{% if !e.sha256.is_empty() %}<div class="text-muted text-break mono-sm">{{ nav.t("sha256") }} {{ e.sha256 }} · {{ e.size }}</div>{% endif %}</td>
 <td class="small">{{ e.host }}</td>
-<td><span class="badge badge-danger text-wrap"><i class="fas fa-biohazard" aria-hidden="true"></i> {{ e.signature }}</span></td>
+<td>{% let sv = e.sv %}{% include "_sig.html" %}</td>
 <td class="small">{% if e.held %}<span class="badge badge-warn"><i class="fas fa-lock" aria-hidden="true"></i> {{ e.state }}</span>{% else %}<span class="badge badge-muted">{{ e.state }}</span>{% endif %}{% if !e.why.is_empty() %}<div class="text-muted">{{ e.why }}</div>{% endif %}</td>
 <td class="small text-nowrap tabular">{{ e.when }}<div class="text-muted">{{ e.by }}</div></td>
 <td>{% if e.held %}<div class="row-actions"><button class="btn btn-sm btn-outline-secondary" type="button" data-stepup="quarantine.restore" data-item="{{ e.id }}" data-csrf="{{ nav.csrf }}"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Restore") }}</button>

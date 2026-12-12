@@ -281,6 +281,7 @@ pub fn outcome(report: clamd::ScanReport) -> Outcome {
         })
         .collect();
     let mut limit_hits = 0usize;
+    let mut hashes = BTreeMap::new();
     for d in report.detections {
         if d.is_limit_exceeded() {
             limit_hits += 1;
@@ -289,6 +290,9 @@ pub fn outcome(report: clamd::ScanReport) -> Outcome {
                 message: format!("{} (not fully scanned)", d.signature),
             });
         } else {
+            if let Some(h) = d.sha256.filter(|h| crate::signature::is_sha256(h)) {
+                hashes.insert(d.path.clone(), h);
+            }
             detections.entry(d.path).or_default().push(d.signature);
         }
     }
@@ -317,6 +321,7 @@ pub fn outcome(report: clamd::ScanReport) -> Outcome {
         errors,
         error_code: code,
         error_message: msg,
+        hashes,
         ..Outcome::default()
     }
 }
@@ -941,12 +946,12 @@ async fn stream_file(
     let f = tokio::fs::File::open(path)
         .await
         .map_err(clamd::Error::Input)?;
-    let mut r = st
-        .clamd(addr)
-        .instream(tokio::io::BufReader::new(f))
-        .await?;
+    let mut input = Hashing::new(tokio::io::BufReader::new(f));
+    let mut r = st.clamd(addr).instream(&mut input).await?;
+    let sha = input.sha256();
     for d in &mut r.detections {
         d.path = display.to_owned();
+        d.sha256.clone_from(&sha);
     }
     for e in &mut r.errors {
         e.path = display.to_owned();
@@ -954,9 +959,72 @@ async fn stream_file(
     Ok(r)
 }
 
+/// Passes reads through and hashes every byte, so a streamed scan learns the
+/// file's SHA-256 without reading it twice.
+pub struct Hashing<R> {
+    inner: R,
+    hasher: sha2::Sha256,
+    eof: bool,
+}
+
+impl<R> Hashing<R> {
+    pub fn new(inner: R) -> Self {
+        use sha2::Digest;
+        Self {
+            inner,
+            hasher: sha2::Sha256::new(),
+            eof: false,
+        }
+    }
+
+    /// The hash, lowercase hex, only once the whole input was read.
+    pub fn sha256(self) -> Option<String> {
+        use sha2::Digest;
+        self.eof.then(|| format!("{:x}", self.hasher.finalize()))
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Hashing<R> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use sha2::Digest;
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let r = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &r {
+            let got = &buf.filled()[before..];
+            if got.is_empty() && buf.remaining() > 0 {
+                this.eof = true;
+            }
+            this.hasher.update(got);
+        }
+        r
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn hashing_reader_hashes_only_a_whole_read() {
+        use tokio::io::AsyncReadExt;
+        let data = b"hello world".to_vec();
+        let mut h = Hashing::new(&data[..]);
+        let mut out = Vec::new();
+        h.read_to_end(&mut out).await.expect("read");
+        assert_eq!(
+            h.sha256().as_deref(),
+            Some("b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9")
+        );
+        let mut part = Hashing::new(&data[..]);
+        let mut buf = [0u8; 4];
+        part.read_exact(&mut buf).await.expect("read");
+        assert_eq!(part.sha256(), None, "a partial read has no hash");
+    }
 
     fn report(dets: &[(&str, &str)], errs: &[(&str, &str)], ok: u64) -> clamd::ScanReport {
         clamd::ScanReport {
@@ -965,6 +1033,7 @@ mod tests {
                 .map(|(p, s)| clamd::Detection {
                     path: (*p).into(),
                     signature: (*s).into(),
+                    sha256: None,
                 })
                 .collect(),
             errors: errs

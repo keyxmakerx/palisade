@@ -112,6 +112,9 @@ pub struct InstallArgs {
     /// With --relay: do not let the service read every file (CAP_DAC_READ_SEARCH); files it cannot read are reported as not scanned.
     #[arg(long, requires = "relay")]
     pub no_read_all: bool,
+    /// Also refresh the package index daily as root (systemd timer or OpenRC cron script), so pending-update checks stay current.
+    #[arg(long)]
+    pub refresh_updates: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -323,6 +326,34 @@ pub struct Config {
     /// Time zone of the weekly digest (IANA name); default SCHEDULE_TZ, then TZ, then UTC.
     #[arg(long, env = "DIGEST_TZ", global = true)]
     pub digest_tz: Option<String>,
+    /// Minutes between read-only checks for pending OS updates on this host (server or agent); 0 turns the check off.
+    #[arg(
+        long,
+        env = "UPDATES_CHECK_MINUTES",
+        default_value_t = 60,
+        value_parser = clap::value_parser!(u64).range(0..=10080),
+        global = true
+    )]
+    pub updates_check_minutes: u64,
+
+    /// Days security updates may wait (or a package index may go unrefreshed) before Protection status warns.
+    #[arg(
+        long,
+        env = "UPDATES_SECURITY_WARN_DAYS",
+        default_value_t = 7,
+        value_parser = clap::value_parser!(u32).range(1..=365),
+        global = true
+    )]
+    pub updates_security_warn_days: u32,
+
+    /// Hide the "Look up on VirusTotal" link next to file hashes (the hash itself stays).
+    #[arg(
+        long,
+        env = "HIDE_VIRUSTOTAL_LINKS",
+        default_value_t = false,
+        global = true
+    )]
+    pub hide_virustotal_links: bool,
 
     /// AIDE --check output on this host (mounted read-only); new runs are read every 5 minutes.
     #[arg(

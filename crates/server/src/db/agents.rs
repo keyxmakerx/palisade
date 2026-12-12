@@ -326,6 +326,10 @@ impl Db {
         .bind(id)
         .execute(&mut *tx)
         .await?;
+        sqlx::query(self.sql("DELETE FROM host_updates WHERE agent_id = ?"))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         let r = sqlx::query(self.sql("DELETE FROM agents WHERE id = ?"))
             .bind(id)
             .execute(&mut *tx)

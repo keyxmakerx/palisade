@@ -960,3 +960,118 @@ async fn quarantine_moves_only_infected_files_on_agents_that_allow_it() {
     handle.abort();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Pending updates ride on the heartbeat behind a feature flag: old agents (no field),
+/// new agents (the field) and old servers (no flag) all keep working.
+#[tokio::test]
+async fn pending_updates_ride_on_the_heartbeat_without_breaking_old_peers() {
+    use palisade::agent::proto::{FEATURE_UPDATES, PollResponse};
+    let srv = server().await;
+    let (agent, token) = srv.st.db.create_agent("a1", "admin").await.expect("agent");
+    let call = |body: String| {
+        let app = srv.app.clone();
+        let token = token.clone();
+        async move {
+            let r = app.oneshot(poll(&token, &body)).await.expect("res");
+            let status = r.status();
+            let bytes = axum::body::to_bytes(r.into_body(), 1 << 20)
+                .await
+                .expect("body");
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default(),
+            )
+        }
+    };
+
+    // An old agent (protocol 1, no updates field): accepted, told the feature exists.
+    let (s, v) = call(HELLO.to_owned()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["features"], serde_json::json!([FEATURE_UPDATES]));
+    assert!(srv.st.db.list_updates().await.expect("list").is_empty());
+
+    // A new agent sends a snapshot: stored, cleaned, with the security clock started.
+    let snap = serde_json::json!({
+        "state": "ok", "manager": "apt", "source": "command", "host": "systemd",
+        "os": "Debian GNU/Linux 12 (bookworm)", "index_age_secs": 3600,
+        "pending": 2, "security": 1,
+        "packages": [
+            {"name": "openssl", "from": "3.0.11-1~deb12u1", "to": "3.0.13-1~deb12u1", "security": true},
+            {"name": "tzdata", "to": "2024a-0+deb12u1"}
+        ]
+    });
+    let body = HELLO
+        .replace("\"protocol\":1", "\"protocol\":2")
+        .replace("\"free\":0", &format!("\"free\":0,\"updates\":{snap}"));
+    let (s, _) = call(body).await;
+    assert_eq!(s, StatusCode::OK);
+    let stored = srv.st.db.list_updates().await.expect("list");
+    assert_eq!(stored.len(), 1);
+    let u = &stored[0];
+    assert_eq!(u.agent_id, Some(agent.id));
+    assert_eq!((u.snapshot.pending, u.snapshot.security), (2, Some(1)));
+    assert_eq!(u.snapshot.packages[0].name, "openssl");
+    assert!(u.security_since.is_some());
+
+    // A snapshot this server cannot read is dropped; the heartbeat still goes through.
+    let odd = HELLO.replace(
+        "\"free\":0",
+        "\"free\":0,\"updates\":{\"pending\":\"lots\"}",
+    );
+    let (s, _) = call(odd).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        srv.st.db.list_updates().await.expect("list")[0]
+            .snapshot
+            .pending,
+        2,
+        "kept the last good one"
+    );
+
+    // An old server's reply has no features: the agent reads it and sends nothing new.
+    let old: PollResponse =
+        serde_json::from_str(r#"{"jobs":[],"canaries":null,"cancel":[]}"#).expect("old reply");
+    assert!(old.features.is_empty());
+
+    // The Coverage page shows the host's updates to a signed-in user.
+    let page = srv
+        .app
+        .clone()
+        .oneshot({
+            let h = palisade::auth::password::hash(&palisade::auth::token::random_secret())
+                .expect("hash");
+            let u = srv
+                .st
+                .db
+                .create_user("viewer", &h, palisade::auth::Role::Viewer, false)
+                .await
+                .expect("user");
+            let (raw, _) = srv
+                .st
+                .db
+                .create_session(&u.id, 3_600_000, None, None)
+                .await
+                .expect("session");
+            Request::get("/coverage")
+                .header(header::COOKIE, format!("palisade_session={raw}"))
+                .body(Body::empty())
+                .expect("req")
+        })
+        .await
+        .expect("res");
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        axum::body::to_bytes(page.into_body(), 4 << 20)
+            .await
+            .expect("body")
+            .to_vec(),
+    )
+    .expect("utf8");
+    assert!(html.contains("id=\"updates\""), "threat row anchor");
+    assert!(html.contains("openssl"), "package listed on the host card");
+    assert!(html.contains("2 waiting, 1 for security"), "Coverage cell");
+
+    // Deleting the agent drops its snapshot.
+    srv.st.db.delete_agent(agent.id).await.expect("delete");
+    assert!(srv.st.db.list_updates().await.expect("list").is_empty());
+}

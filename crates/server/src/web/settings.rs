@@ -16,7 +16,9 @@ use super::{Nav, RequestInfo, error_page, render};
 use crate::app::AppState;
 use crate::auth::Role;
 use crate::db::settings::{Setting, revision};
-use crate::settings::{ADVANCED_FEATURES, FIELDS, Field, Kind, field, locked, normalize};
+use crate::settings::{
+    ADVANCED_FEATURES, FIELDS, Field, HIDE_VIRUSTOTAL_LINKS, Kind, field, locked, normalize,
+};
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -153,6 +155,8 @@ async fn show(st: &AppState, nav: Nav) -> Response {
         let lock = locked(f);
         let running = if f.env == ADVANCED_FEATURES {
             st.advanced().to_string()
+        } else if f.env == HIDE_VIRUSTOTAL_LINKS {
+            (!st.vt_links()).to_string()
         } else {
             (f.current)(&st.cfg)
         };
@@ -371,6 +375,10 @@ async fn apply(
             let on = v.as_deref() == Some("true");
             st.advanced.store(on, std::sync::atomic::Ordering::Relaxed);
             tracing::warn!(event = "settings.advanced", on, by = %me.username, "advanced features switched");
+        } else if f.env == HIDE_VIRUSTOTAL_LINKS {
+            let hide = v.as_deref() == Some("true");
+            st.hide_vt.store(hide, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!(event = "settings.virustotal_links", hidden = hide, by = %me.username, "VirusTotal links switched");
         } else {
             later += 1;
         }

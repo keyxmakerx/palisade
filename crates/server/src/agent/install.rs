@@ -236,6 +236,28 @@ pub struct Plan {
     /// The host's systemd version (`systemctl --version`); None when unknown, which
     /// gets the unit that works on every version.
     pub systemd_version: Option<u32>,
+    /// With --refresh-updates: the fixed command that refreshes the package index.
+    pub refresh: Option<String>,
+}
+
+/// The daily index refresh (--refresh-updates): systemd units, or an OpenRC cron script.
+pub const REFRESH: &str = "palisade-refresh-updates";
+
+/// The command that refreshes `m`'s package index and nothing else, run as root.
+/// pacman is refused: `pacman -Sy` without upgrading leaves a partial upgrade behind.
+pub fn refresh_command(m: crate::updates::Manager, bin: &str) -> anyhow::Result<String> {
+    use crate::updates::Manager;
+    let args = match m {
+        Manager::Apt => "-q -q update",
+        Manager::Dnf | Manager::Yum => "-q makecache",
+        Manager::Zypper => "--non-interactive --quiet refresh",
+        Manager::Apk => "-q update",
+        Manager::Xbps => "-S",
+        Manager::Pacman => anyhow::bail!(
+            "--refresh-updates: refreshing pacman's index alone (pacman -Sy) invites partial upgrades, so Palisade will not; run checkupdates (pacman-contrib) or full upgrades yourself"
+        ),
+    };
+    Ok(format!("{bin} {args}"))
 }
 
 /// systemd's credentials (`LoadCredential=`, `%d`) arrived in 247.
@@ -379,7 +401,26 @@ impl Plan {
         {
             anyhow::bail!(why);
         }
+        let refresh = if a.refresh_updates {
+            if !matches!(init, InitSystem::Systemd | InitSystem::Openrc) {
+                anyhow::bail!(
+                    "--refresh-updates needs systemd or OpenRC; elsewhere run the package manager's index refresh daily yourself"
+                );
+            }
+            let Some((m, bin)) = crate::updates::detect(&a.prefix) else {
+                anyhow::bail!("--refresh-updates: no supported package manager found on this host");
+            };
+            let rel = bin.strip_prefix(&a.prefix).unwrap_or(&bin);
+            let bin = plain(
+                "--refresh-updates",
+                &Path::new("/").join(rel).to_string_lossy(),
+            )?;
+            Some(refresh_command(m, &bin)?)
+        } else {
+            None
+        };
         Ok(Self {
+            refresh,
             init,
             distro,
             server,
@@ -562,6 +603,73 @@ start_pre() {{
         )
     }
 
+    /// The oneshot service that refreshes the package index as root: no shell, its
+    /// system and home read-only, idle priority. It changes no installed package.
+    pub fn refresh_service(&self, cmd: &str) -> String {
+        format!(
+            "# Palisade: refresh the package index only (never upgrades), so pending-update checks stay current.
+[Unit]
+Description=Palisade: refresh the package index
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={cmd}
+TimeoutStartSec=30min
+Nice=19
+IOSchedulingClass=idle
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+"
+        )
+    }
+
+    /// The daily timer for [`Self::refresh_service`].
+    pub fn refresh_timer(&self) -> String {
+        "# Palisade: daily package index refresh (--refresh-updates); disable it to stop.
+[Unit]
+Description=Palisade: refresh the package index daily
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"
+        .to_owned()
+    }
+
+    /// The OpenRC cron script: Alpine's crond runs /etc/periodic/daily, others /etc/cron.daily.
+    pub fn refresh_cron_path(&self) -> String {
+        if self.distro == "alpine" {
+            format!("/etc/periodic/daily/{REFRESH}")
+        } else {
+            format!("/etc/cron.daily/{REFRESH}")
+        }
+    }
+
+    pub fn refresh_script(&self, cmd: &str) -> String {
+        format!(
+            "#!/bin/sh
+# Palisade: refresh the package index only (never upgrades), so pending-update checks stay current.
+exec nice -n 19 {cmd} >/dev/null
+"
+        )
+    }
+
     /// For runit, s6, supervisord or a plain shell: the exact command.
     pub fn run_command(&self) -> String {
         format!(
@@ -585,6 +693,26 @@ start_pre() {{
                 0o755,
             )),
             InitSystem::None | InitSystem::Auto => {}
+        }
+        if let Some(cmd) = &self.refresh {
+            match self.init {
+                InitSystem::Systemd => {
+                    f.push((
+                        format!("/etc/systemd/system/{REFRESH}.service"),
+                        self.refresh_service(cmd),
+                        0o644,
+                    ));
+                    f.push((
+                        format!("/etc/systemd/system/{REFRESH}.timer"),
+                        self.refresh_timer(),
+                        0o644,
+                    ));
+                }
+                InitSystem::Openrc => {
+                    f.push((self.refresh_cron_path(), self.refresh_script(cmd), 0o755));
+                }
+                InitSystem::None | InitSystem::Auto => {}
+            }
         }
         f
     }
@@ -727,6 +855,17 @@ pub fn next_steps(plan: &Plan, prefix: &Path, enrolled: bool) -> Vec<String> {
                 plan.run_command()
             ));
         }
+    }
+    if plan.refresh.is_some() {
+        out.push(match plan.init {
+            InitSystem::Systemd => format!(
+                "Refresh the package index daily: sudo systemctl enable --now {REFRESH}.timer"
+            ),
+            _ => format!(
+                "{} refreshes the package index daily once crond runs (Alpine: sudo rc-update add crond && sudo rc-service crond start).",
+                plan.refresh_cron_path()
+            ),
+        });
     }
     if plan.relay {
         out.push(
@@ -1157,6 +1296,70 @@ mod tests {
         let mut a = args(&root, &[]);
         a.allow = "scan,everything".into();
         assert!(Plan::new(&a).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refresh_updates_is_opt_in_and_only_refreshes_the_index() {
+        let root = temp_root();
+        let touch = |p: &str| {
+            let p = root.join(p);
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            std::fs::write(p, "").expect("write");
+        };
+        // Off by default: no extra files.
+        let plan = Plan::new(&args(&root, &["--init", "systemd"])).expect("plan");
+        assert!(plan.refresh.is_none());
+        assert!(plan.files().iter().all(|f| !f.0.contains(REFRESH)));
+        // Asked for, but no package manager here: refused, nothing guessed.
+        let e = Plan::new(&args(&root, &["--init", "systemd", "--refresh-updates"]))
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(e.contains("no supported package manager"), "{e}");
+        touch("var/lib/dpkg/status");
+        touch("usr/bin/apt-get");
+        let plan =
+            Plan::new(&args(&root, &["--init", "systemd", "--refresh-updates"])).expect("plan");
+        assert_eq!(
+            plan.refresh.as_deref(),
+            Some("/usr/bin/apt-get -q -q update")
+        );
+        let files = plan.files();
+        let svc = &files
+            .iter()
+            .find(|f| f.0 == format!("/etc/systemd/system/{REFRESH}.service"))
+            .expect("service")
+            .1;
+        assert!(svc.contains("\nExecStart=/usr/bin/apt-get -q -q update\n"));
+        assert!(svc.contains("\nType=oneshot\n") && svc.contains("\nProtectHome=yes\n"));
+        assert!(
+            files
+                .iter()
+                .any(|f| f.0 == format!("/etc/systemd/system/{REFRESH}.timer"))
+        );
+        let steps = next_steps(&plan, &root, true);
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.contains(&format!("{REFRESH}.timer")))
+        );
+        // OpenRC on Alpine: a daily periodic script, no shell expansion of anything given.
+        let a = Plan::new(&args(&root, &["--init", "openrc", "--refresh-updates"])).expect("plan");
+        let (path, body, mode) = a.files().pop().expect("script");
+        assert!(path.ends_with(REFRESH) && mode == 0o755);
+        assert!(body.contains("exec nice -n 19 /usr/bin/apt-get -q -q update >/dev/null"));
+        // Without a service manager there is nothing to schedule it with.
+        assert!(Plan::new(&args(&root, &["--init", "none", "--refresh-updates"])).is_err());
+        // pacman: refreshing alone is unsafe, so it is refused.
+        let e = refresh_command(crate::updates::Manager::Pacman, "/usr/bin/pacman")
+            .expect_err("refused")
+            .to_string();
+        assert!(e.contains("partial"), "{e}");
+        assert_eq!(
+            refresh_command(crate::updates::Manager::Dnf, "/usr/bin/dnf").expect("dnf"),
+            "/usr/bin/dnf -q makecache"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

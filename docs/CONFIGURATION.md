@@ -54,6 +54,7 @@ Problems that do not stop Palisade are logged once at start as `config.warning`,
 | `JOB_RETENTION_DAYS` | `90` | `0` keeps jobs forever |
 | `AUDIT_RETENTION_DAYS` | `365` | `0` keeps audit events forever |
 | `DETECTION_RETENTION_DAYS` | `365` | Jobs that found malware are kept at least this long; `0` keeps them forever |
+| `HIDE_VIRUSTOTAL_LINKS` | `false` | Hide the "Look up on VirusTotal" link next to a detection's SHA-256 (see below). Can also be switched under Admin > Settings, which applies at once |
 
 When clamd cannot be reached (refused, timed out, closed the connection, or still loading signatures), a path, scheduled or watched-file scan is not failed. It goes back to the queue, its endpoint is paused so other scans for it wait too, and Palisade PINGs clamd after 15 s, then 30 s, doubling up to 10 minutes. Scans resume once clamd answers. A scan gives up after `CLAMD_RETRY_MAX_MINUTES` of waiting, or after 10 tries if clamd keeps dropping out. If clamd drops the connection twice while scanning the same job, the job fails with `CLAMD_CRASHED` (a file in it may crash clamd), so it does not take clamd down again and again. A scan clamd does not answer within `CLAMD_SCAN_TIMEOUT_MINUTES` fails at once (`CLAMD_TIMEOUT`); it is not retried. Agents, relay mode included, follow the same rules inside the job. Uploads cannot wait, so they fail with the reason; an upload pauses the endpoint only when clamd could not be reached at all, not when one upload breaks off. The scan page warns when clamd is down. Errors clamd actually reports (it can't see the path, permission denied, size limit) fail at once. After a restart, a path scan that was running is queued again once.
 
@@ -63,6 +64,8 @@ clamd refuses streams over its `StreamMaxLength` (100 MB in the official image, 
 |---|---|
 | `CLAMD_CONF_FILE` | Mounted clamd.conf. Shown read-only under **Admin > clamd Config** with checks against the upload limit; its `ExcludePath` rules also apply to watched folders and single-file scans |
 | `FRESHCLAM_CONF_FILE` | Mounted freshclam.conf, shown read-only |
+
+Every detection explains its signature name (platform, category, family, official or third-party set, and what that kind of hit usually means), read from the name alone. When Palisade streamed the file's bytes itself (uploads, relay mode, watched files with non-UTF-8 names), the detection keeps the file's SHA-256 and links it to `https://www.virustotal.com/gui/file/<sha256>`. That is only a link: Palisade uploads and fetches nothing, and clicking it shares the hash with VirusTotal. Files clamd reads itself (path scans) have no hash.
 
 Real-time watching sees writes made on the same machine (bind mounts included, NFS or SMB mounts written from elsewhere are not); polling covers the rest. It needs one inotify watch per folder; for very large trees raise `fs.inotify.max_user_watches` on the host. Folders past the limit still get polled.
 
@@ -193,7 +196,10 @@ Set these on the agent host. Setup steps, including enrollment codes and hosts w
 | `REALTIME_PATHS` | Folders inside `SCAN_ROOTS` scanned as soon as files are written; results show up as watch jobs on the server |
 | `AGENT_ALLOW(_FILE)` | What this host lets the server ask for: `scan`, `canaries`, `checks`, `timers`, `baseline`, `firewall`, `quarantine` or `all` (default `scan,canaries,checks`); set only on the agent host |
 | `AGENT_FIREWALL_PROTECT` | Comma-separated ports a firewall plan may never restrict on this host, besides the SSH port read from `sshd_config`; a plan that does fails with `FIREWALL_PROTECTED`. Set it when the agent cannot read `sshd_config`, or every plan fails with `FIREWALL_NO_SSHD` |
+| `UPDATES_CHECK_MINUTES` | How often this host checks its pending OS updates, read-only (default `60`; `0` turns it off). Also applies to the server itself ([details](AGENTS.md#pending-os-updates)) |
 | `AGENT_RELAY` | `true` for a host without clamd: files are sent over HTTPS to the server's clamd once an admin allows it ([relay mode](AGENTS.md#agents-without-their-own-clamd-relay-mode)); needs an `https://` server URL |
+
+`UPDATES_SECURITY_WARN_DAYS` (server, default `7`): Coverage and Protection status warn when a host's security updates, or its package index, are older than this many days.
 
 Relay mode limits, set on the server:
 
@@ -250,7 +256,7 @@ Each app also has its own largest file (never above `CLAMD_MAX_STREAM_MB`), requ
 
 ## Settings page
 
-The Settings page (Admin) can change the scan, retention, watch, webhook-policy and session tunables at runtime; they apply after a restart, except Advanced features, which applies at once. A value set by an environment variable or flag is locked there. Changes are audited.
+The Settings page (Admin) can change the scan, retention, watch, webhook-policy and session tunables at runtime; they apply after a restart, except Advanced features and Hide VirusTotal links, which apply at once. A value set by an environment variable or flag is locked there. Changes are audited.
 
 ## Languages
 

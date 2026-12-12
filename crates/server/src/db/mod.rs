@@ -26,6 +26,7 @@ pub mod sessions;
 pub mod settings;
 pub mod stats;
 pub mod tokens;
+pub mod updates;
 pub mod users;
 pub mod visits;
 pub mod watch;

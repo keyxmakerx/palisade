@@ -374,6 +374,13 @@ async fn poll(
     if let Some(u) = req.host_checks.clone() {
         st.host_units.set(Some(c.agent.id), u.cleaned());
     }
+    if let Some(u) = req.updates.clone() {
+        let u = u.cleaned();
+        crate::updates::log(&u, Some(&c.agent.name));
+        if let Err(e) = st.db.store_updates(Some(c.agent.id), &u, now_ms()).await {
+            tracing::warn!(error = %e, agent = %c.agent.name, "could not store the agent's pending updates");
+        }
+    }
     for cs in req
         .canaries
         .iter()
@@ -423,6 +430,7 @@ async fn poll(
             canaries,
             cancel,
             relay: grant,
+            features: vec![proto::FEATURE_UPDATES.to_owned()],
         }),
     )
         .into_response()

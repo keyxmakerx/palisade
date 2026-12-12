@@ -868,6 +868,7 @@ async fn dashboard_and_detection_queries_everywhere() {
             error_message: None,
             sha256: None,
             size_bytes: None,
+            hashes: Default::default(),
         };
         assert!(
             db.finish_job_if(&j.id, "RUNNING", &o)

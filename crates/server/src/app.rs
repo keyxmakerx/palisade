@@ -64,6 +64,8 @@ pub struct AppState {
     pub health: crate::health::State,
     /// Shared clamd for apps: the app list, caps and counters of the listener.
     pub apps: crate::appscan::Apps,
+    /// HIDE_VIRUSTOTAL_LINKS; changes live from Settings.
+    pub hide_vt: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +124,7 @@ impl AppState {
             setup_fs: crate::web::setup::FsCache::new(&cfg),
             advanced: std::sync::atomic::AtomicBool::new(cfg.advanced_features),
             health: crate::health::State::new(&cfg),
+            hide_vt: std::sync::atomic::AtomicBool::new(cfg.hide_virustotal_links),
             sealer: crate::auth::sealed::Sealer::new(
                 cfg.secret_key_file
                     .clone()
@@ -162,6 +165,11 @@ impl AppState {
     /// Whether "Advanced features" is on right now.
     pub fn advanced(&self) -> bool {
         self.advanced.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether pages show "Look up on VirusTotal" next to file hashes.
+    pub fn vt_links(&self) -> bool {
+        !self.hide_vt.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// True if the mounted clamd.conf excludes `path` (ExcludePath).
@@ -430,6 +438,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
         crate::appscan::spawn_on(state.clone(), l);
     }
     crate::digest::spawn(state.clone());
+    crate::updates::spawn_local(state.clone());
     let watched = state.clone();
     let app = router(state, &cfg).into_make_service_with_connect_info::<std::net::SocketAddr>();
     let scheme = if cfg.tls_enabled() { "https" } else { "http" };

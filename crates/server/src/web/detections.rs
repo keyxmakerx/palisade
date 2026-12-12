@@ -50,7 +50,7 @@ pub struct Row {
     id: i64,
     at: String,
     path: String,
-    signature: String,
+    sv: crate::signature::SigView,
     kind: String,
     host: String,
     job_id: String,
@@ -325,7 +325,10 @@ async fn page(
         StatusCode::OK,
         &DetPage {
             nav: Nav::new("detections", &s, &u),
-            rows: list.into_iter().map(|d| view(d, &names)).collect(),
+            rows: list
+                .into_iter()
+                .map(|d| view(d, &names, st.vt_links()))
+                .collect(),
             total,
             page,
             pages: (total + PAGE_SIZE - 1) / PAGE_SIZE,
@@ -342,13 +345,13 @@ async fn page(
     )
 }
 
-fn view(d: DetectionRow, names: &Names) -> Row {
+fn view(d: DetectionRow, names: &Names, links: bool) -> Row {
     Row {
         id: d.id,
         at: fmt_ts(d.found_at),
         host: names.label(d.endpoint_id, d.agent_id),
+        sv: crate::signature::SigView::new(&d.signature, d.sha256.as_deref(), links),
         path: d.path,
-        signature: d.signature,
         kind: d.kind,
         job_id: d.job_id,
     }
@@ -385,16 +388,17 @@ async fn csv(
         return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
     };
     tracing::info!(event = "detections.exported", user = %u.username, rows = list.len(), "detections exported as CSV");
-    let mut out = String::from("found_at,path,signature,type,host,job_id\n");
+    let mut out = String::from("found_at,path,signature,type,host,job_id,sha256\n");
     for d in list {
         out.push_str(&format!(
-            "{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{}\n",
             cell(&crate::timefmt::rfc3339(d.found_at)),
             cell(&d.path),
             cell(&d.signature),
             cell(&d.kind),
             cell(&names.label(d.endpoint_id, d.agent_id)),
-            cell(&d.job_id)
+            cell(&d.job_id),
+            cell(d.sha256.as_deref().unwrap_or_default())
         ));
     }
     (
