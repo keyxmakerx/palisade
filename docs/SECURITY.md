@@ -107,7 +107,7 @@ An agent host without clamd can send its files to this server's clamd ([how](AGE
 - Each sealed value is bound to its row (a user or destination id), so it cannot be copied to another row.
 - Changing a destination's URL to another scheme, host or port removes its stored token unless a new one is entered, so a token never goes to a receiver it was not entered for.
 - Sealed values are never rendered in a page, logged or written to the audit log. The Integrations page shows "set" and a field to replace the value.
-- Palisade makes a key only when the database holds no sealed values. If the key is missing, unreadable, not a valid key or not the key the stored values were sealed with, it refuses to start. The message names the key file, `DATA_DIR` and the fix. It never makes a new key that would silently lock those values away.
+- Palisade makes a key only when the database holds no sealed values. If the key is missing, unreadable, not a valid key or not the key the stored values were sealed with, it refuses to start. The message names the key file, `DATA_DIR` and the fix. It never makes a new key that would silently lock those values away. While nothing is sealed yet, an unreadable or invalid key file only logs `secret_key.unusable` and Palisade starts: the file is never overwritten, and 2FA apps and alert destinations cannot be saved until it is fixed or removed. The Java version's `auth_provider_settings.encrypted_secret` values are not used and do not count.
 
 ### Lost secret key
 

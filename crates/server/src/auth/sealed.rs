@@ -5,6 +5,7 @@
 //! [`Sealer::prepare`] runs once at start: it makes a key only for a database
 //! that holds no sealed values yet, and refuses to start when the key is
 //! missing, unreadable or not the one the stored values were sealed with.
+//! An unusable key file with nothing sealed yet is only reported, never replaced.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -75,21 +76,20 @@ pub async fn sealed_values(db: &Db) -> Result<Vec<SealedValue>, crate::db::DbErr
             });
         }
     }
-    for r in sqlx::query(db.sql(
-        "SELECT provider, encrypted_secret FROM auth_provider_settings \
+    Ok(out)
+}
+
+/// Sign-in provider secrets the Java version kept in `auth_provider_settings.encrypted_secret`.
+/// Palisade never reads that column (OIDC and LDAP secrets come from the environment), so
+/// they are only reported, never counted as values the key must open.
+async fn java_provider_secrets(db: &Db) -> Result<i64, crate::db::DbError> {
+    let r = sqlx::query(db.sql(
+        "SELECT COUNT(*) AS n FROM auth_provider_settings \
          WHERE encrypted_secret IS NOT NULL AND encrypted_secret <> ''",
     ))
-    .fetch_all(db.pool())
-    .await?
-    {
-        out.push(SealedValue {
-            what: "sign-in provider secret",
-            owner: r.try_get("provider")?,
-            context: None,
-            value: r.try_get("encrypted_secret")?,
-        });
-    }
-    Ok(out)
+    .fetch_one(db.pool())
+    .await?;
+    Ok(r.try_get("n")?)
 }
 
 /// "3 2FA seed(s), 1 alert destination(s)".
@@ -141,6 +141,15 @@ impl Sealer {
         let values = sealed_values(db)
             .await
             .map_err(|e| anyhow::anyhow!("cannot check the database for sealed values: {e}"))?;
+        if let Ok(n) = java_provider_secrets(db).await
+            && n > 0
+        {
+            tracing::warn!(
+                event = "secret_key.java_provider_secrets",
+                count = n,
+                "auth_provider_settings holds {n} sign-in provider secret(s) from the Java version; Palisade does not use them (set OIDC/LDAP secrets in the environment)"
+            );
+        }
         let path = self.path.display();
         let dir = data_dir.display();
         let key = match read_key(&self.path) {
@@ -183,6 +192,18 @@ impl Sealer {
                  If the key is lost for good, start once with {RESET_ENV}=1 to delete them (see docs/SECURITY.md)",
                 summary(&values)
             ),
+            // Nothing is sealed yet, so nothing is locked away: start, keep the file as it is
+            // (it may be a mount that is fixed later) and say what cannot work until then.
+            Err(e) if values.is_empty() => {
+                tracing::error!(
+                    event = "secret_key.unusable",
+                    path = %path,
+                    "{e}. No sealed values exist yet, so Palisade starts, but authenticator-app 2FA and \
+                     alert destinations added in the UI cannot be saved until the key file is fixed or removed \
+                     (Palisade never overwrites an existing key file)"
+                );
+                return Ok(());
+            }
             Err(e) => anyhow::bail!(
                 "{e}. Restore the key from your backup of DATA_DIR ({dir}); never replace it with a new one \
                  while the database holds sealed values"
@@ -502,6 +523,51 @@ mod tests {
             err.contains("not a valid key file") || err.contains("32-byte"),
             "{err}"
         );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// A broken key file before anything is sealed: start (an upgrade is not
+    /// blocked), never overwrite it, and refuse to seal until it is fixed.
+    #[tokio::test]
+    async fn a_broken_key_with_nothing_sealed_starts_but_seals_nothing() {
+        let p = temp_key();
+        let db = db().await;
+        std::fs::write(&p, "short").expect("garbage");
+        let s = Sealer::new(p.clone());
+        s.prepare(&db, Path::new("/data"), false)
+            .await
+            .expect("starts");
+        assert_eq!(std::fs::read_to_string(&p).expect("kept"), "short");
+        assert!(
+            s.seal(b"x", "c").is_err(),
+            "nothing sealed with a broken key"
+        );
+        s.prepare(&db, Path::new("/data"), true)
+            .await
+            .expect("reset changes nothing");
+        assert_eq!(std::fs::read_to_string(&p).expect("kept"), "short");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// The Java version's provider secrets are not values this key must open.
+    #[tokio::test]
+    async fn java_provider_secrets_do_not_block_a_new_key() {
+        let p = temp_key();
+        let db = db().await;
+        sqlx::query(db.sql(
+            "INSERT INTO auth_provider_settings (provider, settings_json, encrypted_secret, updated_at, updated_by) \
+             VALUES ('oidc', '{}', 'java-era-ciphertext', 0, 'admin')",
+        ))
+        .execute(db.pool())
+        .await
+        .expect("insert");
+        assert!(sealed_values(&db).await.expect("q").is_empty());
+        assert_eq!(java_provider_secrets(&db).await.expect("n"), 1);
+        Sealer::new(p.clone())
+            .prepare(&db, Path::new("/data"), false)
+            .await
+            .expect("a key is made");
+        assert!(p.exists());
         let _ = std::fs::remove_file(&p);
     }
 
