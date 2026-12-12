@@ -265,6 +265,10 @@ pub struct Inputs {
     pub updates: Vec<crate::db::updates::Stored>,
     /// UPDATES_SECURITY_WARN_DAYS.
     pub updates_warn_days: u32,
+    /// Extra signature sets, the last apply on this server's clamd, and SIGNATURES_STALE_DAYS.
+    pub sigsets: Vec<crate::sigsets::SetHealth>,
+    pub sigsets_apply: crate::sigsets::Status,
+    pub sigsets_stale_days: u64,
 }
 
 impl Inputs {
@@ -429,6 +433,9 @@ pub async fn gather(st: &AppState, now: i64) -> Inputs {
         app_silent_days: st.cfg.app_clamd_silent_days,
         updates: st.db.list_updates().await.unwrap_or_default(),
         updates_warn_days: st.cfg.updates_security_warn_days,
+        sigsets: crate::sigsets::health_of(&st.db.list_sigsets().await.unwrap_or_default()),
+        sigsets_apply: st.sigsets.status(),
+        sigsets_stale_days: st.cfg.signatures_stale_days,
         relay_endpoint: match st.cfg.relay_endpoint.as_deref().map(str::trim) {
             Some(n) if !n.is_empty() => Some(n.to_owned()),
             _ => st
@@ -982,7 +989,55 @@ pub fn compute(i: &Inputs, now: i64) -> Vec<Check> {
     run_checks(i, &mut out);
     app_checks(i, now, &mut out);
     update_checks(i, now, &mut out);
+    sigset_checks(i, now, &mut out);
     out
+}
+
+/// Extra signature sets, informational: a warning when a set has failed to update for
+/// SIGNATURES_STALE_DAYS (its previous copy stays loaded), or when this server's clamd
+/// did not take the last change. Never a failure: the official signatures still work.
+fn sigset_checks(i: &Inputs, now: i64, out: &mut Vec<Check>) {
+    let stale = i64::try_from(i.sigsets_stale_days)
+        .unwrap_or(3)
+        .saturating_mul(DAY);
+    for s in i.sigsets.iter().filter(|s| s.enabled) {
+        if let (Some(e), Some(since)) = (&s.error, s.error_since)
+            && now - since >= stale
+        {
+            out.push(
+                Check::new(
+                    format!("extra_signatures:{}", s.name),
+                    "extra_signatures",
+                    s.name.clone(),
+                    Level::Warn,
+                    format!(
+                        "Has not updated for {}: {e} The previous copy stays in use.",
+                        ago(now, since)
+                    ),
+                )
+                .since(Some(since))
+                .fix("/admin/signatures"),
+            );
+        }
+    }
+    if let (Some(e), Some(since)) = (&i.sigsets_apply.error, i.sigsets_apply.error_since) {
+        let kept = if i.sigsets_apply.rolled_back {
+            " The last good set is loaded."
+        } else {
+            ""
+        };
+        out.push(
+            Check::new(
+                "extra_signatures:clamd",
+                "extra_signatures",
+                "",
+                Level::Warn,
+                format!("clamd did not take the latest change: {e}.{kept}"),
+            )
+            .since(Some(since))
+            .fix("/admin/signatures"),
+        );
+    }
 }
 
 /// Pending OS updates, informational: a warning when security updates have waited
@@ -1308,6 +1363,7 @@ fn events_for(key: &str) -> (&'static str, &'static str) {
         "signatures" | "agent_signatures" => ("health.signatures_stale", "health.signatures_fresh"),
         "agent" => ("health.agent_offline", "health.agent_online"),
         "agent_version" => ("health.agent_version_mismatch", "health.agent_version_ok"),
+        "audit_chain" => ("health.audit_chain_broken", "health.audit_chain_ok"),
         _ => ("eicar.control_failed", "health.eicar_passing"),
     }
 }
@@ -1315,7 +1371,7 @@ fn events_for(key: &str) -> (&'static str, &'static str) {
 /// True for the problem half of a health event.
 pub fn is_problem(event: &str) -> bool {
     event == "eicar.control_failed"
-        || ["_down", "_stale", "_offline", "_mismatch"]
+        || ["_down", "_stale", "_offline", "_mismatch", "_broken"]
             .iter()
             .any(|s| event.ends_with(s))
 }
@@ -1337,6 +1393,8 @@ pub fn title_of(event: &str, s: &str) -> String {
         "health.agent_version_mismatch" => format!("Agent {s} refused: version mismatch"),
         "health.agent_version_ok" => format!("Agent {s} connects again"),
         "health.eicar_passing" => format!("EICAR check passes again on {s}"),
+        "health.audit_chain_broken" => "Audit log hash chain broken: possible tampering".to_owned(),
+        "health.audit_chain_ok" => "Audit log hash chain verifies again".to_owned(),
         "eicar.control_failed" => format!("EICAR check failed on {s}"),
         other => other.to_owned(),
     }
@@ -1566,6 +1624,9 @@ pub async fn observe(st: &AppState, now: i64) -> Option<Observed> {
             recovery: format!("Agent {} connects again.", a.name),
         });
     }
+    let audit = crate::auditlog::health_observation(st);
+    o.known.insert(audit.key.clone());
+    o.items.push(audit);
     Some(o)
 }
 
@@ -2216,6 +2277,12 @@ mod tests {
             "health.signatures_fresh"
         );
         assert_eq!(events_for("eicar:agent:1").1, "health.eicar_passing");
+        assert_eq!(
+            events_for("audit_chain"),
+            ("health.audit_chain_broken", "health.audit_chain_ok")
+        );
+        assert!(is_problem("health.audit_chain_broken"));
+        assert!(!is_problem("health.audit_chain_ok"));
         let e = health_event("health.agent_offline", "nas", "x");
         assert_eq!(title(&e), "Agent nas offline");
         assert!(e.is_alert());
@@ -2308,5 +2375,49 @@ mod tests {
         assert_eq!(level(&c, "updates:server"), Level::Ok);
         let row = c.iter().find(|c| c.key == "updates:server").expect("row");
         assert_eq!(row.subject, "this server");
+    }
+    #[test]
+    fn extra_signature_sets_warn_only_after_the_stale_days() {
+        use crate::sigsets::{SetHealth, Status};
+        let set = |name: &str, enabled: bool, since: Option<i64>| SetHealth {
+            name: name.into(),
+            enabled,
+            error: since.map(|_| "HTTP 503.".to_owned()),
+            error_since: since,
+        };
+        let mut i = healthy();
+        i.sigsets_stale_days = 3;
+        i.sigsets = vec![
+            set("fresh-failure", true, Some(NOW - 2 * DAY)),
+            set("stale", true, Some(NOW - 4 * DAY)),
+            set("off-and-stale", false, Some(NOW - 9 * DAY)),
+            set("fine", true, None),
+        ];
+        let c = compute(&i, NOW);
+        let rows: Vec<&Check> = c.iter().filter(|c| c.kind == "extra_signatures").collect();
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        assert_eq!(rows[0].key, "extra_signatures:stale");
+        assert_eq!(rows[0].level, Level::Warn);
+        assert_eq!(rows[0].fix, "/admin/signatures");
+        // A warning, never a failure: the official signatures still protect.
+        assert_eq!(head(&i), Headline::Warnings);
+
+        // clamd refusing the latest change is its own row, and says the old set is back.
+        i.sigsets.clear();
+        i.sigsets_apply = Status {
+            error: Some("clamd did not load the marker in time".into()),
+            error_since: Some(NOW - MIN),
+            rolled_back: true,
+            ..Status::default()
+        };
+        let c = compute(&i, NOW);
+        let r = c
+            .iter()
+            .find(|c| c.key == "extra_signatures:clamd")
+            .expect("apply row");
+        assert_eq!(r.level, Level::Warn);
+        assert!(r.reason.contains("last good set"), "{r:#?}");
+        i.sigsets_apply = Status::default();
+        assert_eq!(head(&i), Headline::Protected);
     }
 }

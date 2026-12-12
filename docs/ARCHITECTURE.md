@@ -47,6 +47,8 @@ flowchart LR
 | `healthcheck` | Probes `/healthz` for the container `HEALTHCHECK` (the image has no curl) |
 | `reset-admin` | Writes a new admin password to a file and prints only its path |
 | `host-setup` | Run once as root with the host's `/` mounted; installs the fixed systemd units and polkit rule for managed checks and the firewall |
+| `audit verify`, `audit reanchor` | Checks the audit log's hash chain in the database (read-only), or accepts a reported break |
+| `sign-job` | Signs an agent job approval with an offline Ed25519 key, on the approver's own machine ([signed jobs](AGENTS.md#signed-jobs)) |
 
 Every option is a flag or an environment variable (`crates/server/src/config.rs`, clap with `env`). Secrets also take a `*_FILE` form.
 
@@ -72,7 +74,7 @@ Every option is a flag or an environment variable (`crates/server/src/config.rs`
 |---|---|
 | HTTP | `app` (state, router, security headers), `web/*` (pages), `api` and `api/agents` (JSON API), `agent` (agent endpoints), `metrics` |
 | Auth | `auth/*`: `login` (the one password check), `lockout`, `ratelimit`, `password` (Argon2id; bcrypt verify-and-rehash), `totp`, `webauthn`, `oidc`, `ldap`, `external`, `sealed` (AES-256-GCM for stored seeds), `token`, `bootstrap`; `web/session` and `web/csrf` |
-| Scanning | `scan` (path policy, runner, results), `cancel`, `schedule` + `cron`, `watch` + `fsevents` (inotify), `clamdconf` (ExcludePath), `quarantine`, `appscan` (clamd-protocol listener for apps, [APPS.md](APPS.md)) |
+| Scanning | `scan` (path policy, runner, results), `cancel`, `schedule` + `cron`, `watch` + `fsevents` (inotify), `clamdconf` (ExcludePath), `quarantine`, `appscan` (clamd-protocol listener for apps, [APPS.md](APPS.md)), `sigsets` (extra signature sets, [SIGNATURES.md](SIGNATURES.md)) |
 | Host sensors | `canary`, `integrity` (AIDE, rkhunter), `hostchecks` (managed units), `falco`, `crowdsec`, `firewall`, `timeline` (incidents) |
 | Plumbing | `db/*`, `settings`, `config`, `tls`, `webhook`, `logging`, `i18n`, `timefmt`, `update` |
 
@@ -123,7 +125,7 @@ Agents are this binary on another host, next to that host's clamd. They exist so
 
 **Protocol.** Versioned JSON (`agent/proto.rs`, currently 2; the server also accepts 1). Each poll carries a heartbeat (version, clamd version, roots, free slots, the job kinds it runs) and gets back jobs plus ids to cancel. A kind the agent does not list fails with `AGENT_UNSUPPORTED`; a protocol the server does not speak gets 426 and shows as "version mismatch" with which side to update.
 
-**Trust.** The agent enforces its own `SCAN_ROOTS` with `realpath`; the server only pre-checks against the roots the agent reported, to answer the UI quickly. What the server may ask for at all (`scan`, `canaries`, `checks`, `timers`, `baseline`, `firewall`, `quarantine`) is set only on the agent host (`AGENT_ALLOW`), and each kind is rate-limited and logged there. Decoy files are written only inside the agent's `CANARY_DIRS`. File contents never leave the agent, only verdicts and metadata. The server limits each agent to 1,200 events a minute, and the result endpoint caps and cleans what it stores.
+**Trust.** The agent enforces its own `SCAN_ROOTS` with `realpath`; the server only pre-checks against the roots the agent reported, to answer the UI quickly. What the server may ask for at all (`scan`, `canaries`, `checks`, `timers`, `baseline`, `firewall`, `quarantine`) is set only on the agent host (`AGENT_ALLOW`), and each kind is rate-limited and logged there. With `AGENT_TRUSTED_KEYS_FILE`, risky kinds also need an approval signed by a key the host trusts (`agent/approval.rs`); the server holds them until an admin signs one. Decoy files are written only inside the agent's `CANARY_DIRS`. File contents never leave the agent, only verdicts and metadata. The server limits each agent to 1,200 events a minute, and the result endpoint caps and cleans what it stores.
 
 **Outages.** Everything the agent sends goes through an ordered outbox (`agent/outbox.rs`) in memory or, with `AGENT_QUEUE_DIR`, one 0600 file per item, bounded at 5,000 items or 64 MB (the oldest is dropped and logged). Reports are trimmed to fit the server's body limit before queuing. Network errors, 401/403/408/426/429 and 503 (the server could not store it) are retried with backoff up to 60 s. Other 4xx answers are final. On the server, an agent is offline after 90 s without a poll. Its running jobs become `AGENT_LOST` after 10 minutes, and queued ones expire after a day.
 
@@ -144,7 +146,7 @@ These read what the host already produces and feed the Timeline, Coverage page a
 - **Webhooks** (`webhook.rs`) go to up to five destinations (JSON, Discord, Slack or Mattermost, ntfy, Gotify). Each request is pinned to an address that passed the SSRF policy, follows no redirects, and is tried up to three times.
 - **Weekly digest** (`digest.rs`): a summary of the last 7 days through the same destinations. The send is claimed in the database first, so it goes out once across restarts and instances.
 - **Metrics** (`metrics.rs`): `/metrics` behind a bearer token, with the original Java metric names so existing dashboards keep working, plus per-agent gauges. clamd is sampled in the background, never per scrape.
-- **Audit log**: every sign-in, setting change, scan, cancel and host action, with retention.
+- **Audit log**: every sign-in, setting change, scan, cancel and host action, with retention. Rows are hash-chained and verified daily; `auditlog.rs` forwards them to syslog or OTLP ([SECURITY.md](SECURITY.md#tamper-evident-audit-log)).
 
 ## Data
 
@@ -165,8 +167,8 @@ A static musl binary (cross-compiled in CI for amd64 and arm64, or built on `rus
 ## Testing and CI
 
 - `cargo test` runs unit tests and integration tests under `crates/server/tests` against a fake clamd and a temporary SQLite. `TEST_DATABASE_URLS` adds PostgreSQL, MySQL and MariaDB.
-- CI (`.github/workflows/rust.yml`) runs fmt, clippy with `-D warnings`, the tests on all four databases, LDAP against a real OpenLDAP, the migration check, `cargo deny` (advisories and licences), CodeQL and Trivy. It builds the image and starts it once before anything is tagged.
-- `clamctl.yml` runs `go vet`, the Go tests (with `-race`), cross-platform builds and an end-to-end run of `clamctl` and its MCP tools against a real server.
+- CI (`.github/workflows/rust.yml`) runs fmt, clippy with `-D warnings`, the tests on all four databases, LDAP against a real OpenLDAP, the migration check, `cargo deny` (advisories and licences), CodeQL and Trivy. It builds the image and starts it once before anything is tagged. On `main` and release tags it signs the image with cosign and attests its provenance and SBOMs; a release also signs the binaries and `SHA256SUMS` (see [VERIFY.md](VERIFY.md)).
+- `clamctl.yml` runs `govulncheck` (also weekly), `go vet`, the Go tests (with `-race`), cross-platform builds and an end-to-end run of `clamctl` and its MCP tools against a real server.
 
 ## Design rules
 

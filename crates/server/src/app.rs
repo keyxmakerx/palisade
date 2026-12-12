@@ -66,6 +66,10 @@ pub struct AppState {
     pub apps: crate::appscan::Apps,
     /// HIDE_VIRUSTOTAL_LINKS; changes live from Settings.
     pub hide_vt: std::sync::atomic::AtomicBool,
+    /// Audit hash chain verification results and the forwarders.
+    pub audit: crate::auditlog::State,
+    /// Extra signature sets: apply status, agent reports, the wanted generation.
+    pub sigsets: crate::sigsets::Central,
 }
 
 #[derive(Debug, Clone)]
@@ -159,6 +163,8 @@ impl AppState {
             stepups: std::sync::Mutex::default(),
             installs: crate::install::Pending::default(),
             apps: crate::appscan::Apps::default(),
+            audit: crate::auditlog::State::default(),
+            sigsets: crate::sigsets::Central::default(),
         }
     }
 
@@ -278,10 +284,22 @@ pub fn router(state: Arc<AppState>, cfg: &Config) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             crate::agent::relay::TIMEOUT,
         ));
+    // Extra signatures for agents: whole files, so a longer timeout than polls.
+    let sigs = crate::sigsets::agent_routes().layer(TimeoutLayer::with_status_code(
+        StatusCode::REQUEST_TIMEOUT,
+        std::time::Duration::from_secs(900),
+    ));
+    let sig_uploads = crate::web::signatures::upload_routes()
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(
+            usize::try_from(crate::web::signatures::upload_limit(cfg)).unwrap_or(usize::MAX),
+        ));
     let mut app = pages
         .merge(uploads)
         .merge(agents)
         .merge(relay)
+        .merge(sigs)
+        .merge(sig_uploads)
         .with_state(state.clone())
         .layer(axum::middleware::from_fn(crate::web::csrf::same_origin))
         .layer(axum::middleware::from_fn(crate::i18n::layer))
@@ -328,6 +346,7 @@ pub fn preflight(cfg: &Config) -> anyhow::Result<()> {
         }
     }
     crate::webhook::Target::from_config(cfg)?;
+    crate::auditlog::Destinations::from_config(cfg)?;
     if cfg.metrics_token().is_some_and(|t| t.len() < 16) {
         anyhow::bail!(
             "METRICS_TOKEN must be at least 16 characters; make one with: openssl rand -hex 32 > metrics_token"
@@ -415,6 +434,8 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
         .prepare(&state.db, &cfg.data_dir, cfg.sealed_key_reset)
         .await?;
     crate::webhook::reload(&state).await;
+    crate::auditlog::start(&state)?;
+    crate::auditlog::spawn(state.clone());
     spawn_housekeeping(state.clone());
     crate::scan::start(state.clone()).await;
     crate::schedule::spawn(state.clone());
@@ -439,6 +460,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     }
     crate::digest::spawn(state.clone());
     crate::updates::spawn_local(state.clone());
+    crate::sigsets::spawn(state.clone());
     let watched = state.clone();
     let app = router(state, &cfg).into_make_service_with_connect_info::<std::net::SocketAddr>();
     let scheme = if cfg.tls_enabled() { "https" } else { "http" };

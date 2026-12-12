@@ -31,10 +31,12 @@ services:
       # WEBHOOK_ALLOWED_CIDRS: 192.168.1.0/24  # needed when the alert receiver is on your LAN
       # SCHEDULE_TZ: Europe/Berlin  # default time zone for schedules
       # APP_CLAMD_LISTEN: 0.0.0.0:3310  # shared clamd for apps on this Docker network (Admin > Apps, docs/APPS.md); never publish 3310
+      # SIGNATURES_DIR: /clamav-db  # extra signature sets for clamd (docs/SIGNATURES.md); also uncomment group_add and the clamav-db mount
       # OIDC_ISSUER: https://auth.example.lan  # SSO; also OIDC_CLIENT_ID, OIDC_CLIENT_SECRET_FILE, OIDC_REDIRECT_URI, OIDC_ADMIN_GROUPS
       # LDAP_URL: ldaps://dc.example.lan  # directory sign-in; also LDAP_BIND_DN, LDAP_BIND_PASSWORD_FILE, LDAP_USER_BASE, LDAP_ADMIN_GROUPS
     # secrets:
     #   - webhook_url  # appears as /run/secrets/webhook_url
+    # group_add: ["101"]  # extra signatures: the clamav group (docker compose exec clamav id -g clamav); then: docker compose exec -u root clamav chmod g+w /var/lib/clamav
     ports:
       - "8080:8080"  # HTTPS; use "127.0.0.1:8080:8080" to reach it from this machine only
     read_only: true
@@ -49,6 +51,7 @@ services:
       - palisade-secrets:/secrets:ro  # passwords made by secrets-init
       - ./scan:/scan  # read-write so quarantine can move files out; on the host: sudo chown -R 10001 scan
       - ./canary:/canary:ro  # decoy files; keep them outside scanned folders
+      # - clamav-db:/clamav-db  # extra signatures: clamd's database folder, shared so Palisade can add sets
       # - /var/log/aide:/var/log/aide:ro  # host: AIDE reports (install aide, run aide --check daily into /var/log/aide/aide.log)
       # - /var/log/rkhunter.log:/var/log/rkhunter.log:ro  # host: rkhunter report (install rkhunter)
       # - /var/log/falco:/var/log/falco:ro  # host: Falco JSON alerts (json_output and file_output to events.json)

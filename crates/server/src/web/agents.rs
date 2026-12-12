@@ -58,6 +58,10 @@ pub struct AgentRow {
     relay: bool,
     /// An admin lets it relay.
     relay_allowed: bool,
+    /// Actions its host runs only with a signed approval (AGENT_ALLOW names), or empty.
+    signed: String,
+    /// Jobs held for an approval.
+    waiting: usize,
 }
 
 /// Shown once after creating an agent or rotating its token.
@@ -221,6 +225,7 @@ async fn show(
             .await
             .map_or(0, |l| l.len());
         let hint = st.agents.version_hint(a.id).unwrap_or_default();
+        let (signed, waiting) = super::approvals::summary(st, a.id).await;
         let state = if !a.enabled {
             "disabled"
         } else if !hint.is_empty() {
@@ -265,6 +270,8 @@ async fn show(
             protect,
             relay: a.relay_mode,
             relay_allowed: a.relay_allowed,
+            signed,
+            waiting,
         });
     }
     let status = if nav.error.is_some() {

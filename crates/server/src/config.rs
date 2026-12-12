@@ -28,6 +28,42 @@ pub enum Command {
     Agent(AgentArgs),
     /// Install the host-check and firewall units on the host mounted at --root; run once as root.
     HostSetup(HostSetup),
+    /// Check the audit log's hash chain in the database (DATABASE_URL or DATA_DIR).
+    Audit(AuditArgs),
+    /// Sign a job approval with an offline Ed25519 key, on the approver's own machine.
+    SignJob(SignJobArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct AuditArgs {
+    #[command(subcommand)]
+    pub action: AuditAction,
+}
+
+#[derive(Debug, Clone, Copy, Subcommand)]
+pub enum AuditAction {
+    /// Verify the hash chain read-only; prints OK and the head, or the first broken row (exit 1).
+    Verify,
+    /// After a reported break: start verification again after the newest row (audited).
+    Reanchor,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SignJobArgs {
+    /// The private key file (PKCS#8 PEM, mode 0600).
+    #[arg(long)]
+    pub key: std::path::PathBuf,
+    /// Make a new key in --key and print its line for AGENT_TRUSTED_KEYS_FILE.
+    #[arg(long)]
+    pub new_key: bool,
+    /// Print the key's line for AGENT_TRUSTED_KEYS_FILE.
+    #[arg(long)]
+    pub public: bool,
+    /// Sign without asking (the payload is still shown).
+    #[arg(long)]
+    pub yes: bool,
+    /// The payload from the approvals page (default: read from stdin).
+    pub payload: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -115,6 +151,15 @@ pub struct InstallArgs {
     /// Also refresh the package index daily as root (systemd timer or OpenRC cron script), so pending-update checks stay current.
     #[arg(long)]
     pub refresh_updates: bool,
+    /// Run risky jobs only with an approval signed by a key in this file (approvers' public keys).
+    #[arg(long, value_name = "TRUSTED_KEYS_FILE")]
+    pub require_signed_jobs: Option<std::path::PathBuf>,
+    /// With --require-signed-jobs: the address users open Palisade at; needed when it lists passkeys.
+    #[arg(long, requires = "require_signed_jobs")]
+    pub approval_origin: Option<String>,
+    /// With --require-signed-jobs: the AGENT_ALLOW actions that need an approval (default: timers,baseline,firewall,quarantine).
+    #[arg(long, requires = "require_signed_jobs")]
+    pub signed: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -868,6 +913,23 @@ pub struct Config {
     )]
     pub agent_relay: bool,
 
+    /// Agent mode: file of approvers' public keys; with it, risky jobs run only with an approval they signed.
+    #[arg(long, env = "AGENT_TRUSTED_KEYS_FILE", global = true)]
+    pub agent_trusted_keys_file: Option<std::path::PathBuf>,
+
+    /// Agent mode: which AGENT_ALLOW actions need a signed approval (default: timers,baseline,firewall,quarantine).
+    #[arg(
+        long,
+        env = "AGENT_REQUIRE_SIGNED",
+        value_delimiter = ',',
+        global = true
+    )]
+    pub agent_require_signed: Vec<String>,
+
+    /// Agent mode: the address users open Palisade at; passkey approvals must come from it.
+    #[arg(long, env = "AGENT_APPROVAL_ORIGIN", global = true)]
+    pub agent_approval_origin: Option<url::Url>,
+
     /// Relay mode: largest file an agent may send, in MiB; larger files are reported as not scanned.
     #[arg(
         long,
@@ -943,6 +1005,83 @@ pub struct Config {
         global = true
     )]
     pub app_clamd_silent_days: u64,
+
+    /// Forward audit events to syslog (RFC 5424): udp://host:514, tcp://host:514 or tls://host:6514.
+    #[arg(long, env = "AUDIT_SYSLOG_URL", global = true)]
+    pub audit_syslog_url: Option<String>,
+
+    /// PEM CA certificate(s) for a tls:// syslog URL; when set, only these are trusted.
+    #[arg(long, env = "AUDIT_SYSLOG_CA_FILE", global = true)]
+    pub audit_syslog_ca_file: Option<std::path::PathBuf>,
+
+    /// Forward audit events as OTLP/HTTP JSON logs, e.g. https://collector:4318/v1/logs.
+    #[arg(long, env = "AUDIT_OTLP_URL", hide_env_values = true, global = true)]
+    pub audit_otlp_url: Option<String>,
+
+    /// File holding a bearer token sent to AUDIT_OTLP_URL.
+    #[arg(long, env = "AUDIT_OTLP_TOKEN_FILE", global = true)]
+    pub audit_otlp_token_file: Option<std::path::PathBuf>,
+    /// Extra signatures: clamd's database folder as this server sees it (a shared volume); off when unset.
+    #[arg(long, env = "SIGNATURES_DIR", global = true)]
+    pub signatures_dir: Option<std::path::PathBuf>,
+
+    /// Extra signatures: name of the clamd endpoint that reads SIGNATURES_DIR (default: the default endpoint).
+    #[arg(long, env = "SIGNATURES_ENDPOINT", global = true)]
+    pub signatures_endpoint: Option<String>,
+
+    /// Extra signatures: largest signature file, in MiB, downloaded or uploaded.
+    #[arg(
+        long,
+        env = "SIGNATURES_MAX_MB",
+        default_value_t = 32,
+        value_parser = clap::value_parser!(u64).range(1..=256),
+        global = true
+    )]
+    pub signatures_max_mb: u64,
+
+    /// Extra signatures: hours between downloads of each set that comes from a URL.
+    #[arg(
+        long,
+        env = "SIGNATURES_UPDATE_HOURS",
+        default_value_t = 24,
+        value_parser = clap::value_parser!(u64).range(1..=168),
+        global = true
+    )]
+    pub signatures_update_hours: u64,
+
+    /// Extra signatures: days a set may fail to update before Protection status shows it.
+    #[arg(
+        long,
+        env = "SIGNATURES_STALE_DAYS",
+        default_value_t = 3,
+        value_parser = clap::value_parser!(u64).range(1..=90),
+        global = true
+    )]
+    pub signatures_stale_days: u64,
+
+    /// Extra signatures: seconds clamd may take to load new signatures before the previous ones are put back.
+    #[arg(
+        long,
+        env = "SIGNATURES_RELOAD_SECS",
+        default_value_t = 300,
+        value_parser = clap::value_parser!(u64).range(10..=3600),
+        global = true
+    )]
+    pub signatures_reload_secs: u64,
+
+    /// Agent mode: this host's clamd database folder; set it to install the extra signatures enabled on the server here too.
+    #[arg(long, env = "AGENT_SIGNATURES_DIR", global = true)]
+    pub agent_signatures_dir: Option<std::path::PathBuf>,
+
+    /// Agent mode: longest random wait (seconds) before fetching new extra signatures; for tests.
+    #[arg(
+        long,
+        hide = true,
+        default_value_t = 60,
+        value_parser = clap::value_parser!(u64).range(0..=600),
+        global = true
+    )]
+    pub agent_signatures_jitter_secs: u64,
 }
 
 /// A comma-separated list of TCP/UDP ports; empty is an empty list.

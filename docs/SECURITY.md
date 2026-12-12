@@ -80,6 +80,17 @@ What counts as confirmation: a current authenticator code (if you have one), els
 - A container that enrolled itself deletes its code file, or logs once that it should be deleted (a read-only mount). It never reads the code again while its token file exists, and stops instead of enrolling again when that file exists but cannot be read. The token, pin and host id are written at mode 0600 next to `AGENT_TOKEN_FILE` by a rename, never anywhere else.
 - The agent writes its token to a file with mode 0600, through a temporary file, and prints nothing secret. Commands on the page read the code from a file, never from the command line.
 
+## Signed agent jobs
+
+Threat: whoever controls the Palisade server or its database can queue any job for an agent, within that host's `AGENT_ALLOW`. With `AGENT_TRUSTED_KEYS_FILE` set on a host ([how](AGENTS.md#signed-jobs)), its risky jobs (by default timers, baseline, firewall and quarantine) also need an approval signed by a key in that file, and the agent checks it itself.
+
+- Keys, actions and the passkey origin are set on the agent host only. The server learns them to hold jobs, never to decide.
+- An approval names the agent (bound to its token), each job's id, kind and target, a window of at most a day and a nonce. It works once per job, remembered across restarts; a full or unwritable record refuses new approvals.
+- **Passkey approvals** stop a stolen or edited database, a stolen admin session or API token, and server bugs: none of them can produce a signature. They do not stop an attacker who runs code on the server while an admin uses a passkey there, since a passkey cannot show what it signs and any sign-in challenge could hide a job. **When the server itself is the threat, trust only offline keys on that host.**
+- **Offline keys** sign on the approver's own machine, after `palisade sign-job` shows the jobs and the agent binding. Compare that binding with the host's `agent.signing binding=` log line, so a payload made for another agent is not signed by mistake. A compromised server can then only ask; it cannot approve. Keep the private key off the server.
+- Approver keys show public keys only. Approving needs an admin session and the form token, is audited (`JOB_APPROVE`) and logged by the agent (`agent.approval_accepted`, `agent.approval_refused`). Each approval is checked here the way the agent will check it, but the agent decides.
+- Not covered: plain scans (unless `scan` is added), canary specs, which only touch `CANARY_DIRS`, and jobs the server runs on itself.
+
 ## Relay mode
 
 An agent host without clamd can send its files to this server's clamd ([how](AGENTS.md#agents-without-their-own-clamd-relay-mode)). The server then sees the contents of every file that host scans.
@@ -107,6 +118,21 @@ With `APP_CLAMD_LISTEN` set, Palisade speaks the clamd protocol to apps such as 
 - Caps: a largest file per app (never above `CLAMD_MAX_STREAM_MB`), requests per minute and connections at once per app, `APP_CLAMD_MAX_CONNECTIONS` overall, 30 s to send a command, 60 s between pieces of a stream and 30 minutes per scan. A stream over its cap gets clamd's own `INSTREAM size limit exceeded. ERROR`. A cut, stalled or oversized stream never gets `OK`, and neither does anything clamd did not answer.
 - Anyone who can send from a listed address can use the scanner and fill that app's history. Give each app the narrowest address you can, ideally the container's own.
 
+## Extra signatures
+
+Extra signature sets change what clamd reports, so ([how it works](SIGNATURES.md)):
+
+- Adding a set, turning one on or off, removing one, and switching a rule off or on again are admin-only and need "Confirm it's you". Each is audited (`SIGSET_CREATE`, `SIGSET_ENABLE`, `SIGSET_DISABLE`, `SIGSET_DELETE`, `SIGNATURE_IGNORE`, `SIGNATURE_UNIGNORE`). Free sets are added off; nothing is turned on by itself.
+- Sets can only add detections. Types that switch signatures off or trust files (`.ign`, `.ign2`, `.fp`, `.sfp`, `.crb`), `.ftm`, signed databases, archives and programs are refused. YARA `import` and `include` are refused anywhere outside comments and strings, and every rule declaration is counted. Names starting with `Palisade.` are reserved for Palisade's load marker.
+- Downloads are `https://` only, with no user name or password in the URL, and only from public addresses: private, loopback, link-local and other special addresses are refused, `WEBHOOK_ALLOWED_CIDRS` does not apply, the checked address is the one connected to, and each redirect (up to three) is checked again. Size is capped while the file arrives. An optional pinned SHA-256 must match. The URL's host, not the whole URL, goes to the audit log.
+- Every file is checked line by line before it is kept or installed. A file that fails is never stored.
+- Palisade writes only `palisade-*` files in clamd's folder, through a temporary file and a rename. A change counts only once clamd reports a marker signature made for that exact list of files; otherwise the last good files are put back.
+- The clamav user can write to clamd's folder, so Palisade never follows a symlink there: a link with one of its names is replaced or unlinked, never read through, changed or chmodded. Staged and last good copies live in `DATA_DIR/signatures` on the server and on agents, never in clamd's folder. Old `.palisade-staging` and `.palisade-good` folders there are removed on start (a symlink only unlinked).
+- **Disable this rule** leaves the rule out of the copy of its set that clamd gets. No `.ign2` is written: clamd matches those names across every database, so a set could name a rule like an official signature and switch both off. Only rules found in one of the extra sets can be switched off this way, never an official signature.
+- Marking a detection as a false positive needs the operator role and the form's CSRF token. It only counts; nothing is rescanned, released or deleted.
+- Agents install sets only when their host sets `AGENT_SIGNATURES_DIR`. They fetch over their pinned link, check the list's hash, each file's name, size and SHA-256, and the file's format again before installing. They refuse `.ign`, `.ign2`, `.fp` and `.sfp` from the server, so even a compromised server cannot switch a signature off on a host this way.
+- The server streams signature files to agents and sends at most four at once; the rest get 503 with `Retry-After`.
+
 ## Weekly digest and last visit
 
 - The digest uses the alert destinations, with the same address checks, pinned addresses, no redirects and sealed URLs and tokens. Turning it on, changing it and **Send a digest now** are admin-only, need the form's CSRF token and are audited; "Send a digest now" shares the limit of 5 test sends a minute.
@@ -128,6 +154,15 @@ With `APP_CLAMD_LISTEN` set, Palisade speaks the clamd protocol to apps such as 
 - An agent sends the result only to a server that asks for it. The server clips every field and drops a result it cannot read without failing the heartbeat.
 - `agent install --refresh-updates` is off by default. It adds a daily root job that runs one fixed index-refresh command and installs nothing.
 
+## Releases and images
+
+- Release binaries, `SHA256SUMS`, `get-palisade.sh` and the images are signed in CI with cosign keyless signing (Sigstore, GitHub OIDC). No signing key exists to leak. Only the jobs that sign get `id-token: write`, and only on pushes to `main` and release tags.
+- Each binary has GitHub build provenance and a CycloneDX SBOM attestation; each image has build provenance and an SPDX SBOM attestation per platform. The SBOM files are release assets too.
+- `get-palisade.sh` stops and deletes the download when its SHA-256 does not match `SHA256SUMS`. With cosign on the host it first checks that `SHA256SUMS` was signed by this repository's release workflow; without cosign it says so. Some busybox builds of `wget` do not check TLS certificates, so without curl or cosign it refuses busybox `wget` unless `PALISADE_INSECURE_OK=1` is set. GNU `wget` runs with `--https-only`.
+- A re-run of the release job never replaces an asset. A signature bundle already on the release stays only if it verifies this build's file.
+- Every GitHub Action is pinned by commit SHA (a test checks this). syft is pinned by version and SHA-256; govulncheck and cargo-cyclonedx by version, checked by the Go checksum database and crates.io.
+- [VERIFY.md](VERIFY.md) has the commands and the exact certificate identity.
+
 ## HTTP and host names
 
 - With `PUBLIC_URL` set, requests for any other host name get 421, which shuts out DNS rebinding. `localhost`, `127.0.0.1` and `[::1]` are always accepted; add other names (say the mesh IP your CLI uses) to `ALLOWED_HOSTS`. Health, metrics and agent routes are exempt.
@@ -140,6 +175,26 @@ With `APP_CLAMD_LISTEN` set, Palisade speaks the clamd protocol to apps such as 
 - "That path does not exist inside the allowed folders." is said only when the path is missing and its nearest existing folder, symlinks resolved, is inside a root. A path with `..` or `.` parts always gets the generic answer.
 - An API token narrowed to some roots always gets the generic answer for a missing path.
 - Job reasons are fixed texts chosen by code ("clamd refused the connection", "clamd can't see this path"); clamd's raw reply is never stored as the reason.
+
+## Tamper-evident audit log
+
+Every audit event (sign-ins, setting changes, scans, host actions) is chained to the one before it, so a row changed, removed or reordered in the database is found.
+
+- Each row stores its sequence number, the previous row's hash and its own: SHA-256 over the previous hash and every field of the row (time, user, action, outcome, details, job, transport, endpoint, address, user agent), each length-prefixed so no two rows encode alike. The exact encoding is in `crates/server/src/db/audit.rs` (`ChainedRow::expected_hash`).
+- Plain SHA-256, not a keyed HMAC: anyone with a copy of the database can check it without `secret.key` (which also opens the 2FA seeds and alert tokens), and events written while the key is missing, or after `SEALED_KEY_RESET`, still chain. The cost: someone who can write to the database could rebuild a consistent chain. The off-box copies below catch that: a rebuilt chain cannot match hashes that were already sent elsewhere.
+- Each insert holds the lock on the chain head row while it links and stores the event, so servers sharing one PostgreSQL or MySQL database never fork the chain. A unique index on the sequence number backs that up. If an event cannot be chained, it is still stored, unchained, and logged (`audit.unchained`); verification then reports it.
+- Events from before this version (migration 0012) stay exactly as they were. They count as "older events not covered"; the chain starts after them.
+- Retention (`AUDIT_RETENTION_DAYS`) deletes only the oldest events, and only after checking them. The last deleted event's sequence and hash become the checkpoint verification starts from; it is logged (`audit.checkpoint`) and forwarded. A broken event and everything after it are never deleted.
+- Palisade verifies the chain two minutes after start and then daily, and when an admin presses **Verify audit log** in **Admin > Audit log** or calls `POST /api/v1/audit/verify` (`audit:read`); both are audited (`AUDIT_VERIFY`). `GET /api/v1/audit/verify` returns the last result without running a check. A break logs `audit.chain_broken`, names the first broken row, raises the health alert `health.audit_chain_broken` and sets `clamav_audit_chain_ok` to 0.
+- External anchors: with `AUDIT_SYSLOG_URL` or `AUDIT_OTLP_URL` every event leaves the host with its hash as it is written, and the chain head follows each verification. The weekly digest carries the chain head too. Forwarded events hold the same fields as the database row and no secrets. OTLP uses the alert address checks; `tls://` syslog can trust only the CA in `AUDIT_SYSLOG_CA_FILE`. `udp://` and `tcp://` syslog are unencrypted: use them on a private network only.
+
+### Verify offline
+
+1. On the server: `docker compose exec palisade /app/palisade audit verify` (or `palisade audit verify` with the same `DATABASE_URL` or `DATA_DIR`). It only reads; SQLite is opened read-only. It prints `OK` and the chain head, or `BROKEN at row N` with the reason and exits 1.
+2. Elsewhere: restore a copy of the database from a backup (SQLite: `palisade.db` from the `DATA_DIR` backup), then run `DATABASE_URL=sqlite:///path/to/palisade.db palisade audit verify` on any machine. No key is needed.
+3. Compare the printed head with your off-box copy: the newest `audit-head` message in syslog or OTLP, or the latest digest. At the same sequence number the hash must be the same. Forwarded events can also be checked one by one: recompute each hash from the JSON and check that `prev` is the hash before it.
+
+After a reported break, keep the output and compare the rows with a forwarded copy or a backup. `palisade audit reanchor` then accepts the log as it is: older rows stay but are no longer verified, verification starts after the newest row, and the step is audited (`AUDIT_REANCHOR`). Press **Verify audit log** afterwards to clear the alert. Upgrade every server that shares a database together: an older server still running writes unchained events, which verification reports.
 
 ## Sealed secrets and the secret key
 

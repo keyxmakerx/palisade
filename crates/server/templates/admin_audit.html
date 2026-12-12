@@ -4,7 +4,20 @@
 <div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Audit log") }} <span class="page-count tabular">{{ total }} {{ nav.t("event(s)") }}</span></h1>
 <p class="page-sub">{{ nav.t("Every event is also written to the container log. The export holds up to 10,000 events.") }}</p></div>
 <div class="page-actions"><a class="btn btn-outline-secondary" href="{{ self.csv_link() }}"><i class="fas fa-file-csv" aria-hidden="true"></i> {{ nav.t("Export CSV") }}</a></div></div>
-<form method="get" action="/admin/audit" class="filter-bar toolbar" data-remember="audit">
+<section class="card mt-3" aria-labelledby="chain-title">
+<div class="card-head"><h2 class="card-title" id="chain-title"><i class="fas fa-link" aria-hidden="true"></i> {{ nav.t("Hash chain") }}</h2>
+{% if chain.status == "ok" %}<span class="badge badge-ok">{{ nav.t("Intact") }}</span>{% else if chain.status == "broken" %}<span class="badge badge-danger">{{ nav.t("Broken") }}</span>{% else %}<span class="badge badge-muted">{{ nav.t("Not checked yet") }}</span>{% endif %}
+<div class="card-actions"><form method="post" action="/admin/audit/verify"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-secondary" type="submit"><i class="fas fa-check-double" aria-hidden="true"></i> {{ nav.t("Verify audit log") }}</button></form></div></div>
+<div class="card-body">
+{% if chain.status == "broken" %}<div class="callout callout-danger" role="alert"><i class="fas fa-exclamation-triangle callout-icon" aria-hidden="true"></i><div class="callout-body"><p class="mb-0">{% if !chain.first_broken.is_empty() %}{{ nav.t("The chain breaks at row") }} <span class="tabular">{{ chain.first_broken }}</span>: {% endif %}{{ chain.reason }}</p><p class="mb-0 small">{{ nav.t("Rows were changed, removed or reordered outside Palisade. Compare with a forwarded copy or a backup; see docs/SECURITY.md.") }}</p></div></div>{% endif %}
+<dl class="kv">
+<dt>{{ nav.t("Last check") }}</dt><dd>{% if chain.checked_at.is_empty() %}<span class="text-muted">{{ nav.t("not since this server started; it checks daily") }}</span>{% else %}<span class="tabular">{{ chain.checked_at }}</span>, <span class="num">{{ chain.checked }}</span> {{ nav.t("event(s) verified") }}{% if chain.unchecked > 0 %}, <span class="num">{{ chain.unchecked }}</span> {{ nav.t("older event(s) not covered") }}{% endif %}{% endif %}</dd>
+<dt>{{ nav.t("Chain head") }}</dt><dd><span class="num">{{ chain.head_seq }}</span> <code class="text-break">{{ chain.head_hash }}</code></dd>
+<dt>{{ nav.t("Forwarding") }}</dt><dd>{% for k in chain.sinks %}<div><code>{{ k.name }}</code> {{ nav.t("sent") }} <span class="num">{{ k.sent }}</span>, {{ nav.t("waiting") }} <span class="num">{{ k.queued }}</span>, {{ nav.t("dropped") }} <span class="num">{{ k.dropped }}</span>{% if !k.error.is_empty() %} <span class="text-muted small">({{ nav.t("last error:") }} {{ k.error }})</span>{% endif %}</div>{% else %}<span class="text-muted">{{ nav.t("off; set AUDIT_SYSLOG_URL or AUDIT_OTLP_URL") }}</span>{% endfor %}</dd>
+</dl>
+<p class="text-muted small mb-0">{{ nav.t("Each event is linked to the one before it by a SHA-256 hash, so a changed, removed or reordered row shows up here. Palisade checks the chain daily and raises a health alert when it breaks.") }}</p>
+</div></section>
+<form method="get" action="/admin/audit" class="filter-bar toolbar mt-3" data-remember="audit">
 <div class="filter-search"><i class="fas fa-search" aria-hidden="true"></i>
 <input class="form-control" type="search" name="q" value="{{ q.q }}" maxlength="256" placeholder="{{ nav.t("Search user, action, details, address or job") }}" aria-label="{{ nav.t("Search the audit log") }}"></div>
 <div class="filter-chips">

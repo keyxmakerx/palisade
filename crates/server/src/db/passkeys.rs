@@ -120,8 +120,21 @@ impl Db {
         purpose: &str,
         user_id: Option<&str>,
     ) -> Result<(String, String), DbError> {
-        let handle = random_secret();
         let challenge = random_secret();
+        let handle = self
+            .create_challenge_with(purpose, user_id, &challenge)
+            .await?;
+        Ok((handle, challenge))
+    }
+
+    /// Store a given challenge (such as a job approval's digest) for one use; returns its handle.
+    pub async fn create_challenge_with(
+        &self,
+        purpose: &str,
+        user_id: Option<&str>,
+        challenge: &str,
+    ) -> Result<String, DbError> {
+        let handle = random_secret();
         sqlx::query(self.sql("DELETE FROM webauthn_challenges WHERE expires_at < ?"))
             .bind(now_ms())
             .execute(self.pool())
@@ -132,11 +145,11 @@ impl Db {
         .bind(hash_secret(&handle))
         .bind(purpose)
         .bind(user_id)
-        .bind(&challenge)
+        .bind(challenge)
         .bind(now_ms() + CHALLENGE_TTL_MS)
         .execute(self.pool())
         .await?;
-        Ok((handle, challenge))
+        Ok(handle)
     }
 
     /// Take a challenge: it works once.

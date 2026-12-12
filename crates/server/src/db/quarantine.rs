@@ -56,7 +56,7 @@ impl Db {
     /// One detection, for quarantining it by id rather than by a path the browser sends.
     pub async fn detection(&self, id: i64) -> Result<Option<DetectionRow>, DbError> {
         let r = sqlx::query(self.sql(
-            "SELECT id, job_id, found_at, path, signature, kind, endpoint_id, agent_id, sha256 FROM detections WHERE id = ?",
+            "SELECT id, job_id, found_at, path, signature, kind, endpoint_id, agent_id, sha256, triage FROM detections WHERE id = ?",
         ))
         .bind(id)
         .fetch_optional(self.pool())
@@ -72,6 +72,7 @@ impl Db {
                 endpoint_id: r.try_get("endpoint_id")?,
                 agent_id: r.try_get("agent_id")?,
                 sha256: r.try_get("sha256")?,
+                triage: r.try_get("triage")?,
             })
         })
         .transpose()
@@ -80,7 +81,7 @@ impl Db {
     /// A finished job's detections, at most 100.
     pub async fn detections_for_job(&self, job: &str) -> Result<Vec<DetectionRow>, DbError> {
         let rows = sqlx::query(self.sql(
-            "SELECT id, job_id, found_at, path, signature, kind, endpoint_id, agent_id, sha256 FROM detections WHERE job_id = ? ORDER BY id LIMIT 100",
+            "SELECT id, job_id, found_at, path, signature, kind, endpoint_id, agent_id, sha256, triage FROM detections WHERE job_id = ? ORDER BY id LIMIT 100",
         ))
         .bind(job)
         .fetch_all(self.pool())
@@ -97,6 +98,7 @@ impl Db {
                     endpoint_id: r.try_get("endpoint_id")?,
                     agent_id: r.try_get("agent_id")?,
                     sha256: r.try_get("sha256")?,
+                    triage: r.try_get("triage")?,
                 })
             })
             .collect()

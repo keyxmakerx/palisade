@@ -168,14 +168,14 @@ impl Policy {
     }
 
     /// Public addresses only.
-    fn strict() -> Self {
+    pub(crate) fn strict() -> Self {
         Self {
             allow_private: false,
             cidrs: Vec::new(),
         }
     }
 
-    fn permits(&self, ip: IpAddr) -> bool {
+    pub(crate) fn permits(&self, ip: IpAddr) -> bool {
         if self.cidrs.iter().any(|c| c.contains(ip)) {
             return true;
         }
@@ -517,6 +517,12 @@ impl Target {
             }
         }
         Err(last)
+    }
+
+    /// POST `body` to this destination's own URL once, with the same address checks
+    /// and pinning (audit forwarding over OTLP).
+    pub(crate) async fn post_json(&self, body: &serde_json::Value) -> Result<u16, String> {
+        self.post(self.url.clone(), body, 1).await
     }
 
     /// One attempt, bounded by [`TEST_TIMEOUT`], for "Send test".

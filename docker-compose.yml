@@ -13,6 +13,8 @@ services:
     environment:
       SCAN_ROOTS: /scan  # path scans, schedules and watched folders stay inside these folders
       # APP_CLAMD_LISTEN: 0.0.0.0:3310  # shared clamd for apps on this Docker network (Admin > Apps, docs/APPS.md); never publish 3310
+      # SIGNATURES_DIR: /clamav-db  # extra signature sets for clamd (docs/SIGNATURES.md); also uncomment group_add and the clamav-db mount
+    # group_add: ["101"]  # extra signatures: the clamav group (docker compose exec clamav id -g clamav); then: docker compose exec -u root clamav chmod g+w /var/lib/clamav
     ports:
       - "8080:8080"  # use "127.0.0.1:8080:8080" to reach it from this machine only
     read_only: true
@@ -25,6 +27,7 @@ services:
     volumes:
       - palisade-data:/app/data  # database, keys and certificates (back this up); upgrading from a ./data folder? keep ./data:/app/data here
       - ./scan:/scan:ro  # put files to scan in ./scan; created on first start if missing
+      # - clamav-db:/clamav-db  # extra signatures: clamd's database folder, shared so Palisade can add sets
 
   clamav:
     image: clamav/clamav:latest  # first start loads signatures (a minute or more); Palisade shows clamd as unreachable until then

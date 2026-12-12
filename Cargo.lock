@@ -1796,6 +1796,7 @@ dependencies = [
  "subtle",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tower-http",
  "tracing",

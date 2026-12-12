@@ -974,6 +974,8 @@ struct JobDetail {
     down: Option<DownView>,
     /// Tries of this job since the server started.
     attempts: u32,
+    /// The agent holds this job until an admin approves it: its id.
+    held_by: Option<i64>,
 }
 
 impl JobDetail {
@@ -1066,6 +1068,11 @@ async fn job_page(State(st): State<Arc<AppState>>, auth: Auth, Path(id): Path<St
             can_rescan: can_rescan(&job),
             down,
             attempts: st.runner.health.attempts(&job.id),
+            held_by: if super::approvals::held(&st, &job).await {
+                job.agent_id
+            } else {
+                None
+            },
         },
     )
 }

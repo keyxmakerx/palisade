@@ -29,11 +29,15 @@ services:
       # AGENT_ALLOW: scan,canaries,checks  # what this host lets the server ask for; add firewall, baseline, timers, quarantine
       # AGENT_FIREWALL_PROTECT: "8443"  # ports a firewall plan may never restrict here; sshd's ports come from the sshd_config mounts below
       # QUARANTINE_DIR: /quarantine  # opt-in; needs a writable volume and read-write scan roots
+      # AGENT_SIGNATURES_DIR: /clamav-db  # install the server's extra signature sets into this host's clamd; also uncomment group_add and the clamav-db mount
       # AGENT_RELAY: "true"  # no clamd here: files go over HTTPS to the server's clamd once an admin allows it; drop the clamav service and depends_on
+      # AGENT_TRUSTED_KEYS_FILE: /app/trusted_keys  # approvers' public keys: risky jobs then run only with an approval one of them signed
+      # AGENT_APPROVAL_ORIGIN: https://palisade.example.com  # with passkeys in that file: the address users open Palisade at
       LOG_FORMAT: json  # one JSON object per line for log shippers
     secrets:
       - agent_token
       # - enroll_code  # with an enrollment code instead of a token
+    # group_add: ["101"]  # extra signatures: the clamav group (docker compose exec clamav id -g clamav); then: docker compose exec -u root clamav chmod g+w /var/lib/clamav
     # network_mode: host  # an external clamd on this host's loopback; drop the clamav service then
     read_only: true
     cap_drop:
@@ -43,6 +47,8 @@ services:
     volumes:
       - agent-data:/app/data  # unsent results and agent state; starts owned by the app's UID 10001
       - /data:/data:ro  # the folders in SCAN_ROOTS; clamd must see the same paths
+      # - ./trusted_keys:/app/trusted_keys:ro  # with AGENT_TRUSTED_KEYS_FILE
+      # - clamav-db:/clamav-db  # extra signatures: this host's clamd database folder
       # - /var/log/aide:/var/log/aide:ro  # AIDE reports, read every 5 min
       # - /var/log/rkhunter.log:/var/log/rkhunter.log:ro  # rkhunter report
       # - /var/log/audit:/var/log/audit:ro  # lets canary alerts name who touched them

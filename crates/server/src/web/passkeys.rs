@@ -58,7 +58,7 @@ pub fn relying_party(st: &AppState, h: &HeaderMap) -> Option<(String, String)> {
     Some((format!("{scheme}://{host}"), name))
 }
 
-fn jerr(status: StatusCode, msg: &str) -> Response {
+pub(super) fn jerr(status: StatusCode, msg: &str) -> Response {
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
@@ -67,7 +67,7 @@ fn jerr(status: StatusCode, msg: &str) -> Response {
         .into_response()
 }
 
-fn jok(v: serde_json::Value) -> Response {
+pub(super) fn jok(v: serde_json::Value) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response()
 }
 

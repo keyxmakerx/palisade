@@ -2,6 +2,7 @@
 
 pub mod admin;
 pub mod agents;
+pub mod approvals;
 pub mod apps;
 pub mod canaries;
 pub mod charts;
@@ -27,6 +28,7 @@ pub mod search;
 pub mod session;
 pub mod settings;
 pub mod setup;
+pub mod signatures;
 pub mod since;
 pub mod timeline;
 pub mod tokens;
@@ -96,6 +98,8 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(protect::routes())
         .merge(apps::routes())
         .merge(since::routes())
+        .merge(approvals::routes())
+        .merge(signatures::routes())
         .route(
             "/{*path}",
             get(asset).layer(tower_http::compression::CompressionLayer::new()),
@@ -167,6 +171,7 @@ impl Nav {
             "settings" => "Settings",
             "agents" => "Agents",
             "apps" => "Apps",
+            "signatures" => "Extra signatures",
             "tokens" => "API Tokens",
             "audit" => "Audit Log",
             "security" => "Account",

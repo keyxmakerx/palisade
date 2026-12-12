@@ -40,6 +40,11 @@ Get-FileHash ./windows_amd64/clamctl.exe -Algorithm SHA256
 Compare with `SHA256SUMS`. `manifest.json` records each target, compiler version,
 version and checksum.
 
+Each Palisade release also carries these executables as `clamctl-linux-amd64`,
+`clamctl-darwin-arm64`, `clamctl-windows-amd64.exe` and so on, listed in the
+release's cosign-signed `SHA256SUMS`, each with a cosign bundle, build provenance
+and the SBOM `clamctl.cdx.json`. See [Verifying releases](../docs/VERIFY.md).
+
 ## Configure and authenticate
 
 ```bash

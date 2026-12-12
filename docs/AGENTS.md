@@ -78,22 +78,22 @@ The agent waits for the clamav service's healthcheck, which passes once signatur
 
 ### Get the binary
 
-Each release has `palisade-x86_64`, `palisade-aarch64` and `palisade-armv7l`, each with a `.sha256` file and GitHub build provenance. The names match `uname -m`. Alpine has no `curl` by default: use `wget` (built in) or `apk add curl`.
+Each release has `palisade-x86_64`, `palisade-aarch64` and `palisade-armv7l`, a `SHA256SUMS` file signed with cosign, and GitHub build provenance. The names match `uname -m`. `get-palisade.sh` from the release downloads the right binary and checks it against `SHA256SUMS`; it needs only `curl` or `wget` and `sha256sum`, `shasum` or `openssl` (Alpine has `wget` and `sha256sum` built in):
 
 ```sh
-a=$(uname -m)
-curl -fLO "https://github.com/keyxmakerx/palisade/releases/latest/download/palisade-$a"
-curl -fLO "https://github.com/keyxmakerx/palisade/releases/latest/download/palisade-$a.sha256"
-sha256sum -c "palisade-$a.sha256"   # must print OK
-sudo install -m 0755 "palisade-$a" /usr/local/bin/palisade
+curl -fsSLO https://github.com/keyxmakerx/palisade/releases/latest/download/get-palisade.sh
+sh get-palisade.sh            # or: sh get-palisade.sh vX.Y.Z
+sudo install -m 0755 "palisade-$(uname -m)" /usr/local/bin/palisade
 palisade --version
 ```
 
-`sha256sum -c` failing means the download is damaged: delete it and do not run it. The `.sha256` file comes from the same place as the binary, so it catches a broken download, not a tampered one. To check that the binary was built by this repository's release workflow, verify its provenance with the GitHub CLI:
+A checksum mismatch deletes the download and stops. A checksum from the same place as the binary catches a broken download, not a tampered one, so the script also checks the signature on `SHA256SUMS` when `cosign` is installed (`PALISADE_REQUIRE_SIGNATURE=1` makes that a must). Without cosign, check where the binary was built with the GitHub CLI:
 
 ```sh
-gh attestation verify "palisade-$a" --repo keyxmakerx/palisade
+gh attestation verify "palisade-$(uname -m)" --repo keyxmakerx/palisade
 ```
+
+[Verifying releases](VERIFY.md) has the commands to do each step by hand. Each binary still has its own `.sha256` file for older instructions.
 
 For a fixed version, replace `latest/download` with `download/vX.Y.Z`. Every push to `main` also keeps the binaries as build artifacts of the `rust` workflow (without provenance).
 
@@ -180,6 +180,10 @@ Older agents simply send no updates; older servers never ask for them.
 
 The agent asks its clamd to scan a path, so clamd has to read that path by the same name, with its own user (often `clamav` or `clamscan`). With Docker, mount the folder at the same path in both containers. Without Docker, make sure clamd's user can read the folders, and that any AppArmor or SELinux policy lets it.
 
+## Extra signatures on agents
+
+An agent with its own clamd can load the extra signature sets enabled on the server. The host opts in with `AGENT_SIGNATURES_DIR`; see [Extra signatures](SIGNATURES.md#agents).
+
 ## Agents without their own clamd (relay mode)
 
 A clamd needs 1 to 2 GiB of memory, too much for a Raspberry Pi or a 1 GB VM. Such a host can run the agent alone and send its files to the server's clamd instead.
@@ -203,6 +207,27 @@ How it works:
 - On the dashboard, a relay host's scanner check follows the server's clamd. Prometheus gets `clamav_agent_relay`, `clamav_agent_relay_allowed`, `clamav_agent_relay_files_total`, `clamav_agent_relay_bytes_total` and `clamav_agent_relay_refusals_total`.
 
 What the server learns: the contents of every file the host scans, for as long as the scan takes. Allow relay only for hosts whose files may be seen by this server. See [Security](SECURITY.md#relay-mode).
+
+## Signed jobs
+
+A host can refuse risky jobs unless a person approved them with a key the host itself trusts. Then a stolen or edited database, or a stolen admin session or token, cannot make the agent move, delete or restore files, change the firewall, accept a baseline or switch timers.
+
+**When the server itself is the threat, use offline keys only.** A passkey signs an opaque hash in the browser, on a page the server serves: someone who runs code on the server can show you one set of jobs and have your passkey sign another. `palisade sign-job` reads the jobs on your own machine before it signs. It is off by default and set only on the agent host; the server cannot turn it on, off or widen it.
+
+1. Collect the approvers' public keys in one file. **Admin > Agents > Approver keys** shows a line for each admin's passkey. For an offline key, run `palisade sign-job --new-key --key approver.pem` on your own machine: it writes the private key (mode 0600) and prints its line. A key file from `openssl genpkey -algorithm ed25519` works too (`palisade sign-job --public --key FILE` prints its line).
+2. On the agent host, point `AGENT_TRUSTED_KEYS_FILE` at that file. With passkeys in it, also set `AGENT_APPROVAL_ORIGIN` to the address users open Palisade at. `AGENT_REQUIRE_SIGNED` picks the actions (default `timers,baseline,firewall,quarantine`; plain scans stay unsigned unless you add `scan`). Without Docker: `sudo palisade agent install ... --require-signed-jobs approvers --approval-origin https://palisade.example.com`.
+3. The agent logs `agent.signing` with its binding at start. Jobs of those kinds now wait on the server, queued, and **Admin > Agents** links to the agent's **Approvals** page.
+
+On that page an admin approves every waiting job at once:
+
+- **With a passkey.** The challenge is the SHA-256 of the jobs, so the passkey signs exactly them. The browser must be on `AGENT_APPROVAL_ORIGIN`.
+- **With an offline key.** *Prepare payload* shows a payload; run `palisade sign-job --key approver.pem` on your own machine, paste it, read the jobs it lists, check that its `Agent:` binding is the one in the host's `agent.signing binding=` log line, type `yes`, and paste the `pal_sig1.` line it prints back into the page. Works without JavaScript.
+
+The agent checks each approval itself: the signature against its own keys, that it names this agent and this job (id, kind and target), the validity window (2 hours, at most a day, 5 minutes of clock difference), user presence and verification, origin and relying party for passkeys, and that it was not used before (remembered in `DATA_DIR/approvals-used` across restarts; a damaged file stops the agent). Anything else fails the job with `AGENT_UNSIGNED`, `AGENT_APPROVAL_REFUSED` or `AGENT_APPROVAL_EXPIRED`, shown on the job and the Agents page, and logged on the host as `agent.approval_refused` with the reason. Jobs nobody approves within a day are dropped.
+
+What is signed is compact JSON with fields in a fixed order: `{"v":1,"agent":BINDING,"jobs":[{"id","kind","target"}],"nbf":SECONDS,"exp":SECONDS,"nonce":BASE64URL}`, prefixed with `palisade job approval v1` and a newline. The binding is a hash of the agent's token hash, so a new token voids approvals not used yet. The agent accepts only this exact encoding.
+
+Old and new sides keep working together: old agents never ask for approvals and get jobs as before. An agent that asks, talking to a server older than this, refuses those jobs and logs `agent.signing_unsupported`.
 
 ## Distribution notes
 
