@@ -93,6 +93,12 @@ An agent host without clamd can send its files to this server's clamd ([how](AGE
 - Caps bound what one agent can cost: file size, files at once per agent and overall, a byte rate per agent, and a lowest upload pace (`RELAY_MIN_KBPS`), so a trickle cannot hold a slot. A cut or oversized upload never yields a verdict. Only clamd being unreachable pauses the endpoint; one agent's file that clamd drops does not.
 - clamd's port 3310 is never exposed: files go agent to Palisade over HTTPS, then Palisade to clamd.
 
+## Weekly digest and last visit
+
+- The digest uses the alert destinations, with the same address checks, pinned addresses, no redirects and sealed URLs and tokens. Turning it on, changing it and **Send a digest now** are admin-only, need the form's CSRF token and are audited; "Send a digest now" shares the limit of 5 test sends a minute.
+- It carries counts, names and check reasons, never file paths, file contents, URLs or tokens. In its text, names are cleaned of bidirectional control characters and backticks.
+- Each user's last-seen time is stored on their user row. The "Since your last visit" panel shows only what that user's role already sees on the dashboard, and links only to pages the role may open.
+
 ## HTTP and host names
 
 - With `PUBLIC_URL` set, requests for any other host name get 421, which shuts out DNS rebinding. `localhost`, `127.0.0.1` and `[::1]` are always accepted; add other names (say the mesh IP your CLI uses) to `ALLOWED_HOSTS`. Health, metrics and agent routes are exempt.

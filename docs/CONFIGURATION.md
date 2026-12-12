@@ -101,6 +101,10 @@ To have alerts name who touched a canary, add the auditd rule the page shows (`-
 | `WEBHOOK_ALLOWED_CIDRS` | empty | Private ranges the receiver may resolve to, e.g. `100.82.0.0/16` |
 | `WEBHOOK_ALLOW_PRIVATE` | `false` | Allow any private address (cloud metadata stays blocked) |
 | `HEALTH_ALERT_DELAY_SECS` | `300` | How long clamd down, stale signatures, an offline agent or a version mismatch must last before it alerts; `0` alerts at once |
+| `DIGEST_ENABLED` | unset (off) | `true` sends the weekly digest; when set, it wins over **Admin > Integrations** |
+| `DIGEST_DAY` | unset (`mon`) | Weekday of the digest: `mon` … `sun` |
+| `DIGEST_HOUR` | unset (`8`) | Hour of the digest, 0 to 23, in `DIGEST_TZ` |
+| `DIGEST_TZ` | `SCHEDULE_TZ` | Time zone of the digest (IANA name) |
 
 Destinations: a plain `https://…` URL gets the JSON event, and Discord webhook URLs get a chat message. Put a prefix in front for the others:
 `ntfy+https://ntfy.sh/<topic>` (add `?auth=…` for a protected topic), `gotify+https://gotify.example/?token=<app token>`, `slack+https://…` (Slack or Mattermost incoming webhook). Canary hits are sent at the highest priority, malware and failed EICAR checks at high.
@@ -113,6 +117,20 @@ Health alerts go to the same destinations when a state changes: `health.clamd_do
 - An EICAR failure alerts on the first failed run for that host, not on every run.
 - While clamd is down, failed scans on it are held back (down means the 30 s check saw it fail, or the scan runner paused the endpoint): one `health.clamd_down` says how many jobs wait, and the recovery says how many failure alerts were held.
 - Each change is also logged once, with the event name in the `event` field.
+
+### Weekly digest
+
+Turn it on in **Admin > Integrations > Weekly digest** (off by default) and pick the day, hour and time zone. A `DIGEST_*` variable wins over the form and locks its field. The digest goes to every destination that sends service health. JSON destinations get the digest as JSON (`"event": "digest.weekly"`, with a `text` field); chat, ntfy and Gotify get text. It covers the last 7 days:
+
+- scans, files scanned, detections by host and top signatures;
+- agents that are offline, never connected, refused or on another version;
+- signature age per clamd endpoint and agent;
+- protection checks that fail or need a look, failed jobs by reason;
+- schedules that did not start when expected (an hour late or more), and health changes.
+
+It holds counts, host, schedule and signature names and check reasons. It holds no file paths, file contents, URLs or tokens. **Send a digest now** sends one at once to see it; it does not change the schedule. Each digest is sent at most once: the time it was due is claimed in the database first, so servers that share one database send it once, and a restart never sends it again. After downtime, one catch-up digest goes out at start, however many weeks were missed. A changed schedule starts from its next time. A digest whose send was cut off by a crash is not sent again. Health changes are kept 90 days for the digest and the dashboard.
+
+The dashboard shows **Since your last visit** after you were away for 30 minutes or more: new detections, failed jobs, agents that went offline or came back, and health changes. Each user sees only what the dashboard already shows them. **Dismiss** hides it until the next visit. The time you were last seen is saved at most every 5 minutes, and background refreshes do not count.
 
 ## CrowdSec
 
