@@ -763,21 +763,70 @@ async fn admin_verifies_the_audit_log_in_the_ui() {
     );
 }
 
+async fn api_post(
+    app: &Router,
+    uri: &str,
+    cookie: &str,
+    csrf: Option<&str>,
+) -> (StatusCode, String) {
+    let mut r = Request::post(uri).header(header::COOKIE, cookie);
+    if let Some(t) = csrf {
+        r = r.header("X-CSRF-TOKEN", t);
+    }
+    let res = app
+        .clone()
+        .oneshot(r.body(Body::empty()).expect("req"))
+        .await
+        .expect("res");
+    let status = res.status();
+    let b = http_body_util::BodyExt::collect(res.into_body())
+        .await
+        .expect("body")
+        .to_bytes();
+    (status, String::from_utf8_lossy(&b).into_owned())
+}
+
+async fn verify_events(st: &AppState) -> usize {
+    st.db
+        .audit_page(0, 100)
+        .await
+        .expect("audit")
+        .0
+        .iter()
+        .filter(|a| a.action == "AUDIT_VERIFY")
+        .count()
+}
+
 #[tokio::test]
 async fn the_api_verifies_with_audit_read_and_reports_the_broken_row() {
     let (app, st) = app(&[]).await;
-    let (c, _) = session(&st, "admin", Role::Admin).await;
+    let (c, csrf) = session(&st, "admin", Role::Admin).await;
+    // GET only reads the last result: it runs nothing and writes nothing.
     let (status, body) = get(&app, "/api/v1/audit/verify", &c).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(verify_events(&st).await, 0);
+    // A cookie session must send its CSRF token to run one.
+    let (status, _) = api_post(&app, "/api/v1/audit/verify", &c, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(verify_events(&st).await, 0);
+    let (status, body) = api_post(&app, "/api/v1/audit/verify", &c, Some(&csrf)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let j: serde_json::Value = serde_json::from_str(&body).expect("json");
     assert_eq!(j["ok"], true);
     assert_eq!(j["headHash"].as_str().map(str::len), Some(64));
+    assert_eq!(verify_events(&st).await, 1);
+    let (status, cached) = get(&app, "/api/v1/audit/verify", &c).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cached, body, "the same result, not a new run");
+    assert_eq!(verify_events(&st).await, 1);
     let id = break_chain(&st.db).await;
-    let (_, body) = get(&app, "/api/v1/audit/verify", &c).await;
+    let (_, body) = api_post(&app, "/api/v1/audit/verify", &c, Some(&csrf)).await;
     let j: serde_json::Value = serde_json::from_str(&body).expect("json");
     assert_eq!(j["ok"], false);
     assert_eq!(j["firstBrokenId"], id);
-    let (vc, _) = session(&st, "viewer", Role::Viewer).await;
+    let (vc, vcsrf) = session(&st, "viewer", Role::Viewer).await;
+    let (status, _) = api_post(&app, "/api/v1/audit/verify", &vc, Some(&vcsrf)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = get(&app, "/api/v1/audit/verify", &vc).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }

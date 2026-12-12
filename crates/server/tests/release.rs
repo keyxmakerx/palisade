@@ -559,7 +559,8 @@ fn checkouts_do_not_keep_credentials() {
                 .copied()
                 .collect();
             assert!(
-                step.iter().any(|l| l.trim() == "persist-credentials: false"),
+                step.iter()
+                    .any(|l| l.trim() == "persist-credentials: false"),
                 "{}:{}: actions/checkout without persist-credentials: false",
                 p.display(),
                 i + 1

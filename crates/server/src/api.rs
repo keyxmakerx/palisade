@@ -77,7 +77,10 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/v1/schedules/{id}/run", post(agents::run_schedule))
         .route("/api/v1/scans/paths", post(scan_path))
         .route("/api/v1/audit", get(audit))
-        .route("/api/v1/audit/verify", get(audit_verify))
+        .route(
+            "/api/v1/audit/verify",
+            get(audit_last_verify).post(audit_verify),
+        )
         .route("/api/v1/tokens", get(list_tokens).post(create_token))
         .route("/api/v1/tokens/{id}", delete(revoke_token))
         .route("/api/v1/openapi.yaml", get(openapi))
@@ -1110,9 +1113,40 @@ async fn audit(
     }
 }
 
-/// Verify the audit log's hash chain now. Read-only; one check at a time per instance.
-async fn audit_verify(State(st): State<Arc<AppState>>, p: Principal) -> Response {
+fn verification_json(v: &crate::db::audit::Verification) -> Value {
+    json!({
+        "ok": v.ok, "checked": v.checked, "unchecked": v.unchecked,
+        "firstBrokenId": v.first_broken, "reason": v.reason,
+        "headSeq": v.head_seq, "headHash": v.head_hash, "checkedAt": rfc3339(v.at),
+    })
+}
+
+/// The last verification on this instance (background or requested), without running one.
+async fn audit_last_verify(State(st): State<Arc<AppState>>, p: Principal) -> Response {
     if let Err(r) = p.require("audit:read") {
+        return r;
+    }
+    match st.audit.last() {
+        Some(v) => ok(StatusCode::OK, verification_json(&v)),
+        None => err(
+            StatusCode::NOT_FOUND,
+            "not_verified",
+            "No verification has run on this instance yet; POST to this URL to run one.",
+        ),
+    }
+}
+
+/// Verify the audit log's hash chain now (POST: it is audited and takes work). Leaves
+/// the chain untouched; one check at a time per instance.
+async fn audit_verify(
+    State(st): State<Arc<AppState>>,
+    p: Principal,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = p
+        .require("audit:read")
+        .and_then(|()| p.check_csrf(&headers))
+    {
         return r;
     }
     let v = match crate::auditlog::verify_now(&st).await {
@@ -1142,14 +1176,7 @@ async fn audit_verify(State(st): State<Arc<AppState>>, p: Principal) -> Response
             ..Default::default()
         })
         .await;
-    ok(
-        StatusCode::OK,
-        json!({
-            "ok": v.ok, "checked": v.checked, "unchecked": v.unchecked,
-            "firstBrokenId": v.first_broken, "reason": v.reason,
-            "headSeq": v.head_seq, "headHash": v.head_hash, "checkedAt": rfc3339(v.at),
-        }),
-    )
+    ok(StatusCode::OK, verification_json(&v))
 }
 
 // ---- tokens (admin browser session only) ----

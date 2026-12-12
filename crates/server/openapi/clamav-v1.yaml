@@ -291,10 +291,17 @@ paths:
   /audit/verify:
     get:
       tags: [Administration]
-      summary: Admin role OR audit:read token; verify the audit log hash chain now (read-only, audited)
+      summary: Admin role OR audit:read token; the last verification on this instance, without running one
       responses:
         '200': {description: "ok, checked, unchecked, firstBrokenId, reason, headSeq, headHash, checkedAt"}
         '403': {description: Insufficient privilege}
+        '404': {description: No verification has run on this instance yet}
+    post:
+      tags: [Administration]
+      summary: Admin role OR audit:read token; verify the audit log hash chain now (audited; a cookie session needs the CSRF token)
+      responses:
+        '200': {description: "ok, checked, unchecked, firstBrokenId, reason, headSeq, headHash, checkedAt"}
+        '403': {description: Insufficient privilege or CSRF token missing}
         '409': {description: A verification is already running}
   /tokens:
     get:
