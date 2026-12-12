@@ -2,6 +2,7 @@
 
 pub mod admin;
 pub mod agents;
+pub mod apps;
 pub mod canaries;
 pub mod charts;
 pub mod clamdconf;
@@ -92,6 +93,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(quarantine::routes())
         .merge(setup::routes())
         .merge(protect::routes())
+        .merge(apps::routes())
         .route(
             "/{*path}",
             get(asset).layer(tower_http::compression::CompressionLayer::new()),
@@ -162,6 +164,7 @@ impl Nav {
             "integrations" => "Integrations",
             "settings" => "Settings",
             "agents" => "Agents",
+            "apps" => "Apps",
             "tokens" => "API Tokens",
             "audit" => "Audit Log",
             "security" => "Account",

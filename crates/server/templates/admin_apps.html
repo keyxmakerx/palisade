@@ -1,0 +1,60 @@
+{% extends "shell.html" %}
+{% block title %}{{ nav.t("Apps · Palisade") }}{% endblock %}
+{% block content %}
+<div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Apps") }}</h1>
+<p class="page-sub">{{ nav.t("Self-hosted apps (Nextcloud, mailcow, Paperless, anything with a clamd setting) that use Palisade as their clamd. Palisade passes each file on to clamd, gives the app clamd's answer and keeps only the verdict, so you can see that scanning works for every app.") }}</p></div></div>
+{% if let Some(l) = listen %}<div class="callout callout-info mt-3" role="status"><i class="fas fa-plug callout-icon" aria-hidden="true"></i><div class="callout-body">{{ nav.t("Listening for apps on") }} <code>{{ l }}</code>. {{ nav.t("Connections from addresses no app lists are closed. Keep this port on a private network and never publish it to the internet.") }}</div></div>
+{% else %}<div class="callout callout-warn mt-3" role="status"><i class="fas fa-power-off callout-icon" aria-hidden="true"></i><div class="callout-body">{{ nav.t("The listener for apps is off. Set") }} <code>APP_CLAMD_LISTEN=0.0.0.0:3310</code> {{ nav.t("and restart, then point each app at this server on a private network.") }}</div></div>{% endif %}
+{% include "_confirm.html" %}
+<details class="card add-panel mt-3" id="add-app"{% if apps.is_empty() || nav.error.is_some() %} open{% endif %}>
+<summary class="card-head"><h2 class="card-title"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Add app") }}</h2><span class="card-sub">{{ nav.t("An app is known by the addresses it connects from.") }}</span><i class="fas fa-chevron-down add-panel-chevron" aria-hidden="true"></i></summary>
+<div class="card-body">
+{% if can_add %}<form method="post" action="/admin/apps" class="form-stack">
+<input type="hidden" name="_csrf" value="{{ nav.csrf }}">
+<div class="form-grid">
+<div class="field"><label class="form-label" for="pn">{{ nav.t("Name") }}</label><input class="form-control" id="pn" name="name" required maxlength="64" placeholder="Nextcloud" autocomplete="off"></div>
+<div class="field field-wide"><label class="form-label" for="ps">{{ nav.t("Addresses or networks") }}</label><textarea class="form-control" id="ps" name="sources" rows="2" required maxlength="2000" placeholder="172.18.0.0/16" spellcheck="false" aria-describedby="ps-help"></textarea>
+<div class="form-text" id="ps-help">{{ nav.t("One per line: the app container's address, or its Docker network as a CIDR (docker network inspect shows it). At most an IPv4 /8 or IPv6 /32. Everything else is refused.") }}</div></div>
+<div class="field"><label class="form-label" for="pm">{{ nav.t("Largest file (MiB)") }}</label><input class="form-control" type="number" id="pm" name="max_file_mb" required min="1" max="{{ max_stream_mb }}" value="{{ default_mb }}" aria-describedby="pm-help"><div class="form-text" id="pm-help">{{ nav.t("Larger files get clamd's size-limit error, never OK. At most CLAMD_MAX_STREAM_MB.") }}</div></div>
+<div class="field"><label class="form-label" for="pr">{{ nav.t("Requests per minute") }}</label><input class="form-control" type="number" id="pr" name="per_minute" required min="1" max="100000" value="{{ default_per_minute }}"></div>
+<div class="field"><label class="form-label" for="pc">{{ nav.t("Connections at once") }}</label><input class="form-control" type="number" id="pc" name="connections" required min="1" max="{{ max_connections }}" value="{{ default_connections }}"></div>
+</div>
+<label class="form-check"><input class="form-check-input" type="checkbox" name="enabled" value="1" checked> {{ nav.t("enabled") }}</label>
+<div class="form-actions"><button class="btn btn-primary" type="submit"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Add app") }}</button></div>
+</form>
+{% else %}<p class="text-muted mb-0">{{ nav.t("The limit is reached; remove one to add another.") }}</p>{% endif %}
+</div></details>
+<section class="card mt-3">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-cubes" aria-hidden="true"></i> {{ nav.t("Apps") }}</h2>{% if silent_days > 0 %}<p class="card-sub">{{ nav.t("An app silent for more than") }} {{ silent_days }} {{ nav.t("days is flagged.") }}</p>{% endif %}</div>
+{% if apps.is_empty() %}<div class="card-body"><div class="empty-state"><i class="fas fa-cubes empty-state-icon" aria-hidden="true"></i><p class="empty-state-title">{{ nav.t("No apps yet.") }}</p><p class="empty-state-text">{{ nav.t("Add an app above, then set its clamd host to this server and its port to") }} {{ port }}.</p></div></div>
+{% else %}<div class="table-responsive"><table class="table table-sm align-middle ops-table">
+<thead><tr><th>{{ nav.t("App") }}</th><th>{{ nav.t("Last seen") }}</th><th class="text-end">{{ nav.t("24 h") }}</th><th class="text-end">{{ nav.t("7 days") }}</th><th class="text-end">{{ nav.t("Detections") }}</th><th>{{ nav.t("Last verdict") }}</th><th><span class="visually-hidden">{{ nav.t("Actions") }}</span></th></tr></thead>
+<tbody>
+{% for a in apps %}<tr{% if a.detections > 0 %} class="row-danger"{% else if a.silent.is_some() || a.errors > 0 %} class="row-warn"{% endif %}>
+<td><a href="/admin/apps/{{ a.id }}"><strong>{{ a.name }}</strong></a>{% if !a.enabled %} <span class="badge badge-muted">{{ nav.t("off") }}</span>{% endif %}<div class="small text-muted"><code>{{ a.sources }}</code></div></td>
+<td class="small">{% if let Some(d) = a.silent %}<span class="badge badge-warn">{{ nav.t("not seen in") }} {{ d }}</span> {% endif %}{% if a.last_seen.is_empty() %}<span class="text-muted">{{ nav.t("never") }}</span>{% else %}<span class="tabular">{{ a.last_seen }}</span>{% if !a.last_ip.is_empty() %} <span class="text-muted">{{ nav.t("from") }} {{ a.last_ip }}</span>{% endif %}{% endif %}</td>
+<td class="text-end num">{{ a.day }}</td>
+<td class="text-end num">{{ a.week }}{% if a.errors > 0 %} <span class="badge badge-warn">{{ a.errors }} {{ nav.t("failed") }}</span>{% endif %}</td>
+<td class="text-end num">{% if a.detections > 0 %}<span class="badge badge-danger">{{ a.detections }}</span>{% else %}0{% endif %}</td>
+<td class="small">{% if let Some(l) = a.last %}<span class="badge {{ crate::web::apps::verdict_badge(l.0) }}">{{ l.0 }}</span> {% if !l.1.is_empty() %}<span class="sig-text">{{ l.1 }}</span> {% endif %}<span class="text-muted tabular">{{ l.2 }}</span>{% else %}<span class="text-muted">{{ nav.t("no scans yet") }}</span>{% endif %}</td>
+<td><div class="row-actions">
+<a class="btn btn-sm btn-outline-secondary" href="/admin/apps/{{ a.id }}">{{ nav.t("Recent scans") }}</a>
+<details class="edit"><summary class="btn btn-sm btn-outline-secondary"><i class="fas fa-vial" aria-hidden="true"></i> {{ nav.t("EICAR test") }}</summary>
+<div class="edit-form">{% include "_app_test.html" %}</div></details>
+<details class="edit"><summary class="btn btn-sm btn-outline-secondary">{{ nav.t("Edit") }}</summary>
+<form method="post" action="/admin/apps/{{ a.id }}" class="edit-form">
+<input type="hidden" name="_csrf" value="{{ nav.csrf }}">
+<label class="form-label" for="pn-{{ a.id }}">{{ nav.t("Name") }}</label><input class="form-control form-control-sm" id="pn-{{ a.id }}" name="name" required maxlength="64" value="{{ a.name }}" autocomplete="off">
+<label class="form-label mt-2" for="ps-{{ a.id }}">{{ nav.t("Addresses or networks") }}</label><textarea class="form-control form-control-sm" id="ps-{{ a.id }}" name="sources" rows="3" required maxlength="2000" spellcheck="false">{{ a.sources_text }}</textarea>
+<label class="form-label mt-2" for="pm-{{ a.id }}">{{ nav.t("Largest file (MiB)") }}</label><input class="form-control form-control-sm" type="number" id="pm-{{ a.id }}" name="max_file_mb" required min="1" max="{{ max_stream_mb }}" value="{{ a.max_file_mb }}">
+<label class="form-label mt-2" for="pr-{{ a.id }}">{{ nav.t("Requests per minute") }}</label><input class="form-control form-control-sm" type="number" id="pr-{{ a.id }}" name="per_minute" required min="1" max="100000" value="{{ a.per_minute }}">
+<label class="form-label mt-2" for="pc-{{ a.id }}">{{ nav.t("Connections at once") }}</label><input class="form-control form-control-sm" type="number" id="pc-{{ a.id }}" name="connections" required min="1" max="{{ max_connections }}" value="{{ a.connections }}">
+<label class="form-check small mt-2"><input class="form-check-input" type="checkbox" name="enabled" value="1"{% if a.enabled %} checked{% endif %}> {{ nav.t("enabled") }}</label>
+<div class="edit-actions"><button class="btn btn-sm btn-primary" type="submit">{{ nav.t("Save") }}</button></div>
+</form></details>
+<details class="confirm"><summary class="btn btn-sm btn-outline-danger">{{ nav.t("Remove") }}</summary><div class="confirm-box"><p>{{ nav.t("Remove this app and its scan history? Its addresses are refused at once; its detections stay under Detections. This can't be undone.") }}</p><form method="post" action="/admin/apps/{{ a.id }}/delete"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-danger" type="submit">{{ nav.t("Remove app") }}</button></form></div></details>
+</div></td>
+</tr>{% endfor %}
+</tbody></table></div>{% endif %}
+</section>
+{% endblock %}

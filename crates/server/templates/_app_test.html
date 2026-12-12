@@ -1,0 +1,11 @@
+{# The EICAR test for one app `a`: Palisade cannot drive the app, so it says how to test from the app's side. #}
+<p class="small mb-1">{{ nav.t("Palisade cannot drive the app, so test it from the app's side:") }}</p>
+<ol class="small mb-2">
+<li>{{ nav.t("Make the EICAR test file. It is harmless, and every antivirus flags it:") }}
+<div class="code-block"><pre id="eicar-{{ a.id }}"><code>{{ eicar }}</code></pre><button type="button" class="btn btn-sm code-copy" data-copy="eicar-{{ a.id }}"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div></li>
+<li>{{ nav.t("Give it to the app the way its users do: Nextcloud's Files app, a mail with it attached for mailcow, the consume folder for Paperless.") }}</li>
+<li>{{ nav.t("The app should refuse it, and a row with Eicar-Test-Signature should show in its recent scans within seconds. No row means the app does not send its files here.") }}</li>
+</ol>
+<p class="small mb-1">{{ nav.t("To check only the connection, run this where the app runs. It prints PONG:") }}</p>
+<div class="code-block"><pre id="ping-{{ a.id }}"><code>printf 'nPING\n' | nc -w 3 palisade {{ port }}</code></pre><button type="button" class="btn btn-sm code-copy" data-copy="ping-{{ a.id }}"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div>
+<p class="small text-muted mb-0">{{ nav.t("No answer means the address is not listed for this app, the port cannot be reached, or palisade is not this server's name on the app's network.") }}</p>
