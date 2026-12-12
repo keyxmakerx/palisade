@@ -568,6 +568,8 @@ fn check_label(kind: &str) -> &'static str {
         "eicar" => "EICAR self-test",
         "agent" => "Agent",
         "agent_version" => "Agent version",
+        "app" => "App",
+        "updates" => "Pending updates",
         _ => "Last scheduled run",
     }
 }
@@ -1062,5 +1064,31 @@ mod tests {
         assert_eq!(s.json["detections"]["byHost"][0]["count"], 1);
         assert!(s.json["detections"].get("byApp").is_none());
         assert_eq!(s.json["scans"]["filesScanned"], 120);
+    }
+
+    #[test]
+    fn app_and_update_checks_have_their_own_labels() {
+        let mut d = sample();
+        d.checks = vec![
+            CheckLine {
+                kind: "app",
+                subject: "billing".into(),
+                level: "fail",
+                reason: "Refused.".into(),
+            },
+            CheckLine {
+                kind: "updates",
+                subject: "this server".into(),
+                level: "warn",
+                reason: "Old index.".into(),
+            },
+        ];
+        let t = text(&d);
+        assert!(t.contains("- App `billing`: Refused."), "{t}");
+        assert!(
+            t.contains("- Pending updates `this server`: Old index."),
+            "{t}"
+        );
+        assert!(!t.contains("Last scheduled run"), "{t}");
     }
 }

@@ -1058,7 +1058,7 @@ pub fn update_check(
 fn update_checks(i: &Inputs, now: i64, out: &mut Vec<Check>) {
     for u in &i.updates {
         let subject = match u.agent_id {
-            None => String::new(),
+            None => "this server".to_owned(),
             Some(id) => match i
                 .agents
                 .iter()
@@ -2297,6 +2297,9 @@ mod tests {
         let mut server = upd("ok", 0, Some(0), None, Some(1));
         server.agent_id = None;
         i.updates = vec![server];
-        assert_eq!(level(&compute(&i, NOW), "updates:server"), Level::Ok);
+        let c = compute(&i, NOW);
+        assert_eq!(level(&c, "updates:server"), Level::Ok);
+        let row = c.iter().find(|c| c.key == "updates:server").expect("row");
+        assert_eq!(row.subject, "this server");
     }
 }
