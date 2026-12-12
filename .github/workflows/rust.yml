@@ -215,21 +215,6 @@ jobs:
           tags: palisade:scan
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: Build arm64
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          build-args: PALISADE_BINARY=prebuilt
-          platforms: linux/arm64
-          load: true
-          tags: palisade:scan-arm64
-      - name: The arm64 image holds the aarch64 binary that passed its test
-        run: |
-          test "$(docker image inspect --format '{{.Architecture}}' palisade:scan-arm64)" = arm64
-          id="$(docker create --platform linux/arm64 palisade:scan-arm64)"
-          docker cp "$id:/app/palisade" "$RUNNER_TEMP/palisade-arm64"
-          docker rm "$id" >/dev/null
-          cmp "$RUNNER_TEMP/palisade-arm64" dist/palisade-aarch64
       - name: Start the image once (a broken image never reaches a tag)
         run: |
           # A fresh named volume, as docker-compose.yml uses: it must start writable for UID 10001.
@@ -272,6 +257,21 @@ jobs:
           ignore-unfixed: true
           exit-code: '1'
           skip-setup-trivy: true
+      - name: Build arm64
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          build-args: PALISADE_BINARY=prebuilt
+          platforms: linux/arm64
+          load: true
+          tags: palisade:scan-arm64
+      - name: The arm64 image holds the aarch64 binary that passed its test
+        run: |
+          test "$(docker image inspect --format '{{.Architecture}}' palisade:scan-arm64)" = arm64
+          id="$(docker create --platform linux/arm64 palisade:scan-arm64)"
+          docker cp "$id:/app/palisade" "$RUNNER_TEMP/palisade-arm64"
+          docker rm "$id" >/dev/null
+          cmp "$RUNNER_TEMP/palisade-arm64" dist/palisade-aarch64
       - if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
