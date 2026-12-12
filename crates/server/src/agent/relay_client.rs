@@ -32,9 +32,10 @@ pub const CHUNK: usize = 64 * 1024;
 const BUSY_MAX: Duration = Duration::from_secs(super::relay::TIMEOUT.as_secs() + 5 * 60);
 /// Longest wait between two tries at a busy server.
 const BUSY_WAIT_MAX: Duration = Duration::from_secs(30);
-/// An upload cut off before any answer is tried again this many times after a short
-/// wait, before it counts as a broken link: a busy or refusing server may close early.
-const EARLY_MAX: u32 = 3;
+/// An upload cut off before any answer is tried again this many times in a row, after
+/// a short wait, before it counts as a broken link: a busy or refusing server answers
+/// before it reads the file and closes, which can reach us as a reset.
+const EARLY_MAX: u32 = 5;
 /// Entries one path scan keeps; the rest are counted in a note.
 const MAX_ENTRIES: usize = 40_000;
 /// Folders deeper than this below the scanned folder are not walked.
@@ -272,14 +273,15 @@ impl Link {
                 Sent::Done(v) => return Ok(v),
                 Sent::Early if early < EARLY_MAX => {
                     early += 1;
-                    tokio::time::sleep(jitter(Duration::from_secs(2))).await;
+                    tokio::time::sleep(backoff(Duration::from_secs(2), early)).await;
                 }
                 Sent::Early => return Err(link_broke()),
                 Sent::Busy(_) if started.elapsed() > BUSY_MAX => {
                     return Ok(Verdict::Failed(scan::RELAY_BUSY));
                 }
                 Sent::Busy(wait) => {
-                    busy += 1;
+                    // The link works and the server is busy: a cut-off try was most likely that too.
+                    (busy, early) = (busy + 1, 0);
                     tokio::time::sleep(backoff(wait, busy)).await;
                 }
             }
@@ -305,14 +307,15 @@ impl Link {
                 Sent::Done(v) => return Ok(v),
                 Sent::Early if early < EARLY_MAX => {
                     early += 1;
-                    tokio::time::sleep(jitter(Duration::from_secs(2))).await;
+                    tokio::time::sleep(backoff(Duration::from_secs(2), early)).await;
                 }
                 Sent::Early => return Err(link_broke()),
                 Sent::Busy(_) if started.elapsed() > BUSY_MAX => {
                     return Ok(Verdict::Failed(scan::RELAY_BUSY));
                 }
                 Sent::Busy(wait) => {
-                    busy += 1;
+                    // The link works and the server is busy: a cut-off try was most likely that too.
+                    (busy, early) = (busy + 1, 0);
                     tokio::time::sleep(backoff(wait, busy)).await;
                 }
             }
