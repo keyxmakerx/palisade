@@ -26,6 +26,7 @@ pub mod search;
 pub mod session;
 pub mod settings;
 pub mod setup;
+pub mod since;
 pub mod timeline;
 pub mod tokens;
 pub mod ux;
@@ -92,6 +93,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(quarantine::routes())
         .merge(setup::routes())
         .merge(protect::routes())
+        .merge(since::routes())
         .route(
             "/{*path}",
             get(asset).layer(tower_http::compression::CompressionLayer::new()),
@@ -699,6 +701,8 @@ struct DashboardPage {
     health: crate::health::Report,
     /// Admins, while nothing is protected: what "Protect this server" would add.
     protect: Option<protect::Plan>,
+    /// What changed since the user's last visit (full page loads only).
+    since: Option<since::Panel>,
 }
 
 impl DashboardPage {
@@ -1098,6 +1102,12 @@ async fn dashboard(
         }
     }
     let health = crate::health::evaluate(&st).await;
+    // Outside the refreshed region, like the setup banner.
+    let since = if ux::is_refresh(&headers) {
+        None
+    } else {
+        since::panel(&st, &u).await
+    };
     let protect = if u.role.allows(Role::Admin) && !health.protected() {
         Some(protect::plan_server(&st).await)
     } else {
@@ -1130,6 +1140,7 @@ async fn dashboard(
             agents_total: agents.len(),
             health,
             protect,
+            since,
         },
     )
 }

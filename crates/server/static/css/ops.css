@@ -412,3 +412,9 @@ html[data-motion="reduce"] .chart-grow .bar-stack { animation: none; }
 @media (max-width: 700px) {
   .health-item, .protect-panel { padding-left: var(--sp-4); padding-right: var(--sp-4); }
 }
+
+/* ---------- Dashboard: since your last visit ---------- */
+.since-list { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-5); margin: 0; padding: 0; list-style: none; }
+.since-item { display: inline-flex; align-items: center; gap: var(--sp-2); }
+.since-changes { margin: var(--sp-3) 0 0; padding: 0; list-style: none; font-size: var(--fs-sm); color: var(--text-muted); }
+.since-changes > li + li { margin-top: var(--sp-1); }
