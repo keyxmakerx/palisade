@@ -743,7 +743,7 @@ acl_read() { # acl_read DIR: lets uid 10001 read DIR and what is written there l
   setfacl -m u:10001:rx "$1" && setfacl -d -m u:10001:r "$1" && find "$1" -maxdepth 1 -type f -exec setfacl -m u:10001:r {} +
 }
 case "$(getent passwd 10001 | cut -d: -f1)" in
-  ""|palisade) ;;
+  ""|palisade|clamv) ;;  # clamv: hosts set up before the rename
   *) die "uid 10001 belongs to $(getent passwd 10001 | cut -d: -f1) on this host, and the agent runs as 10001. Nothing was changed" ;;
 esac
 TMP=$(mktemp -d)
