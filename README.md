@@ -114,6 +114,7 @@ Each agent scans only its own `SCAN_ROOTS`, and does only what its host allows i
 |---|---|
 | [Configuration](docs/CONFIGURATION.md) | Every setting, plus clamd limits, alerts, CrowdSec, host checks, quarantine, SSO, metrics and the security model |
 | [Agents](docs/AGENTS.md) | Enrollment codes, Docker and bare-metal agents (systemd, OpenRC, no init), distro notes |
+| [Extra signatures](docs/SIGNATURES.md) | Sanesecurity, URLhaus or your own YARA and `.ndb` rules in clamd, with false-positive counts |
 | [Architecture](docs/ARCHITECTURE.md) | How the server, agents, jobs and database fit together |
 | [Security](docs/SECURITY.md) | Sign-in hardening, step-up confirmation and what to do when locked out |
 | [Reverse proxy](docs/REVERSE_PROXY.md) | Running behind Caddy, nginx or Traefik |

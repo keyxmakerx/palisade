@@ -229,6 +229,22 @@ Self-hosted apps (Nextcloud, mailcow, Paperless, Immich, anything with a clamd s
 
 Each app also has its own largest file (never above `CLAMD_MAX_STREAM_MB`), requests per minute and connections at once, set on its row. App scan rows follow `JOB_RETENTION_DAYS`; rows with a detection follow `DETECTION_RETENTION_DAYS`. Prometheus gets `clamav_app_scans_total{app,verdict}`, `clamav_app_scan_bytes_total{app}`, `clamav_app_refused_total{reason}` and `clamav_app_listener_up`; app scans also count in `clamav_scans_total{type="app"}`.
 
+## Extra signatures
+
+Third-party and your own signature sets for clamd (Sanesecurity, URLhaus, `.ndb`, YARA), with false-positive counts per rule. Off until `SIGNATURES_DIR` is set. Setup, including the shared volume and the clamav group: [Extra signatures](SIGNATURES.md).
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SIGNATURES_DIR` | off | clamd's database folder as Palisade sees it (the shared `clamav-db` volume). Palisade writes only `palisade-*` files there |
+| `SIGNATURES_ENDPOINT` | default endpoint | Name of the clamd endpoint that reads `SIGNATURES_DIR`; Palisade reloads it and checks that it loaded the sets |
+| `SIGNATURES_MAX_MB` | `32` | Largest signature file downloaded or uploaded, in MiB (1 to 256) |
+| `SIGNATURES_UPDATE_HOURS` | `24` | Hours between downloads of each URL set (1 to 168); a failed download is tried again after an hour |
+| `SIGNATURES_STALE_DAYS` | `3` | Days a set may fail to update before Protection status warns (1 to 90) |
+| `SIGNATURES_RELOAD_SECS` | `300` | Seconds clamd may take to load a change before Palisade puts the last good sets back (10 to 3600) |
+| `AGENT_SIGNATURES_DIR` | off | On an agent host: its clamd's database folder. The agent then installs the sets enabled on the server. Ignored with `AGENT_RELAY` |
+
+Sets are kept checked in `DATA_DIR/signatures`; the last set clamd confirmed is kept in `DATA_DIR/signatures/good`.
+
 ## Metrics
 
 `METRICS_TOKEN(_FILE)` (16+ characters) enables `/metrics` and `/actuator/prometheus`, read with `Authorization: Bearer <token>`. Without a token both return 404. See `dashboards/prometheus.yml.example`. `docker-compose.full.yml` generates the token into the `palisade-secrets` volume; mount that volume into Prometheus and use the file as its `bearer_token_file`.
