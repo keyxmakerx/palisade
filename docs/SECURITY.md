@@ -93,6 +93,12 @@ An agent host without clamd can send its files to this server's clamd ([how](AGE
 - Caps bound what one agent can cost: file size, files at once per agent and overall, a byte rate per agent, and a lowest upload pace (`RELAY_MIN_KBPS`), so a trickle cannot hold a slot. A cut or oversized upload never yields a verdict. Only clamd being unreachable pauses the endpoint; one agent's file that clamd drops does not.
 - clamd's port 3310 is never exposed: files go agent to Palisade over HTTPS, then Palisade to clamd.
 
+## Signature explainer and VirusTotal links
+
+- Signature names are explained offline, from the name alone; nothing is looked up.
+- A detection's SHA-256 is recorded only when Palisade streamed the file's bytes itself (uploads, relay mode, watched files with non-UTF-8 names), hashed in the same pass as the scan. A hash from an agent is kept only when it is 64 lowercase hex digits.
+- "Look up on VirusTotal" is a plain link to `https://www.virustotal.com/gui/file/<sha256>`, opened with `rel="noopener noreferrer"`. The server never contacts VirusTotal and never uploads a file. Clicking it tells VirusTotal the hash and the viewer's address; the page says so. `HIDE_VIRUSTOTAL_LINKS=true` (or Admin > Settings) removes the link.
+
 ## HTTP and host names
 
 - With `PUBLIC_URL` set, requests for any other host name get 421, which shuts out DNS rebinding. `localhost`, `127.0.0.1` and `[::1]` are always accepted; add other names (say the mesh IP your CLI uses) to `ALLOWED_HOSTS`. Health, metrics and agent routes are exempt.

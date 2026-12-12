@@ -62,6 +62,8 @@ pub struct AppState {
     pub advanced: std::sync::atomic::AtomicBool,
     /// Protection-status "since" times and the health alert debouncer.
     pub health: crate::health::State,
+    /// HIDE_VIRUSTOTAL_LINKS; changes live from Settings.
+    pub hide_vt: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Clone)]
@@ -120,6 +122,7 @@ impl AppState {
             setup_fs: crate::web::setup::FsCache::new(&cfg),
             advanced: std::sync::atomic::AtomicBool::new(cfg.advanced_features),
             health: crate::health::State::new(&cfg),
+            hide_vt: std::sync::atomic::AtomicBool::new(cfg.hide_virustotal_links),
             sealer: crate::auth::sealed::Sealer::new(
                 cfg.secret_key_file
                     .clone()
@@ -159,6 +162,11 @@ impl AppState {
     /// Whether "Advanced features" is on right now.
     pub fn advanced(&self) -> bool {
         self.advanced.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether pages show "Look up on VirusTotal" next to file hashes.
+    pub fn vt_links(&self) -> bool {
+        !self.hide_vt.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// True if the mounted clamd.conf excludes `path` (ExcludePath).

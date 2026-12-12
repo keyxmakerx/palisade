@@ -164,6 +164,9 @@ pub struct Report {
 pub struct Entry {
     pub path: String,
     pub text: String,
+    /// SHA-256 of a detected file whose bytes were streamed (relay); older sides omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -230,6 +233,7 @@ impl Report {
                 .map(|d| Entry {
                     path: d.path,
                     text: d.signature,
+                    sha256: d.sha256,
                 })
                 .collect(),
             errors: r
@@ -238,6 +242,7 @@ impl Report {
                 .map(|e| Entry {
                     path: e.path,
                     text: e.message,
+                    sha256: None,
                 })
                 .collect(),
         }
@@ -273,6 +278,7 @@ impl Report {
                 text: format!(
                     "{dropped} more result line(s) were dropped by the agent; its log has them all."
                 ),
+                sha256: None,
             });
         }
     }
@@ -305,6 +311,8 @@ impl Report {
                 .map(|d| clamd::Detection {
                     path: clean(&d.path, 4096),
                     signature: clean(&d.text, 256),
+                    // Only a well-formed hash is kept: it ends up in a link.
+                    sha256: d.sha256.filter(|h| crate::signature::is_sha256(h)),
                 })
                 .collect(),
             errors,
@@ -323,11 +331,13 @@ mod tests {
             detections: vec![Entry {
                 path: "/d/x".into(),
                 text: "Eicar".into(),
+                sha256: None,
             }],
             errors: (0..50_000)
                 .map(|i| Entry {
                     path: format!("/d/{i}/{}", "p".repeat(400)),
                     text: "Permission denied".into(),
+                    sha256: None,
                 })
                 .collect(),
         };
@@ -349,17 +359,23 @@ mod tests {
             detections: vec![Entry {
                 path: "/d/a\u{1b}[31m".into(),
                 text: "X".repeat(1000),
+                sha256: Some("AB".repeat(32)),
             }],
             errors: (0..MAX_ENTRIES + 5)
                 .map(|i| Entry {
                     path: format!("/d/{i}"),
                     text: "e".into(),
+                    sha256: None,
                 })
                 .collect(),
         }
         .into_report();
         assert_eq!(r.detections[0].path, "/d/a[31m");
         assert_eq!(r.detections[0].signature.len(), 256);
+        assert_eq!(
+            r.detections[0].sha256, None,
+            "only lowercase hex hashes are kept"
+        );
         assert_eq!(r.errors.len(), MAX_ENTRIES + 1);
         assert!(
             r.errors

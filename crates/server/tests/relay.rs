@@ -19,7 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
 
 mod common;
-use common::{EICAR, fake_clamd, fake_clamd_on, free_port};
+use common::{EICAR, EICAR_SHA256, fake_clamd, fake_clamd_on, free_port};
 
 /// An app for one-shot requests. `--tls-self-signed` only marks it as HTTPS; nothing is served.
 async fn app_with(clamd: u16, extra: &[&str]) -> (Router, Arc<AppState>) {
@@ -217,6 +217,8 @@ async fn both_sides_must_opt_in_and_the_link_must_be_https() {
     let (s, b) = call(&app, bytes_req(&tok, EICAR)).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["report"]["detections"][0]["text"], "Eicar-Test-Signature");
+    // The server hashed the bytes it streamed, for the detection's VirusTotal link.
+    assert_eq!(b["report"]["detections"][0]["sha256"], EICAR_SHA256);
     let (s, b) = call(&app, bytes_req(&tok, b"just text")).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(b["report"]["ok"], 1);
@@ -665,6 +667,10 @@ async fn a_relay_agent_scans_paths_controls_and_real_time() {
     assert_eq!(j.verdict.as_deref(), Some(jobs::VIRUS_FOUND), "{j:?}");
     assert_eq!(j.detections.len(), 1, "{:?}", j.detections);
     assert!(j.detections.keys().all(|p| p.ends_with("/sub/eicar.com")));
+    // The hash travels from the server's relay through the agent's report into the detection.
+    let rows = st.db.detections_for_job(&j.id).await.expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].sha256.as_deref(), Some(EICAR_SHA256));
     assert!(
         !j.detections
             .keys()

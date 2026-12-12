@@ -57,6 +57,12 @@
 .badge-lg { min-height: 24px; padding: 2px 10px; font-size: var(--fs-sm); }
 .sig-text { color: var(--danger); font-family: var(--font-mono); font-size: var(--fs-xs); font-weight: 500; overflow-wrap: anywhere; }
 div.sig-text { margin-top: 2px; }
+/* Signature explainer: the name opens a short explanation, the hash and its VirusTotal link. */
+.sig-explain > summary { cursor: pointer; }
+.sig-explain > summary .badge { margin-left: var(--sp-1); }
+.sig-explain-body { margin-top: var(--sp-2); max-width: 60ch; color: var(--text); }
+.sig-explain-text { margin: 0 0 var(--sp-2); }
+.sig-kv { grid-template-columns: minmax(90px, max-content) minmax(0, 1fr); gap: var(--sp-1) var(--sp-3); }
 .badge .live-dot { width: 6px; height: 6px; }
 .row-danger > td:first-child { box-shadow: inset 3px 0 0 var(--danger); }
 .row-warn > td:first-child { box-shadow: inset 3px 0 0 var(--warn); }

@@ -179,6 +179,9 @@ pub struct Detection {
     /// `stream` for INSTREAM, otherwise the path clamd reported.
     pub path: String,
     pub signature: String,
+    /// SHA-256 of the scanned bytes (lowercase hex), filled in by a caller that streamed
+    /// them itself; clamd never sends it.
+    pub sha256: Option<String>,
 }
 
 impl Detection {
@@ -537,6 +540,7 @@ impl Parser {
                 Some((path, sig)) => Item::Hit(Detection {
                     path: path.to_owned(),
                     signature: sig.to_owned(),
+                    sha256: None,
                 }),
                 None => Item::Unknown(item.to_owned()),
             };
@@ -717,7 +721,8 @@ mod tests {
             hit.map(|r| r.detections),
             Some(vec![Detection {
                 path: "stream".into(),
-                signature: "Eicar-Test-Signature".into()
+                signature: "Eicar-Test-Signature".into(),
+                sha256: None,
             }])
         );
         assert!(matches!(

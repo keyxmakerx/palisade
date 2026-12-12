@@ -434,6 +434,8 @@ async fn scan(
     let client = clamd::Client::new(addr, limits);
     let pace = rate(&st.cfg);
     let (mut w, r) = tokio::io::duplex(WINDOW);
+    // The file's hash, for the detection's VirusTotal link; used only when every byte arrived.
+    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
     let feed = async {
         let mut body = body;
         let mut p = Pace::new(min_rate(&st.cfg), len);
@@ -461,6 +463,7 @@ async fn scan(
             p.record(t.elapsed(), data.len() as u64)?;
             last = Instant::now();
             gate.pace(data.len(), pace).await;
+            sha2::Digest::update(&mut hasher, &data);
             sent += data.len() as u64;
             // clamd stopped reading (a limit or an error); its reply says why.
             if w.write_all(&data).await.is_err() {
@@ -507,8 +510,12 @@ async fn scan(
             tracing::warn!(event = "relay.interrupted", agent = %c.agent.name, sent, expected = len, "relayed file was shorter than announced");
             code(StatusCode::BAD_REQUEST, scan::SCAN_FAILED)
         }
-        (Ok(sent), Ok(report)) => {
+        (Ok(sent), Ok(mut report)) => {
             st.runner.health.answered(ep.id);
+            let sha = format!("{:x}", sha2::Digest::finalize(hasher));
+            for d in &mut report.detections {
+                d.sha256 = Some(sha.clone());
+            }
             st.agents.relay.scanned(c.agent.id, sent);
             let found = report
                 .detections

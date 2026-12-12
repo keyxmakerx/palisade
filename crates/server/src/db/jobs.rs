@@ -91,6 +91,8 @@ pub struct Outcome {
     pub error_message: Option<String>,
     pub sha256: Option<String>,
     pub size_bytes: Option<i64>,
+    /// SHA-256 of detected files whose bytes Palisade streamed itself, by path.
+    pub hashes: BTreeMap<String, String>,
 }
 
 /// The stored view of an outcome: at most `MAX_STORED_LINES` detection and
@@ -418,16 +420,27 @@ impl Db {
         .await?;
         // One row per hit, so the dashboard and Detections page need no JSON scans.
         if r.rows_affected() == 1 {
+            // A whole upload is one file: its hash is the job's.
+            let whole = (detections.len() == 1)
+                .then_some(o.sha256.as_deref())
+                .flatten();
             for (path, sigs) in &detections {
+                let sha = o
+                    .hashes
+                    .get(path)
+                    .map(String::as_str)
+                    .or(whole)
+                    .filter(|h| crate::signature::is_sha256(h));
                 for sig in sigs {
                     let sig: String = sig.chars().take(255).collect();
                     sqlx::query(self.sql(
-                        "INSERT INTO detections (job_id, found_at, path, signature, kind, endpoint_id, agent_id) \
-                         SELECT id, ?, ?, ?, kind, endpoint_id, agent_id FROM scan_jobs WHERE id = ?",
+                        "INSERT INTO detections (job_id, found_at, path, signature, kind, endpoint_id, agent_id, sha256) \
+                         SELECT id, ?, ?, ?, kind, endpoint_id, agent_id, ? FROM scan_jobs WHERE id = ?",
                     ))
                     .bind(now)
                     .bind(path)
                     .bind(sig)
+                    .bind(sha)
                     .bind(id)
                     .execute(&mut *tx)
                     .await?;
