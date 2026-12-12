@@ -55,7 +55,11 @@ AGENT_TOKEN_FILE: /app/data/agent_token
 AGENT_SERVER_FINGERPRINT_FILE: /app/data/server_fingerprint
 ```
 
-On first start the agent finds no token, enrolls with the code, writes the token and the fingerprint into its data volume, and carries on. Later starts use the token; delete `enroll-code` once the agent is online. Before the first start, let the container read the code: `sudo chown 10001 enroll-code`.
+On first start the agent finds no token, enrolls with the code, writes the token, the fingerprint and its host id into the folder of `AGENT_TOKEN_FILE` (each at mode 0600, written to a temporary file in that same folder and then renamed), and carries on. Nothing is written anywhere else, so the container stays `read_only: true`. A bind mount works as well as a volume, for example `/opt/palisade-agent/state:/app/data` with the folder owned by 10001.
+
+After enrolling, the agent deletes the code file if it can. A Docker secret is a read-only mount, so there it logs once (`agent.enroll_code_kept`) that you should delete `enroll-code` on the host: a code may have uses left. While the token file exists the agent never reads the code again. If the token file exists but cannot be read, the agent stops with an error instead of enrolling again. Before the first start, let the container read the code: `sudo chown 10001 enroll-code`.
+
+The image runs on `amd64` and `arm64` hosts alike.
 
 The agent waits for the clamav service's healthcheck, which passes once signatures are loaded (a few minutes on the first start). To use a clamd you already run, remove the clamav service and its `depends_on`, and set `CLAMD_ENDPOINT`. That clamd must see the scanned folders by the same paths.
 

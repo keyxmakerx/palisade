@@ -909,6 +909,7 @@ async fn agent_checks_the_pin_before_sending_the_code() {
     let files = palisade::agent::client::EnrollFiles {
         token: srv.dir.join("agent/agent_token"),
         fingerprint: srv.dir.join("agent/server_fingerprint"),
+        fingerprint_mode: 0o644,
     };
     let got =
         palisade::agent::client::enroll_to_files(&plan(&srv.url, made, 1, false), &files, false)
@@ -1058,12 +1059,178 @@ async fn container_enrolls_itself_on_first_start() {
             & 0o777,
         0o600
     );
-    // A restart uses the token; the spent code is not needed again.
-    std::fs::remove_file(&code_file).expect("rm");
+    // The agent deleted the code file it no longer needs; a restart uses the token.
+    assert!(!code_file.exists(), "the used code file is deleted");
     let h = tokio::spawn(palisade::agent::client::run(cli.config));
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!h.is_finished(), "still running with its own token");
     h.abort();
     assert_eq!(t.st.db.list_agents().await.expect("l").len(), 1);
     let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Like `read_only: true` with one writable state folder mounted from the host: everything
+/// the agent keeps lands there at 0600 with no temp files left, the code (in another folder)
+/// is deleted after use, and a code put back later is never read while the token exists.
+#[tokio::test]
+async fn self_enroll_keeps_state_in_the_mounted_folder_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let srv = tls_server().await;
+    let secret = code(&srv.st, 2).await;
+    let made = palisade::db::enrollments::full_code(&secret, Some(&srv.fp));
+    let root = srv.dir.join("container");
+    let state = root.join("opt/palisade-agent/state");
+    let secrets = root.join("run/secrets");
+    std::fs::create_dir_all(&state).expect("state");
+    std::fs::create_dir_all(&secrets).expect("secrets");
+    let code_file = secrets.join("enroll_code");
+    std::fs::write(&code_file, format!("{made}\n")).expect("code");
+    let token_file = state.join("agent_token");
+    let fp_file = state.join("server_fingerprint");
+    let clamd = common::fake_clamd().await;
+    let clamd = format!("tcp://127.0.0.1:{clamd}");
+    let cli = Cli::parse_from([
+        "palisade",
+        "agent",
+        "--listen",
+        "127.0.0.1:0",
+        "--agent-server-url",
+        &srv.url,
+        "--agent-enroll-code-file",
+        code_file.to_str().expect("utf8"),
+        "--agent-token-file",
+        token_file.to_str().expect("utf8"),
+        "--agent-server-fingerprint-file",
+        fp_file.to_str().expect("utf8"),
+        "--clamd-endpoint",
+        &clamd,
+        "--scan-roots",
+        state.to_str().expect("utf8"),
+    ]);
+    let h = tokio::spawn(palisade::agent::client::run(cli.config.clone()));
+    let mut seen = false;
+    for _ in 0..100 {
+        seen = srv
+            .st
+            .db
+            .list_agents()
+            .await
+            .expect("l")
+            .iter()
+            .any(|a| a.last_seen_at.is_some());
+        if seen {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    h.abort();
+    assert!(seen, "enrolled over the pinned TLS and connected");
+    let mut names: Vec<String> = std::fs::read_dir(&state)
+        .expect("ls")
+        .map(|e| e.expect("e").file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["agent_token", "host_id", "server_fingerprint"]);
+    for n in &names {
+        let m = std::fs::metadata(state.join(n))
+            .expect("m")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(m, 0o600, "{n}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&fp_file).expect("fp").trim(),
+        palisade::db::enrollments::normalise_fingerprint(&srv.fp).expect("fp")
+    );
+    assert!(!code_file.exists(), "the used code is deleted");
+    assert_eq!(
+        std::fs::read_dir(&secrets).expect("ls").count(),
+        0,
+        "nothing written next to the code"
+    );
+    assert_eq!(uses_left(&srv.st, &secret).await, 1);
+    // A code that could not be deleted (a read-only mount) is not read again while the token
+    // exists: here it is no longer even a code, and the agent still starts with its token.
+    std::fs::write(&code_file, "not a code\n").expect("code");
+    let h = tokio::spawn(palisade::agent::client::run(cli.config));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!h.is_finished(), "still running with its own token");
+    h.abort();
+    assert_eq!(
+        std::fs::read_to_string(&code_file).expect("kept"),
+        "not a code\n"
+    );
+    assert_eq!(srv.st.db.list_agents().await.expect("l").len(), 1);
+    assert_eq!(uses_left(&srv.st, &secret).await, 1);
+    let _ = std::fs::remove_dir_all(&srv.dir);
+}
+
+/// A token file that exists but cannot be read is not a reason to enroll again.
+#[tokio::test]
+async fn an_unreadable_token_file_does_not_enroll_again() {
+    let t = setup().await;
+    let data = std::env::temp_dir().join(format!("palisade-unreadable-{}", palisade::db::new_id()));
+    // A folder where the token file should be: reading it fails, but not with "not found".
+    let token_file = data.join("agent_token");
+    std::fs::create_dir_all(&token_file).expect("dir");
+    let secret = code(&t.st, 1).await;
+    let code_file = data.join("enroll-code");
+    std::fs::write(&code_file, format!("{secret}\n")).expect("code");
+    let cli = Cli::parse_from([
+        "palisade",
+        "agent",
+        "--agent-server-url",
+        "http://127.0.0.1:9",
+        "--agent-allow-plaintext",
+        "true",
+        "--agent-enroll-code-file",
+        code_file.to_str().expect("utf8"),
+        "--agent-token-file",
+        token_file.to_str().expect("utf8"),
+        "--scan-roots",
+        data.to_str().expect("utf8"),
+    ]);
+    // Without the check it would retry enrolling against the closed port for ever.
+    let e = tokio::time::timeout(
+        Duration::from_secs(10),
+        palisade::agent::client::run(cli.config),
+    )
+    .await
+    .expect("stops at once")
+    .expect_err("refused");
+    assert!(
+        e.to_string().contains("cannot read AGENT_TOKEN_FILE"),
+        "{e}"
+    );
+    assert!(code_file.exists(), "the code is kept");
+    assert_eq!(uses_left(&t.st, &secret).await, 1);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Codes are shell-, YAML- and URL-safe: base64url after the prefix, then "." and hex.
+#[tokio::test]
+async fn codes_use_only_base64url_a_dot_and_hex() {
+    let t = setup().await;
+    let fp = ["AB"; 32].join(":");
+    for _ in 0..50 {
+        let secret = code(&t.st, 1).await;
+        let body = secret.strip_prefix("pal_enroll_").expect("prefix");
+        assert_eq!(body.len(), 43, "256 bits, unpadded");
+        assert!(
+            body.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "{body}"
+        );
+        let full = palisade::db::enrollments::full_code(&secret, Some(&fp));
+        let (s, f) = full.split_once('.').expect("dot");
+        assert_eq!(s, secret);
+        assert_eq!(f.len(), 64);
+        assert!(
+            f.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "{f}"
+        );
+        assert_eq!(full.matches('.').count(), 1);
+    }
 }

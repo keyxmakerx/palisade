@@ -74,6 +74,7 @@ What counts as confirmation: a current authenticator code (if you have one), els
 - Making a code needs an admin who confirmed it is them in the last few minutes, an admin over HTTP Basic, or an API token with the `agents:enroll` scope and no endpoint or path limits.
 - `POST /agent/v1/enroll` needs no login: the code is the credential. It allows 10 attempts a minute per address and 60 overall, answers the same for wrong, expired, used-up and revoked codes, and audits each outcome without the code or the token. A use is spent by one conditional database update, so two hosts can never share the last use.
 - Enrolling the same host again finds its agent. Only `--force` gives it a new token, and only while that agent is offline, so a copied host id cannot take over a running host.
+- A container that enrolled itself deletes its code file, or logs once that it should be deleted (a read-only mount). It never reads the code again while its token file exists, and stops instead of enrolling again when that file exists but cannot be read. The token, pin and host id are written at mode 0600 next to `AGENT_TOKEN_FILE` by a rename, never anywhere else.
 - The agent writes its token to a file with mode 0600, through a temporary file, and prints nothing secret. Commands on the page read the code from a file, never from the command line.
 
 ## HTTP and host names

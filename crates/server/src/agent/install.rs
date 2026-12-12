@@ -96,6 +96,7 @@ async fn enroll_cmd(cfg: &Config, a: &EnrollArgs) -> anyhow::Result<Vec<String>>
             .or_else(|| cfg.agent_server_fingerprint_file.clone())
             .unwrap_or_else(|| token.with_file_name("server_fingerprint")),
         token,
+        fingerprint_mode: 0o644,
     };
     if !a.force && file_has_text(&files.token) {
         anyhow::bail!(
@@ -574,6 +575,7 @@ async fn install_cmd(a: &InstallArgs) -> anyhow::Result<Vec<String>> {
             let files = EnrollFiles {
                 token: token.clone(),
                 fingerprint: under(&a.prefix, &format!("{ETC}/server_fingerprint")),
+                fingerprint_mode: 0o644,
             };
             let plan_e = EnrollPlan {
                 server: a.server.clone(),

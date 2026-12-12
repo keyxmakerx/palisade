@@ -165,7 +165,7 @@ Set these on the agent host. Setup steps, including enrollment codes and hosts w
 | `AGENT_SERVER_FINGERPRINT` | SHA-256 of the server certificate (logged at server start); trust exactly that certificate |
 | `AGENT_SERVER_FINGERPRINT_FILE` | A file holding that SHA-256 instead; wins over `AGENT_SERVER_FINGERPRINT`. Enrollment writes it. A missing file counts as unset |
 | `AGENT_CA_FILE` | Or: a PEM CA bundle for the server certificate |
-| `AGENT_ENROLL_CODE_FILE` | A file with an enrollment code. When `AGENT_TOKEN_FILE` is missing or empty, the agent enrolls on start and writes its token there (mode 0600) |
+| `AGENT_ENROLL_CODE_FILE` | A file with an enrollment code. When `AGENT_TOKEN_FILE` is missing or empty, the agent enrolls on start, writes its token there (mode 0600), then deletes the code file if it can |
 | `AGENT_NAME` | The name asked for when enrolling (default: the code's name, else the host name) |
 | `AGENT_ALLOW_PLAINTEXT` | `true` accepts an `http://` server URL (token and results unencrypted); only for a private VPN or mesh |
 | `AGENT_QUEUE_DIR` | Writable folder that keeps unsent results across agent restarts (default: memory; up to 5,000 items or 64 MB) |

@@ -826,7 +826,7 @@ pub fn host_id(dir: &std::path::Path, machine_id: &std::path::Path) -> anyhow::R
                 .collect::<String>()
         }
     };
-    write_atomic(&file, format!("{id}\n").as_bytes(), 0o644)
+    write_atomic(&file, format!("{id}\n").as_bytes(), 0o600)
         .map_err(|e| anyhow::anyhow!("cannot save the host id in {}: {e}", file.display()))?;
     Ok(id)
 }
@@ -849,6 +849,8 @@ pub fn host_name() -> Option<String> {
 pub struct EnrollFiles {
     pub token: std::path::PathBuf,
     pub fingerprint: std::path::PathBuf,
+    /// 0644 where another user runs the agent (systemd, OpenRC); 0600 in a container.
+    pub fingerprint_mode: u32,
 }
 
 /// Enroll and write the token (0600) and the fingerprint the code pinned. Retries while the
@@ -878,7 +880,12 @@ pub async fn enroll_to_files(
         )
     })?;
     if let Some(fp) = &got.fingerprint {
-        write_atomic(&files.fingerprint, format!("{fp}\n").as_bytes(), 0o644).map_err(|e| {
+        write_atomic(
+            &files.fingerprint,
+            format!("{fp}\n").as_bytes(),
+            files.fingerprint_mode,
+        )
+        .map_err(|e| {
             anyhow::anyhow!(
                 "cannot write the server fingerprint to {}: {e}",
                 files.fingerprint.display()
@@ -902,6 +909,16 @@ async fn self_enroll(cfg: &mut Config) -> anyhow::Result<()> {
     let Some(server) = cfg.agent_server_url.clone() else {
         anyhow::bail!("set AGENT_SERVER_URL to the server's address");
     };
+    // A token file that exists but cannot be read is a permissions problem, not a new host:
+    // enrolling again would spend a use and replace a token that may still be good.
+    if let Err(e) = std::fs::read(&token)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        anyhow::bail!(
+            "cannot read AGENT_TOKEN_FILE {}: {e}; fix its owner (chown 10001:10001) instead of enrolling again",
+            token.display()
+        );
+    }
     let code = read_code(&code_file)?;
     let (_, code_fp) = parse_code(&code).map_err(|e| anyhow::anyhow!("{e}"))?;
     let fingerprint = match (&cfg.agent_server_fingerprint_file, code_fp) {
@@ -943,11 +960,13 @@ async fn self_enroll(cfg: &mut Config) -> anyhow::Result<()> {
         &EnrollFiles {
             token: token.clone(),
             fingerprint: fingerprint.clone(),
+            fingerprint_mode: 0o600,
         },
         true,
     )
     .await?;
-    tracing::info!(event = "agent.enrolled", agent = %got.name, agent_id = got.agent_id, token_file = %token.display(), "enrolled; the code file is no longer needed");
+    tracing::info!(event = "agent.enrolled", agent = %got.name, agent_id = got.agent_id, token_file = %token.display(), "enrolled");
+    forget_code(&code_file);
     if got.fingerprint.is_some() {
         cfg.agent_server_fingerprint_file = Some(fingerprint);
     }
@@ -955,6 +974,25 @@ async fn self_enroll(cfg: &mut Config) -> anyhow::Result<()> {
         tracing::info!(event = "agent.allow_hint", suggested = %a, "the server suggests this AGENT_ALLOW; this host keeps its own setting");
     }
     Ok(())
+}
+
+/// After enrolling the code is never read again while a token exists, so a code with uses
+/// left should not stay on disk: delete it, or say once that it can go (a read-only mount).
+fn forget_code(path: &std::path::Path) -> bool {
+    if path.as_os_str() == "-" {
+        return true;
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => {
+            tracing::info!(event = "agent.enroll_code_deleted", file = %path.display(), "deleted the enrollment code file; it is not needed again");
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => {
+            tracing::warn!(event = "agent.enroll_code_kept", file = %path.display(), "cannot delete the enrollment code file ({e}); delete it on the host (it may have uses left). The agent does not read it again while it has a token");
+            false
+        }
+    }
 }
 
 /// clamd's version string, refreshed at most once a minute.
@@ -1808,6 +1846,24 @@ mod tests {
         );
         assert!(refused_hint(reqwest::StatusCode::FORBIDDEN).contains("disabled"));
         assert!(status_hint(reqwest::StatusCode::NOT_FOUND, &base).contains("/agent/"));
+    }
+
+    #[test]
+    fn a_used_code_file_is_deleted_or_reported() {
+        let dir = std::env::temp_dir().join(format!("palisade-forget-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let f = dir.join("enroll-code");
+        std::fs::write(&f, "pal_enroll_x\n").expect("w");
+        assert!(forget_code(&f));
+        assert!(!f.exists());
+        assert!(forget_code(&f), "already gone is fine");
+        assert!(forget_code(std::path::Path::new("-")), "stdin");
+        // Something that cannot be removed (here a folder; in a container a read-only mount).
+        let stuck = dir.join("stuck");
+        std::fs::create_dir_all(stuck.join("x")).expect("dir");
+        assert!(!forget_code(&stuck));
+        assert!(stuck.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
