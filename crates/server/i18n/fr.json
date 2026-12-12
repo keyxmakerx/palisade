@@ -56,6 +56,7 @@
   "? This can't be undone.": " ? Action irréversible.",
   "A folder inside": "A folder inside",
   "A long passphrase of a few unrelated words is easiest to remember.": "Une longue phrase de passe de quelques mots sans rapport est la plus facile à retenir.",
+  "A new URL with another scheme, host or port removes the stored token, so it never goes to the new address; enter it again here if that receiver needs it.": "Une nouvelle URL avec un autre schéma, hôte ou port supprime le jeton enregistré, afin qu'il n'aille jamais à la nouvelle adresse ; saisissez-le à nouveau ici si ce destinataire en a besoin.",
   "A new folder starts like a new watch: files already there are recorded, not scanned.": "Un nouveau dossier démarre comme une nouvelle surveillance : les fichiers déjà présents sont enregistrés, pas analysés.",
   "A nightly scan of every folder, the EICAR control on each run, and real-time watching of a downloads folder if there is one.": "Une analyse nocturne de chaque dossier, le contrôle EICAR à chaque exécution et la surveillance en temps réel d’un dossier de téléchargements s’il y en a un.",
   "A nightly scan of your important folders is a good start.": "Une analyse nocturne de vos dossiers importants est un bon début.",

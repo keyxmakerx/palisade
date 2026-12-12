@@ -317,6 +317,23 @@ struct DestForm {
     enabled: Option<String>,
 }
 
+/// Audit note (and flash hint) when a URL change dropped the stored token.
+const TOKEN_DROPPED: &str = "token removed (the URL now points elsewhere)";
+
+/// Whether two URLs reach the same receiver: same scheme, host and port.
+/// Anything that does not parse counts as another receiver.
+pub fn same_receiver(a: &str, b: &str) -> bool {
+    match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(a), Ok(b)) => {
+            a.scheme() == b.scheme()
+                && a.host_str().map(str::to_ascii_lowercase)
+                    == b.host_str().map(str::to_ascii_lowercase)
+                && a.port_or_known_default() == b.port_or_known_default()
+        }
+        _ => false,
+    }
+}
+
 fn open_sealed(st: &AppState, sealed: &str, context: &str) -> Result<String, String> {
     st.sealer
         .open(sealed, context)
@@ -356,7 +373,21 @@ async fn checked_row(
         (true, None) => return Err("Enter the URL.".into()),
     };
     let new_token = f.token.trim();
-    let token = if f.clear_token.is_some() {
+    // A stored token belongs to the receiver it was entered for: a new URL that
+    // points elsewhere must not get it unless the admin enters it again.
+    let moved = match old {
+        Some(o) if !new_url.is_empty() && o.token_sealed.is_some() => {
+            match open_sealed(st, &o.url_sealed, &url_context(&o.id)) {
+                Ok(before) => !same_receiver(&before, &url),
+                Err(_) => true,
+            }
+        }
+        _ => false,
+    };
+    let token = if f.clear_token.is_some() || (moved && new_token.is_empty()) {
+        if moved && f.clear_token.is_none() {
+            changes.push(TOKEN_DROPPED);
+        }
         if old.is_some_and(|o| o.token_sealed.is_some()) {
             changes.push("token removed");
         }
@@ -522,11 +553,16 @@ async fn update(
         describe(&row, &changes),
     )
     .await;
+    let note = if changes.contains(&TOKEN_DROPPED) {
+        " Its token was removed because the URL now points to another receiver; enter it again if that one needs it."
+    } else {
+        ""
+    };
     super::ux::back(
         &s,
         PAGE,
         None,
-        Some(format!("Saved {}. The change applies now.", row.name)),
+        Some(format!("Saved {}. The change applies now.{note}", row.name)),
     )
 }
 
@@ -553,4 +589,26 @@ async fn delete(
     crate::webhook::reload(&st).await;
     audit(&st, &me, &info, "ALERT_DEST_DELETE", describe(&old, &[])).await;
     super::ux::back(&s, PAGE, None, Some(format!("Removed {}.", old.name)))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn receivers_differ_by_scheme_host_or_port() {
+        use super::same_receiver;
+        assert!(same_receiver(
+            "https://ntfy.sh/a",
+            "https://NTFY.sh:443/b?x=1"
+        ));
+        assert!(!same_receiver("https://ntfy.sh/a", "http://ntfy.sh/a"));
+        assert!(!same_receiver(
+            "https://ntfy.sh/a",
+            "https://evil.example/a"
+        ));
+        assert!(!same_receiver(
+            "http://10.0.0.1:8080/",
+            "http://10.0.0.1:8081/"
+        ));
+        assert!(!same_receiver("not a url", "not a url"));
+    }
 }

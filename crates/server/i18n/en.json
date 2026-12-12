@@ -56,6 +56,7 @@
   "? This can't be undone.": "? This can't be undone.",
   "A folder inside": "A folder inside",
   "A long passphrase of a few unrelated words is easiest to remember.": "A long passphrase of a few unrelated words is easiest to remember.",
+  "A new URL with another scheme, host or port removes the stored token, so it never goes to the new address; enter it again here if that receiver needs it.": "A new URL with another scheme, host or port removes the stored token, so it never goes to the new address; enter it again here if that receiver needs it.",
   "A new folder starts like a new watch: files already there are recorded, not scanned.": "A new folder starts like a new watch: files already there are recorded, not scanned.",
   "A nightly scan of every folder, the EICAR control on each run, and real-time watching of a downloads folder if there is one.": "A nightly scan of every folder, the EICAR control on each run, and real-time watching of a downloads folder if there is one.",
   "A nightly scan of your important folders is a good start.": "A nightly scan of your important folders is a good start.",

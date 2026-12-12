@@ -318,8 +318,8 @@ async fn admin_adds_edits_tests_and_removes_a_sealed_destination() {
     let (_, body) = next(&mut rx1).await;
     assert_eq!(body["event"], "test");
 
-    // Edit: a new URL applies to the next event; the token is kept.
-    let url2 = format!("http://127.0.0.1:{p2}/second");
+    // Edit: a new URL on the same receiver applies to the next event; the token is kept.
+    let url2 = format!("http://127.0.0.1:{p1}/second");
     let (status, html) = post(
         &app,
         &format!("/admin/integrations/alerts/{}", row.id),
@@ -332,12 +332,44 @@ async fn admin_adds_edits_tests_and_removes_a_sealed_destination() {
     .await;
     assert_eq!(status, StatusCode::OK, "{html}");
     assert!(html.contains("Saved Phone2"));
+    assert!(!html.contains("Its token was removed"));
     st.notifier.notify(health("clamd.down"));
-    assert!(nothing(&mut rx2).await, "health was unticked");
+    assert!(nothing(&mut rx1).await, "health was unticked");
     st.notifier.notify(detection("nas"));
-    let (head, _) = next(&mut rx2).await;
+    let (head, _) = next(&mut rx1).await;
     assert!(head.starts_with("post /second"));
     assert!(head.contains("authorization: bearer"), "token kept");
+
+    // A URL on another receiver (here another port) does not get the stored token.
+    let url3 = format!("http://127.0.0.1:{p2}/third");
+    let (status, html) = post(
+        &app,
+        &format!("/admin/integrations/alerts/{}", row.id),
+        &format!(
+            "_csrf={csrf}&name=Phone2&format=json&url={}&scans=1&clean=1&enabled=1",
+            enc(&url3)
+        ),
+        &c,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(html.contains("Its token was removed"), "{html}");
+    assert!(
+        st.db
+            .alert_dest(&row.id)
+            .await
+            .expect("q")
+            .expect("row")
+            .token_sealed
+            .is_none()
+    );
+    st.notifier.notify(detection("nas"));
+    let (head, _) = next(&mut rx2).await;
+    assert!(head.starts_with("post /third"));
+    assert!(
+        !head.contains("authorization"),
+        "the old token stays behind"
+    );
     assert!(nothing(&mut rx1).await, "old URL no longer used");
 
     // Audit says what changed, never the secrets.
@@ -348,6 +380,7 @@ async fn admin_adds_edits_tests_and_removes_a_sealed_destination() {
         .collect();
     assert!(text.contains("ALERT_DEST_CREATE") && text.contains("ALERT_DEST_UPDATE"));
     assert!(text.contains("URL replaced"));
+    assert!(text.contains("token removed (the URL now points elsewhere)"));
     assert!(text.contains("ALERT_DEST_TEST"));
     assert!(!text.contains(&path) && !text.contains(&token));
 

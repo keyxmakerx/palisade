@@ -56,6 +56,7 @@
   "? This can't be undone.": "? Це не можна скасувати.",
   "A folder inside": "A folder inside",
   "A long passphrase of a few unrelated words is easiest to remember.": "Довгу парольну фразу з кількох не пов’язаних слів найлегше запам’ятати.",
+  "A new URL with another scheme, host or port removes the stored token, so it never goes to the new address; enter it again here if that receiver needs it.": "Нова URL-адреса з іншою схемою, хостом або портом видаляє збережений токен, щоб він ніколи не потрапив на нову адресу; введіть його тут ще раз, якщо він потрібен цьому отримувачу.",
   "A new folder starts like a new watch: files already there are recorded, not scanned.": "Нова папка починається як нове спостереження: наявні файли записуються, а не скануються.",
   "A nightly scan of every folder, the EICAR control on each run, and real-time watching of a downloads folder if there is one.": "Нічне сканування всіх тек, перевірка EICAR під час кожного запуску та стеження в реальному часі за текою завантажень, якщо вона є.",
   "A nightly scan of your important folders is a good start.": "Нічне сканування важливих тек — гарний початок.",

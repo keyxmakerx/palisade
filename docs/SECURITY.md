@@ -105,6 +105,7 @@ An agent host without clamd can send its files to this server's clamd ([how](AGE
 
 - Secrets Palisade must read back (TOTP seeds, alert destination URLs and tokens) are sealed with AES-256-GCM. The key is `DATA_DIR/secret.key` or the file in `SECRET_KEY_FILE` (a Docker secret works), mode 600. A stolen database alone reveals none of them.
 - Each sealed value is bound to its row (a user or destination id), so it cannot be copied to another row.
+- Changing a destination's URL to another scheme, host or port removes its stored token unless a new one is entered, so a token never goes to a receiver it was not entered for.
 - Sealed values are never rendered in a page, logged or written to the audit log. The Integrations page shows "set" and a field to replace the value.
 - Palisade makes a key only when the database holds no sealed values. If the key is missing, unreadable, not a valid key or not the key the stored values were sealed with, it refuses to start. The message names the key file, `DATA_DIR` and the fix. It never makes a new key that would silently lock those values away.
 
