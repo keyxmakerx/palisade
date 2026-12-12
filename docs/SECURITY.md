@@ -80,6 +80,17 @@ What counts as confirmation: a current authenticator code (if you have one), els
 - A container that enrolled itself deletes its code file, or logs once that it should be deleted (a read-only mount). It never reads the code again while its token file exists, and stops instead of enrolling again when that file exists but cannot be read. The token, pin and host id are written at mode 0600 next to `AGENT_TOKEN_FILE` by a rename, never anywhere else.
 - The agent writes its token to a file with mode 0600, through a temporary file, and prints nothing secret. Commands on the page read the code from a file, never from the command line.
 
+## Signed agent jobs
+
+Threat: whoever controls the Palisade server or its database can queue any job for an agent, within that host's `AGENT_ALLOW`. With `AGENT_TRUSTED_KEYS_FILE` set on a host ([how](AGENTS.md#signed-jobs)), its risky jobs (by default timers, baseline, firewall and quarantine) also need an approval signed by a key in that file, and the agent checks it itself.
+
+- Keys, actions and the passkey origin are set on the agent host only. The server learns them to hold jobs, never to decide.
+- An approval names the agent (bound to its token), each job's id, kind and target, a window of at most a day and a nonce. It works once per job, remembered across restarts; a full or unwritable record refuses new approvals.
+- **Passkey approvals** stop a stolen or edited database, a stolen admin session or API token, and server bugs: none of them can produce a signature. They do not stop an attacker who runs code on the server while an admin uses a passkey there, since a passkey cannot show what it signs and any sign-in challenge could hide a job. For hosts where that matters, trust only offline keys.
+- **Offline keys** sign on the approver's own machine, after `palisade sign-job` shows the jobs. A compromised server can then only ask; it cannot approve. Keep the private key off the server.
+- Approver keys show public keys only. Approving needs an admin session and the form token, is audited (`JOB_APPROVE`) and logged by the agent (`agent.approval_accepted`, `agent.approval_refused`). Each approval is checked here the way the agent will check it, but the agent decides.
+- Not covered: plain scans (unless `scan` is added), canary specs, which only touch `CANARY_DIRS`, and jobs the server runs on itself.
+
 ## Relay mode
 
 An agent host without clamd can send its files to this server's clamd ([how](AGENTS.md#agents-without-their-own-clamd-relay-mode)). The server then sees the contents of every file that host scans.

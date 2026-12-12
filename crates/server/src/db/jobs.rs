@@ -52,6 +52,8 @@ pub struct Job {
     pub error_message: Option<String>,
     /// Result lines left out of `detections` and `errors` by the storage cap.
     pub results_omitted: i64,
+    /// A signed approval (JSON) for an agent that runs this kind only with one.
+    pub approval: Option<String>,
 }
 
 impl Job {
@@ -215,6 +217,7 @@ fn from_row(r: &AnyRow) -> Result<Job, DbError> {
         error_code: r.try_get("error_code")?,
         error_message: r.try_get("error_message")?,
         results_omitted: r.try_get("results_omitted")?,
+        approval: r.try_get("approval")?,
     })
 }
 
@@ -223,7 +226,7 @@ macro_rules! select {
         concat!(
             "SELECT id, kind, status, verdict, target, sha256, size_bytes, endpoint_id, schedule_id, agent_id, ",
             "submitted_by, transport, submitted_at, started_at, finished_at, files_scanned, detections_json, ",
-            "errors_json, error_code, error_message, results_omitted FROM scan_jobs ",
+            "errors_json, error_code, error_message, results_omitted, approval FROM scan_jobs ",
             $($tail)+
         )
     };
@@ -469,6 +472,62 @@ impl Db {
             }
         }
         Ok(out)
+    }
+
+    /// Like [`Self::claim_agent_jobs`], leaving queued jobs for which `hold(kind, target,
+    /// approved)` is true where they are (waiting for an approval).
+    pub async fn claim_agent_jobs_where(
+        &self,
+        agent_id: i64,
+        n: i64,
+        hold: impl Fn(&str, &str, bool) -> bool,
+    ) -> Result<Vec<Job>, DbError> {
+        // Held jobs stay queued, so look past them: up to this many.
+        const LOOK: i64 = 500;
+        let rows = sqlx::query(self.sql(
+            "SELECT id, kind, target, approval FROM scan_jobs WHERE status = 'QUEUED' AND agent_id = ? \
+             ORDER BY submitted_at, id LIMIT ?",
+        ))
+        .bind(agent_id)
+        .bind(LOOK.max(n))
+        .fetch_all(self.pool())
+        .await?;
+        let mut out = Vec::new();
+        for r in &rows {
+            if i64::try_from(out.len()).unwrap_or(i64::MAX) >= n {
+                break;
+            }
+            let (id, kind, target): (String, String, String) =
+                (r.try_get("id")?, r.try_get("kind")?, r.try_get("target")?);
+            let approved = r.try_get::<Option<String>, _>("approval")?.is_some();
+            if hold(&kind, &target, approved) {
+                continue;
+            }
+            if self.claim_job(&id).await?
+                && let Some(j) = self.job(&id).await?
+            {
+                out.push(j);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Attach an approval to a queued job of this agent that has none yet; true if it did.
+    pub async fn set_job_approval(
+        &self,
+        id: &str,
+        agent_id: i64,
+        approval: &str,
+    ) -> Result<bool, DbError> {
+        let r = sqlx::query(self.sql(
+            "UPDATE scan_jobs SET approval = ? WHERE id = ? AND agent_id = ? AND status = 'QUEUED' AND approval IS NULL",
+        ))
+        .bind(approval)
+        .bind(id)
+        .bind(agent_id)
+        .execute(self.pool())
+        .await?;
+        Ok(r.rows_affected() == 1)
     }
 
     /// An agent's jobs in `status` (RUNNING or QUEUED).

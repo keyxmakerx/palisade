@@ -1,4 +1,4 @@
-// Passkeys: add one (account page), sign in with one, use one as the second step, or confirm a host check.
+// Passkeys: add one (account page), sign in with one, use one as the second step, confirm a host check, or approve an agent's jobs.
 (function () {
   "use strict";
   function toBytes(s) {
@@ -93,7 +93,38 @@
     if (ok) { ok.textContent = res.message || "Done."; ok.classList.remove("d-none"); ok.scrollIntoView({ block: "nearest" }); }
     if (res.reload) { setTimeout(function () { window.location.reload(); }, btn.hasAttribute("data-item") ? 1200 : 4000); }
   }
+  // Approve an agent's waiting jobs: the challenge is the digest of exactly those jobs.
+  async function approve(btn) {
+    var csrf = btn.getAttribute("data-csrf");
+    var base = "/admin/agents/" + encodeURIComponent(btn.getAttribute("data-approve")) + "/approvals";
+    var opt = await post(base + "/options", { csrf: csrf, jobs: btn.getAttribute("data-jobs") || "" });
+    var pk = opt.publicKey;
+    pk.challenge = toBytes(pk.challenge);
+    pk.allowCredentials = (pk.allowCredentials || []).map(function (c) { return { type: c.type, id: toBytes(c.id) }; });
+    var cred = await navigator.credentials.get({ publicKey: pk });
+    var res = await post(base + "/passkey", {
+      csrf: csrf,
+      handle: opt.handle,
+      id: toB64u(cred.rawId),
+      clientDataJson: toB64u(cred.response.clientDataJSON),
+      authenticatorData: toB64u(cred.response.authenticatorData),
+      signature: toB64u(cred.response.signature)
+    });
+    var ok = document.getElementById("stepup-ok");
+    if (ok) { ok.textContent = res.message || "Done."; ok.classList.remove("d-none"); ok.scrollIntoView({ block: "nearest" }); }
+    if (res.reload) { setTimeout(function () { window.location.reload(); }, 1500); }
+  }
   document.addEventListener("click", function (ev) {
+    var ap = ev.target.closest("[data-approve]");
+    if (ap) {
+      ev.preventDefault();
+      if (!supported()) return;
+      ap.disabled = true;
+      approve(ap).catch(function (e) {
+        showError(e && e.name === "NotAllowedError" ? "Cancelled or timed out." : (e.message || String(e)));
+      }).finally(function () { ap.disabled = false; });
+      return;
+    }
     var up = ev.target.closest("[data-stepup]");
     if (up) {
       ev.preventDefault();

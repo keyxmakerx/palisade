@@ -199,6 +199,9 @@ Set these on the agent host. Setup steps, including enrollment codes and hosts w
 | `AGENT_FIREWALL_PROTECT` | Comma-separated ports a firewall plan may never restrict on this host, besides the SSH port read from `sshd_config`; a plan that does fails with `FIREWALL_PROTECTED`. Set it when the agent cannot read `sshd_config`, or every plan fails with `FIREWALL_NO_SSHD` |
 | `UPDATES_CHECK_MINUTES` | How often this host checks its pending OS updates, read-only (default `60`; `0` turns it off). Also applies to the server itself ([details](AGENTS.md#pending-os-updates)) |
 | `AGENT_RELAY` | `true` for a host without clamd: files are sent over HTTPS to the server's clamd once an admin allows it ([relay mode](AGENTS.md#agents-without-their-own-clamd-relay-mode)); needs an `https://` server URL |
+| `AGENT_TRUSTED_KEYS_FILE` | Approvers' public keys (passkeys and offline Ed25519 keys). With it, risky jobs run only with an approval one of them signed ([signed jobs](AGENTS.md#signed-jobs)). Unset: off |
+| `AGENT_REQUIRE_SIGNED` | Which `AGENT_ALLOW` actions need a signed approval (default `timers,baseline,firewall,quarantine`; add `scan` or `checks` to cover those too). Needs `AGENT_TRUSTED_KEYS_FILE` |
+| `AGENT_APPROVAL_ORIGIN` | The address users open Palisade at, like `https://palisade.example.com`; passkey approvals must come from it. Needed when the keys file lists a passkey |
 
 `UPDATES_SECURITY_WARN_DAYS` (server, default `7`): Coverage and Protection status warn when a host's security updates, or its package index, are older than this many days.
 

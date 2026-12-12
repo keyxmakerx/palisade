@@ -204,6 +204,25 @@ How it works:
 
 What the server learns: the contents of every file the host scans, for as long as the scan takes. Allow relay only for hosts whose files may be seen by this server. See [Security](SECURITY.md#relay-mode).
 
+## Signed jobs
+
+A host can refuse risky jobs unless a person approved them with a key the host itself trusts. Then a compromised server or database alone cannot make the agent move, delete or restore files, change the firewall, accept a baseline or switch timers. It is off by default and set only on the agent host; the server cannot turn it on, off or widen it.
+
+1. Collect the approvers' public keys in one file. **Admin > Agents > Approver keys** shows a line for each admin's passkey. For an offline key, run `palisade sign-job --new-key --key approver.pem` on your own machine: it writes the private key (mode 0600) and prints its line. A key file from `openssl genpkey -algorithm ed25519` works too (`palisade sign-job --public --key FILE` prints its line).
+2. On the agent host, point `AGENT_TRUSTED_KEYS_FILE` at that file. With passkeys in it, also set `AGENT_APPROVAL_ORIGIN` to the address users open Palisade at. `AGENT_REQUIRE_SIGNED` picks the actions (default `timers,baseline,firewall,quarantine`; plain scans stay unsigned unless you add `scan`). Without Docker: `sudo palisade agent install ... --require-signed-jobs approvers --approval-origin https://palisade.example.com`.
+3. The agent logs `agent.signing` with its binding at start. Jobs of those kinds now wait on the server, queued, and **Admin > Agents** links to the agent's **Approvals** page.
+
+On that page an admin approves every waiting job at once:
+
+- **With a passkey.** The challenge is the SHA-256 of the jobs, so the passkey signs exactly them. The browser must be on `AGENT_APPROVAL_ORIGIN`.
+- **With an offline key.** *Prepare payload* shows a payload; run `palisade sign-job --key approver.pem` on your own machine, paste it, read the jobs it lists, type `yes`, and paste the `pal_sig1.` line it prints back into the page. Works without JavaScript.
+
+The agent checks each approval itself: the signature against its own keys, that it names this agent and this job (id, kind and target), the validity window (2 hours, at most a day, 5 minutes of clock difference), user presence and verification, origin and relying party for passkeys, and that it was not used before (remembered in `DATA_DIR/approvals-used` across restarts; a damaged file stops the agent). Anything else fails the job with `AGENT_UNSIGNED`, `AGENT_APPROVAL_REFUSED` or `AGENT_APPROVAL_EXPIRED`, shown on the job and the Agents page, and logged on the host as `agent.approval_refused` with the reason. Jobs nobody approves within a day are dropped.
+
+What is signed is compact JSON with fields in a fixed order: `{"v":1,"agent":BINDING,"jobs":[{"id","kind","target"}],"nbf":SECONDS,"exp":SECONDS,"nonce":BASE64URL}`, prefixed with `palisade job approval v1` and a newline. The binding is a hash of the agent's token hash, so a new token voids approvals not used yet. The agent accepts only this exact encoding.
+
+Old and new sides keep working together: old agents never ask for approvals and get jobs as before. An agent that asks, talking to a server older than this, refuses those jobs and logs `agent.signing_unsupported`.
+
 ## Distribution notes
 
 | Distribution | clamd | Notes |

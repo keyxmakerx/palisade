@@ -30,6 +30,8 @@ pub enum Command {
     HostSetup(HostSetup),
     /// Check the audit log's hash chain in the database (DATABASE_URL or DATA_DIR).
     Audit(AuditArgs),
+    /// Sign a job approval with an offline Ed25519 key, on the approver's own machine.
+    SignJob(SignJobArgs),
 }
 
 #[derive(Debug, Clone, Args)]
@@ -44,6 +46,24 @@ pub enum AuditAction {
     Verify,
     /// After a reported break: start verification again after the newest row (audited).
     Reanchor,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SignJobArgs {
+    /// The private key file (PKCS#8 PEM, mode 0600).
+    #[arg(long)]
+    pub key: std::path::PathBuf,
+    /// Make a new key in --key and print its line for AGENT_TRUSTED_KEYS_FILE.
+    #[arg(long)]
+    pub new_key: bool,
+    /// Print the key's line for AGENT_TRUSTED_KEYS_FILE.
+    #[arg(long)]
+    pub public: bool,
+    /// Sign without asking (the payload is still shown).
+    #[arg(long)]
+    pub yes: bool,
+    /// The payload from the approvals page (default: read from stdin).
+    pub payload: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -131,6 +151,15 @@ pub struct InstallArgs {
     /// Also refresh the package index daily as root (systemd timer or OpenRC cron script), so pending-update checks stay current.
     #[arg(long)]
     pub refresh_updates: bool,
+    /// Run risky jobs only with an approval signed by a key in this file (approvers' public keys).
+    #[arg(long, value_name = "TRUSTED_KEYS_FILE")]
+    pub require_signed_jobs: Option<std::path::PathBuf>,
+    /// With --require-signed-jobs: the address users open Palisade at; needed when it lists passkeys.
+    #[arg(long, requires = "require_signed_jobs")]
+    pub approval_origin: Option<String>,
+    /// With --require-signed-jobs: the AGENT_ALLOW actions that need an approval (default: timers,baseline,firewall,quarantine).
+    #[arg(long, requires = "require_signed_jobs")]
+    pub signed: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -883,6 +912,23 @@ pub struct Config {
         global = true
     )]
     pub agent_relay: bool,
+
+    /// Agent mode: file of approvers' public keys; with it, risky jobs run only with an approval they signed.
+    #[arg(long, env = "AGENT_TRUSTED_KEYS_FILE", global = true)]
+    pub agent_trusted_keys_file: Option<std::path::PathBuf>,
+
+    /// Agent mode: which AGENT_ALLOW actions need a signed approval (default: timers,baseline,firewall,quarantine).
+    #[arg(
+        long,
+        env = "AGENT_REQUIRE_SIGNED",
+        value_delimiter = ',',
+        global = true
+    )]
+    pub agent_require_signed: Vec<String>,
+
+    /// Agent mode: the address users open Palisade at; passkey approvals must come from it.
+    #[arg(long, env = "AGENT_APPROVAL_ORIGIN", global = true)]
+    pub agent_approval_origin: Option<url::Url>,
 
     /// Relay mode: largest file an agent may send, in MiB; larger files are reported as not scanned.
     #[arg(

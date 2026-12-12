@@ -293,6 +293,47 @@ impl Db {
         Ok(r.rows_affected() == 1)
     }
 
+    /// What the agent host said needs a signed approval (its AGENT_TRUSTED_KEYS_FILE), if anything.
+    pub async fn agent_signing(
+        &self,
+        id: i64,
+    ) -> Result<Option<crate::agent::proto::SigningInfo>, DbError> {
+        let v: Option<Option<String>> =
+            sqlx::query_scalar(self.sql("SELECT signing FROM agents WHERE id = ?"))
+                .bind(id)
+                .fetch_optional(self.pool())
+                .await?;
+        Ok(v.flatten().and_then(|s| serde_json::from_str(&s).ok()))
+    }
+
+    /// Store what the agent host says needs an approval; true if it changed.
+    pub async fn set_agent_signing(
+        &self,
+        id: i64,
+        info: Option<&crate::agent::proto::SigningInfo>,
+    ) -> Result<bool, DbError> {
+        let json = info.map(|i| serde_json::to_string(i).unwrap_or_default());
+        if self.agent_signing(id).await?.as_ref() == info {
+            return Ok(false);
+        }
+        let r = sqlx::query(self.sql("UPDATE agents SET signing = ? WHERE id = ?"))
+            .bind(json)
+            .bind(id)
+            .execute(self.pool())
+            .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    /// The stored hash of an agent's token, from which its approval binding is worked out.
+    pub async fn agent_token_hash(&self, id: i64) -> Result<Option<String>, DbError> {
+        Ok(
+            sqlx::query_scalar(self.sql("SELECT token_hash FROM agents WHERE id = ?"))
+                .bind(id)
+                .fetch_optional(self.pool())
+                .await?,
+        )
+    }
+
     /// Let an agent relay files to this server's clamd, or stop it.
     pub async fn set_agent_relay_allowed(&self, id: i64, on: bool) -> Result<bool, DbError> {
         let r = sqlx::query(self.sql("UPDATE agents SET relay_allowed = ? WHERE id = ?"))

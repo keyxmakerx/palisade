@@ -56,6 +56,13 @@ async fn main() -> ExitCode {
             logging::init(&cli.config);
             palisade::auditlog::cli(&cli.config, a.action).await
         }
+        Command::SignJob(a) => match palisade::agent::approval::sign_job_main(&a) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e:#}");
+                ExitCode::FAILURE
+            }
+        },
         Command::Serve => {
             logging::init(&cli.config);
             match app::serve(cli.config).await {

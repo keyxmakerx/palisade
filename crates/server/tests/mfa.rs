@@ -1047,3 +1047,232 @@ async fn language_is_picked_from_the_cookie_or_the_browser() {
     let set = res.headers()[header::SET_COOKIE].to_str().expect("ascii");
     assert!(set.starts_with("palisade_lang=;") && set.contains("Max-Age=0"));
 }
+
+/// Jobs an agent runs only with an approval: signed here with a passkey (challenge = the
+/// payload's digest) or pasted from an offline key; the approver keys page exports public keys.
+#[tokio::test]
+async fn agent_jobs_are_approved_with_a_passkey_or_an_offline_key() {
+    use palisade::agent::approval as ap;
+    let origin = "https://clamav.example.com";
+    let rp = "clamav.example.com";
+    let (app, st) = app(&["--public-url", origin]).await;
+    let res = sign_in(&app).await;
+    let session = pair(&cookies(&res)[0]);
+    let page = text(
+        app.clone()
+            .oneshot(get("/account/security", &session))
+            .await
+            .expect("res"),
+    )
+    .await;
+    let csrf = between(&page, "data-csrf=\"", "\"").to_owned();
+    let (_, opt) = json_of(
+        &app,
+        "/account/passkeys/options",
+        serde_json::json!({"csrf": csrf, "proof": pw()}),
+        &session,
+    )
+    .await;
+    let mut k = SoftKey::new();
+    let (cd, att) = k.register(
+        opt["publicKey"]["challenge"].as_str().expect("c"),
+        origin,
+        rp,
+    );
+    let (code, _) = json_of(
+        &app,
+        "/account/passkeys",
+        serde_json::json!({"csrf": csrf, "handle": opt["handle"], "name": "Desk key", "clientDataJson": b64u(&cd), "attestationObject": b64u(&att)}),
+        &session,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let passkey_line = format!("passkey {} {}", b64u(&k.cred_id), k.public_key());
+
+    // The approver keys page shows the public key in the file's format, nothing more.
+    let page = text(
+        app.clone()
+            .oneshot(get("/admin/agents/approvers", &session))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(
+        page.contains(&format!("{passkey_line} admin/Desk_key")),
+        "{page}"
+    );
+    assert!(ap::parse_trusted(&passkey_line).is_ok());
+
+    // An agent that trusts that passkey and an offline key, with two quarantine steps waiting.
+    let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+        .expect("gen");
+    let offline = ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).expect("key");
+    let (agent, _) = st.db.create_agent("vault", "admin").await.expect("agent");
+    let info = palisade::agent::proto::SigningInfo {
+        kinds: vec!["quarantine".into()],
+        keys: vec![passkey_line.clone(), ap::public_line(&offline, "")],
+        origin: Some(origin.into()),
+    };
+    st.db
+        .set_agent_signing(agent.id, Some(&info))
+        .await
+        .expect("signing");
+    let queue = |target: &'static str| {
+        let st = st.clone();
+        async move {
+            st.db
+                .create_job(palisade::db::jobs::NewJob {
+                    kind: "QUARANTINE",
+                    target,
+                    endpoint_id: None,
+                    schedule_id: None,
+                    agent_id: Some(agent.id),
+                    submitted_by: Some("admin"),
+                    transport: "UI",
+                    running: false,
+                })
+                .await
+                .expect("job")
+        }
+    };
+    let a = queue(r#"{"op":"delete","id":"a1"}"#).await;
+    let b = queue(r#"{"op":"delete","id":"b2"}"#).await;
+    let base = format!("/admin/agents/{}/approvals", agent.id);
+    let page = text(
+        app.clone()
+            .oneshot(get(&base, &session))
+            .await
+            .expect("res"),
+    )
+    .await;
+    let ids = format!("{},{}", a.id, b.id);
+    assert!(page.contains(&format!("data-jobs=\"{ids}\"")), "{page}");
+    let job_page = text(
+        app.clone()
+            .oneshot(get(&format!("/jobs/{}", a.id), &session))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(job_page.contains("Waiting for approval."), "{job_page}");
+
+    // A list that changed since the page was shown is refused.
+    let (code, _) = json_of(
+        &app,
+        &format!("{base}/options"),
+        serde_json::json!({"csrf": csrf, "jobs": format!("{ids},nope")}),
+        &session,
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+
+    // One passkey tap approves both; the agent's own check accepts it for each job.
+    let (code, opt) = json_of(
+        &app,
+        &format!("{base}/options"),
+        serde_json::json!({"csrf": csrf, "jobs": ids}),
+        &session,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{opt}");
+    let (cd, ad, sig) = k.sign(
+        opt["publicKey"]["challenge"].as_str().expect("c"),
+        origin,
+        rp,
+    );
+    let body = serde_json::json!({"csrf": csrf, "handle": opt["handle"], "id": b64u(&k.cred_id),
+        "clientDataJson": b64u(&cd), "authenticatorData": b64u(&ad), "signature": b64u(&sig)});
+    let (code, v) = json_of(&app, &format!("{base}/passkey"), body.clone(), &session).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert!(v["message"].as_str().unwrap_or("").contains("2 job(s)"));
+    let hash = st
+        .db
+        .agent_token_hash(agent.id)
+        .await
+        .expect("q")
+        .expect("hash");
+    let keys = ap::parse_trusted(&info.keys.join("\n")).expect("keys");
+    let o = (origin.to_owned(), rp.to_owned());
+    for j in [&a, &b] {
+        let stored = st.db.job(&j.id).await.expect("q").expect("j");
+        let approval: ap::Approval =
+            serde_json::from_str(stored.approval.as_deref().expect("approved")).expect("json");
+        let r = ap::JobRef {
+            id: j.id.clone(),
+            kind: j.kind.clone(),
+            target: j.target.clone(),
+        };
+        assert!(
+            ap::verify(
+                &approval,
+                &keys,
+                Some(&o),
+                &ap::binding(&hash),
+                &r,
+                ap::now_secs()
+            )
+            .is_ok()
+        );
+    }
+    let (code, _) = json_of(&app, &format!("{base}/passkey"), body, &session).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "an answer works once");
+    assert_eq!(
+        st.db
+            .audit_by_action("JOB_APPROVE", 0)
+            .await
+            .expect("audit")
+            .len(),
+        1
+    );
+
+    // Offline: prepare a payload, sign it elsewhere, paste the line back.
+    let c = queue(r#"{"op":"delete","id":"c3"}"#).await;
+    let res = app
+        .clone()
+        .oneshot(form(
+            &format!("{base}/prepare"),
+            &format!("_csrf={csrf}&jobs={}", c.id),
+            &session,
+        ))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let page = text(res).await;
+    let payload = between(&page, "id=\"approval-payload\" class=\"text-break\">", "<").to_owned();
+    let nonce = between(&page, "name=\"nonce\" value=\"", "\"").to_owned();
+    let (read, bytes) = ap::read_payload(&payload).expect("payload");
+    assert_eq!(read.jobs.len(), 1);
+    assert_eq!(read.jobs[0].id, c.id);
+    let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+        .expect("gen");
+    let stranger = ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).expect("key");
+    let post = |sig: String| {
+        form(
+            &format!("{base}/offline"),
+            &format!("_csrf={csrf}&nonce={nonce}&signature={sig}"),
+            &session,
+        )
+    };
+    let res = app
+        .clone()
+        .oneshot(post(ap::sign(&stranger, &bytes)))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(text(res).await.contains("would refuse"));
+    let res = app
+        .clone()
+        .oneshot(post(ap::sign(&offline, &bytes)))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(text(res).await.contains("1 job(s) approved"));
+    let stored = st.db.job(&c.id).await.expect("q").expect("j");
+    assert!(stored.approval.is_some());
+    let res = app
+        .clone()
+        .oneshot(post(ap::sign(&offline, &bytes)))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST, "used up");
+}

@@ -6,6 +6,7 @@
 //! The agent enforces its own `SCAN_ROOTS`; the server only pre-checks paths
 //! against the roots the agent reported, for a quick answer in the UI.
 
+pub mod approval;
 pub mod client;
 pub mod enroll;
 pub mod install;
@@ -65,6 +66,47 @@ pub struct Hub {
     pub enroll_all: crate::auth::ratelimit::RateLimit,
     /// Relay mode caps and counters.
     pub relay: relay::Relay,
+    /// Approvals being signed: handle (passkey) or nonce (offline key) to what is signed.
+    pub approvals: std::sync::Mutex<std::collections::HashMap<String, PendingApproval>>,
+}
+
+/// A payload handed out for signing, until it is signed or expires.
+#[derive(Debug, Clone)]
+pub struct PendingApproval {
+    pub agent_id: i64,
+    pub user_id: String,
+    pub payload: Vec<u8>,
+    pub expires: i64,
+}
+
+/// Payloads waiting to be signed, from all admins together.
+const MAX_PENDING_APPROVALS: usize = 200;
+
+impl Hub {
+    /// Keep a payload until it is signed; false when too many are waiting.
+    pub fn hold_approval(&self, key: String, p: PendingApproval) -> bool {
+        let Ok(mut g) = self.approvals.lock() else {
+            return false;
+        };
+        let now = now_ms();
+        g.retain(|_, v| v.expires > now);
+        if g.len() >= MAX_PENDING_APPROVALS {
+            return false;
+        }
+        g.insert(key, p);
+        true
+    }
+
+    /// The payload kept under `key`, if it is still valid; `take` removes it.
+    pub fn pending_approval(&self, key: &str, take: bool) -> Option<PendingApproval> {
+        let mut g = self.approvals.lock().ok()?;
+        let p = if take {
+            g.remove(key)?
+        } else {
+            g.get(key)?.clone()
+        };
+        (p.expires > now_ms()).then_some(p)
+    }
 }
 
 /// A refused agent connection, kept in memory for the Agents page.
@@ -106,6 +148,7 @@ impl Default for Hub {
                 Duration::from_secs(60),
             ),
             relay: relay::Relay::default(),
+            approvals: std::sync::Mutex::default(),
         }
     }
 }
@@ -367,6 +410,22 @@ async fn poll(
             tracing::warn!(event = "agent.relay_changed", agent = %c.agent.name, allowed = false, by = "agent", "the host stopped relaying; relay stays off for it until an admin allows it again");
         }
     }
+    let signing = req
+        .signing
+        .clone()
+        .map(proto::SigningInfo::cleaned)
+        .filter(|s| !s.kinds.is_empty());
+    if st
+        .db
+        .set_agent_signing(c.agent.id, signing.as_ref())
+        .await
+        .unwrap_or(false)
+    {
+        let kinds = signing
+            .as_ref()
+            .map_or(String::new(), |s| s.kinds.join(","));
+        tracing::info!(event = "agent.signing", agent = %c.agent.name, kinds = %kinds, "agent changed which jobs it runs only with a signed approval (its AGENT_TRUSTED_KEYS_FILE)");
+    }
     // Relay hosts hear whether they may send files; refused relay work fails here with the reason.
     let secure = relay::secure(&st, &headers);
     let (mut grant, mut blocked) = relay_state(&st, &c.agent, req.relay, secure);
@@ -408,7 +467,7 @@ async fn poll(
     let free = req.free.min(MAX_BATCH);
     let mut jobs = Vec::new();
     if free > 0 {
-        jobs = claim(&st, &c.agent, free, &kinds, blocked).await;
+        jobs = claim(&st, &c.agent, free, &kinds, blocked, signing.as_ref()).await;
         if jobs.is_empty() && req.wait && current {
             let _ = tokio::time::timeout(POLL_HOLD, rx.changed()).await;
             // An admin may have changed relay while we waited.
@@ -417,7 +476,7 @@ async fn poll(
             {
                 (grant, blocked) = relay_state(&st, &a, true, secure);
             }
-            jobs = claim(&st, &c.agent, free, &kinds, blocked).await;
+            jobs = claim(&st, &c.agent, free, &kinds, blocked, signing.as_ref()).await;
             // Canaries may have changed while we waited.
             canaries = st.db.host_canaries(Some(c.agent.id)).await.ok().map(specs);
         }
@@ -430,7 +489,10 @@ async fn poll(
             canaries,
             cancel,
             relay: grant,
-            features: vec![proto::FEATURE_UPDATES.to_owned()],
+            features: vec![
+                proto::FEATURE_UPDATES.to_owned(),
+                approval::FEATURE.to_owned(),
+            ],
         }),
     )
         .into_response()
@@ -489,8 +551,13 @@ async fn claim(
     n: u32,
     kinds: &[String],
     relay_blocked: Option<&'static str>,
+    signing: Option<&proto::SigningInfo>,
 ) -> Vec<Assignment> {
-    let list = match st.db.claim_agent_jobs(a.id, i64::from(n)).await {
+    // Jobs this host runs only with an approval wait here, queued, until someone signs one.
+    let hold = |kind: &str, target: &str, approved: bool| {
+        !approved && signing.is_some_and(|s| approval::needed(s, kind, target))
+    };
+    let list = match st.db.claim_agent_jobs_where(a.id, i64::from(n), hold).await {
         Ok(l) => l,
         Err(e) => {
             tracing::warn!(error = %e, agent = %a.name, "could not claim agent jobs");
@@ -518,11 +585,16 @@ async fn claim(
             .await;
             continue;
         }
-        tracing::info!(event = "agent.job_assigned", agent = %a.name, job_id = %j.id, kind = %j.kind, scan_target = %j.target, "job sent to agent");
+        let approval = j
+            .approval
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<approval::Approval>(s).ok());
+        tracing::info!(event = "agent.job_assigned", agent = %a.name, job_id = %j.id, kind = %j.kind, scan_target = %j.target, approved = approval.is_some(), "job sent to agent");
         out.push(Assignment {
             id: j.id,
             kind: j.kind,
             target: j.target,
+            approval,
         });
     }
     out
@@ -625,6 +697,14 @@ fn note_refusal(st: &AppState, a: &Agent, job: &Job, code: &str) {
         ),
         policy::RATE_LIMITED => format!(
             "Refused a {} job: too many {perm} actions in the last hour; it allows more later.",
+            job.kind
+        ),
+        approval::UNSIGNED => format!(
+            "Refused a {} job without a signed approval: its AGENT_TRUSTED_KEYS_FILE requires one for {perm}.",
+            job.kind
+        ),
+        approval::REFUSED | approval::EXPIRED => format!(
+            "Refused the approval of a {} job; the agent's log (agent.approval_refused) says why.",
             job.kind
         ),
         _ => return,
@@ -803,6 +883,18 @@ fn failure_outcome(f: &Failure, relay: bool) -> jobs::Outcome {
             .unwrap_or(q::FAILED);
             scan::failure(code, q::message(code))
         }
+        approval::UNSIGNED => scan::failure(
+            approval::UNSIGNED,
+            "The agent runs this kind of job only with a signed approval, and none came with it. Run it again and approve it on the agent's Approvals page.",
+        ),
+        approval::REFUSED => scan::failure(
+            approval::REFUSED,
+            "The agent refused the approval: it did not verify against a key the agent trusts, was for another job or agent, or was used already. The agent's log says which. Nothing changed.",
+        ),
+        approval::EXPIRED => scan::failure(
+            approval::EXPIRED,
+            "The approval expired before the agent got the job. Run it again and approve it again. Nothing changed.",
+        ),
         super::agent::policy::REFUSED => scan::failure(
             super::agent::policy::REFUSED,
             "This agent's host does not allow that action; add it to AGENT_ALLOW on the agent.",
@@ -844,6 +936,7 @@ pub async fn monitor(st: &AppState) {
     };
     let now = now_ms();
     for a in list {
+        expire_unapproved(st, &a, now).await;
         let online = is_online(&a, now);
         if !online && st.db.set_agent_online(a.id, false).await.unwrap_or(false) {
             tracing::warn!(event = "agent.offline", agent = %a.name, last_ip = a.last_ip.as_deref().unwrap_or("-"), "agent stopped polling");
@@ -872,6 +965,34 @@ pub async fn monitor(st: &AppState) {
             "The agent was offline for a day; the job expired.",
         )
         .await;
+    }
+}
+
+/// Jobs held for an approval that nobody gave within a day are failed.
+async fn expire_unapproved(st: &AppState, a: &Agent, now: i64) {
+    let Ok(Some(signing)) = st.db.agent_signing(a.id).await else {
+        return;
+    };
+    let Ok(list) = st.db.agent_jobs(a.id, jobs::QUEUED).await else {
+        return;
+    };
+    for j in list.iter().filter(|j| {
+        j.approval.is_none()
+            && now - j.submitted_at > QUEUED_EXPIRE_MS
+            && approval::needed(&signing, &j.kind, &j.target)
+    }) {
+        let o = scan::failure(
+            approval::UNSIGNED,
+            "Nobody approved this job within a day, so it was not sent to the agent.",
+        );
+        if st
+            .db
+            .finish_job_if(&j.id, jobs::QUEUED, &o)
+            .await
+            .unwrap_or(false)
+        {
+            tracing::warn!(event = "scan.failed", job_id = %j.id, agent = %a.name, "job not approved within a day; dropped");
+        }
     }
 }
 

@@ -48,6 +48,7 @@ flowchart LR
 | `reset-admin` | Writes a new admin password to a file and prints only its path |
 | `host-setup` | Run once as root with the host's `/` mounted; installs the fixed systemd units and polkit rule for managed checks and the firewall |
 | `audit verify`, `audit reanchor` | Checks the audit log's hash chain in the database (read-only), or accepts a reported break |
+| `sign-job` | Signs an agent job approval with an offline Ed25519 key, on the approver's own machine ([signed jobs](AGENTS.md#signed-jobs)) |
 
 Every option is a flag or an environment variable (`crates/server/src/config.rs`, clap with `env`). Secrets also take a `*_FILE` form.
 
@@ -124,7 +125,7 @@ Agents are this binary on another host, next to that host's clamd. They exist so
 
 **Protocol.** Versioned JSON (`agent/proto.rs`, currently 2; the server also accepts 1). Each poll carries a heartbeat (version, clamd version, roots, free slots, the job kinds it runs) and gets back jobs plus ids to cancel. A kind the agent does not list fails with `AGENT_UNSUPPORTED`; a protocol the server does not speak gets 426 and shows as "version mismatch" with which side to update.
 
-**Trust.** The agent enforces its own `SCAN_ROOTS` with `realpath`; the server only pre-checks against the roots the agent reported, to answer the UI quickly. What the server may ask for at all (`scan`, `canaries`, `checks`, `timers`, `baseline`, `firewall`, `quarantine`) is set only on the agent host (`AGENT_ALLOW`), and each kind is rate-limited and logged there. Decoy files are written only inside the agent's `CANARY_DIRS`. File contents never leave the agent, only verdicts and metadata. The server limits each agent to 1,200 events a minute, and the result endpoint caps and cleans what it stores.
+**Trust.** The agent enforces its own `SCAN_ROOTS` with `realpath`; the server only pre-checks against the roots the agent reported, to answer the UI quickly. What the server may ask for at all (`scan`, `canaries`, `checks`, `timers`, `baseline`, `firewall`, `quarantine`) is set only on the agent host (`AGENT_ALLOW`), and each kind is rate-limited and logged there. With `AGENT_TRUSTED_KEYS_FILE`, risky kinds also need an approval signed by a key the host trusts (`agent/approval.rs`); the server holds them until an admin signs one. Decoy files are written only inside the agent's `CANARY_DIRS`. File contents never leave the agent, only verdicts and metadata. The server limits each agent to 1,200 events a minute, and the result endpoint caps and cleans what it stores.
 
 **Outages.** Everything the agent sends goes through an ordered outbox (`agent/outbox.rs`) in memory or, with `AGENT_QUEUE_DIR`, one 0600 file per item, bounded at 5,000 items or 64 MB (the oldest is dropped and logged). Reports are trimmed to fit the server's body limit before queuing. Network errors, 401/403/408/426/429 and 503 (the server could not store it) are retried with backoff up to 60 s. Other 4xx answers are final. On the server, an agent is offline after 90 s without a poll. Its running jobs become `AGENT_LOST` after 10 minutes, and queued ones expire after a day.
 
