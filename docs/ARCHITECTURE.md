@@ -154,7 +154,7 @@ These read what the host already produces and feed the Timeline, Coverage page a
 
 ## Image and deployment
 
-A static musl build on `rust:1-alpine`, shipped on `gcr.io/distroless/static-debian12:nonroot`: no shell, no package manager, no libc, no OpenSSL. It runs as UID 10001 in a read-only container with every capability dropped and a memory limit; only `/app/data` is writable. clamd runs in its own container (`clamav/clamav`) or wherever you already have it. Compose files use `:latest`; every build also gets a short commit tag for rollback, and releases add `:X.Y.Z` and `:X.Y`.
+A static musl binary (cross-compiled in CI for amd64 and arm64, or built on `rust:1-alpine` by `docker build .`), shipped on `gcr.io/distroless/static-debian12:nonroot`: no shell, no package manager, no libc, no OpenSSL. It runs as UID 10001 in a read-only container with every capability dropped and a memory limit; only `/app/data` is writable. clamd runs in its own container (`clamav/clamav`) or wherever you already have it. Compose files use `:latest`; every build also gets a short commit tag for rollback, and releases add `:X.Y.Z` and `:X.Y`.
 
 ## clamctl and MCP
 
