@@ -17,6 +17,7 @@ pub mod config;
 pub mod cron;
 pub mod crowdsec;
 pub mod db;
+pub mod digest;
 pub mod falco;
 pub mod firewall;
 pub mod fsevents;
