@@ -411,6 +411,76 @@ async fn digest_content_for_a_seeded_database() {
     );
 }
 
+/// An app's detection as the shared clamd listener stores it: kind APP, the
+/// app's name as the job's target, the endpoint that scanned it.
+async fn app_detection(db: &Db, at: i64, app: &str, sig: &str) {
+    let id = new_id();
+    sqlx::query(db.sql(
+        "INSERT INTO scan_jobs (id, kind, status, verdict, target, endpoint_id, submitted_at, \
+         finished_at, files_scanned) VALUES (?, 'APP', 'FINISHED', 'VIRUS_FOUND', ?, 1, ?, ?, 1)",
+    ))
+    .bind(&id)
+    .bind(app)
+    .bind(at)
+    .bind(at)
+    .execute(db.pool())
+    .await
+    .expect("job");
+    sqlx::query(db.sql(
+        "INSERT INTO detections (job_id, found_at, path, signature, kind, endpoint_id, agent_id) \
+         VALUES (?, ?, ?, ?, 'APP', 1, NULL)",
+    ))
+    .bind(&id)
+    .bind(at)
+    .bind(format!("app:{app}"))
+    .bind(sig)
+    .execute(db.pool())
+    .await
+    .expect("detection");
+}
+
+#[tokio::test]
+async fn digest_counts_app_detections_per_app_not_per_host() {
+    let (_app, st) = app(&[]).await;
+    let db = &st.db;
+    let now = now_ms();
+    job(
+        db,
+        now - DAY,
+        "VIRUS_FOUND",
+        None,
+        None,
+        &[("/data/x.exe", "Win.Test.A")],
+    )
+    .await;
+    app_detection(db, now - DAY, "billing", "Eicar-Signature").await;
+    app_detection(db, now - 2 * DAY, "billing", "Eicar-Signature").await;
+    app_detection(db, now - 3 * DAY, "wiki", "Win.Test.A").await;
+    // Outside the week: not counted.
+    app_detection(db, now - 9 * DAY, "old-app", "Old.Sig").await;
+
+    let row = db.digest_settings().await.expect("row");
+    let settings = palisade::digest::effective(&st.cfg, &row);
+    let d = palisade::digest::build(&st, &settings, now, "manual").await;
+    let j = serde_json::to_value(&d).expect("json");
+    assert_eq!(j["detections"]["total"], 4);
+    let hosts = j["detections"]["byHost"].as_array().expect("hosts");
+    assert_eq!(hosts.len(), 1, "{hosts:?}");
+    assert_eq!(hosts[0]["name"], "default");
+    assert_eq!(hosts[0]["count"], 1);
+    assert_eq!(j["detections"]["byApp"][0]["name"], "billing");
+    assert_eq!(j["detections"]["byApp"][0]["count"], 2);
+    assert_eq!(j["detections"]["byApp"][1]["name"], "wiki");
+    assert_eq!(j["detections"]["byApp"][1]["count"], 1);
+    assert_eq!(j["detections"]["byApp"].as_array().map(Vec::len), Some(2));
+    assert!(d.text.contains("- by host: `default` 1\n"), "{}", d.text);
+    assert!(
+        d.text.contains("- by app: `billing` 2, `wiki` 1"),
+        "{}",
+        d.text
+    );
+}
+
 #[tokio::test]
 async fn send_now_goes_only_to_destinations_with_service_health() {
     let (p1, mut rx1) = receiver().await;

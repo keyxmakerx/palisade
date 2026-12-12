@@ -218,6 +218,57 @@ impl Db {
             .map(|r| Ok((r.try_get("code")?, r.try_get("n")?)))
             .collect()
     }
+
+    /// Detections in [`since`, `until`) per (endpoint, agent), most first,
+    /// leaving out app detections: those are counted per app instead.
+    pub async fn digest_detection_hosts(
+        &self,
+        since: i64,
+        until: i64,
+    ) -> Result<Vec<(Option<i64>, Option<i64>, i64)>, DbError> {
+        let rows = sqlx::query(self.sql(
+            "SELECT endpoint_id, agent_id, COUNT(*) AS n FROM detections \
+             WHERE found_at >= ? AND found_at < ? AND kind <> ? \
+             GROUP BY endpoint_id, agent_id ORDER BY n DESC",
+        ))
+        .bind(since)
+        .bind(until)
+        .bind(crate::appscan::KIND)
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    r.try_get("endpoint_id")?,
+                    r.try_get("agent_id")?,
+                    r.try_get("n")?,
+                ))
+            })
+            .collect()
+    }
+
+    /// App detections in [`since`, `until`) per app (the job's target is the
+    /// app's name), most first.
+    pub async fn digest_detection_apps(
+        &self,
+        since: i64,
+        until: i64,
+    ) -> Result<Vec<(String, i64)>, DbError> {
+        let rows = sqlx::query(self.sql(
+            "SELECT j.target AS app, COUNT(*) AS n FROM detections d \
+             JOIN scan_jobs j ON j.id = d.job_id \
+             WHERE d.found_at >= ? AND d.found_at < ? AND d.kind = ? \
+             GROUP BY j.target ORDER BY n DESC, app",
+        ))
+        .bind(since)
+        .bind(until)
+        .bind(crate::appscan::KIND)
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter()
+            .map(|r| Ok((r.try_get("app")?, r.try_get("n")?)))
+            .collect()
+    }
 }
 
 #[cfg(test)]

@@ -199,9 +199,10 @@ pub struct Scans {
 #[serde(rename_all = "camelCase")]
 pub struct Detections {
     pub total: i64,
-    /// This server's endpoints and each agent, most first.
+    /// This server's endpoints and each agent, most first; app detections are
+    /// counted in `by_app` only.
     pub by_host: Vec<Count>,
-    /// Per application, once verdicts are recorded per app; left out while empty.
+    /// Per app on the shared clamd listener, most first; left out while empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub by_app: Vec<Count>,
     pub top_signatures: Vec<Count>,
@@ -363,7 +364,7 @@ pub async fn build(st: &AppState, settings: &Settings, end: i64, trigger: &'stat
         ..Default::default()
     };
     let by_host = db
-        .detection_sources(&f)
+        .digest_detection_hosts(start, end)
         .await
         .unwrap_or_default()
         .into_iter()
@@ -500,7 +501,13 @@ pub async fn build(st: &AppState, settings: &Settings, end: i64, trigger: &'stat
         detections: Detections {
             total: db.count_detections(&f).await.unwrap_or(0),
             by_host,
-            by_app: Vec::new(),
+            by_app: db
+                .digest_detection_apps(start, end)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(name, count)| Count { name, count })
+                .collect(),
             top_signatures,
         },
         hosts,
