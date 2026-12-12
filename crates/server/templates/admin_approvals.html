@@ -1,0 +1,46 @@
+{% extends "shell.html" %}
+{% block title %}{{ nav.t("Approvals · Palisade") }}{% endblock %}
+{% block content %}
+<p class="back-link"><a href="/admin/agents">{{ nav.t("← Agents") }}</a></p>
+<div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Approvals for") }} {{ name }}</h1>
+<p class="page-sub">{% if kinds.is_empty() %}{{ nav.t("This agent does not ask for approvals.") }}{% else %}{{ nav.t("This host runs these actions only with an approval signed by a key in its AGENT_TRUSTED_KEYS_FILE:") }} <code>{{ kinds }}</code>{% endif %}</p></div></div>
+<div id="passkey-error" class="alert alert-danger d-none" role="alert"></div>
+<div id="stepup-ok" class="alert alert-success d-none" role="status"></div>
+<section class="card" id="waiting">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-signature" aria-hidden="true"></i> {{ nav.t("Waiting for approval") }} <span class="badge badge-muted">{{ jobs.len() }}</span></h2></div>
+{% if jobs.is_empty() %}<div class="card-body"><p class="muted mb-0">{{ nav.t("Nothing is waiting.") }}</p></div>{% else %}
+<div class="table-responsive"><table class="table table-sm align-middle">
+<thead><tr><th>{{ nav.t("Type") }}</th><th>{{ nav.t("What") }}</th><th>{{ nav.t("Submitted") }}</th></tr></thead>
+<tbody>{% for j in jobs %}<tr><td><a href="/jobs/{{ j.id }}"><code>{{ j.kind }}</code></a></td><td class="small"><code class="text-break">{{ j.target }}</code></td><td class="small text-nowrap">{{ j.submitted }} {{ nav.t("by") }} {{ j.by }}</td></tr>{% endfor %}</tbody>
+</table></div>{% endif %}
+</section>
+{% if !jobs.is_empty() %}
+<section class="card mt-3" id="approve-passkey">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Approve with a passkey") }}</h2></div>
+<div class="card-body">
+{% if passkey_why.is_empty() %}<p>{{ nav.t("Your passkey signs every job listed above at once. The agent checks the signature itself before it runs them.") }}</p>
+<button class="btn btn-primary" type="button" data-approve="{{ id }}" data-csrf="{{ nav.csrf }}" data-jobs="{{ job_ids }}"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Approve with passkey") }}</button>
+<p class="small muted mt-2 mb-0">{{ nav.t("Needs JavaScript. Without it, use an offline key below.") }}</p>
+{% else if passkey_why == "no-passkey" %}<p class="muted mb-0">{{ nav.t("This agent trusts no passkey.") }}</p>
+{% else if passkey_why == "not-trusted" %}<p class="muted mb-0">{{ nav.t("None of your passkeys is in this agent's AGENT_TRUSTED_KEYS_FILE. Add its line from Approver keys on the agent host.") }}</p>
+{% else %}<p class="muted mb-0">{{ nav.t("This agent takes passkey approvals made at its AGENT_APPROVAL_ORIGIN only. Open Palisade at that address.") }}</p>{% endif %}
+<p class="small muted mt-2 mb-0">{{ nav.t("A passkey cannot show what it signs. If this server itself might be compromised, approve with an offline key, which shows the jobs on your own machine first.") }}</p>
+</div></section>
+<section class="card mt-3" id="approve-offline">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-file-signature" aria-hidden="true"></i> {{ nav.t("Approve with an offline key") }}</h2></div>
+<div class="card-body">
+{% if let Some(o) = offline %}<ol class="step-list">
+<li>{{ nav.t("Copy this payload:") }}<div class="code-block"><pre><code id="approval-payload" class="text-break">{{ o.payload }}</code></pre><button class="btn btn-sm code-copy" type="button" data-copy="approval-payload"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div></li>
+<li>{{ nav.t("On your own machine run") }} <code class="user-select-all">palisade sign-job --key approver.pem</code>{{ nav.t(", paste the payload, check the jobs it lists and type yes.") }}</li>
+<li><form method="post" action="/admin/agents/{{ id }}/approvals/offline" class="form-stack">
+<input type="hidden" name="_csrf" value="{{ nav.csrf }}"><input type="hidden" name="nonce" value="{{ o.nonce }}">
+<div class="field"><label class="form-label" for="ap-sig">{{ nav.t("Paste the line it printed (pal_sig1.…)") }}</label><textarea class="form-control" id="ap-sig" name="signature" rows="2" required maxlength="400" autocomplete="off" spellcheck="false"></textarea></div>
+<div class="form-actions"><button class="btn btn-primary" type="submit">{{ nav.t("Approve") }}</button></div>
+</form></li></ol>
+{% else if offline_ready %}<form method="post" action="/admin/agents/{{ id }}/approvals/prepare"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><input type="hidden" name="jobs" value="{{ job_ids }}"><p>{{ nav.t("Get a payload for the jobs above, sign it on your own machine, and paste the signature back.") }}</p><button class="btn btn-outline-secondary" type="submit">{{ nav.t("Prepare payload") }}</button></form>
+{% else %}<p class="muted mb-0">{{ nav.t("This agent trusts no offline key.") }}</p>{% endif %}
+</div></section>
+{% endif %}
+<p class="small muted mt-3">{% if !origin.is_empty() %}{{ nav.t("Passkey approvals for this agent must be made at") }} <code>{{ origin }}</code>. {% endif %}<a href="/admin/agents/approvers">{{ nav.t("Approver keys") }}</a>: {{ nav.t("the public keys of admins' passkeys, for AGENT_TRUSTED_KEYS_FILE.") }}</p>
+<script defer src="/js/passkey.js?v={{ crate::web::asset_v() }}"></script>
+{% endblock %}

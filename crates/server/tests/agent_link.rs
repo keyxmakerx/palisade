@@ -439,3 +439,130 @@ async fn job_page_cancels_a_queued_job() {
     let audit = t.st.db.audit_page(0, 10).await.expect("audit");
     assert!(audit.0.iter().any(|a| a.action == "CANCEL_JOB"));
 }
+
+/// Old agents (no `signing`) get risky jobs as before; an agent that asks for approvals gets them
+/// only with one, and hears that this server holds jobs for it.
+#[tokio::test]
+async fn jobs_wait_for_approval_only_for_agents_that_ask() {
+    use palisade::agent::approval as ap;
+    let t = setup().await;
+    let (agent, tok) = t.st.db.create_agent("a1", "admin").await.expect("agent");
+    let bearer = format!("Bearer {tok}");
+    let kinds = ["PATH", "QUARANTINE", "FIREWALL", "HOSTCHECK", "CONTROL"];
+    let mut ask = hello(2, &[], &kinds);
+    ask["free"] = json!(4);
+    let target = r#"{"op":"delete","id":"abc"}"#;
+
+    // An old agent: nothing held, no approval field on the wire.
+    let j = queue(&t.st, "QUARANTINE", target, agent.id).await;
+    let (s, v) = call(&t.app, post("/agent/v1/poll", &bearer, &ask)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["jobs"][0]["id"], json!(j.id), "{v}");
+    assert!(v["jobs"][0].get("approval").is_none(), "{v}");
+    assert!(
+        v["features"]
+            .as_array()
+            .expect("features")
+            .contains(&json!("signed-jobs"))
+    );
+    assert_eq!(t.st.db.agent_signing(agent.id).await.expect("q"), None);
+
+    // An agent that asks: the quarantine step waits; a scan does not.
+    let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+        .expect("gen");
+    let key = ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).expect("key");
+    let line = ap::public_line(&key, "");
+    ask["signing"] = json!({"kinds": ["quarantine", "firewall"], "keys": [line]});
+    ask["running"] = json!([j.id]);
+    let held = queue(&t.st, "QUARANTINE", target, agent.id).await;
+    let scan = queue(&t.st, "PATH", "/data/x", agent.id).await;
+    let (s, v) = call(&t.app, post("/agent/v1/poll", &bearer, &ask)).await;
+    assert_eq!(s, StatusCode::OK);
+    let ids: Vec<&str> = v["jobs"]
+        .as_array()
+        .expect("jobs")
+        .iter()
+        .filter_map(|j| j["id"].as_str())
+        .collect();
+    assert_eq!(ids, [scan.id.as_str()], "{v}");
+    let stored =
+        t.st.db
+            .agent_signing(agent.id)
+            .await
+            .expect("q")
+            .expect("stored");
+    assert_eq!(stored.kinds, ["quarantine", "firewall"]);
+    assert_eq!(
+        t.st.db.job(&held.id).await.expect("q").expect("j").status,
+        jobs::QUEUED
+    );
+
+    // Once approved it goes out with its approval.
+    let hash =
+        t.st.db
+            .agent_token_hash(agent.id)
+            .await
+            .expect("q")
+            .expect("hash");
+    let p = ap::Payload::new(
+        ap::binding(&hash),
+        vec![ap::JobRef {
+            id: held.id.clone(),
+            kind: held.kind.clone(),
+            target: held.target.clone(),
+        }],
+        ap::now_secs(),
+    );
+    let bytes = p.encode();
+    let a = ap::Approval {
+        payload: palisade::auth::webauthn::b64u(&bytes),
+        proof: ap::parse_sig_token(&ap::sign(&key, &bytes)).expect("token"),
+    };
+    let json_a = serde_json::to_string(&a).expect("json");
+    assert!(
+        t.st.db
+            .set_job_approval(&held.id, agent.id, &json_a)
+            .await
+            .expect("set")
+    );
+    assert!(
+        !t.st
+            .db
+            .set_job_approval(&held.id, agent.id, &json_a)
+            .await
+            .expect("set"),
+        "an approval is never replaced"
+    );
+    ask["running"] = json!([j.id, scan.id]);
+    let (_, v) = call(&t.app, post("/agent/v1/poll", &bearer, &ask)).await;
+    assert_eq!(v["jobs"][0]["id"], json!(held.id), "{v}");
+    let got: ap::Approval =
+        serde_json::from_value(v["jobs"][0]["approval"].clone()).expect("approval");
+    assert_eq!(got, a);
+
+    // The agent's refusal is shown with what to do.
+    let uri = format!("/agent/v1/jobs/{}/result", held.id);
+    let (s, _) = call(
+        &t.app,
+        post(
+            &uri,
+            &bearer,
+            &json!({"failure": {"code": "AGENT_UNSIGNED"}}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let done = t.st.db.job(&held.id).await.expect("q").expect("j");
+    assert_eq!(done.error_code.as_deref(), Some("AGENT_UNSIGNED"));
+    assert!(
+        done.error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("signed approval")
+    );
+
+    // An agent that stops asking is forgotten.
+    ask.as_object_mut().expect("obj").remove("signing");
+    call(&t.app, post("/agent/v1/poll", &bearer, &ask)).await;
+    assert_eq!(t.st.db.agent_signing(agent.id).await.expect("q"), None);
+}

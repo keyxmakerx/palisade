@@ -1080,3 +1080,177 @@ async fn pending_updates_ride_on_the_heartbeat_without_breaking_old_peers() {
     srv.st.db.delete_agent(agent.id).await.expect("delete");
     assert!(srv.st.db.list_updates().await.expect("list").is_empty());
 }
+
+/// An approval for `jobs` on the agent holding `token`, signed with `key`.
+fn approve(
+    key: &ring::signature::Ed25519KeyPair,
+    token_hash: &str,
+    jobs: &[&Job],
+    nbf: i64,
+    exp: i64,
+) -> String {
+    use palisade::agent::approval as ap;
+    let mut p = ap::Payload::new(
+        ap::binding(token_hash),
+        jobs.iter()
+            .map(|j| ap::JobRef {
+                id: j.id.clone(),
+                kind: j.kind.clone(),
+                target: j.target.clone(),
+            })
+            .collect(),
+        nbf,
+    );
+    p.exp = exp;
+    let bytes = p.encode();
+    let a = ap::Approval {
+        payload: palisade::auth::webauthn::b64u(&bytes),
+        proof: ap::parse_sig_token(&ap::sign(key, &bytes)).expect("token"),
+    };
+    serde_json::to_string(&a).expect("json")
+}
+
+fn ed25519() -> ring::signature::Ed25519KeyPair {
+    let doc = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+        .expect("gen");
+    ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).expect("key")
+}
+
+/// A host with AGENT_TRUSTED_KEYS_FILE: risky jobs wait on the server until approved, and the
+/// agent runs them only with a valid approval of its own trusted key; plain scans are unaffected.
+#[tokio::test]
+async fn signed_jobs_wait_for_an_approval_the_agent_checks() {
+    use palisade::agent::approval as ap;
+    let srv = server().await;
+    let clamd = fake_clamd().await;
+    let base = std::env::temp_dir().join(format!("palisade-signed-{}", palisade::db::new_id()));
+    let root = base.join("root");
+    let data = base.join("data");
+    std::fs::create_dir_all(&root).expect("mkdir");
+    std::fs::create_dir_all(&data).expect("mkdir");
+    let key = ed25519();
+    let keys = base.join("trusted_keys");
+    std::fs::write(&keys, format!("{}\n", ap::public_line(&key, "test"))).expect("keys");
+    let (agent, token) = srv
+        .st
+        .db
+        .create_agent("signed-1", "admin")
+        .await
+        .expect("agent");
+    let hash = srv
+        .st
+        .db
+        .agent_token_hash(agent.id)
+        .await
+        .expect("q")
+        .expect("hash");
+    assert_eq!(ap::binding(&hash), ap::binding_for_token(&token));
+    let cli = agent_cli_with(
+        &srv.url,
+        &token,
+        clamd,
+        root.to_str().expect("utf8"),
+        &[
+            "--agent-allow",
+            "scan,quarantine",
+            "--agent-trusted-keys-file",
+            keys.to_str().expect("utf8"),
+            "--data-dir",
+            data.to_str().expect("utf8"),
+        ],
+    );
+    let handle = tokio::spawn(palisade::agent::client::run(cli.config));
+    let mut signing = None;
+    for _ in 0..100 {
+        signing = srv.st.db.agent_signing(agent.id).await.expect("q");
+        if signing.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let signing = signing.expect("the agent reported what it needs approvals for");
+    assert_eq!(
+        signing.kinds,
+        ["timers", "baseline", "firewall", "quarantine"]
+    );
+    assert_eq!(signing.keys.len(), 1);
+
+    // A plain scan needs no approval.
+    let scan = queue(&srv.st, "PATH", root.to_str().expect("utf8"), agent.id).await;
+    let scan = wait_done(&srv.st, &scan.id).await;
+    assert!(
+        scan.error_code.is_none() && scan.files_scanned > 0,
+        "{scan:?}"
+    );
+
+    // A quarantine step waits, queued, until someone approves it.
+    let target = r#"{"op":"delete","id":"abc"}"#;
+    let held = queue(&srv.st, "QUARANTINE", target, agent.id).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let still = srv.st.db.job(&held.id).await.expect("q").expect("job");
+    assert_eq!(still.status, jobs::QUEUED);
+    assert!(palisade::web::approvals::held(&srv.st, &still).await);
+
+    // Signed by a key the agent does not trust: refused there, and said so here.
+    let now = ap::now_secs();
+    let stranger = approve(&ed25519(), &hash, &[&held], now, now + 600);
+    assert!(
+        srv.st
+            .db
+            .set_job_approval(&held.id, agent.id, &stranger)
+            .await
+            .expect("set")
+    );
+    srv.st.agents.poke();
+    let j = wait_done(&srv.st, &held.id).await;
+    assert_eq!(j.error_code.as_deref(), Some(ap::REFUSED), "{j:?}");
+    let (_, what) = srv.st.agents.last_problem(agent.id).expect("problem");
+    assert!(what.contains("agent.approval_refused"), "{what}");
+
+    // The trusted key: it runs (and fails only for its own reason: no quarantine here).
+    let good = queue(&srv.st, "QUARANTINE", target, agent.id).await;
+    let approval = approve(&key, &hash, &[&good], now, now + 600);
+    srv.st
+        .db
+        .set_job_approval(&good.id, agent.id, &approval)
+        .await
+        .expect("set");
+    srv.st.agents.poke();
+    let j = wait_done(&srv.st, &good.id).await;
+    let code = j.error_code.clone().unwrap_or_default();
+    assert!(code.starts_with("QUARANTINE_"), "{j:?}");
+
+    // That approval does not cover another job with the same target.
+    let other = queue(&srv.st, "QUARANTINE", target, agent.id).await;
+    srv.st
+        .db
+        .set_job_approval(&other.id, agent.id, &approval)
+        .await
+        .expect("set");
+    srv.st.agents.poke();
+    let j = wait_done(&srv.st, &other.id).await;
+    assert_eq!(j.error_code.as_deref(), Some(ap::REFUSED), "{j:?}");
+
+    // Expired approvals are refused with their own reason.
+    let late = queue(&srv.st, "QUARANTINE", target, agent.id).await;
+    let old = approve(&key, &hash, &[&late], now - 10 * 3600, now - 9 * 3600);
+    srv.st
+        .db
+        .set_job_approval(&late.id, agent.id, &old)
+        .await
+        .expect("set");
+    srv.st.agents.poke();
+    let j = wait_done(&srv.st, &late.id).await;
+    assert_eq!(j.error_code.as_deref(), Some(ap::EXPIRED), "{j:?}");
+    assert!(
+        j.error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("approve it again")
+    );
+    // The agent remembers what it used.
+    let used = std::fs::read_to_string(data.join(ap::USED_FILE)).expect("used file");
+    assert_eq!(used.lines().count(), 1);
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&base);
+}

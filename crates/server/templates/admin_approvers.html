@@ -1,0 +1,15 @@
+{% extends "shell.html" %}
+{% block title %}{{ nav.t("Approver keys · Palisade") }}{% endblock %}
+{% block content %}
+<p class="back-link"><a href="/admin/agents">{{ nav.t("← Agents") }}</a></p>
+<div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Approver keys") }}</h1>
+<p class="page-sub">{{ nav.t("Public keys of admins' passkeys. Put the lines of the people who may approve risky jobs into AGENT_TRUSTED_KEYS_FILE on each agent host; that host then runs those jobs only with an approval one of them signed. These are public keys only: nothing here lets anyone sign.") }}</p></div></div>
+<section class="card">
+{% if keys.is_empty() %}<div class="card-body"><p class="muted mb-0">{{ nav.t("No admin has a passkey yet. Add one under Account.") }}</p></div>{% else %}
+<div class="table-responsive"><table class="table table-sm align-middle">
+<thead><tr><th>{{ nav.t("User") }}</th><th>{{ nav.t("Passkey") }}</th><th>{{ nav.t("Line for AGENT_TRUSTED_KEYS_FILE") }}</th><th>{{ nav.t("Trusted by") }}</th></tr></thead>
+<tbody>{% for k in keys %}<tr><td class="small">{{ k.user }}</td><td class="small">{{ k.name }}</td><td><div class="code-block"><pre><code id="approver-{{ loop.index }}" class="text-break">{{ k.line }}</code></pre><button class="btn btn-sm code-copy" type="button" data-copy="approver-{{ loop.index }}"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div></td><td class="small">{% if k.agents.is_empty() %}<span class="muted">{{ nav.t("no agent yet") }}</span>{% else %}{{ k.agents }}{% endif %}</td></tr>{% endfor %}</tbody>
+</table></div>{% endif %}
+</section>
+<p class="small muted mt-3">{{ nav.t("For an offline key, run") }} <code class="user-select-all">palisade sign-job --new-key --key approver.pem</code> {{ nav.t("on your own machine; it prints the line to add.") }}</p>
+{% endblock %}

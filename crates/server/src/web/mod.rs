@@ -2,6 +2,7 @@
 
 pub mod admin;
 pub mod agents;
+pub mod approvals;
 pub mod apps;
 pub mod canaries;
 pub mod charts;
@@ -96,6 +97,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(protect::routes())
         .merge(apps::routes())
         .merge(since::routes())
+        .merge(approvals::routes())
         .route(
             "/{*path}",
             get(asset).layer(tower_http::compression::CompressionLayer::new()),
