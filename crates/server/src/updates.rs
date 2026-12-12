@@ -414,8 +414,74 @@ pub struct Output {
     pub stderr: String,
 }
 
+/// The package manager's process group (Linux), killed as a whole when it is
+/// dropped: on a timeout, when the check is cancelled, and for helpers it left
+/// running after it exited.
+struct Group(Option<u32>);
+
+impl Group {
+    fn kill(&mut self) {
+        let Some(pid) = self.0.take() else { return };
+        #[cfg(target_os = "linux")]
+        // Never 0 or 1: kill(0) and kill(-1) reach far more than this group.
+        if let Some(pid) = i32::try_from(pid)
+            .ok()
+            .filter(|p| *p > 1)
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = pid;
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Start `cmd` from a short-lived thread whose ambient capabilities are cleared
+/// first (capabilities are per thread, and a child inherits its parent thread's):
+/// a relay agent's `CAP_DAC_READ_SEARCH` never reaches the package manager. Only
+/// the ambient set is touched: `capset` is in the units' forbidden `@privileged`
+/// system calls, and with `NoNewPrivileges` and no ambient set a child gets no
+/// capabilities anyway. Fails closed if they cannot be cleared.
+#[cfg(target_os = "linux")]
+async fn spawn(mut cmd: tokio::process::Command) -> std::io::Result<tokio::process::Child> {
+    let rt = tokio::runtime::Handle::current();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("palisade-updates".into())
+        .spawn(move || {
+            let _rt = rt.enter();
+            let r = match rustix::thread::clear_ambient_capability_set() {
+                // EINVAL: a kernel before 4.3, which has no ambient capabilities.
+                Ok(()) | Err(rustix::io::Errno::INVAL) => cmd.spawn(),
+                Err(e) => Err(std::io::Error::other(format!(
+                    "could not drop capabilities first: {e}"
+                ))),
+            };
+            // The check was cancelled meanwhile: stop what was started.
+            if let Err(Ok(child)) = tx.send(r) {
+                drop(Group(child.id()));
+            }
+        })?;
+    rx.await
+        .map_err(|_| std::io::Error::other("the starting thread stopped"))?
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn spawn(mut cmd: tokio::process::Command) -> std::io::Result<tokio::process::Child> {
+    cmd.spawn()
+}
+
 /// Run `bin` with `args`: no shell, empty environment but `LANG=C` and a fixed `PATH`,
-/// no input, killed after `timeout`. Output over `cap` bytes is an error.
+/// no input, from `/`, killed after `timeout`. Output over `cap` bytes is an error.
+/// On Linux it runs in its own process group with no ambient capabilities, as the
+/// first process the kernel kills when memory runs out (the agent unit's MemoryMax),
+/// and the whole group is killed when it times out or the check is dropped.
 pub async fn run(
     bin: &Path,
     args: &[&str],
@@ -429,26 +495,40 @@ pub async fn run(
         .env("LANG", "C")
         .env("LC_ALL", "C")
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .current_dir("/")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(target_os = "linux")]
+    cmd.process_group(0);
     let name = bin
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut child = cmd
-        .spawn()
+    let mut child = spawn(cmd)
+        .await
         .map_err(|e| format!("could not start {name}: {e}"))?;
+    // Declared after `child`, so it is dropped (and the group killed) first.
+    let mut group = Group(child.id());
+    #[cfg(target_os = "linux")]
+    if let Some(pid) = child.id() {
+        // Raising it needs no privilege; if it fails, the check still runs.
+        let _ = std::fs::write(format!("/proc/{pid}/oom_score_adj"), "1000");
+    }
     let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
         return Err(format!("could not read {name}'s output"));
     };
-    // stderr: keep 64 KiB, then keep draining so a chatty command never blocks on a full pipe.
+    // stderr: keep 64 KiB, then keep draining so a chatty command never blocks on a
+    // full pipe; never longer than the command may run.
     let errs = tokio::spawn(async move {
         let mut e = Vec::new();
-        let mut head = err.take(64 * 1024);
-        let _ = head.read_to_end(&mut e).await;
-        let _ = tokio::io::copy(&mut head.into_inner(), &mut tokio::io::sink()).await;
+        let _ = tokio::time::timeout(timeout, async {
+            let mut head = err.take(64 * 1024);
+            let _ = head.read_to_end(&mut e).await;
+            let _ = tokio::io::copy(&mut head.into_inner(), &mut tokio::io::sink()).await;
+        })
+        .await;
         e
     });
     let work = async {
@@ -462,6 +542,8 @@ pub async fn run(
             return Err(format!("{name} printed more than {} KiB", cap / 1024));
         }
         let status = child.wait().await.map_err(|e| e.to_string())?;
+        // Helpers it left behind would hold stderr open.
+        group.kill();
         let e = tokio::time::timeout(Duration::from_secs(5), errs)
             .await
             .ok()

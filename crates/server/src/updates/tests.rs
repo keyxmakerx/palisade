@@ -599,3 +599,148 @@ async fn as_root_no_package_manager_is_started() {
     );
     assert_eq!(s.pending, 2);
 }
+
+/// True once `pid` has ended (gone, or a zombie waiting for its new parent).
+#[cfg(target_os = "linux")]
+fn ended(pid: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |s| {
+        s.rsplit(')')
+            .next()
+            .is_some_and(|t| t.trim_start().starts_with('Z'))
+    })
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_ended(pid: &str) -> bool {
+    for _ in 0..50 {
+        if ended(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// `sh -c script` through `run`, where the script writes a background helper's pid
+/// to the returned file.
+#[cfg(target_os = "linux")]
+fn helper_script(tag: &str, rest: &str) -> (String, PathBuf) {
+    let pidf = tmp(tag).join("pid");
+    (
+        format!(
+            "sleep 30 >/dev/null 2>&1 & echo $! > {}; {rest}",
+            pidf.display()
+        ),
+        pidf,
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_package_manager_runs_alone_without_capabilities_and_dies_first() {
+    use rustix::thread::{
+        CapabilitySet, capabilities, configure_capability_in_ambient_set, set_capabilities,
+    };
+    if !Path::new("/bin/sh").exists() {
+        return;
+    }
+    // Where it can (as root), give this thread an ambient capability, as a relay
+    // unit gives the agent CAP_DAC_READ_SEARCH.
+    let before = capabilities(None).ok();
+    let raised = before.is_some_and(|mut c| {
+        c.inheritable |= CapabilitySet::DAC_READ_SEARCH;
+        c.permitted.contains(CapabilitySet::DAC_READ_SEARCH) && set_capabilities(None, c).is_ok()
+    }) && configure_capability_in_ambient_set(CapabilitySet::DAC_READ_SEARCH, true)
+        .is_ok();
+    let o = run(
+        Path::new("/bin/sh"),
+        &[
+            "-c",
+            "sleep 0.3; echo pid=$$; echo pgrp=$(cut -d' ' -f5 /proc/$$/stat); \
+             echo oom=$(cat /proc/self/oom_score_adj); echo cwd=$(pwd); \
+             grep '^CapAmb:' /proc/self/status",
+        ],
+        Duration::from_secs(10),
+        1 << 20,
+    )
+    .await;
+    if raised {
+        let _ = rustix::thread::clear_ambient_capability_set();
+        if let Some(c) = before {
+            let _ = set_capabilities(None, c);
+        }
+    }
+    let o = o.expect("run");
+    let line = |k: &str| {
+        o.stdout
+            .lines()
+            .find_map(|l| l.strip_prefix(k))
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert_eq!(line("pgrp="), line("pid="), "its own process group: {o:?}");
+    assert_eq!(line("oom="), "1000", "first to go at MemoryMax: {o:?}");
+    assert_eq!(line("cwd="), "/");
+    assert_eq!(
+        line("CapAmb:"),
+        "0000000000000000",
+        "no ambient capabilities reach it (checked with one raised: {raised})"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn helpers_die_with_the_package_manager() {
+    if !Path::new("/bin/sh").exists() {
+        return;
+    }
+    let sh = Path::new("/bin/sh");
+    // Timed out: the whole group goes, not just the command.
+    let (script, pidf) = helper_script("grp-timeout", "wait");
+    let e = run(sh, &["-c", &script], Duration::from_millis(800), 1024)
+        .await
+        .expect_err("timeout");
+    assert!(e.contains("did not finish"), "{e}");
+    let pid = std::fs::read_to_string(&pidf).expect("pid");
+    assert!(
+        wait_ended(pid.trim()).await,
+        "helper {pid} still runs after a timeout"
+    );
+
+    // The check dropped half way (the agent stopping it): the same.
+    let (script, pidf) = helper_script("grp-drop", "wait");
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(800),
+        run(sh, &["-c", &script], Duration::from_secs(60), 1024),
+    )
+    .await;
+    assert!(cancelled.is_err());
+    let pid = std::fs::read_to_string(&pidf).expect("pid");
+    assert!(
+        wait_ended(pid.trim()).await,
+        "helper {pid} still runs after a drop"
+    );
+
+    // Finished, but left a helper behind: it is stopped too.
+    let (script, pidf) = helper_script("grp-left", "echo done");
+    let o = run(sh, &["-c", &script], Duration::from_secs(10), 1024)
+        .await
+        .expect("run");
+    assert_eq!((o.code, o.stdout.trim()), (Some(0), "done"));
+    let pid = std::fs::read_to_string(&pidf).expect("pid");
+    assert!(wait_ended(pid.trim()).await, "helper {pid} left running");
+
+    // A helper that keeps stderr open does not keep the check waiting for it.
+    let t = std::time::Instant::now();
+    let o = run(
+        sh,
+        &["-c", "sleep 30 >/dev/null & echo ok"],
+        Duration::from_secs(20),
+        1024,
+    )
+    .await
+    .expect("run");
+    assert_eq!(o.stdout.trim(), "ok");
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+}

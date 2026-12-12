@@ -49,7 +49,7 @@ jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundl
 zbus = { version = "6", default-features = false, features = ["tokio"] }
 inotify = "0.11"
 futures-core = "0.3"
-rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+rustix = { version = "1", default-features = false, features = ["std", "fs", "process", "thread"] }
 
 [features]
 # Software authenticator for integration tests; never enabled in builds.

@@ -267,6 +267,9 @@ fn stamp_dir() -> &'static str {
         .map_or("/", |(d, _)| d)
 }
 
+/// systemd's `OOMPolicy=` arrived in 243.
+pub const OOM_POLICY_SINCE: u32 = 243;
+
 /// systemd's credentials (`LoadCredential=`, `%d`) arrived in 247.
 pub const CREDENTIALS_SINCE: u32 = 247;
 
@@ -521,6 +524,13 @@ impl Plan {
         } else {
             "CapabilityBoundingSet=\nAmbientCapabilities=\n"
         };
+        // A package manager the agent runs for the updates check is the first one the
+        // kernel kills at MemoryMax; the agent keeps running (OOMPolicy= since 243).
+        let oom = if self.systemd_version.is_some_and(|v| v < OOM_POLICY_SINCE) {
+            ""
+        } else {
+            "OOMPolicy=continue\n"
+        };
         format!(
             "# Palisade agent: scans this host's folders with the local clamd and reports to the server.
 [Unit]
@@ -540,7 +550,7 @@ UMask=0077
 Restart=on-failure
 RestartSec=10
 MemoryMax=512M
-NoNewPrivileges=yes
+{oom}NoNewPrivileges=yes
 {caps}ProtectSystem=strict
 ProtectHome=read-only
 ReadOnlyPaths={read_only}
@@ -1168,6 +1178,16 @@ mod tests {
         plan.systemd_version = Some(247);
         let unit = plan.systemd_unit();
         assert!(unit.contains("LoadCredential=agent_token:/etc/palisade-agent/agent_token\n"));
+        // A package manager killed at MemoryMax must not stop the agent; older systemd
+        // would only warn about the key, so it is left out there.
+        assert!(
+            unit.contains("\nMemoryMax=512M\nOOMPolicy=continue\n"),
+            "{unit}"
+        );
+        plan.systemd_version = None;
+        assert!(plan.systemd_unit().contains("\nOOMPolicy=continue\n"));
+        plan.systemd_version = Some(239);
+        assert!(!plan.systemd_unit().contains("OOMPolicy"));
         assert!(!unit.contains("ExecStartPre") && !unit.contains("RuntimeDirectory"));
         let _ = std::fs::remove_dir_all(&root);
     }
