@@ -137,6 +137,7 @@ With `APP_CLAMD_LISTEN` set, Palisade speaks the clamd protocol to apps such as 
 - "That path does not exist inside the allowed folders." is said only when the path is missing and its nearest existing folder, symlinks resolved, is inside a root. A path with `..` or `.` parts always gets the generic answer.
 - An API token narrowed to some roots always gets the generic answer for a missing path.
 - Job reasons are fixed texts chosen by code ("clamd refused the connection", "clamd can't see this path"); clamd's raw reply is never stored as the reason.
+
 ## Sealed secrets and the secret key
 
 - Secrets Palisade must read back (TOTP seeds, alert destination URLs and tokens) are sealed with AES-256-GCM. The key is `DATA_DIR/secret.key` or the file in `SECRET_KEY_FILE` (a Docker secret works), mode 600. A stolen database alone reveals none of them.
