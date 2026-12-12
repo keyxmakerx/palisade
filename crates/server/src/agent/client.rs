@@ -58,6 +58,10 @@ struct Agent {
     firewall_pending: std::sync::Mutex<Option<(String, std::time::Instant)>>,
     /// AGENT_RELAY: no clamd here; files go to the server's clamd over this link.
     relay: Option<super::relay_client::Link>,
+    /// AGENT_TRUSTED_KEYS_FILE: jobs that run only with an approval signed by one of these keys.
+    signing: Option<super::approval::Signing>,
+    /// Warned once that the server does not hold jobs for approvals.
+    warned_unsigned_server: std::sync::atomic::AtomicBool,
 }
 
 /// Check the agent settings and build the HTTP client, without connecting.
@@ -111,6 +115,10 @@ fn build(cfg: Config) -> anyhow::Result<Agent> {
     let policy =
         super::policy::Policy::new(super::policy::parse(&allow).map_err(|e| anyhow::anyhow!(e))?);
     tracing::info!(event = "agent.allow", allow = %policy.names(), "actions this host allows; set AGENT_ALLOW to change");
+    let signing = super::approval::Signing::from_config(&cfg, &token)?;
+    if let Some(s) = &signing {
+        tracing::info!(event = "agent.signing", kinds = %s.kinds(), binding = %s.agent(), "these actions run only with an approval signed by a key in AGENT_TRUSTED_KEYS_FILE");
+    }
     // Relay sends file contents, so it never runs over plain HTTP, whatever AGENT_ALLOW_PLAINTEXT says.
     if cfg.agent_relay && base.scheme() != "https" {
         anyhow::bail!(
@@ -192,6 +200,8 @@ fn build(cfg: Config) -> anyhow::Result<Agent> {
         server_takes_updates: std::sync::atomic::AtomicBool::new(false),
         firewall_pending: std::sync::Mutex::new(None),
         relay,
+        signing,
+        warned_unsigned_server: std::sync::atomic::AtomicBool::new(false),
         cfg,
     })
 }
@@ -284,6 +294,7 @@ async fn poll_loop(a: Arc<Agent>) {
                 .collect(),
             relay: a.relay.is_some(),
             updates: None,
+            signing: a.signing.as_ref().map(super::approval::Signing::info),
         };
         let (mut req, sending) = (req, updates_to_send(&a));
         req.updates = sending.as_ref().map(|(_, s)| s.clone());
@@ -300,6 +311,15 @@ async fn poll_loop(a: Arc<Agent>) {
                 );
                 if let Some(l) = &a.relay {
                     l.set_grant(resp.relay.clone());
+                }
+                if a.signing.is_some()
+                    && !resp.features.iter().any(|f| f == super::approval::FEATURE)
+                    && !a.warned_unsigned_server.swap(true, Ordering::Relaxed)
+                {
+                    tracing::warn!(
+                        event = "agent.signing_unsupported",
+                        "the server is too old to hold jobs for approvals: jobs that need one are refused here; update the server"
+                    );
                 }
                 for id in &resp.cancel {
                     stop_job(&a, id);
@@ -565,6 +585,7 @@ pub async fn check(cfg: Config) -> Result<(), String> {
             .collect(),
         relay: a.relay.is_some(),
         updates: None,
+        signing: a.signing.as_ref().map(super::approval::Signing::info),
     };
     match poll_once(&a, &req).await {
         Ok(_) => Ok(()),
@@ -1138,6 +1159,13 @@ fn stop_job(a: &Agent, id: &str) {
 async fn execute(a: Arc<Agent>, j: Assignment, _permit: OwnedSemaphorePermit) {
     let action = crate::agent::proto::clean(&j.target, 200);
     let perm = super::policy::classify(&j.kind, &j.target);
+    // Checked before AGENT_ALLOW's rate limits, so unsigned jobs cannot use them up.
+    if let Err(code) = check_approval(&a, &j, perm) {
+        deliver(&a, &j.id, fail(code));
+        a.running.lock().await.remove(&j.id);
+        a.freed.notify_one();
+        return;
+    }
     let admitted = match perm {
         Some(p) => a.policy.admit(p),
         None => Ok(()),
@@ -1157,6 +1185,45 @@ async fn execute(a: Arc<Agent>, j: Assignment, _permit: OwnedSemaphorePermit) {
     deliver(&a, &j.id, body);
     a.running.lock().await.remove(&j.id);
     a.freed.notify_one();
+}
+
+/// A job this host runs only with a signed approval must carry a valid one, used once.
+fn check_approval(
+    a: &Agent,
+    j: &Assignment,
+    perm: Option<super::policy::Perm>,
+) -> Result<(), &'static str> {
+    let (Some(s), Some(p)) = (&a.signing, perm) else {
+        return Ok(());
+    };
+    if !s.requires(p) {
+        return Ok(());
+    }
+    let job = super::approval::JobRef {
+        id: j.id.clone(),
+        kind: j.kind.clone(),
+        target: j.target.clone(),
+    };
+    let action = crate::agent::proto::clean(&j.target, 200);
+    match s.check(j.approval.as_ref(), &job, super::approval::now_secs()) {
+        Ok(p) => {
+            tracing::info!(event = "agent.approval_accepted", job_id = %j.id, kind = %j.kind, action = %action, nonce = %p.nonce, by = approval_kind(j), "signed approval checked");
+            Ok(())
+        }
+        Err((code, why)) => {
+            // Logged here, on this host, so it reaches the log shipper even if the server is not to be trusted.
+            tracing::warn!(event = "agent.approval_refused", job_id = %j.id, kind = %j.kind, action = %action, perm = p.name(), code, reason = %why, "job refused: it needs an approval signed by a key in AGENT_TRUSTED_KEYS_FILE");
+            Err(code)
+        }
+    }
+}
+
+fn approval_kind(j: &Assignment) -> &'static str {
+    match j.approval.as_ref().map(|a| &a.proof) {
+        Some(super::approval::Proof::Passkey { .. }) => "passkey",
+        Some(super::approval::Proof::Ed25519 { .. }) => "offline key",
+        None => "-",
+    }
 }
 
 async fn run_job(a: &Arc<Agent>, j: &Assignment) -> ResultRequest {

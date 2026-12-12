@@ -131,6 +131,11 @@ fn cose_alg(key: &[u8]) -> Result<i64, String> {
     Ok(alg)
 }
 
+/// Check a stored (base64url COSE) public key and return its algorithm.
+pub fn check_public_key(public_key: &str) -> Result<i64, String> {
+    cose_alg(&unb64u(public_key)?)
+}
+
 /// Read the CBOR item at the start of `data` and return how many bytes it used.
 fn cbor_len(data: &[u8]) -> Result<usize, String> {
     let mut cur = std::io::Cursor::new(data);
@@ -254,6 +259,11 @@ pub mod testkit {
                 cred_id: b"soft-credential-1".to_vec(),
                 counter: 0,
             }
+        }
+
+        /// The COSE public key, base64url, as it is stored for a passkey.
+        pub fn public_key(&self) -> String {
+            b64u(&self.cose())
         }
 
         fn cose(&self) -> Vec<u8> {

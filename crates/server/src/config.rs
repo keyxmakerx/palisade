@@ -28,6 +28,26 @@ pub enum Command {
     Agent(AgentArgs),
     /// Install the host-check and firewall units on the host mounted at --root; run once as root.
     HostSetup(HostSetup),
+    /// Sign a job approval with an offline Ed25519 key, on the approver's own machine.
+    SignJob(SignJobArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SignJobArgs {
+    /// The private key file (PKCS#8 PEM, mode 0600).
+    #[arg(long)]
+    pub key: std::path::PathBuf,
+    /// Make a new key in --key and print its line for AGENT_TRUSTED_KEYS_FILE.
+    #[arg(long)]
+    pub new_key: bool,
+    /// Print the key's line for AGENT_TRUSTED_KEYS_FILE.
+    #[arg(long)]
+    pub public: bool,
+    /// Sign without asking (the payload is still shown).
+    #[arg(long)]
+    pub yes: bool,
+    /// The payload from the approvals page (default: read from stdin).
+    pub payload: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -867,6 +887,23 @@ pub struct Config {
         global = true
     )]
     pub agent_relay: bool,
+
+    /// Agent mode: file of approvers' public keys; with it, risky jobs run only with an approval they signed.
+    #[arg(long, env = "AGENT_TRUSTED_KEYS_FILE", global = true)]
+    pub agent_trusted_keys_file: Option<std::path::PathBuf>,
+
+    /// Agent mode: which AGENT_ALLOW actions need a signed approval (default: timers,baseline,firewall,quarantine).
+    #[arg(
+        long,
+        env = "AGENT_REQUIRE_SIGNED",
+        value_delimiter = ',',
+        global = true
+    )]
+    pub agent_require_signed: Vec<String>,
+
+    /// Agent mode: the address users open Palisade at; passkey approvals must come from it.
+    #[arg(long, env = "AGENT_APPROVAL_ORIGIN", global = true)]
+    pub agent_approval_origin: Option<url::Url>,
 
     /// Relay mode: largest file an agent may send, in MiB; larger files are reported as not scanned.
     #[arg(
