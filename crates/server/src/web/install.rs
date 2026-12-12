@@ -213,7 +213,7 @@ async fn generate(
                 &st,
                 crate::agent::enroll::CodeRequest {
                     uses: Some(1),
-                    ttl_minutes: Some(install::TTL_MS / 60_000),
+                    ttl_minutes: Some(install::CODE_TTL_MIN),
                     name: Some(&plan.name),
                     allow: Some(&allow),
                     created_by: &me.username,
@@ -238,6 +238,12 @@ async fn generate(
                     } else {
                         code.split('.').next().unwrap_or_default().to_owned()
                     };
+                    if !install::valid_code(&code) {
+                        return error_page(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "The enrollment code has an unexpected shape.",
+                        );
+                    }
                     Cred::Code(code)
                 }
                 Err(m) => {

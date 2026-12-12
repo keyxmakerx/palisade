@@ -47,7 +47,7 @@
 </div></section>
 <section class="card mt-3"><div class="card-body row g-3">
 <h2 class="h5 col-12 mb-0">{{ nav.t("Network") }}</h2>
-<div class="col-md-6"><label class="form-check-label"><input class="form-check-input" type="checkbox" name="firewall" value="1"{% if f.firewall.is_some() %} checked{% endif %}> {{ nav.t("Firewall page for this host") }} <span class="small muted">{{ nav.t("(nftables; plans only narrow access, and each apply is confirmed)") }}</span></label></div>
+<div class="col-md-6"><label class="form-check-label"><input class="form-check-input" type="checkbox" name="firewall" value="1"{% if f.firewall.is_some() %} checked{% endif %}> {{ nav.t("Firewall page for this host") }} <span class="small muted">{{ nav.t("(nftables; plans only narrow access, and each apply is confirmed)") }}</span></label><div class="form-text">{{ nav.t("Applying firewall plans also needs Advanced features turned on in Settings.") }}</div></div>
 <div class="col-md-6"><label class="form-check-label"><input class="form-check-input" type="checkbox" name="crowdsec" value="1"{% if f.crowdsec.is_some() %} checked{% endif %}> {{ nav.t("CrowdSec with its firewall bouncer") }} <span class="small muted">{{ nav.t("(from CrowdSec's repository)") }}</span></label></div>
 </div></section>
 <div class="d-flex gap-2 mt-3 mb-3">

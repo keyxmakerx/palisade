@@ -158,7 +158,7 @@ Off until `QUARANTINE_DIR` is set (on the server, or on an agent that also allow
 
 Set these on the agent host. Setup steps, including enrollment codes and hosts without Docker, are in [Agents](AGENTS.md).
 
-**Set up a host** (Admin > Agents) builds these settings and the compose file for you, inside a script that also installs the extras ticked. The script is kept in memory only, works once through `/install/<code>` or the admin's download, and expires after 30 minutes. Each fetch is audited as `AGENT_INSTALL_FETCH`. It carries a one-use enrollment code (made like any code, after *Confirm it's you*), never a token; the agent swaps it for its own token on first start and keeps its state in `/opt/palisade-agent/state`. Run again with *update this agent* ticked to change what an enrolled host runs: that script carries no credential at all.
+**Set up a host** (Admin > Agents) builds these settings and the compose file for you, inside a script that also installs the extras ticked. The script is kept in memory only, works once through `/install/<code>` or the admin's download, and expires after 30 minutes. Each fetch is audited as `AGENT_INSTALL_FETCH`. It carries a one-use enrollment code (made like any code, after *Confirm it's you*, and valid for 4 hours so slow installs finish), never a token; the agent swaps it for its own token on first start and keeps its state in `/opt/palisade-agent/state`. Run again with *update this agent* ticked to change what an enrolled host runs: that script carries no credential at all.
 
 | Variable | Purpose |
 |---|---|

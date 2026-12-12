@@ -14,6 +14,9 @@ use crate::auth::token::{hash_secret, random_secret};
 pub const DIR: &str = "/opt/palisade-agent";
 /// How long a one-time install link works.
 pub const TTL_MS: i64 = 30 * 60 * 1000;
+/// How long the script's enrollment code works: the link window plus a slow install
+/// (packages, an AIDE baseline, image pulls, clamd's first signature download).
+pub const CODE_TTL_MIN: i64 = 4 * 60;
 /// Install links held at once; the oldest goes first.
 const MAX_PENDING: usize = 20;
 const MAX_PATHS: usize = 10;
@@ -406,8 +409,9 @@ impl Plan {
         ));
         s.push_str(PRELUDE);
         s.push_str(FINISH);
-        if matches!(cred, Cred::Keep) {
-            s.push_str(KEEP_CHECK);
+        match cred {
+            Cred::Keep => s.push_str(KEEP_CHECK),
+            Cred::Code(_) | Cred::Preview => s.push_str(CODE_CHECK),
         }
         let mut step = |title: &str, body: &str| {
             s.push_str(&format!("step {}\n{body}", sq(title)));
@@ -448,7 +452,7 @@ impl Plan {
         }
         for p in &self.canary_dirs {
             dirs.push_str(&format!(
-                "if command -v setfacl >/dev/null || pkg acl >/dev/null 2>&1; then setfacl -m u:10001:rwx {p}; ok \"uid 10001 may place decoys in {p}\"; else warn \"no setfacl; decoys in {p} can only be watched\"; fi\n",
+                "if {{ command -v setfacl >/dev/null || pkg acl >/dev/null 2>&1; }} && setfacl -m u:10001:rwx {p}; then ok \"uid 10001 may place decoys in {p}\"; else warn \"no ACLs on {p}; decoys there can only be watched\"; fi\n",
                 p = sq(p)
             ));
         }
@@ -738,6 +742,10 @@ acl_read() { # acl_read DIR: lets uid 10001 read DIR and what is written there l
   command -v setfacl >/dev/null || return 1
   setfacl -m u:10001:rx "$1" && setfacl -d -m u:10001:r "$1" && find "$1" -maxdepth 1 -type f -exec setfacl -m u:10001:r {} +
 }
+case "$(getent passwd 10001 | cut -d: -f1)" in
+  ""|palisade) ;;
+  *) die "uid 10001 belongs to $(getent passwd 10001 | cut -d: -f1) on this host, and the agent runs as 10001. Nothing was changed" ;;
+esac
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 "#;
@@ -746,12 +754,18 @@ trap 'rm -rf "$TMP"' EXIT
 const KEEP_CHECK: &str = r#"[ -s "$DIR/state/agent_token" ] || die "$AGENT has no agent state in $DIR/state on this host. Use Re-enroll code on its row in Admin > Agents, or remove it there and set the host up again. Nothing was changed"
 "#;
 
+/// A new enrollment would be ignored by an agent that still holds an old token.
+const CODE_CHECK: &str = r#"[ ! -e "$DIR/state/agent_token" ] || die "this host already has agent state in $DIR/state. To change what it runs, make the script with Update this agent ticked; to enroll it afresh, remove $DIR/state first. Nothing was changed"
+"#;
+
 /// Puts the code where the agent reads it once; a host that already enrolled keeps its token.
+/// The state folder belongs to the agent, so nothing is written through a link it placed there.
 const WRITE_CODE: &str = r#"if [ -z "$CODE" ]; then ok "keeping the enrolled agent's token"
-elif [ -s "$DIR/state/agent_token" ]; then ok "already enrolled; keeping its token and leaving the new code unused"
 else
-  (umask 077; printf '%s\n' "$CODE" > "$DIR/state/enroll-code")
-  chown 10001:10001 "$DIR/state/enroll-code"
+  (umask 077; printf '%s\n' "$CODE" > "$TMP/enroll-code")
+  rm -f -- "$DIR/state/enroll-code"
+  install -m 0600 -o 10001 -g 10001 "$TMP/enroll-code" "$DIR/state/enroll-code"
+  rm -f -- "$TMP/enroll-code"
   ok "wrote the one-use enrollment code; the agent deletes it once enrolled"
 fi
 unset CODE
