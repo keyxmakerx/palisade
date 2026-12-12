@@ -6,6 +6,7 @@
 
 pub mod agents;
 pub mod alerts;
+pub mod apps;
 pub mod audit;
 pub mod canaries;
 pub mod endpoints;

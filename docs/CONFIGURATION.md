@@ -192,6 +192,19 @@ The agent writes its own JSON line for every job it runs (`agent.action`) or ref
 
 `CLAMD_ENDPOINT`, `SCAN_ROOTS`, `SCAN_CONCURRENCY`, `CLAMD_MAX_STREAM_MB`, `CLAMD_SCAN_TIMEOUT_MINUTES`, `CLAMD_RETRY_MAX_MINUTES` (the agent waits for its own clamd inside the job), `CLAMD_CONF_FILE` (its `ExcludePath` rules), `CANARY_FILES`, `QUARANTINE_DIR`, `WATCH_REALTIME` and `LOG_*` apply to the agent as they do to the server. Changing `TLS_SELF_SIGNED_NAMES` makes a new certificate; the server logs `tls.cert_replaced` and Admin > Agents shows the new fingerprint every agent needs. Prometheus gets `clamav_agent_up`, `clamav_agent_last_seen_timestamp`, `clamav_agent_jobs_queued` and friends, one series per agent.
 
+## Shared clamd for apps
+
+Self-hosted apps (Nextcloud, mailcow, Paperless, Immich, anything with a clamd setting) can use Palisade as their clamd. Palisade passes each file on to clamd, gives the app clamd's answer, and keeps one row per scan: app, time, size, verdict, signature and duration. It never keeps the file. Each app is added in **Admin > Apps** with the addresses or networks it connects from; every other address is refused. Settings for each app: [Apps](APPS.md).
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `APP_CLAMD_LISTEN` | off | Address for the clamd-protocol listener, e.g. `0.0.0.0:3310`. Keep it on a private network; never publish it to the internet |
+| `APP_CLAMD_MAX_CONNECTIONS` | `32` | Connections from all apps together; more are closed at once |
+| `APP_CLAMD_ENDPOINT` | default endpoint | Name of the clamd endpoint app files go to |
+| `APP_CLAMD_SILENT_DAYS` | `7` | Days without a request before an app shows as silent (a warning, never a failure); `0` never warns |
+
+Each app also has its own largest file (never above `CLAMD_MAX_STREAM_MB`), requests per minute and connections at once, set on its row. App scan rows follow `JOB_RETENTION_DAYS`; rows with a detection follow `DETECTION_RETENTION_DAYS`. Prometheus gets `clamav_app_scans_total{app,verdict}`, `clamav_app_scan_bytes_total{app}`, `clamav_app_refused_total{reason}` and `clamav_app_listener_up`; app scans also count in `clamav_scans_total{type="app"}`.
+
 ## Metrics
 
 `METRICS_TOKEN(_FILE)` (16+ characters) enables `/metrics` and `/actuator/prometheus`, read with `Authorization: Bearer <token>`. Without a token both return 404. See `dashboards/prometheus.yml.example`. `docker-compose.full.yml` generates the token into the `palisade-secrets` volume; mount that volume into Prometheus and use the file as its `bearer_token_file`.
@@ -240,6 +253,7 @@ Each user picks a language under **Account**; otherwise the browser's language i
 - The firewall units accept only the inside of Palisade's own table: the apply script reads the plan only if Palisade's own user owns the file, accepts only the line shapes Palisade generates (one input chain: listed networks reach a port, everyone else is dropped; no NAT, marks or other hooks), refuses table, ruleset, flush, delete and similar keywords, checks the plan in an empty network namespace where it must create exactly `inet palisade`, keeps the previous table, and restores it after 90 s unless the hash is confirmed. Palisade confirms only once a new connection gets through, and every apply or removal is logged (`firewall.apply`, `firewall.removed`), audited and needs a passkey.
 - Agents act only on what their own host allows (`AGENT_ALLOW`), which the server cannot change, and rate-limit each kind of job.
 - Quarantine is off by default; it only moves files clamd confirms infected, restores only to the original path, and restore or delete needs a passkey.
+- The shared clamd listener for apps is off by default. The clamd protocol has no authentication, so apps are told apart only by their address: anything no app lists gets no answer, path scans (`SCAN`, `MULTISCAN` and the like) are refused, and adding or changing an app needs *Confirm it's you*. See [SECURITY.md](SECURITY.md#shared-clamd-for-apps).
 - Agent tokens are stored hashed, can be rotated or disabled, and only reach the agent endpoints. Results from an agent are size-limited and cleaned before they are stored, and each agent may send at most 1200 events a minute.
 
 Report vulnerabilities privately through GitHub security advisories.

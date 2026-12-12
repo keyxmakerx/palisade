@@ -868,6 +868,34 @@ pub struct Config {
     /// Relay mode: name of the clamd endpoint relayed files go to (default: the default endpoint).
     #[arg(long, env = "RELAY_ENDPOINT", global = true)]
     pub relay_endpoint: Option<String>,
+
+    /// Shared clamd for apps: address for the clamd-protocol listener (off when unset). Keep it on a private network.
+    #[arg(long, env = "APP_CLAMD_LISTEN", global = true)]
+    pub app_clamd_listen: Option<SocketAddr>,
+
+    /// Shared clamd for apps: connections open at once from all apps together.
+    #[arg(
+        long,
+        env = "APP_CLAMD_MAX_CONNECTIONS",
+        default_value_t = 32,
+        value_parser = clap::value_parser!(u32).range(1..=1024),
+        global = true
+    )]
+    pub app_clamd_max_connections: u32,
+
+    /// Shared clamd for apps: name of the clamd endpoint app files go to (default: the default endpoint).
+    #[arg(long, env = "APP_CLAMD_ENDPOINT", global = true)]
+    pub app_clamd_endpoint: Option<String>,
+
+    /// Shared clamd for apps: days without a request before an app shows as silent; 0 never warns.
+    #[arg(
+        long,
+        env = "APP_CLAMD_SILENT_DAYS",
+        default_value_t = 7,
+        value_parser = clap::value_parser!(u64).range(0..=365),
+        global = true
+    )]
+    pub app_clamd_silent_days: u64,
 }
 
 /// A comma-separated list of TCP/UDP ports; empty is an empty list.

@@ -1304,3 +1304,102 @@ async fn enrollment_uses_are_spent_once_on_every_backend() {
         db.close().await;
     }
 }
+
+#[tokio::test]
+async fn apps_scans_stats_and_prune() {
+    use palisade::db::apps::{AppSettings, NewAppScan};
+    for db in databases().await {
+        let kind = db.kind();
+        let name = format!("app-{}", new_id());
+        let sources = vec!["172.18.0.0/16".to_owned(), "10.0.0.7".to_owned()];
+        let s = AppSettings {
+            name: &name,
+            sources: &sources,
+            max_file_mb: 100,
+            requests_per_minute: 600,
+            max_connections: 4,
+            enabled: true,
+        };
+        let a = db.create_app(&s, "tester").await.expect("create");
+        assert_eq!(a.sources, sources, "{kind:?}");
+        assert!(a.enabled && a.last_seen_at.is_none());
+        assert!(
+            db.create_app(&s, "tester").await.is_err(),
+            "names are unique"
+        );
+        let now = now_ms();
+        db.touch_app(a.id, "172.18.0.5", now).await.expect("touch");
+        db.touch_app(a.id, "172.18.0.6", now - 1000)
+            .await
+            .expect("older touch is ignored");
+        let a2 = db.app(a.id).await.expect("q").expect("app");
+        assert_eq!(a2.last_seen_at, Some(now), "{kind:?}");
+        assert_eq!(a2.last_ip.as_deref(), Some("172.18.0.5"));
+        let day = 86_400_000;
+        for (at, verdict, sig) in [
+            (now - 1000, "OK", None),
+            (now - 2 * day, "VIRUS_FOUND", Some("Eicar-Test-Signature")),
+            (now - 3 * day, "ERROR", None),
+            (now - 40 * day, "OK", None),
+            (now - 40 * day, "VIRUS_FOUND", Some("Old.Sig")),
+        ] {
+            db.record_app_scan(&NewAppScan {
+                app_id: a.id,
+                at,
+                size_bytes: 68,
+                verdict,
+                signature: sig,
+                error_code: (verdict == "ERROR").then_some("CLAMD_REFUSED"),
+                duration_ms: 5,
+                job_id: None,
+            })
+            .await
+            .expect("record");
+        }
+        let st = db.app_stats(now - day, now - 7 * day).await.expect("stats");
+        let s1 = st.get(&a.id).expect("row");
+        assert_eq!(
+            (s1.day, s1.week, s1.detections_week, s1.errors_week),
+            (1, 3, 1, 1),
+            "{kind:?}"
+        );
+        // The newest row by id: the last one recorded.
+        assert_eq!(
+            s1.last.as_ref().and_then(|l| l.signature.as_deref()),
+            Some("Old.Sig")
+        );
+        assert_eq!(db.app_scans(a.id, 2).await.expect("list").len(), 2);
+        // Jobs kept 30 days, detections 90: the old clean row goes, the old detection stays.
+        let n = db
+            .prune_app_scans(now - 30 * day, now - 90 * day)
+            .await
+            .expect("prune");
+        assert!(n >= 1, "{kind:?}");
+        let left = db.app_scans(a.id, 100).await.expect("list");
+        assert_eq!(left.len(), 4, "{kind:?}");
+        assert!(
+            left.iter()
+                .any(|r| r.signature.as_deref() == Some("Old.Sig"))
+        );
+        let edited = vec!["10.0.0.8".to_owned()];
+        assert!(
+            db.update_app(
+                a.id,
+                &AppSettings {
+                    sources: &edited,
+                    enabled: false,
+                    ..s.clone()
+                }
+            )
+            .await
+            .expect("update")
+        );
+        let a3 = db.app(a.id).await.expect("q").expect("app");
+        assert_eq!(a3.sources, edited);
+        assert!(!a3.enabled);
+        assert!(db.delete_app(a.id).await.expect("delete"));
+        assert!(db.app(a.id).await.expect("q").is_none());
+        assert!(db.app_scans(a.id, 100).await.expect("list").is_empty());
+        db.close().await;
+    }
+}

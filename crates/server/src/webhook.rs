@@ -630,6 +630,9 @@ fn title(e: &Event) -> String {
             e.kind.to_ascii_lowercase(),
             e.endpoint
         ),
+        (_, jobs::VIRUS_FOUND) if e.kind == crate::appscan::KIND => {
+            format!("Malware found in a file from {}", e.target)
+        }
         (_, jobs::VIRUS_FOUND) => format!("Malware found on {}", e.endpoint),
         (_, jobs::ERROR) => format!("Scan failed on {}", e.endpoint),
         _ => format!("Scan finished on {}", e.endpoint),
@@ -706,6 +709,11 @@ fn discord_text(e: &Event) -> String {
             e.kind.to_ascii_lowercase(),
             clean(&e.endpoint),
             clean(&e.target)
+        ),
+        (_, jobs::VIRUS_FOUND) if e.kind == crate::appscan::KIND => format!(
+            "**Malware found** in a file from app `{}` (clamd `{}`):",
+            clean(&e.target),
+            clean(&e.endpoint)
         ),
         (_, jobs::VIRUS_FOUND) => format!(
             "**Malware found** by `{}` ({} scan of `{}`):",
@@ -1320,6 +1328,16 @@ mod tests {
             error: None,
             finished_at: String::new(),
         }
+    }
+
+    #[test]
+    fn app_detections_name_the_app() {
+        let mut e = hit(&["Eicar-Test-Signature"]);
+        e.kind = crate::appscan::KIND.into();
+        e.target = "Nextcloud".into();
+        assert_eq!(title(&e), "Malware found in a file from Nextcloud");
+        assert!(discord_text(&e).contains("from app `Nextcloud`"));
+        assert_eq!(severity(&e), 4);
     }
 
     fn target(raw: &str) -> anyhow::Result<Target> {

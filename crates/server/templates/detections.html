@@ -42,7 +42,7 @@
 <td><span class="sig-text">{{ r.signature }}</span></td>
 <td><span class="kind">{{ r.kind }}</span></td>
 <td class="small">{{ r.host }}</td>
-{% if nav.is_admin %}<td class="text-end"><form class="d-inline" method="post" action="/admin/quarantine"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><input type="hidden" name="detection" value="{{ r.id }}"><button class="btn btn-sm btn-outline-secondary" type="submit" title="{{ nav.t("Move this file into quarantine if clamd still finds it infected") }}"><i class="fas fa-box" aria-hidden="true"></i> {{ nav.t("quarantine") }}</button></form></td>{% endif %}
+{% if nav.is_admin %}<td class="text-end">{% if r.kind != "APP" %}<form class="d-inline" method="post" action="/admin/quarantine"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><input type="hidden" name="detection" value="{{ r.id }}"><button class="btn btn-sm btn-outline-secondary" type="submit" title="{{ nav.t("Move this file into quarantine if clamd still finds it infected") }}"><i class="fas fa-box" aria-hidden="true"></i> {{ nav.t("quarantine") }}</button></form>{% endif %}</td>{% endif %}
 </tr>{% else %}<tr><td colspan="6"><div class="empty-state empty-state-sm"><i class="fas fa-shield-alt empty-state-icon" aria-hidden="true"></i><p class="empty-state-text">{{ nav.t("No detections match. That's good news.") }}</p></div></td></tr>{% endfor %}
 </tbody></table></div>
 {% if pages > 1 %}<nav aria-label="{{ nav.t("Pages") }}" class="pager">

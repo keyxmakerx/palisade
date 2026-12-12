@@ -13,6 +13,7 @@ services:
       # CLAMD_MAX_STREAM_MB: "1024"  # default; clamd StreamMaxLength must be at least this
       CLAMD_HOST_ALLOWLIST: clamav  # admins can only add endpoints on these hosts
       SCAN_ROOTS: /data,/documents,/games  # clamd must see these at the same paths
+      # APP_CLAMD_LISTEN: 0.0.0.0:3310  # shared clamd for apps on this Docker network (Admin > Apps, docs/APPS.md); never publish 3310
       # QUARANTINE_DIR: /app/data/quarantine  # opt-in; needs read-write scan roots
       LOG_FORMAT: json  # one JSON object per line for fluent-bit
       # TLS_SELF_SIGNED: "true"  # HTTPS for passkeys, clamctl and agents; the certificate is kept in the data volume

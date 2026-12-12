@@ -829,11 +829,12 @@ fn known(v: Option<String>, allowed: &[&str]) -> Option<String> {
     v.filter(|v| allowed.contains(&v.as_str()))
 }
 
-pub(crate) const KINDS: [&str; 4] = [
+pub(crate) const KINDS: [&str; 5] = [
     crate::scan::KIND_UPLOAD,
     crate::scan::KIND_PATH,
     crate::scan::KIND_WATCH,
     crate::schedule::KIND_CONTROL,
+    crate::appscan::KIND,
 ];
 const STATUSES: [&str; 3] = [jobs::QUEUED, jobs::RUNNING, jobs::FINISHED];
 const VERDICTS: [&str; 3] = [jobs::OK, jobs::VIRUS_FOUND, jobs::ERROR];
@@ -1011,17 +1012,19 @@ async fn job_page(State(st): State<Arc<AppState>>, auth: Auth, Path(id): Path<St
     };
     const SHOW: usize = 1000;
     // Detection ids, so an admin can quarantine a file from here.
-    let ids: std::collections::HashMap<(String, String), i64> = if u.role.allows(Role::Admin) {
-        st.db
-            .detections_for_job(&job.id)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|d| ((d.path, d.signature), d.id))
-            .collect()
-    } else {
-        std::collections::HashMap::new()
-    };
+    // An app's file never reached this server's disk, so it has nothing to quarantine.
+    let ids: std::collections::HashMap<(String, String), i64> =
+        if u.role.allows(Role::Admin) && job.kind != crate::appscan::KIND {
+            st.db
+                .detections_for_job(&job.id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|d| ((d.path, d.signature), d.id))
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
     let detections = job
         .detections
         .iter()
