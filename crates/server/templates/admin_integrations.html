@@ -80,6 +80,31 @@
 {% endif %}
 </section>
 {% if !self.any() %}{% let g = crate::web::setup::guide("alerts") %}{% include "_empty.html" %}{% endif %}
+<section class="card mt-3" id="digest">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-calendar-week" aria-hidden="true"></i> {{ nav.t("Weekly digest") }}</h2>{% if digest.enabled %}<span class="badge badge-ok">{{ nav.t("on") }}</span>{% else %}<span class="badge badge-muted">{{ nav.t("off") }}</span>{% endif %}</div>
+<div class="card-body">
+<p class="text-muted small">{{ nav.t("Once a week, a summary of the last 7 days: scans, detections by host, hosts offline or outdated, signature age, failing checks, failed jobs and schedules that did not run. It goes to every destination that sends service health and holds no file paths, URLs or tokens.") }}</p>
+<form method="post" action="/admin/integrations/digest" class="form-stack">
+<input type="hidden" name="_csrf" value="{{ nav.csrf }}">
+<label class="form-check"><input class="form-check-input" type="checkbox" name="enabled" value="1"{% if digest.enabled %} checked{% endif %}{% if digest.locks.enabled %} disabled{% endif %}> {{ nav.t("Send the weekly digest") }}{% if digest.locks.enabled %} <span class="badge badge-muted"><i class="fas fa-lock" aria-hidden="true"></i> DIGEST_ENABLED</span>{% endif %}</label>
+<div class="form-grid">
+{% let days = [(1, nav.t("Monday")), (2, nav.t("Tuesday")), (3, nav.t("Wednesday")), (4, nav.t("Thursday")), (5, nav.t("Friday")), (6, nav.t("Saturday")), (0, nav.t("Sunday"))] %}
+<div class="field"><label class="form-label" for="dg-day">{{ nav.t("Day") }}{% if digest.locks.day %} <span class="badge badge-muted"><i class="fas fa-lock" aria-hidden="true"></i> DIGEST_DAY</span>{% endif %}</label><select class="form-select" id="dg-day" name="day"{% if digest.locks.day %} disabled{% endif %}>{% for (d, l) in days %}<option value="{{ d }}"{% if *d == digest.day %} selected{% endif %}>{{ l }}</option>{% endfor %}</select></div>
+<div class="field"><label class="form-label" for="dg-hour">{{ nav.t("Hour") }}{% if digest.locks.hour %} <span class="badge badge-muted"><i class="fas fa-lock" aria-hidden="true"></i> DIGEST_HOUR</span>{% endif %}</label><select class="form-select" id="dg-hour" name="hour"{% if digest.locks.hour %} disabled{% endif %}>{% for (h, l) in digest.hours %}<option value="{{ h }}"{% if *h == digest.hour %} selected{% endif %}>{{ l }}</option>{% endfor %}</select></div>
+<div class="field"><label class="form-label" for="dg-zone">{{ nav.t("Time zone") }}{% if digest.locks.zone %} <span class="badge badge-muted"><i class="fas fa-lock" aria-hidden="true"></i> DIGEST_TZ</span>{% endif %}</label><input class="form-control" id="dg-zone" name="zone" maxlength="64" value="{{ digest.zone }}" placeholder="{{ digest.default_zone }}" autocomplete="off" spellcheck="false" aria-describedby="dg-zone-help"{% if digest.locks.zone %} disabled{% endif %}>
+<div class="form-text" id="dg-zone-help">{{ nav.t("An IANA name such as Europe/Berlin. Empty uses the server's schedule time zone (SCHEDULE_TZ).") }}</div></div>
+</div>
+{% if self.digest_locked() %}<p class="form-text"><i class="fas fa-lock" aria-hidden="true"></i> {{ nav.t("Fields with a lock are set in the environment, which wins over this form.") }}</p>{% endif %}
+<div class="form-actions"><button class="btn btn-secondary" type="submit">{{ nav.t("Save") }}</button></div>
+</form>
+<dl class="kv mt-3">
+<dt>{{ nav.t("Next digest") }}</dt><dd>{% if digest.next.is_empty() %}<span class="text-muted">{{ nav.t("off") }}</span>{% else %}<span class="tabular">{{ digest.next }}</span>{% endif %}</dd>
+<dt>{{ nav.t("Last sent") }}</dt><dd>{% if let Some(l) = digest.last %}<span class="tabular">{{ l.0 }}</span> · <span class="small">{{ l.1 }}</span>{% else %}<span class="text-muted">{{ nav.t("never") }}</span>{% endif %}</dd>
+<dt>{{ nav.t("Goes to") }}</dt><dd>{{ digest.dests }} {{ nav.t("destination(s) that send service health") }}</dd>
+</dl>
+</div>
+<div class="card-foot"><form method="post" action="/admin/integrations/digest/send"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-outline-secondary" type="submit"{% if digest.dests == 0 %} disabled{% endif %} title="{{ nav.t("Sends the digest of the last 7 days now, to see how it looks. The weekly schedule is not changed.") }}"><i class="fas fa-paper-plane" aria-hidden="true"></i> {{ nav.t("Send a digest now") }}</button></form></div>
+</section>
 <section class="card mt-3">
 <div class="card-head"><h2 class="card-title"><i class="fas fa-chart-line" aria-hidden="true"></i> {{ nav.t("Prometheus and Grafana") }}</h2>{% if metrics %}<span class="badge badge-ok">{{ nav.t("on") }}</span>{% else %}<span class="badge badge-muted">{{ nav.t("off") }}</span>{% endif %}</div>
 <div class="card-body">

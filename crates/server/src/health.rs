@@ -32,7 +32,7 @@ use crate::webhook::Event;
 const STARTING_MS: i64 = 20 * 60_000;
 const DAY: i64 = 86_400_000;
 /// Signatures older than this need a look; past `metrics::STALE_SIGNATURE_SECS` they fail.
-const SIGNATURES_WARN_MS: i64 = 2 * DAY;
+pub(crate) const SIGNATURES_WARN_MS: i64 = 2 * DAY;
 /// A passing EICAR check older than this needs a look.
 const EICAR_STALE_MS: i64 = 8 * DAY;
 /// Health alerts kept in memory for the UI and tests.
@@ -1224,8 +1224,12 @@ pub fn is_problem(event: &str) -> bool {
 
 /// A one-line notification title for a `health.*` event.
 pub fn title(e: &Event) -> String {
-    let s = &e.target;
-    match e.event {
+    title_of(e.event, &e.target)
+}
+
+/// The title of health event `event` about `s` (also `eicar.control_failed`).
+pub fn title_of(event: &str, s: &str) -> String {
+    match event {
         "health.clamd_down" => format!("clamd unreachable: {s}"),
         "health.clamd_up" => format!("clamd answers again: {s}"),
         "health.signatures_stale" => format!("Stale signatures on {s}"),
@@ -1235,6 +1239,7 @@ pub fn title(e: &Event) -> String {
         "health.agent_version_mismatch" => format!("Agent {s} refused: version mismatch"),
         "health.agent_version_ok" => format!("Agent {s} connects again"),
         "health.eicar_passing" => format!("EICAR check passes again on {s}"),
+        "eicar.control_failed" => format!("EICAR check failed on {s}"),
         other => other.to_owned(),
     }
 }
@@ -1258,8 +1263,15 @@ fn health_event(name: &'static str, subject: &str, detail: &str) -> Event {
     }
 }
 
-/// Log one line and send the alert.
-fn emit(st: &AppState, name: &'static str, key: &str, subject: &str, detail: &str, ev: Event) {
+/// Log one line, send the alert and keep the change for the digest and "since your last visit".
+async fn emit(
+    st: &AppState,
+    name: &'static str,
+    key: &str,
+    subject: &str,
+    detail: &str,
+    ev: Event,
+) {
     if is_problem(name) {
         tracing::warn!(event = name, check = key, subject, detail, "health problem");
     } else {
@@ -1272,12 +1284,23 @@ fn emit(st: &AppState, name: &'static str, key: &str, subject: &str, detail: &st
         );
     }
     st.notifier.notify(ev);
+    let at = now_ms();
     st.health.remember(Sent {
-        at: now_ms(),
+        at,
         event: name,
         subject: subject.to_owned(),
         detail: detail.to_owned(),
     });
+    let change = crate::db::health::HealthEvent {
+        at,
+        event: name.to_owned(),
+        key: key.to_owned(),
+        subject: subject.to_owned(),
+        detail: detail.to_owned(),
+    };
+    if let Err(e) = st.db.record_health_event(&change).await {
+        tracing::warn!(error = %e, check = key, "health: could not keep the state change");
+    }
 }
 
 async fn persist(st: &AppState, key: &str, tr: Transition, since: i64) {
@@ -1481,7 +1504,7 @@ pub async fn apply(st: &AppState, observed: &Observed, now: i64) {
             }
         }
         let ev = health_event(name, &o.subject, &detail);
-        emit(st, name, &o.key, &o.subject, &detail, ev);
+        emit(st, name, &o.key, &o.subject, &detail, ev).await;
     }
     // Forget alerted states whose endpoint or agent is gone or disabled, without alerting.
     let gone: Vec<String> = g
@@ -1575,7 +1598,7 @@ pub async fn notify_job(st: &AppState, job: &Job, ep: &str, e: Event) -> JobAler
                     waiting(st).await
                 );
                 let ev = health_event("health.clamd_down", ep, &detail);
-                emit(st, "health.clamd_down", &key, ep, &detail, ev);
+                emit(st, "health.clamd_down", &key, ep, &detail, ev).await;
             }
             return JobAlert::Held;
         }
@@ -1608,7 +1631,7 @@ pub async fn eicar_result(
             persist(st, &key, Transition::Up, now).await;
             let detail = format!("clamd on {ep} detects the EICAR test file again.");
             let ev = health_event("health.eicar_passing", ep, &detail);
-            emit(st, "health.eicar_passing", &key, ep, &detail, ev);
+            emit(st, "health.eicar_passing", &key, ep, &detail, ev).await;
         }
         return;
     }
@@ -1630,7 +1653,7 @@ pub async fn eicar_result(
         .error
         .clone()
         .unwrap_or_else(|| "The EICAR test file was not detected.".into());
-    emit(st, "eicar.control_failed", &key, ep, &detail, failed);
+    emit(st, "eicar.control_failed", &key, ep, &detail, failed).await;
 }
 
 #[cfg(test)]

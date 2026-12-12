@@ -142,6 +142,7 @@ These read what the host already produces and feed the Timeline, Coverage page a
 
 - **Logs** are the primary alert path. Every audit event, detection, limit hit and failure is a log line with a stable `event` field (`LOG_FORMAT=json` for shippers). Secrets and webhook URLs are never logged.
 - **Webhooks** (`webhook.rs`) go to up to five destinations (JSON, Discord, Slack or Mattermost, ntfy, Gotify). Each request is pinned to an address that passed the SSRF policy, follows no redirects, and is tried up to three times.
+- **Weekly digest** (`digest.rs`): a summary of the last 7 days through the same destinations. The send is claimed in the database first, so it goes out once across restarts and instances.
 - **Metrics** (`metrics.rs`): `/metrics` behind a bearer token, with the original Java metric names so existing dashboards keep working, plus per-agent gauges. clamd is sampled in the background, never per scrape.
 - **Audit log**: every sign-in, setting change, scan, cancel and host action, with retention.
 

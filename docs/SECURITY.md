@@ -105,6 +105,11 @@ With `APP_CLAMD_LISTEN` set, Palisade speaks the clamd protocol to apps such as 
 - Each stream goes to clamd in small pieces and stays in memory only: never on disk, never in a log. Palisade keeps the size, verdict, signature and duration, and for a detection the file's SHA-256 on its job. The clamd protocol carries no file names.
 - Caps: a largest file per app (never above `CLAMD_MAX_STREAM_MB`), requests per minute and connections at once per app, `APP_CLAMD_MAX_CONNECTIONS` overall, 30 s to send a command, 60 s between pieces of a stream and 30 minutes per scan. A stream over its cap gets clamd's own `INSTREAM size limit exceeded. ERROR`. A cut, stalled or oversized stream never gets `OK`, and neither does anything clamd did not answer.
 - Anyone who can send from a listed address can use the scanner and fill that app's history. Give each app the narrowest address you can, ideally the container's own.
+## Weekly digest and last visit
+
+- The digest uses the alert destinations, with the same address checks, pinned addresses, no redirects and sealed URLs and tokens. Turning it on, changing it and **Send a digest now** are admin-only, need the form's CSRF token and are audited; "Send a digest now" shares the limit of 5 test sends a minute.
+- It carries counts, names and check reasons, never file paths, file contents, URLs or tokens. In its text, names are cleaned of bidirectional control characters and backticks.
+- Each user's last-seen time is stored on their user row. The "Since your last visit" panel shows only what that user's role already sees on the dashboard, and links only to pages the role may open.
 
 ## HTTP and host names
 

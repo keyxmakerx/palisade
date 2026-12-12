@@ -9,6 +9,7 @@ pub mod alerts;
 pub mod apps;
 pub mod audit;
 pub mod canaries;
+pub mod digest;
 pub mod endpoints;
 pub mod enrollments;
 pub mod falco;
@@ -26,6 +27,7 @@ pub mod settings;
 pub mod stats;
 pub mod tokens;
 pub mod users;
+pub mod visits;
 pub mod watch;
 
 use std::borrow::Cow;

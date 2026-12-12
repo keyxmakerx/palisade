@@ -50,6 +50,12 @@ impl FromRequestParts<Arc<AppState>> for Auth {
                 {
                     return Err(Redirect::to("/account/security?enrol=1").into_response());
                 }
+                // Page views count toward "since your last visit"; background refreshes do not.
+                if let Some((_, u)) = &found
+                    && !super::ux::is_refresh(&parts.headers)
+                {
+                    super::since::touch(state, u).await;
+                }
                 Ok(Auth(found.map(|(mut s, u)| {
                     s.lang = lang;
                     (s, u)

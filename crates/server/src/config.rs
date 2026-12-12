@@ -308,6 +308,22 @@ pub struct Config {
     )]
     pub health_alert_delay_secs: u64,
 
+    /// Send the weekly digest to destinations that get service health; wins over Admin > Integrations.
+    #[arg(long, env = "DIGEST_ENABLED", global = true)]
+    pub digest_enabled: Option<bool>,
+
+    /// Weekday of the weekly digest (mon … sun); wins over Admin > Integrations.
+    #[arg(long, env = "DIGEST_DAY", value_parser = crate::digest::parse_day, global = true)]
+    pub digest_day: Option<u8>,
+
+    /// Hour of the weekly digest (0-23, local to DIGEST_TZ); wins over Admin > Integrations.
+    #[arg(long, env = "DIGEST_HOUR", value_parser = clap::value_parser!(u8).range(0..=23), global = true)]
+    pub digest_hour: Option<u8>,
+
+    /// Time zone of the weekly digest (IANA name); default SCHEDULE_TZ, then TZ, then UTC.
+    #[arg(long, env = "DIGEST_TZ", global = true)]
+    pub digest_tz: Option<String>,
+
     /// AIDE --check output on this host (mounted read-only); new runs are read every 5 minutes.
     #[arg(
         long,

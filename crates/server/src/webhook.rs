@@ -476,6 +476,12 @@ impl Target {
 
     /// POST `e`, retrying server errors up to `attempts` times. Ok is the HTTP status.
     async fn deliver(&self, e: &Event, attempts: u32) -> Result<u16, String> {
+        let (url, body) = self.request(e);
+        self.post(url, &body, attempts).await
+    }
+
+    /// POST `body` to `url` (pinned to checked addresses), with retries as above.
+    async fn post(&self, url: Url, body: &serde_json::Value, attempts: u32) -> Result<u16, String> {
         let addrs = self.addrs().await?;
         let mut b = reqwest::Client::builder()
             .no_proxy()
@@ -488,13 +494,12 @@ impl Target {
             b = b.resolve_to_addrs(d, &addrs);
         }
         let client = b.build().map_err(|e| format!("client: {e}"))?;
-        let (url, body) = self.request(e);
         let mut last = String::new();
         for attempt in 1..=attempts.max(1) {
             if attempt > 1 {
                 tokio::time::sleep(Duration::from_secs(if attempt == 2 { 1 } else { 5 })).await;
             }
-            let mut req = client.post(url.clone()).json(&body);
+            let mut req = client.post(url.clone()).json(body);
             if let Some(t) = &self.token {
                 req = req.bearer_auth(t);
             }
@@ -1096,13 +1101,17 @@ impl Notifier {
     }
 
     fn record(&self, d: &Dest, e: &Event, r: &Result<u16, String>) {
+        self.record_as(d, e.event, &e.job_id, r);
+    }
+
+    fn record_as(&self, d: &Dest, event: &str, job_id: &str, r: &Result<u16, String>) {
         let host = d.target.host();
         match r {
             Ok(_) => {
-                tracing::info!(event = "webhook.delivered", host = %host, webhook_event = e.event, job_id = %e.job_id, "webhook delivered");
+                tracing::info!(event = "webhook.delivered", host = %host, webhook_event = event, job_id = %job_id, "webhook delivered");
             }
             Err(m) => {
-                tracing::error!(event = "webhook.failed", host = %host, webhook_event = e.event, job_id = %e.job_id, reason = %m, "webhook delivery failed");
+                tracing::error!(event = "webhook.failed", host = %host, webhook_event = event, job_id = %job_id, reason = %m, "webhook delivery failed");
             }
         }
         let Ok(mut g) = self.last.lock() else { return };
@@ -1204,6 +1213,122 @@ pub fn spawn(st: Arc<crate::app::AppState>) {
                 }
             }
         });
+    }
+}
+
+/// A summary message (the weekly digest): its own text and JSON, sent through
+/// the same destinations, address checks and retries as alerts.
+#[derive(Debug, Clone)]
+pub struct Summary {
+    /// The log and `event` name, e.g. `digest.weekly`.
+    pub event: &'static str,
+    /// One line for a notification title.
+    pub title: String,
+    /// Chat text: a bold first line, then Markdown lines. Already cleaned.
+    pub text: String,
+    /// What JSON destinations get.
+    pub json: serde_json::Value,
+    /// 1 (min) to 5 (urgent), on ntfy's scale.
+    pub severity: u8,
+}
+
+impl Summary {
+    /// The text without its first line, which the title already says.
+    fn body(&self) -> String {
+        match self.text.split_once('\n') {
+            Some((_, rest)) if !rest.trim().is_empty() => rest.to_owned(),
+            _ => self.text.replace("**", ""),
+        }
+    }
+}
+
+impl Target {
+    /// Where to POST a summary and what JSON to send, per destination kind.
+    fn summary_request(&self, s: &Summary) -> (Url, serde_json::Value) {
+        let text = clip(&s.text, 1900);
+        let title = clip(
+            &s.title
+                .chars()
+                .map(|c| if is_bidi_control(c) { '\u{FFFD}' } else { c })
+                .collect::<String>(),
+            120,
+        );
+        match self.format {
+            Format::Json => (self.url.clone(), s.json.clone()),
+            Format::Discord => (
+                self.url.clone(),
+                serde_json::json!({ "content": text, "allowed_mentions": { "parse": [] } }),
+            ),
+            Format::Slack => (
+                self.url.clone(),
+                serde_json::json!({ "text": text
+                    .replace("**", "*")
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;") }),
+            ),
+            Format::Gotify => {
+                let mut u = self.url.clone();
+                u.set_path(&format!(
+                    "{}/message",
+                    self.url
+                        .path()
+                        .trim_end_matches('/')
+                        .trim_end_matches("/message")
+                ));
+                (
+                    u,
+                    serde_json::json!({
+                        "title": title,
+                        "message": clip(&s.body(), 3900),
+                        "priority": gotify_priority(s.severity),
+                        "extras": { "client::display": { "contentType": "text/markdown" } },
+                    }),
+                )
+            }
+            Format::Ntfy => {
+                let mut u = self.url.clone();
+                let mut segs: Vec<String> = self
+                    .url
+                    .path_segments()
+                    .map(|s| s.map(str::to_owned).collect())
+                    .unwrap_or_default();
+                let topic = segs.pop().unwrap_or_default();
+                u.set_path(&format!("{}/", segs.join("/")));
+                (
+                    u,
+                    serde_json::json!({
+                        "topic": topic,
+                        "title": title,
+                        "message": clip(&s.body(), 3900),
+                        "priority": s.severity,
+                        "tags": ["bar_chart"],
+                        "markdown": true,
+                    }),
+                )
+            }
+        }
+    }
+
+    /// Send a summary, retrying server errors up to `attempts` times.
+    pub async fn deliver_summary(&self, s: &Summary, attempts: u32) -> Result<u16, String> {
+        let (url, body) = self.summary_request(s);
+        self.post(url, &body, attempts).await
+    }
+}
+
+impl Notifier {
+    /// Where summaries go now: active destinations that send service health.
+    pub fn summary_dests(&self) -> Vec<Dest> {
+        self.active()
+            .into_iter()
+            .filter(|d| d.filter.health)
+            .collect()
+    }
+
+    /// Log a summary's delivery and show it as the destination's last delivery.
+    pub fn record_summary(&self, d: &Dest, s: &Summary, r: &Result<u16, String>) {
+        self.record_as(d, s.event, "", r);
     }
 }
 

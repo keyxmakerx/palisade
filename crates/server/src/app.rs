@@ -330,6 +330,11 @@ pub fn preflight(cfg: &Config) -> anyhow::Result<()> {
             anyhow::anyhow!("SCHEDULE_TZ: {e}; use an IANA name such as Europe/Berlin")
         })?;
     }
+    if let Some(z) = &cfg.digest_tz {
+        crate::cron::zone(z).map_err(|e| {
+            anyhow::anyhow!("DIGEST_TZ: {e}; use an IANA name such as Europe/Berlin")
+        })?;
+    }
     cfg.bootstrap_admin_password()?;
     Ok(())
 }
@@ -424,6 +429,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     if let Some(l) = app_listener {
         crate::appscan::spawn_on(state.clone(), l);
     }
+    crate::digest::spawn(state.clone());
     let watched = state.clone();
     let app = router(state, &cfg).into_make_service_with_connect_info::<std::net::SocketAddr>();
     let scheme = if cfg.tls_enabled() { "https" } else { "http" };
