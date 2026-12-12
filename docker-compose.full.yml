@@ -30,6 +30,7 @@ services:
       # WEBHOOK_URL_FILE: /run/secrets/webhook_url  # alerts; also uncomment both "webhook_url" secret blocks below
       # WEBHOOK_ALLOWED_CIDRS: 192.168.1.0/24  # needed when the alert receiver is on your LAN
       # SCHEDULE_TZ: Europe/Berlin  # default time zone for schedules
+      # APP_CLAMD_LISTEN: 0.0.0.0:3310  # shared clamd for apps on this Docker network (Admin > Apps, docs/APPS.md); never publish 3310
       # OIDC_ISSUER: https://auth.example.lan  # SSO; also OIDC_CLIENT_ID, OIDC_CLIENT_SECRET_FILE, OIDC_REDIRECT_URI, OIDC_ADMIN_GROUPS
       # LDAP_URL: ldaps://dc.example.lan  # directory sign-in; also LDAP_BIND_DN, LDAP_BIND_PASSWORD_FILE, LDAP_USER_BASE, LDAP_ADMIN_GROUPS
     # secrets:

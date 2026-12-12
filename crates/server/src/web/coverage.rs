@@ -61,6 +61,8 @@ fn fix_for(i: usize, c: &Cell, agent: Option<i64>, realtime: bool) -> String {
         3 => "/admin/schedules".into(),
         4 if offline => "/admin/agents".into(),
         8 if c.state == "warn" => "/admin/firewall".into(),
+        // Updates are installed on the host itself; nothing here fixes them.
+        9 => String::new(),
         _ => format!("/admin/setup#{}", SETUP[i]),
     }
 }
@@ -73,6 +75,8 @@ fn with_fixes(cells: &mut [Cell], agent: Option<i64>, realtime: bool) {
 }
 
 pub struct Threat {
+    /// Fragment id of the row, or empty.
+    pub anchor: &'static str,
     pub name: &'static str,
     pub what: &'static str,
     pub cells: Vec<Cell>,
@@ -101,6 +105,104 @@ pub struct Host {
     pub on: usize,
     pub of: usize,
     pub items: Vec<(&'static str, Cell)>,
+    /// The latest pending-updates check, when there is one.
+    pub updates: Option<UpdView>,
+}
+
+/// A host's pending updates, for its card.
+pub struct UpdView {
+    pub state: String,
+    pub manager: String,
+    pub os: String,
+    /// files (read from a mounted package database) or command.
+    pub source: String,
+    pub host: String,
+    pub checked: String,
+    /// "3 days ago", or empty when not known.
+    pub index: String,
+    /// The age is guessed from index file times.
+    pub index_guessed: bool,
+    pub pending: u32,
+    /// The count, or empty when the manager cannot tell.
+    pub security: String,
+    pub packages: Vec<crate::updates::Pkg>,
+    /// Packages waiting beyond those listed.
+    pub more: u32,
+    pub message: String,
+}
+
+/// Packages listed on a host card.
+const SHOW_PACKAGES: usize = 50;
+
+/// `packages`: list package names and versions (operators and admins); viewers
+/// get the counts only.
+fn upd_view(u: &crate::db::updates::Stored, now: i64, packages: bool) -> UpdView {
+    let s = &u.snapshot;
+    let packages: Vec<crate::updates::Pkg> = if packages {
+        s.packages.iter().take(SHOW_PACKAGES).cloned().collect()
+    } else {
+        Vec::new()
+    };
+    UpdView {
+        state: s.state.clone(),
+        manager: s.manager.clone(),
+        os: s.os.clone(),
+        source: s.source.clone(),
+        host: s.host.clone(),
+        checked: ago(now, u.checked_at),
+        index: u.index_at().map(|t| ago(now, t)).unwrap_or_default(),
+        index_guessed: s.index_guessed,
+        pending: s.pending,
+        security: s.security.map(|n| n.to_string()).unwrap_or_default(),
+        more: s
+            .pending
+            .saturating_sub(u32::try_from(packages.len()).unwrap_or(u32::MAX)),
+        packages,
+        message: s.message.clone(),
+    }
+}
+
+/// The updates cell: warn when security updates waited too long or the index is that
+/// old; grey ("quiet") where updates cannot be read, so such hosts are not marked down.
+pub fn updates_cell(u: Option<&crate::db::updates::Stored>, warn_days: u32, now: i64) -> Cell {
+    let Some(u) = u else {
+        return cell(
+            "quiet",
+            "not reported (UPDATES_CHECK_MINUTES=0, or an agent older than this server)",
+        );
+    };
+    let s = &u.snapshot;
+    match s.state.as_str() {
+        crate::updates::OK => {}
+        crate::updates::NO_INDEX => return cell("warn", "no package index yet: refresh it once"),
+        crate::updates::CONTAINER => {
+            return cell("quiet", "can't see the host's packages from a container");
+        }
+        crate::updates::UNSUPPORTED => return cell("quiet", "not supported here"),
+        _ => return cell("quiet", "could not check (see the host card)"),
+    }
+    let warn_ms = i64::from(warn_days) * DAY;
+    let sec = s.security.unwrap_or(0);
+    if sec > 0
+        && let Some(since) = u.security_since
+        && now - since > warn_ms
+    {
+        return cell(
+            "warn",
+            format!("{sec} security update(s) waiting since {}", ago(now, since)),
+        );
+    }
+    if let Some(at) = u.index_at()
+        && !s.index_guessed
+        && now - at > warn_ms
+    {
+        return cell("warn", format!("package index refreshed {}", ago(now, at)));
+    }
+    match (s.pending, s.security) {
+        (0, _) => cell("ok", "up to date"),
+        (n, Some(k)) => cell("ok", format!("{n} waiting, {k} for security")),
+        (n, None) => cell("ok", format!("{n} waiting (security not known)")),
+    }
 }
 
 #[derive(Template)]
@@ -111,7 +213,7 @@ struct CoveragePage {
     threats: Vec<Threat>,
 }
 
-const THREATS: [(&str, &str); 9] = [
+const THREATS: [(&str, &str); 10] = [
     (
         "Malware in stored files",
         "A scanner is up and has scanned this host in the last week.",
@@ -147,6 +249,10 @@ const THREATS: [(&str, &str); 9] = [
     (
         "Exposed services",
         "Exposed ports are limited to the networks that need them.",
+    ),
+    (
+        "Known holes in installed software",
+        "Security updates wait no longer than UPDATES_SECURITY_WARN_DAYS.",
     ),
 ];
 
@@ -284,6 +390,7 @@ fn host(
         on: counted.iter().filter(|c| c.state == "ok").count(),
         of: counted.len(),
         items: THREATS.iter().map(|t| t.0).zip(cells).collect(),
+        updates: None,
     }
 }
 
@@ -367,6 +474,11 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
     let falco_ever = st.db.falco_by_host(0).await.unwrap_or_default();
     let falco_here = st.setup_fs.get().falco_readable();
     let realtime = st.cfg.watch_realtime;
+    let updates = st.db.list_updates().await.unwrap_or_default();
+    let warn_days = st.cfg.updates_security_warn_days;
+    let upd = |agent: Option<i64>| updates.iter().find(|u| u.agent_id == agent);
+    // Package names and versions tell an attacker what is unpatched: not for viewers.
+    let show_packages = u.role >= Role::Operator;
     let mut cs_hosts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for a in st.crowdsec.alerts(now - WEEK, |_| true) {
         *cs_hosts.entry(a.machine.to_lowercase()).or_default() += 1;
@@ -455,6 +567,7 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
     ));
     cells.push(crowdsec(&st, &crate::canary::hostname(), &cs_hosts));
     cells.push(firewall(&st, None).await);
+    cells.push(updates_cell(upd(None), warn_days, now));
     with_fixes(&mut cells, None, realtime);
     let mut hosts = vec![host(
         crate::canary::hostname(),
@@ -472,6 +585,7 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
             .join(", "),
         cells,
     )];
+    hosts[0].updates = upd(None).map(|u| upd_view(u, now, show_packages));
 
     // Every agent, from what it last reported.
     for a in &agents {
@@ -513,6 +627,7 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
         ));
         cells.push(crowdsec(&st, &a.name, &cs_hosts));
         cells.push(firewall(&st, id).await);
+        cells.push(updates_cell(upd(id), warn_days, now));
         with_fixes(&mut cells, id, realtime);
         hosts.push(host(
             a.name.clone(),
@@ -524,12 +639,16 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
             a.roots.join(", "),
             cells,
         ));
+        if let Some(h) = hosts.last_mut() {
+            h.updates = upd(id).map(|u| upd_view(u, now, show_packages));
+        }
     }
 
     let threats = THREATS
         .iter()
         .enumerate()
         .map(|(i, (name, what))| Threat {
+            anchor: if i == 9 { "updates" } else { "" },
             name,
             what,
             cells: hosts.iter().map(|h| h.items[i].1.clone()).collect(),
@@ -590,5 +709,62 @@ mod tests {
             "/admin/setup#crowdsec"
         );
         assert!(fix_for(0, &cell("ok", "scanned"), None, true).is_empty());
+    }
+
+    #[test]
+    fn updates_cell_warns_only_when_it_matters() {
+        use crate::db::updates::Stored;
+        use crate::updates::Snapshot;
+        let now = 1_800_000_000_000;
+        let st = |state: &str, sec: Option<u32>, since: Option<i64>, index_days: u64| Stored {
+            agent_id: None,
+            snapshot: Snapshot {
+                state: state.into(),
+                pending: 4,
+                security: sec,
+                index_age_secs: Some(index_days * 86_400),
+                ..Default::default()
+            },
+            checked_at: now,
+            security_since: since,
+        };
+        assert_eq!(updates_cell(None, 7, now).state, "quiet");
+        assert_eq!(
+            updates_cell(Some(&st("unsupported", None, None, 0)), 7, now).state,
+            "quiet"
+        );
+        assert_eq!(
+            updates_cell(Some(&st("container", None, None, 0)), 7, now).state,
+            "quiet"
+        );
+        assert_eq!(
+            updates_cell(Some(&st("error", None, None, 0)), 7, now).state,
+            "quiet"
+        );
+        assert_eq!(
+            updates_cell(Some(&st("no_index", None, None, 0)), 7, now).state,
+            "warn"
+        );
+        assert_eq!(
+            updates_cell(Some(&st("ok", Some(2), Some(now - DAY), 1)), 7, now).state,
+            "ok"
+        );
+        assert_eq!(
+            updates_cell(Some(&st("ok", Some(2), Some(now - 8 * DAY), 1)), 7, now).state,
+            "warn"
+        );
+        assert_eq!(
+            updates_cell(Some(&st("ok", Some(0), None, 9)), 7, now).state,
+            "warn"
+        );
+        // An age guessed from apt's file dates is shown, not warned about.
+        let mut guessed = st("ok", Some(0), None, 9);
+        guessed.snapshot.index_guessed = true;
+        assert_eq!(updates_cell(Some(&guessed), 7, now).state, "ok");
+        assert_eq!(
+            updates_cell(Some(&st("ok", None, None, 1)), 7, now).state,
+            "ok"
+        );
+        assert!(fix_for(9, &cell("warn", "x"), None, true).is_empty());
     }
 }

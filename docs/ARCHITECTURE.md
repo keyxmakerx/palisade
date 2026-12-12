@@ -72,7 +72,7 @@ Every option is a flag or an environment variable (`crates/server/src/config.rs`
 |---|---|
 | HTTP | `app` (state, router, security headers), `web/*` (pages), `api` and `api/agents` (JSON API), `agent` (agent endpoints), `metrics` |
 | Auth | `auth/*`: `login` (the one password check), `lockout`, `ratelimit`, `password` (Argon2id; bcrypt verify-and-rehash), `totp`, `webauthn`, `oidc`, `ldap`, `external`, `sealed` (AES-256-GCM for stored seeds), `token`, `bootstrap`; `web/session` and `web/csrf` |
-| Scanning | `scan` (path policy, runner, results), `cancel`, `schedule` + `cron`, `watch` + `fsevents` (inotify), `clamdconf` (ExcludePath), `quarantine` |
+| Scanning | `scan` (path policy, runner, results), `cancel`, `schedule` + `cron`, `watch` + `fsevents` (inotify), `clamdconf` (ExcludePath), `quarantine`, `appscan` (clamd-protocol listener for apps, [APPS.md](APPS.md)) |
 | Host sensors | `canary`, `integrity` (AIDE, rkhunter), `hostchecks` (managed units), `falco`, `crowdsec`, `firewall`, `timeline` (incidents) |
 | Plumbing | `db/*`, `settings`, `config`, `tls`, `webhook`, `logging`, `i18n`, `timefmt`, `update` |
 
@@ -100,6 +100,7 @@ Everything that scans or acts on a host is a row in `scan_jobs`.
 | `PATH` | Path scan, schedule run | Local runner, or the agent named on the job |
 | `WATCH` | Watched folder or real-time event | Local runner, or reported by an agent |
 | `CONTROL` | Schedule with the EICAR control on | Streams EICAR first; a clamd that misses it fails the run |
+| `APP` | A detection in a file an app sent to the shared clamd listener | Finished at once; clean app scans are rows in `app_scans`, not jobs |
 | `HOSTCHECK`, `FIREWALL`, `QUARANTINE_*` | Admin actions on a host | That host's agent (or the server for itself), within its `AGENT_ALLOW` |
 
 Status goes `QUEUED → RUNNING → FINISHED`, with a verdict of `OK`, `VIRUS_FOUND` or `ERROR` plus an error code. Two codes matter beyond display: `CANCELLED` (an operator stopped it; late results are refused) and `AGENT_LOST` (the server gave up on an offline agent; a late result reopens and finishes it).
@@ -141,6 +142,7 @@ These read what the host already produces and feed the Timeline, Coverage page a
 
 - **Logs** are the primary alert path. Every audit event, detection, limit hit and failure is a log line with a stable `event` field (`LOG_FORMAT=json` for shippers). Secrets and webhook URLs are never logged.
 - **Webhooks** (`webhook.rs`) go to up to five destinations (JSON, Discord, Slack or Mattermost, ntfy, Gotify). Each request is pinned to an address that passed the SSRF policy, follows no redirects, and is tried up to three times.
+- **Weekly digest** (`digest.rs`): a summary of the last 7 days through the same destinations. The send is claimed in the database first, so it goes out once across restarts and instances.
 - **Metrics** (`metrics.rs`): `/metrics` behind a bearer token, with the original Java metric names so existing dashboards keep working, plus per-agent gauges. clamd is sampled in the background, never per scrape.
 - **Audit log**: every sign-in, setting change, scan, cancel and host action, with retention.
 

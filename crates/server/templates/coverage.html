@@ -13,6 +13,18 @@
 <progress class="host-progress" value="{{ h.on }}" max="{{ h.of }}" aria-label="{{ nav.t("protections on") }}">{{ h.on }}/{{ h.of }}</progress>
 <p class="host-meta">{{ nav.t("Seen") }} {{ h.seen }}{% if !h.version.is_empty() %} · {{ h.version }}{% endif %}{% if !h.roots.is_empty() %}<br>{{ nav.t("Scans") }} <span class="mono">{{ h.roots }}</span>{% endif %}</p>
 <details class="host-details" id="cov-host-{{ loop.index }}"><summary>{{ nav.t("Each protection") }}</summary><ul class="host-items">{% for (label, c) in h.items %}<li><span class="label">{{ label }}</span><span><span class="cov cov-{{ c.state }}">{{ c.text }}</span>{% if nav.is_admin && !c.fix.is_empty() %} <a class="small cov-fix" href="{{ c.fix }}">{{ nav.t("Fix") }}</a>{% endif %}</span></li>{% endfor %}</ul></details>
+{% if let Some(u) = h.updates %}<details class="host-details" id="cov-upd-{{ loop.index }}"><summary>{{ nav.t("Pending updates") }}</summary><ul class="host-items">
+<li><span class="label">{{ nav.t("Package manager") }}</span><span>{% if u.manager.is_empty() %}{{ nav.t("none found") }}{% else %}<code>{{ u.manager }}</code>{% endif %}{% if !u.os.is_empty() %} · {{ u.os }}{% endif %}</span></li>
+<li><span class="label">{{ nav.t("Read from") }}</span><span>{% if u.source == "files" %}{{ nav.t("mounted package database (read-only)") }}{% else if u.source == "command" %}{{ nav.t("package manager, without refreshing") }}{% else %}{{ nav.t("nothing") }}{% endif %}{% if !u.host.is_empty() %} · <code>{{ u.host }}</code>{% endif %}</span></li>
+<li><span class="label">{{ nav.t("Checked") }}</span><span>{{ u.checked }}</span></li>
+<li><span class="label">{{ nav.t("Package index refreshed") }}</span><span>{% if u.index.is_empty() %}{{ nav.t("unknown") }}{% else %}{{ u.index }}{% if u.index_guessed %} <span class="text-muted small">{{ nav.t("(guessed from index file dates)") }}</span>{% endif %}{% endif %}</span></li>
+{% if u.state == "ok" %}<li><span class="label">{{ nav.t("Waiting") }}</span><span>{{ u.pending }}</span></li>
+<li><span class="label">{{ nav.t("For security") }}</span><span>{% if u.security.is_empty() %}{{ nav.t("this package manager cannot tell") }}{% else %}{{ u.security }}{% endif %}</span></li>{% endif %}
+{% if !u.message.is_empty() %}<li><span class="label">{{ nav.t("Note") }}</span><span class="small">{{ u.message }}</span></li>{% endif %}
+</ul>
+{% if !u.packages.is_empty() %}<ul class="host-items small">{% for p in u.packages %}<li><span class="label mono">{{ p.name }}</span><span class="mono">{% if !p.from.is_empty() %}{{ p.from }} &rarr; {% endif %}{{ p.to }}{% if p.security %} <span class="badge badge-warn">{{ nav.t("security") }}</span>{% endif %}</span></li>{% endfor %}</ul>
+{% if u.more > 0 %}<p class="host-meta">{{ nav.t("More waiting, not listed:") }} {{ u.more }}</p>{% endif %}{% endif %}
+</details>{% endif %}
 </div></section>{% endfor %}
 </div>
 <section class="card">
@@ -22,7 +34,7 @@
 <table class="table table-sm cov-table align-top mb-0">
 <thead><tr><th scope="col">{{ nav.t("Threat") }}</th>{% for h in hosts %}<th scope="col">{{ h.name }}</th>{% endfor %}</tr></thead>
 <tbody>
-{% for t in threats %}<tr><th class="cov-threat" scope="row">{{ t.name }}<small>{{ t.what }}</small></th>
+{% for t in threats %}<tr{% if !t.anchor.is_empty() %} id="{{ t.anchor }}"{% endif %}><th class="cov-threat" scope="row">{{ t.name }}<small>{{ t.what }}</small></th>
 {% for c in t.cells %}<td class="cov-cell cov-cell-{{ c.state }}"><span class="cov cov-{{ c.state }}">{{ c.text }}</span>{% if nav.is_admin && !c.fix.is_empty() %} <a class="small cov-fix" href="{{ c.fix }}">{{ nav.t("Fix") }}</a>{% endif %}</td>{% endfor %}</tr>
 {% endfor %}</tbody></table>
 </div></section>

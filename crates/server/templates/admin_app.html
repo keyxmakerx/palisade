@@ -1,0 +1,35 @@
+{% extends "shell.html" %}
+{% block title %}{{ a.name }} · {{ nav.t("Apps · Palisade") }}{% endblock %}
+{% block content %}
+<div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ a.name }}{% if !a.enabled %} <span class="badge badge-muted">{{ nav.t("off") }}</span>{% endif %}</h1>
+<p class="page-sub">{{ nav.t("What this app sent to Palisade's clamd. Only the verdict is kept, never the file.") }}</p></div>
+<div class="page-actions"><a class="btn btn-outline-secondary" href="/admin/apps"><i class="fas fa-arrow-left" aria-hidden="true"></i> {{ nav.t("All apps") }}</a></div></div>
+{% if let Some(d) = a.silent %}<div class="callout callout-warn mt-3" role="status"><i class="fas fa-bell-slash callout-icon" aria-hidden="true"></i><div class="callout-body">{{ nav.t("Not seen in") }} {{ d }}. {{ nav.t("Check that the app still points at this server; its files may not be scanned.") }}</div></div>{% endif %}
+{% if listen.is_none() %}<div class="callout callout-warn mt-3" role="status"><i class="fas fa-power-off callout-icon" aria-hidden="true"></i><div class="callout-body">{{ nav.t("The listener for apps is off. Set") }} <code>APP_CLAMD_LISTEN=0.0.0.0:3310</code> {{ nav.t("and restart, then point each app at this server on a private network.") }}</div></div>{% endif %}
+<div class="grid-two mt-3">
+<section class="card"><div class="card-head"><h2 class="card-title">{{ nav.t("Settings") }}</h2></div><div class="card-body">
+<dl class="kv">
+<dt>{{ nav.t("Addresses or networks") }}</dt><dd><code>{{ a.sources }}</code></dd>
+<dt>{{ nav.t("In the app") }}</dt><dd>{{ nav.t("clamd host: this server's name on the app's network; port") }} <code>{{ port }}</code></dd>
+<dt>{{ nav.t("Largest file (MiB)") }}</dt><dd class="num">{{ a.max_file_mb }}</dd>
+<dt>{{ nav.t("Requests per minute") }}</dt><dd class="num">{{ a.per_minute }}</dd>
+<dt>{{ nav.t("Connections at once") }}</dt><dd class="num">{{ a.connections }}</dd>
+<dt>{{ nav.t("Last seen") }}</dt><dd>{% if a.last_seen.is_empty() %}<span class="text-muted">{{ nav.t("never") }}</span>{% else %}<span class="tabular">{{ a.last_seen }}</span>{% if !a.last_ip.is_empty() %} <span class="text-muted">{{ nav.t("from") }} {{ a.last_ip }}</span>{% endif %}{% endif %}</dd>
+<dt>{{ nav.t("Scans") }}</dt><dd><span class="num">{{ a.day }}</span> {{ nav.t("in 24 h") }} · <span class="num">{{ a.week }}</span> {{ nav.t("in 7 days") }} · <span class="num">{{ a.detections }}</span> {{ nav.t("detections") }} · <span class="num">{{ a.errors }}</span> {{ nav.t("failed") }}</dd>
+</dl></div></section>
+<section class="card" id="test"><div class="card-head"><h2 class="card-title"><i class="fas fa-vial" aria-hidden="true"></i> {{ nav.t("EICAR test") }}</h2></div><div class="card-body">{% include "_app_test.html" %}</div></section>
+</div>
+<section class="card mt-3">
+<div class="card-head"><h2 class="card-title">{{ nav.t("Recent scans") }}</h2><p class="card-sub">{{ nav.t("Newest first, up to 100. Detections also show under") }} <a href="/detections?kind=APP">{{ nav.t("Detections") }}</a>.</p></div>
+{% if scans.is_empty() %}<div class="card-body"><div class="empty-state empty-inline"><i class="fas fa-inbox empty-state-icon" aria-hidden="true"></i><p class="empty-state-title">{{ nav.t("No scans yet.") }}</p></div></div>
+{% else %}<div class="table-responsive"><table class="table table-sm align-middle ops-table">
+<thead><tr><th>{{ nav.t("Time") }}</th><th class="text-end">{{ nav.t("Size") }}</th><th>{{ nav.t("Verdict") }}</th><th>{{ nav.t("Signature or reason") }}</th><th class="text-end">{{ nav.t("Took") }}</th></tr></thead>
+<tbody>{% for s in scans %}<tr{% if s.verdict == "VIRUS_FOUND" %} class="row-danger"{% else if s.verdict == "ERROR" %} class="row-warn"{% endif %}>
+<td class="small tabular text-nowrap">{{ s.at }}</td>
+<td class="text-end num small">{{ s.size }}</td>
+<td>{% if let Some(j) = s.job_id %}<a class="badge {{ crate::web::apps::verdict_badge(s.verdict) }}" href="/jobs/{{ j }}">{{ s.verdict }}</a>{% else %}<span class="badge {{ crate::web::apps::verdict_badge(s.verdict) }}">{{ s.verdict }}</span>{% endif %}</td>
+<td class="small">{% if s.verdict == "VIRUS_FOUND" %}<span class="sig-text">{{ s.what }}</span>{% else %}{{ s.what }}{% endif %}</td>
+<td class="text-end num small">{{ s.ms }} ms</td>
+</tr>{% endfor %}</tbody></table></div>{% endif %}
+</section>
+{% endblock %}

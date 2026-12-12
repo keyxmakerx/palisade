@@ -32,7 +32,7 @@ use crate::webhook::Event;
 const STARTING_MS: i64 = 20 * 60_000;
 const DAY: i64 = 86_400_000;
 /// Signatures older than this need a look; past `metrics::STALE_SIGNATURE_SECS` they fail.
-const SIGNATURES_WARN_MS: i64 = 2 * DAY;
+pub(crate) const SIGNATURES_WARN_MS: i64 = 2 * DAY;
 /// A passing EICAR check older than this needs a look.
 const EICAR_STALE_MS: i64 = 8 * DAY;
 /// Health alerts kept in memory for the UI and tests.
@@ -66,7 +66,7 @@ impl Level {
 pub struct Check {
     /// Stable id, e.g. `clamd:default` or `agent:3`.
     pub key: String,
-    /// clamd, signatures, coverage, eicar, agent, agent_version or last_run.
+    /// clamd, signatures, coverage, eicar, agent, agent_version, last_run or updates.
     pub kind: &'static str,
     /// The endpoint, folder, host or schedule it is about.
     pub subject: String,
@@ -230,6 +230,16 @@ fn relay_blocked_text(code: &str) -> &'static str {
     }
 }
 
+/// An app that uses this server as its clamd (shared clamd for apps).
+#[derive(Debug, Clone)]
+pub struct AppObs {
+    pub id: i64,
+    pub name: String,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub last_seen_at: Option<i64>,
+}
+
 /// Everything the checks read, gathered once.
 #[derive(Debug, Clone, Default)]
 pub struct Inputs {
@@ -247,6 +257,14 @@ pub struct Inputs {
     pub server_version: String,
     /// The endpoint relay agents' files go to (RELAY_ENDPOINT or the default), by name.
     pub relay_endpoint: Option<String>,
+    /// Apps using the shared clamd listener, whether it is on, and APP_CLAMD_SILENT_DAYS.
+    pub apps: Vec<AppObs>,
+    pub app_listener: bool,
+    pub app_silent_days: u64,
+    /// The latest pending-updates check of each host.
+    pub updates: Vec<crate::db::updates::Stored>,
+    /// UPDATES_SECURITY_WARN_DAYS.
+    pub updates_warn_days: u32,
 }
 
 impl Inputs {
@@ -393,6 +411,24 @@ pub async fn gather(st: &AppState, now: i64) -> Inputs {
         runs,
         schedules,
         server_version: crate::VERSION.to_owned(),
+        apps: st
+            .db
+            .list_apps()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| AppObs {
+                id: a.id,
+                name: a.name,
+                enabled: a.enabled,
+                created_at: a.created_at,
+                last_seen_at: a.last_seen_at,
+            })
+            .collect(),
+        app_listener: st.cfg.app_clamd_listen.is_some(),
+        app_silent_days: st.cfg.app_clamd_silent_days,
+        updates: st.db.list_updates().await.unwrap_or_default(),
+        updates_warn_days: st.cfg.updates_security_warn_days,
         relay_endpoint: match st.cfg.relay_endpoint.as_deref().map(str::trim) {
             Some(n) if !n.is_empty() => Some(n.to_owned()),
             _ => st
@@ -872,6 +908,66 @@ fn run_checks(i: &Inputs, out: &mut Vec<Check>) {
     }
 }
 
+/// Apps that use this server as their clamd: informational, never a failure.
+/// An app silent for APP_CLAMD_SILENT_DAYS may have lost its settings, so it needs a look.
+fn app_checks(i: &Inputs, now: i64, out: &mut Vec<Check>) {
+    let limit = i64::try_from(i.app_silent_days)
+        .unwrap_or(365)
+        .saturating_mul(DAY);
+    for a in i.apps.iter().filter(|a| a.enabled) {
+        let key = format!("app:{}", a.id);
+        let c = if !i.app_listener {
+            Check::new(
+                key,
+                "app",
+                &a.name,
+                Level::Warn,
+                "The listener for apps is off (APP_CLAMD_LISTEN is not set), so this app cannot send its files here.",
+            )
+            .fix("/admin/apps")
+        } else {
+            match a.last_seen_at {
+                Some(t) if limit == 0 || now - t <= limit => Check::new(
+                    key,
+                    "app",
+                    &a.name,
+                    Level::Ok,
+                    format!("Last request {} ago.", ago(now, t)),
+                ),
+                Some(t) => Check::new(
+                    key,
+                    "app",
+                    &a.name,
+                    Level::Warn,
+                    format!(
+                        "No request in {}: check that the app still points at this server.",
+                        ago(now, t)
+                    ),
+                )
+                .since(Some(t))
+                .fix(format!("/admin/apps/{}", a.id)),
+                None if limit > 0 && now - a.created_at > limit => Check::new(
+                    key,
+                    "app",
+                    &a.name,
+                    Level::Warn,
+                    "Never sent a request since it was added: check its clamd host and port, and its address in Admin > Apps.",
+                )
+                .since(Some(a.created_at))
+                .fix(format!("/admin/apps/{}", a.id)),
+                None => Check::new(
+                    key,
+                    "app",
+                    &a.name,
+                    Level::Ok,
+                    "Waiting for its first request.",
+                ),
+            }
+        };
+        out.push(c);
+    }
+}
+
 /// Every check, from `Inputs` alone.
 pub fn compute(i: &Inputs, now: i64) -> Vec<Check> {
     let mut out = Vec::new();
@@ -884,7 +980,100 @@ pub fn compute(i: &Inputs, now: i64) -> Vec<Check> {
     }
     agent_checks(i, now, &mut out);
     run_checks(i, &mut out);
+    app_checks(i, now, &mut out);
+    update_checks(i, now, &mut out);
     out
+}
+
+/// Pending OS updates, informational: a warning when security updates have waited
+/// longer than UPDATES_SECURITY_WARN_DAYS or the package index is that old; never a
+/// failure. Hosts where updates cannot be read, and reports older than two days
+/// (an agent away is its own check), get no row.
+pub fn update_check(
+    u: &crate::db::updates::Stored,
+    subject: &str,
+    warn_days: u32,
+    now: i64,
+) -> Option<Check> {
+    let s = &u.snapshot;
+    if s.state != crate::updates::OK || now - u.checked_at > 2 * DAY {
+        return None;
+    }
+    let key = format!(
+        "updates:{}",
+        u.agent_id
+            .map_or_else(|| "server".to_owned(), |id| id.to_string())
+    );
+    let warn_ms = i64::from(warn_days) * DAY;
+    let sec = s.security.unwrap_or(0);
+    if sec > 0
+        && let Some(since) = u.security_since
+        && now - since > warn_ms
+    {
+        return Some(
+            Check::new(
+                key,
+                "updates",
+                subject,
+                Level::Warn,
+                format!(
+                    "{sec} security update(s) have waited {}: install them with the host's package manager.",
+                    ago(now, since)
+                ),
+            )
+            .since(Some(since))
+            .fix("/coverage#updates"),
+        );
+    }
+    // An age guessed from index file times is shown, never warned about.
+    if let Some(at) = u.index_at()
+        && !s.index_guessed
+        && now - at > warn_ms
+    {
+        return Some(
+            Check::new(
+                key,
+                "updates",
+                subject,
+                Level::Warn,
+                format!(
+                    "The package index was last refreshed {} ago, so pending updates may be missing: refresh it (apt update, dnf makecache, ...) or install the agent with --refresh-updates.",
+                    ago(now, at)
+                ),
+            )
+            .since(Some(at))
+            .fix("/coverage#updates"),
+        );
+    }
+    let text = match (s.pending, s.security) {
+        (0, _) => "Up to date.".to_owned(),
+        (n, Some(0)) => format!("{n} update(s) waiting, none for security."),
+        (n, Some(k)) => format!("{n} update(s) waiting, {k} for security."),
+        (n, None) => format!(
+            "{n} update(s) waiting; {} does not say which fix security problems.",
+            s.manager
+        ),
+    };
+    Some(Check::new(key, "updates", subject, Level::Ok, text))
+}
+
+fn update_checks(i: &Inputs, now: i64, out: &mut Vec<Check>) {
+    for u in &i.updates {
+        let subject = match u.agent_id {
+            None => "this server".to_owned(),
+            Some(id) => match i
+                .agents
+                .iter()
+                .find(|o| o.agent.id == id && o.agent.enabled)
+            {
+                Some(o) => o.agent.name.clone(),
+                None => continue,
+            },
+        };
+        if let Some(c) = update_check(u, &subject, i.updates_warn_days, now) {
+            out.push(c);
+        }
+    }
 }
 
 /// The protection status, cheap enough for every dashboard load.
@@ -1133,8 +1322,12 @@ pub fn is_problem(event: &str) -> bool {
 
 /// A one-line notification title for a `health.*` event.
 pub fn title(e: &Event) -> String {
-    let s = &e.target;
-    match e.event {
+    title_of(e.event, &e.target)
+}
+
+/// The title of health event `event` about `s` (also `eicar.control_failed`).
+pub fn title_of(event: &str, s: &str) -> String {
+    match event {
         "health.clamd_down" => format!("clamd unreachable: {s}"),
         "health.clamd_up" => format!("clamd answers again: {s}"),
         "health.signatures_stale" => format!("Stale signatures on {s}"),
@@ -1144,6 +1337,7 @@ pub fn title(e: &Event) -> String {
         "health.agent_version_mismatch" => format!("Agent {s} refused: version mismatch"),
         "health.agent_version_ok" => format!("Agent {s} connects again"),
         "health.eicar_passing" => format!("EICAR check passes again on {s}"),
+        "eicar.control_failed" => format!("EICAR check failed on {s}"),
         other => other.to_owned(),
     }
 }
@@ -1167,8 +1361,15 @@ fn health_event(name: &'static str, subject: &str, detail: &str) -> Event {
     }
 }
 
-/// Log one line and send the alert.
-fn emit(st: &AppState, name: &'static str, key: &str, subject: &str, detail: &str, ev: Event) {
+/// Log one line, send the alert and keep the change for the digest and "since your last visit".
+async fn emit(
+    st: &AppState,
+    name: &'static str,
+    key: &str,
+    subject: &str,
+    detail: &str,
+    ev: Event,
+) {
     if is_problem(name) {
         tracing::warn!(event = name, check = key, subject, detail, "health problem");
     } else {
@@ -1181,12 +1382,23 @@ fn emit(st: &AppState, name: &'static str, key: &str, subject: &str, detail: &st
         );
     }
     st.notifier.notify(ev);
+    let at = now_ms();
     st.health.remember(Sent {
-        at: now_ms(),
+        at,
         event: name,
         subject: subject.to_owned(),
         detail: detail.to_owned(),
     });
+    let change = crate::db::health::HealthEvent {
+        at,
+        event: name.to_owned(),
+        key: key.to_owned(),
+        subject: subject.to_owned(),
+        detail: detail.to_owned(),
+    };
+    if let Err(e) = st.db.record_health_event(&change).await {
+        tracing::warn!(error = %e, check = key, "health: could not keep the state change");
+    }
 }
 
 async fn persist(st: &AppState, key: &str, tr: Transition, since: i64) {
@@ -1390,7 +1602,7 @@ pub async fn apply(st: &AppState, observed: &Observed, now: i64) {
             }
         }
         let ev = health_event(name, &o.subject, &detail);
-        emit(st, name, &o.key, &o.subject, &detail, ev);
+        emit(st, name, &o.key, &o.subject, &detail, ev).await;
     }
     // Forget alerted states whose endpoint or agent is gone or disabled, without alerting.
     let gone: Vec<String> = g
@@ -1484,7 +1696,7 @@ pub async fn notify_job(st: &AppState, job: &Job, ep: &str, e: Event) -> JobAler
                     waiting(st).await
                 );
                 let ev = health_event("health.clamd_down", ep, &detail);
-                emit(st, "health.clamd_down", &key, ep, &detail, ev);
+                emit(st, "health.clamd_down", &key, ep, &detail, ev).await;
             }
             return JobAlert::Held;
         }
@@ -1517,7 +1729,7 @@ pub async fn eicar_result(
             persist(st, &key, Transition::Up, now).await;
             let detail = format!("clamd on {ep} detects the EICAR test file again.");
             let ev = health_event("health.eicar_passing", ep, &detail);
-            emit(st, "health.eicar_passing", &key, ep, &detail, ev);
+            emit(st, "health.eicar_passing", &key, ep, &detail, ev).await;
         }
         return;
     }
@@ -1539,7 +1751,7 @@ pub async fn eicar_result(
         .error
         .clone()
         .unwrap_or_else(|| "The EICAR test file was not detected.".into());
-    emit(st, "eicar.control_failed", &key, ep, &detail, failed);
+    emit(st, "eicar.control_failed", &key, ep, &detail, failed).await;
 }
 
 #[cfg(test)]
@@ -1956,6 +2168,42 @@ mod tests {
     }
 
     #[test]
+    fn silent_apps_need_a_look_but_never_fail() {
+        let mut i = healthy();
+        i.app_listener = true;
+        i.app_silent_days = 7;
+        let app = |id: i64, seen: Option<i64>, created: i64| AppObs {
+            id,
+            name: format!("app{id}"),
+            enabled: true,
+            created_at: created,
+            last_seen_at: seen,
+        };
+        i.apps = vec![
+            app(1, Some(NOW - DAY), NOW - 30 * DAY),
+            app(2, Some(NOW - 8 * DAY), NOW - 30 * DAY),
+            app(3, None, NOW - DAY),
+            app(4, None, NOW - 9 * DAY),
+        ];
+        let c = compute(&i, NOW);
+        assert_eq!(level(&c, "app:1"), Level::Ok);
+        assert_eq!(level(&c, "app:2"), Level::Warn);
+        assert_eq!(level(&c, "app:3"), Level::Ok, "a new app gets time");
+        assert_eq!(level(&c, "app:4"), Level::Warn);
+        assert_eq!(
+            head(&i),
+            Headline::Warnings,
+            "a silent app is not a problem"
+        );
+        i.app_silent_days = 0;
+        assert!(compute(&i, NOW).iter().all(|c| c.level == Level::Ok));
+        i.app_listener = false;
+        assert_eq!(level(&compute(&i, NOW), "app:1"), Level::Warn);
+        i.apps[0].enabled = false;
+        assert!(!compute(&i, NOW).iter().any(|c| c.key == "app:1"));
+    }
+
+    #[test]
     fn health_event_names() {
         assert!(is_problem("health.clamd_down"));
         assert!(is_problem("eicar.control_failed"));
@@ -1971,5 +2219,94 @@ mod tests {
         let e = health_event("health.agent_offline", "nas", "x");
         assert_eq!(title(&e), "Agent nas offline");
         assert!(e.is_alert());
+    }
+
+    fn upd(
+        state: &str,
+        pending: u32,
+        security: Option<u32>,
+        since: Option<i64>,
+        index_days: Option<u64>,
+    ) -> crate::db::updates::Stored {
+        crate::db::updates::Stored {
+            agent_id: Some(1),
+            snapshot: crate::updates::Snapshot {
+                state: state.into(),
+                manager: "apt".into(),
+                pending,
+                security,
+                index_age_secs: index_days.map(|d| d * 86_400),
+                ..Default::default()
+            },
+            checked_at: NOW - MIN,
+            security_since: since,
+        }
+    }
+
+    #[test]
+    fn pending_updates_are_informational() {
+        let c = update_check(
+            &upd("ok", 3, Some(1), Some(NOW - 2 * DAY), Some(1)),
+            "nas",
+            7,
+            NOW,
+        )
+        .expect("row");
+        assert_eq!((c.kind, c.level), ("updates", Level::Ok));
+        assert!(c.reason.contains("1 for security"), "{c:?}");
+        // Security updates waiting longer than the setting: a warning, never a failure.
+        let c = update_check(
+            &upd("ok", 3, Some(1), Some(NOW - 8 * DAY), Some(1)),
+            "nas",
+            7,
+            NOW,
+        )
+        .expect("row");
+        assert_eq!(c.level, Level::Warn);
+        assert_eq!(c.fix, "/coverage#updates");
+        // An old index hides updates: warn about that.
+        let c = update_check(&upd("ok", 0, Some(0), None, Some(30)), "nas", 7, NOW).expect("row");
+        assert_eq!(c.level, Level::Warn);
+        assert!(c.reason.contains("package index"), "{c:?}");
+        // The same age guessed from apt's file dates: shown, never a warning.
+        let mut guessed = upd("ok", 0, Some(0), None, Some(30));
+        guessed.snapshot.index_guessed = true;
+        let c = update_check(&guessed, "nas", 7, NOW).expect("row");
+        assert_eq!(c.level, Level::Ok, "{c:?}");
+        // A manager that cannot tell security updates apart stays OK.
+        let c = update_check(&upd("ok", 5, None, None, Some(1)), "nas", 7, NOW).expect("row");
+        assert_eq!(c.level, Level::Ok);
+        // Hosts that cannot be read, and old reports, get no row at all.
+        for s in ["unsupported", "container", "error", "no_index"] {
+            assert!(update_check(&upd(s, 0, None, None, None), "nas", 7, NOW).is_none());
+        }
+        let mut old = upd("ok", 3, Some(3), Some(NOW - 30 * DAY), Some(1));
+        old.checked_at = NOW - 3 * DAY;
+        assert!(update_check(&old, "nas", 7, NOW).is_none());
+    }
+
+    #[test]
+    fn update_rows_follow_enabled_agents_and_keep_the_headline_off_problem() {
+        let mut i = healthy();
+        i.updates_warn_days = 7;
+        i.updates = vec![upd("ok", 3, Some(2), Some(NOW - 9 * DAY), Some(1))];
+        // Agent 1 unknown: no row.
+        assert!(compute(&i, NOW).iter().all(|c| c.kind != "updates"));
+        i.agents = vec![agent(1, Some(NOW - MIN), "1.0.0")];
+        let c = compute(&i, NOW);
+        assert_eq!(level(&c, "updates:1"), Level::Warn);
+        // Never a failure: the rows only ever add warnings.
+        assert!(
+            c.iter()
+                .filter(|c| c.kind == "updates")
+                .all(|c| c.level != Level::Fail)
+        );
+        let mut server = upd("ok", 0, Some(0), None, Some(1));
+        server.agent_id = None;
+        i.updates = vec![server];
+        let c = compute(&i, NOW);
+        assert_eq!(level(&c, "updates:server"), Level::Ok);
+        let row = c.iter().find(|c| c.key == "updates:server").expect("row");
+        assert_eq!(row.subject, "this server");
     }
 }

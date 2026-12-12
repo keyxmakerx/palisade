@@ -12,7 +12,7 @@ publish = false
 
 [workspace.dependencies]
 clamd = { path = "crates/clamd" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "signal", "fs", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "signal", "fs", "sync", "process"] }
 thiserror = "2"
 
 [workspace.lints.rust]

@@ -112,6 +112,9 @@ pub struct InstallArgs {
     /// With --relay: do not let the service read every file (CAP_DAC_READ_SEARCH); files it cannot read are reported as not scanned.
     #[arg(long, requires = "relay")]
     pub no_read_all: bool,
+    /// Also refresh the package index daily as root (systemd timer or OpenRC cron script), so pending-update checks stay current.
+    #[arg(long)]
+    pub refresh_updates: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -307,6 +310,50 @@ pub struct Config {
         global = true
     )]
     pub health_alert_delay_secs: u64,
+
+    /// Send the weekly digest to destinations that get service health; wins over Admin > Integrations.
+    #[arg(long, env = "DIGEST_ENABLED", global = true)]
+    pub digest_enabled: Option<bool>,
+
+    /// Weekday of the weekly digest (mon … sun); wins over Admin > Integrations.
+    #[arg(long, env = "DIGEST_DAY", value_parser = crate::digest::parse_day, global = true)]
+    pub digest_day: Option<u8>,
+
+    /// Hour of the weekly digest (0-23, local to DIGEST_TZ); wins over Admin > Integrations.
+    #[arg(long, env = "DIGEST_HOUR", value_parser = clap::value_parser!(u8).range(0..=23), global = true)]
+    pub digest_hour: Option<u8>,
+
+    /// Time zone of the weekly digest (IANA name); default SCHEDULE_TZ, then TZ, then UTC.
+    #[arg(long, env = "DIGEST_TZ", global = true)]
+    pub digest_tz: Option<String>,
+    /// Minutes between read-only checks for pending OS updates on this host (server or agent); 0 turns the check off.
+    #[arg(
+        long,
+        env = "UPDATES_CHECK_MINUTES",
+        default_value_t = 60,
+        value_parser = clap::value_parser!(u64).range(0..=10080),
+        global = true
+    )]
+    pub updates_check_minutes: u64,
+
+    /// Days security updates may wait (or a package index may go unrefreshed) before Protection status warns.
+    #[arg(
+        long,
+        env = "UPDATES_SECURITY_WARN_DAYS",
+        default_value_t = 7,
+        value_parser = clap::value_parser!(u32).range(1..=365),
+        global = true
+    )]
+    pub updates_security_warn_days: u32,
+
+    /// Hide the "Look up on VirusTotal" link next to file hashes (the hash itself stays).
+    #[arg(
+        long,
+        env = "HIDE_VIRUSTOTAL_LINKS",
+        default_value_t = false,
+        global = true
+    )]
+    pub hide_virustotal_links: bool,
 
     /// AIDE --check output on this host (mounted read-only); new runs are read every 5 minutes.
     #[arg(
@@ -868,6 +915,34 @@ pub struct Config {
     /// Relay mode: name of the clamd endpoint relayed files go to (default: the default endpoint).
     #[arg(long, env = "RELAY_ENDPOINT", global = true)]
     pub relay_endpoint: Option<String>,
+
+    /// Shared clamd for apps: address for the clamd-protocol listener (off when unset). Keep it on a private network.
+    #[arg(long, env = "APP_CLAMD_LISTEN", global = true)]
+    pub app_clamd_listen: Option<SocketAddr>,
+
+    /// Shared clamd for apps: connections open at once from all apps together.
+    #[arg(
+        long,
+        env = "APP_CLAMD_MAX_CONNECTIONS",
+        default_value_t = 32,
+        value_parser = clap::value_parser!(u32).range(1..=1024),
+        global = true
+    )]
+    pub app_clamd_max_connections: u32,
+
+    /// Shared clamd for apps: name of the clamd endpoint app files go to (default: the default endpoint).
+    #[arg(long, env = "APP_CLAMD_ENDPOINT", global = true)]
+    pub app_clamd_endpoint: Option<String>,
+
+    /// Shared clamd for apps: days without a request before an app shows as silent; 0 never warns.
+    #[arg(
+        long,
+        env = "APP_CLAMD_SILENT_DAYS",
+        default_value_t = 7,
+        value_parser = clap::value_parser!(u64).range(0..=365),
+        global = true
+    )]
+    pub app_clamd_silent_days: u64,
 }
 
 /// A comma-separated list of TCP/UDP ports; empty is an empty list.

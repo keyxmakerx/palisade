@@ -34,6 +34,8 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/admin/integrations/alerts/{id}/delete", post(delete))
         .route("/admin/integrations/alerts/{id}/test", post(test_one))
         .route("/admin/integrations/files/{name}", get(file))
+        .route("/admin/integrations/digest", post(save_digest))
+        .route("/admin/integrations/digest/send", post(send_digest))
 }
 
 /// Time, delivered, detail (HTTP status or failure reason).
@@ -75,11 +77,18 @@ struct Page {
     ignored: String,
     metrics: bool,
     confirm: super::mfa::ConfirmView,
+    digest: DigestView,
 }
 
 impl Page {
     fn any(&self) -> bool {
         !self.env.is_empty() || !self.ui.is_empty()
+    }
+
+    /// Any digest field pinned by the environment.
+    fn digest_locked(&self) -> bool {
+        let l = &self.digest.locks;
+        l.enabled || l.day || l.hour || l.zone
     }
 }
 
@@ -199,6 +208,7 @@ async fn show(st: &AppState, s: &Session, u: &crate::db::users::User, nav: Nav) 
             all: n.events() == WebhookEvents::All,
             ignored: n.ignored().join(", "),
             metrics: st.cfg.metrics_token().is_some(),
+            digest: digest_view(st).await,
         },
     )
 }
@@ -589,6 +599,189 @@ async fn delete(
     crate::webhook::reload(&st).await;
     audit(&st, &me, &info, "ALERT_DEST_DELETE", describe(&old, &[])).await;
     super::ux::back(&s, PAGE, None, Some(format!("Removed {}.", old.name)))
+}
+
+// ---- weekly digest ----
+
+/// The weekly digest card. Never holds a destination's URL or token.
+struct DigestView {
+    enabled: bool,
+    day: u8,
+    hour: u8,
+    /// The stored zone, empty for the server default.
+    zone: String,
+    /// The server default zone's name.
+    default_zone: String,
+    locks: crate::digest::Locks,
+    /// Next scheduled time, local to the digest's zone, or empty while off.
+    next: String,
+    /// When the last scheduled digest went out (UTC, shown in the browser's zone) and what happened.
+    last: Option<(String, String)>,
+    /// Destinations that would get it now.
+    dests: usize,
+    /// (hour, "07:00").
+    hours: Vec<(u8, String)>,
+}
+
+async fn digest_view(st: &AppState) -> DigestView {
+    let row = st.db.digest_settings().await.unwrap_or_default();
+    let s = crate::digest::effective(&st.cfg, &row);
+    let now = crate::db::now_ms();
+    DigestView {
+        enabled: s.enabled,
+        day: s.day,
+        hour: s.hour,
+        zone: row.time_zone.clone().unwrap_or_default(),
+        default_zone: crate::schedule::default_zone(&st.cfg).0,
+        next: if s.enabled {
+            s.next_slot(now)
+                .map(|t| format!("{} ({})", crate::digest::local(t, &s.zone), s.zone_name))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        },
+        locks: s.locks,
+        last: row
+            .last_sent_at
+            .map(|t| (fmt_ts(t), row.last_result.clone().unwrap_or_default())),
+        dests: st.notifier.summary_dests().len(),
+        hours: (0..24).map(|h| (h, format!("{h:02}:00"))).collect(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DigestForm {
+    #[serde(rename = "_csrf")]
+    csrf: Option<String>,
+    enabled: Option<String>,
+    #[serde(default)]
+    day: String,
+    #[serde(default)]
+    hour: String,
+    #[serde(default)]
+    zone: String,
+}
+
+/// Save the digest settings. A field the environment pins keeps its stored value.
+async fn save_digest(
+    State(st): State<Arc<AppState>>,
+    auth: Auth,
+    info: RequestInfo,
+    Form(f): Form<DigestForm>,
+) -> Response {
+    let (s, me) = match admin_post(auth, f.csrf.as_deref()) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    // Same step-up as the destinations the digest goes to.
+    if !super::mfa::is_confirmed(&st, &s) {
+        return super::ux::back(&s, PAGE, Some(CONFIRM_FIRST.into()), None);
+    }
+    let Ok(old) = st.db.digest_settings().await else {
+        return super::error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
+    };
+    let locks = crate::digest::effective(&st.cfg, &old).locks;
+    let mut row = old.clone();
+    if !locks.enabled {
+        row.enabled = f.enabled.is_some();
+    }
+    if !locks.day {
+        match f.day.trim().parse::<u8>() {
+            Ok(d) if d < 7 => row.day = d,
+            _ => return super::ux::back(&s, PAGE, Some("Pick a weekday.".into()), None),
+        }
+    }
+    if !locks.hour {
+        match f.hour.trim().parse::<u8>() {
+            Ok(h) if h < 24 => row.hour = h,
+            _ => return super::ux::back(&s, PAGE, Some("Pick an hour from 0 to 23.".into()), None),
+        }
+    }
+    if !locks.zone {
+        let z = f.zone.trim();
+        row.time_zone = if z.is_empty() {
+            None
+        } else {
+            if let Err(e) = crate::cron::zone(z) {
+                return super::ux::back(&s, PAGE, Some(format!("Time zone: {e}.")), None);
+            }
+            Some(z.to_owned())
+        };
+    }
+    let new = crate::digest::effective(&st.cfg, &row);
+    let key = new.key();
+    // A changed schedule starts from its next time: nothing is sent at once.
+    let rebase = (key != old.schedule_key).then(|| {
+        (
+            key.as_deref(),
+            key.as_ref()
+                .and_then(|_| new.latest_slot(crate::db::now_ms())),
+        )
+    });
+    if st
+        .db
+        .save_digest_settings(&row, rebase, &me.username)
+        .await
+        .is_err()
+    {
+        return super::error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
+    }
+    let what = if new.enabled {
+        format!(
+            "on, {} {:02}:00 {}",
+            crate::digest::day_name(new.day),
+            new.hour,
+            new.zone_name
+        )
+    } else {
+        "off".to_owned()
+    };
+    audit(&st, &me, &info, "DIGEST_SETTINGS", what).await;
+    let msg = match new.next_slot(crate::db::now_ms()).filter(|_| new.enabled) {
+        Some(t) => format!(
+            "Saved. The next weekly digest goes out {} ({}).",
+            crate::digest::local(t, &new.zone),
+            new.zone_name
+        ),
+        None => "Saved. The weekly digest is off.".to_owned(),
+    };
+    super::ux::back(&s, PAGE, None, Some(msg))
+}
+
+/// "Send a digest now": the last 7 days, to every destination that would get the weekly one.
+async fn send_digest(
+    State(st): State<Arc<AppState>>,
+    auth: Auth,
+    info: RequestInfo,
+    Form(f): Form<CsrfForm>,
+) -> Response {
+    let (s, me) = match admin_post(auth, f.csrf.as_deref()) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if st.notifier.summary_dests().is_empty() {
+        return super::ux::back(
+            &s,
+            PAGE,
+            Some("No destination sends service health, so there is nowhere to send the digest. Tick \"Service health\" on a destination first.".into()),
+            None,
+        );
+    }
+    if !st.notifier.allow_test(&me.id) {
+        return super::ux::back(&s, PAGE, Some(TOO_MANY_TESTS.into()), None);
+    }
+    let out = crate::digest::send_now(&st).await;
+    let text = out.describe();
+    audit(&st, &me, &info, "DIGEST_SEND_NOW", text.clone()).await;
+    super::ux::back_with(
+        &s,
+        PAGE,
+        if out.errors.is_empty() {
+            Ok(format!("Digest sent. {text}"))
+        } else {
+            Err(format!("Digest not delivered everywhere. {text}"))
+        },
+    )
 }
 
 #[cfg(test)]

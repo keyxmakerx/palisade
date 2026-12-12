@@ -299,6 +299,12 @@ pub async fn start(st: &AppState, detection: i64, by: &str) -> Result<String, St
         .await
         .map_err(|_| "Service unavailable.".to_owned())?
         .ok_or_else(|| "Unknown detection.".to_owned())?;
+    if d.kind == crate::appscan::KIND {
+        return Err(
+            "That file came from an app and was never on this server; the app decides what happens to it."
+                .into(),
+        );
+    }
     if d.path.contains(crate::watch::RAW_MARK) {
         return Err(
             "That file's name is not readable text, so Palisade cannot address it for quarantine."

@@ -103,6 +103,71 @@ impl Db {
     }
 }
 
+/// A health state change as it was alerted (`health.*` or `eicar.control_failed`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthEvent {
+    pub at: i64,
+    pub event: String,
+    pub key: String,
+    pub subject: String,
+    pub detail: String,
+}
+
+impl Db {
+    /// Keep one health state change, for the digest and "since your last visit".
+    pub async fn record_health_event(&self, e: &HealthEvent) -> Result<(), DbError> {
+        let clip = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+        sqlx::query(self.sql(
+            "INSERT INTO health_events (id, happened_at, event_name, check_key, subject, detail) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        ))
+        .bind(super::new_id())
+        .bind(e.at)
+        .bind(clip(&e.event, 64))
+        .bind(clip(&e.key, 191))
+        .bind(clip(&e.subject, 255))
+        .bind(clip(&e.detail, 500))
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// Health state changes at or after `since`, newest first.
+    pub async fn health_events_since(
+        &self,
+        since: i64,
+        limit: i64,
+    ) -> Result<Vec<HealthEvent>, DbError> {
+        let rows = sqlx::query(self.sql(
+            "SELECT happened_at, event_name, check_key, subject, detail FROM health_events \
+             WHERE happened_at >= ? ORDER BY happened_at DESC, id DESC LIMIT ?",
+        ))
+        .bind(since)
+        .bind(limit)
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(HealthEvent {
+                    at: r.try_get("happened_at")?,
+                    event: r.try_get("event_name")?,
+                    key: r.try_get("check_key")?,
+                    subject: r.try_get("subject")?,
+                    detail: r.try_get("detail")?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn prune_health_events(&self, before_ms: i64) -> Result<u64, DbError> {
+        let r = sqlx::query(self.sql("DELETE FROM health_events WHERE happened_at < ?"))
+            .bind(before_ms)
+            .execute(self.pool())
+            .await?;
+        Ok(r.rows_affected())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

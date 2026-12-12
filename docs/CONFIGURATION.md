@@ -54,6 +54,7 @@ Problems that do not stop Palisade are logged once at start as `config.warning`,
 | `JOB_RETENTION_DAYS` | `90` | `0` keeps jobs forever |
 | `AUDIT_RETENTION_DAYS` | `365` | `0` keeps audit events forever |
 | `DETECTION_RETENTION_DAYS` | `365` | Jobs that found malware are kept at least this long; `0` keeps them forever |
+| `HIDE_VIRUSTOTAL_LINKS` | `false` | Hide the "Look up on VirusTotal" link next to a detection's SHA-256 (see below). Can also be switched under Admin > Settings, which applies at once |
 
 When clamd cannot be reached (refused, timed out, closed the connection, or still loading signatures), a path, scheduled or watched-file scan is not failed. It goes back to the queue, its endpoint is paused so other scans for it wait too, and Palisade PINGs clamd after 15 s, then 30 s, doubling up to 10 minutes. Scans resume once clamd answers. A scan gives up after `CLAMD_RETRY_MAX_MINUTES` of waiting, or after 10 tries if clamd keeps dropping out. If clamd drops the connection twice while scanning the same job, the job fails with `CLAMD_CRASHED` (a file in it may crash clamd), so it does not take clamd down again and again. A scan clamd does not answer within `CLAMD_SCAN_TIMEOUT_MINUTES` fails at once (`CLAMD_TIMEOUT`); it is not retried. Agents, relay mode included, follow the same rules inside the job. Uploads cannot wait, so they fail with the reason; an upload pauses the endpoint only when clamd could not be reached at all, not when one upload breaks off. The scan page warns when clamd is down. Errors clamd actually reports (it can't see the path, permission denied, size limit) fail at once. After a restart, a path scan that was running is queued again once.
 
@@ -63,6 +64,8 @@ clamd refuses streams over its `StreamMaxLength` (100 MB in the official image, 
 |---|---|
 | `CLAMD_CONF_FILE` | Mounted clamd.conf. Shown read-only under **Admin > clamd Config** with checks against the upload limit; its `ExcludePath` rules also apply to watched folders and single-file scans |
 | `FRESHCLAM_CONF_FILE` | Mounted freshclam.conf, shown read-only |
+
+Every detection explains its signature name (platform, category, family, official or third-party set, and what that kind of hit usually means), read from the name alone. When Palisade streamed the file's bytes itself (uploads, relay mode, watched files with non-UTF-8 names), the detection keeps the file's SHA-256 and links it to `https://www.virustotal.com/gui/file/<sha256>`. That is only a link: Palisade uploads and fetches nothing, and clicking it shares the hash with VirusTotal. Files clamd reads itself (path scans) have no hash.
 
 Real-time watching sees writes made on the same machine (bind mounts included, NFS or SMB mounts written from elsewhere are not); polling covers the rest. It needs one inotify watch per folder; for very large trees raise `fs.inotify.max_user_watches` on the host. Folders past the limit still get polled.
 
@@ -101,6 +104,10 @@ To have alerts name who touched a canary, add the auditd rule the page shows (`-
 | `WEBHOOK_ALLOWED_CIDRS` | empty | Private ranges the receiver may resolve to, e.g. `100.82.0.0/16` |
 | `WEBHOOK_ALLOW_PRIVATE` | `false` | Allow any private address (cloud metadata stays blocked) |
 | `HEALTH_ALERT_DELAY_SECS` | `300` | How long clamd down, stale signatures, an offline agent or a version mismatch must last before it alerts; `0` alerts at once |
+| `DIGEST_ENABLED` | unset (off) | `true` sends the weekly digest; when set, it wins over **Admin > Integrations** |
+| `DIGEST_DAY` | unset (`mon`) | Weekday of the digest: `mon` … `sun` |
+| `DIGEST_HOUR` | unset (`8`) | Hour of the digest, 0 to 23, in `DIGEST_TZ` |
+| `DIGEST_TZ` | `SCHEDULE_TZ` | Time zone of the digest (IANA name) |
 
 Destinations: a plain `https://…` URL gets the JSON event, and Discord webhook URLs get a chat message. Put a prefix in front for the others:
 `ntfy+https://ntfy.sh/<topic>` (add `?auth=…` for a protected topic), `gotify+https://gotify.example/?token=<app token>`, `slack+https://…` (Slack or Mattermost incoming webhook). Canary hits are sent at the highest priority, malware and failed EICAR checks at high.
@@ -113,6 +120,20 @@ Health alerts go to the same destinations when a state changes: `health.clamd_do
 - An EICAR failure alerts on the first failed run for that host, not on every run.
 - While clamd is down, failed scans on it are held back (down means the 30 s check saw it fail, or the scan runner paused the endpoint): one `health.clamd_down` says how many jobs wait, and the recovery says how many failure alerts were held.
 - Each change is also logged once, with the event name in the `event` field.
+
+### Weekly digest
+
+Turn it on in **Admin > Integrations > Weekly digest** (off by default) and pick the day, hour and time zone. A `DIGEST_*` variable wins over the form and locks its field. The digest goes to every destination that sends service health. JSON destinations get the digest as JSON (`"event": "digest.weekly"`, with a `text` field); chat, ntfy and Gotify get text. It covers the last 7 days:
+
+- scans, files scanned, detections by host and by app (shared clamd) and top signatures;
+- agents that are offline, never connected, refused or on another version;
+- signature age per clamd endpoint and agent;
+- protection checks that fail or need a look, failed jobs by reason;
+- schedules that did not start when expected (an hour late or more), and health changes.
+
+It holds counts, host, schedule and signature names and check reasons. It holds no file paths, file contents, URLs or tokens. **Send a digest now** sends one at once to see it; it does not change the schedule. Each digest is sent at most once: the time it was due is claimed in the database first, so servers that share one database send it once, and a restart never sends it again. After downtime, one catch-up digest goes out at start, however many weeks were missed. A changed schedule starts from its next time. A digest whose send was cut off by a crash is not sent again. Health changes are kept 90 days for the digest and the dashboard.
+
+The dashboard shows **Since your last visit** after you were away for 30 minutes or more: new detections, failed jobs, agents that went offline or came back, and health changes. Each user sees only what the dashboard already shows them. **Dismiss** hides it until the next visit. The time you were last seen is saved at most every 5 minutes, and background refreshes do not count.
 
 ## CrowdSec
 
@@ -175,7 +196,10 @@ Set these on the agent host. Setup steps, including enrollment codes and hosts w
 | `REALTIME_PATHS` | Folders inside `SCAN_ROOTS` scanned as soon as files are written; results show up as watch jobs on the server |
 | `AGENT_ALLOW(_FILE)` | What this host lets the server ask for: `scan`, `canaries`, `checks`, `timers`, `baseline`, `firewall`, `quarantine` or `all` (default `scan,canaries,checks`); set only on the agent host |
 | `AGENT_FIREWALL_PROTECT` | Comma-separated ports a firewall plan may never restrict on this host, besides the SSH port read from `sshd_config`; a plan that does fails with `FIREWALL_PROTECTED`. Set it when the agent cannot read `sshd_config`, or every plan fails with `FIREWALL_NO_SSHD` |
+| `UPDATES_CHECK_MINUTES` | How often this host checks its pending OS updates, read-only (default `60`; `0` turns it off). Also applies to the server itself ([details](AGENTS.md#pending-os-updates)) |
 | `AGENT_RELAY` | `true` for a host without clamd: files are sent over HTTPS to the server's clamd once an admin allows it ([relay mode](AGENTS.md#agents-without-their-own-clamd-relay-mode)); needs an `https://` server URL |
+
+`UPDATES_SECURITY_WARN_DAYS` (server, default `7`): Coverage and Protection status warn when a host's security updates, or its package index, are older than this many days.
 
 Relay mode limits, set on the server:
 
@@ -191,6 +215,19 @@ Relay mode limits, set on the server:
 The agent writes its own JSON line for every job it runs (`agent.action`) or refuses (`agent.action_refused`), and limits each kind per hour (scans 600, canaries and checks 60, timers 20, firewall 6, baseline 4, quarantine 120); a refused or limited job fails with `AGENT_REFUSED` or `AGENT_RATE_LIMITED`. Firewall applies and baseline accepts stay off until that host enables them.
 
 `CLAMD_ENDPOINT`, `SCAN_ROOTS`, `SCAN_CONCURRENCY`, `CLAMD_MAX_STREAM_MB`, `CLAMD_SCAN_TIMEOUT_MINUTES`, `CLAMD_RETRY_MAX_MINUTES` (the agent waits for its own clamd inside the job), `CLAMD_CONF_FILE` (its `ExcludePath` rules), `CANARY_FILES`, `QUARANTINE_DIR`, `WATCH_REALTIME` and `LOG_*` apply to the agent as they do to the server. Changing `TLS_SELF_SIGNED_NAMES` makes a new certificate; the server logs `tls.cert_replaced` and Admin > Agents shows the new fingerprint every agent needs. Prometheus gets `clamav_agent_up`, `clamav_agent_last_seen_timestamp`, `clamav_agent_jobs_queued` and friends, one series per agent.
+
+## Shared clamd for apps
+
+Self-hosted apps (Nextcloud, mailcow, Paperless, Immich, anything with a clamd setting) can use Palisade as their clamd. Palisade passes each file on to clamd, gives the app clamd's answer, and keeps one row per scan: app, time, size, verdict, signature and duration. It never keeps the file. Each app is added in **Admin > Apps** with the addresses or networks it connects from; every other address is refused. Settings for each app: [Apps](APPS.md).
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `APP_CLAMD_LISTEN` | off | Address for the clamd-protocol listener, e.g. `0.0.0.0:3310`. Keep it on a private network; never publish it to the internet |
+| `APP_CLAMD_MAX_CONNECTIONS` | `32` | Connections from all apps together; more are closed at once |
+| `APP_CLAMD_ENDPOINT` | default endpoint | Name of the clamd endpoint app files go to |
+| `APP_CLAMD_SILENT_DAYS` | `7` | Days without a request before an app shows as silent (a warning, never a failure); `0` never warns |
+
+Each app also has its own largest file (never above `CLAMD_MAX_STREAM_MB`), requests per minute and connections at once, set on its row. App scan rows follow `JOB_RETENTION_DAYS`; rows with a detection follow `DETECTION_RETENTION_DAYS`. Prometheus gets `clamav_app_scans_total{app,verdict}`, `clamav_app_scan_bytes_total{app}`, `clamav_app_refused_total{reason}` and `clamav_app_listener_up`; app scans also count in `clamav_scans_total{type="app"}`.
 
 ## Metrics
 
@@ -219,7 +256,7 @@ The agent writes its own JSON line for every job it runs (`agent.action`) or ref
 
 ## Settings page
 
-The Settings page (Admin) can change the scan, retention, watch, webhook-policy and session tunables at runtime; they apply after a restart, except Advanced features, which applies at once. A value set by an environment variable or flag is locked there. Changes are audited.
+The Settings page (Admin) can change the scan, retention, watch, webhook-policy and session tunables at runtime; they apply after a restart, except Advanced features and Hide VirusTotal links, which apply at once. A value set by an environment variable or flag is locked there. Changes are audited.
 
 ## Languages
 
@@ -240,6 +277,7 @@ Each user picks a language under **Account**; otherwise the browser's language i
 - The firewall units accept only the inside of Palisade's own table: the apply script reads the plan only if Palisade's own user owns the file, accepts only the line shapes Palisade generates (one input chain: listed networks reach a port, everyone else is dropped; no NAT, marks or other hooks), refuses table, ruleset, flush, delete and similar keywords, checks the plan in an empty network namespace where it must create exactly `inet palisade`, keeps the previous table, and restores it after 90 s unless the hash is confirmed. Palisade confirms only once a new connection gets through, and every apply or removal is logged (`firewall.apply`, `firewall.removed`), audited and needs a passkey.
 - Agents act only on what their own host allows (`AGENT_ALLOW`), which the server cannot change, and rate-limit each kind of job.
 - Quarantine is off by default; it only moves files clamd confirms infected, restores only to the original path, and restore or delete needs a passkey.
+- The shared clamd listener for apps is off by default. The clamd protocol has no authentication, so apps are told apart only by their address: anything no app lists gets no answer, path scans (`SCAN`, `MULTISCAN` and the like) are refused, and adding or changing an app needs *Confirm it's you*. See [SECURITY.md](SECURITY.md#shared-clamd-for-apps).
 - Agent tokens are stored hashed, can be rotated or disabled, and only reach the agent endpoints. Results from an agent are size-limited and cleaned before they are stored, and each agent may send at most 1200 events a minute.
 
 Report vulnerabilities privately through GitHub security advisories.

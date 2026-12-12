@@ -62,6 +62,10 @@ pub struct AppState {
     pub advanced: std::sync::atomic::AtomicBool,
     /// Protection-status "since" times and the health alert debouncer.
     pub health: crate::health::State,
+    /// Shared clamd for apps: the app list, caps and counters of the listener.
+    pub apps: crate::appscan::Apps,
+    /// HIDE_VIRUSTOTAL_LINKS; changes live from Settings.
+    pub hide_vt: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Clone)]
@@ -120,6 +124,7 @@ impl AppState {
             setup_fs: crate::web::setup::FsCache::new(&cfg),
             advanced: std::sync::atomic::AtomicBool::new(cfg.advanced_features),
             health: crate::health::State::new(&cfg),
+            hide_vt: std::sync::atomic::AtomicBool::new(cfg.hide_virustotal_links),
             sealer: crate::auth::sealed::Sealer::new(
                 cfg.secret_key_file
                     .clone()
@@ -153,12 +158,18 @@ impl AppState {
             firewalls: crate::firewall::Snapshots::default(),
             stepups: std::sync::Mutex::default(),
             installs: crate::install::Pending::default(),
+            apps: crate::appscan::Apps::default(),
         }
     }
 
     /// Whether "Advanced features" is on right now.
     pub fn advanced(&self) -> bool {
         self.advanced.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether pages show "Look up on VirusTotal" next to file hashes.
+    pub fn vt_links(&self) -> bool {
+        !self.hide_vt.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// True if the mounted clamd.conf excludes `path` (ExcludePath).
@@ -327,6 +338,11 @@ pub fn preflight(cfg: &Config) -> anyhow::Result<()> {
             anyhow::anyhow!("SCHEDULE_TZ: {e}; use an IANA name such as Europe/Berlin")
         })?;
     }
+    if let Some(z) = &cfg.digest_tz {
+        crate::cron::zone(z).map_err(|e| {
+            anyhow::anyhow!("DIGEST_TZ: {e}; use an IANA name such as Europe/Berlin")
+        })?;
+    }
     cfg.bootstrap_admin_password()?;
     Ok(())
 }
@@ -391,6 +407,8 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
         })?;
     bootstrap_file_cleanup(&db, &cfg.data_dir, true).await;
     seed_endpoint(&db, &cfg).await?;
+    // Bound before anything else starts, so a taken port stops the start cleanly.
+    let app_listener = crate::appscan::bind(&cfg).await?;
     let state = Arc::new(AppState::new(cfg.clone(), db.clone()));
     state
         .sealer
@@ -416,6 +434,11 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     spawn_clamd_wait(state.clone());
     crate::web::setup::spawn_fs_refresh(state.clone());
     crate::health::spawn(state.clone());
+    if let Some(l) = app_listener {
+        crate::appscan::spawn_on(state.clone(), l);
+    }
+    crate::digest::spawn(state.clone());
+    crate::updates::spawn_local(state.clone());
     let watched = state.clone();
     let app = router(state, &cfg).into_make_service_with_connect_info::<std::net::SocketAddr>();
     let scheme = if cfg.tls_enabled() { "https" } else { "http" };
@@ -637,6 +660,22 @@ fn spawn_housekeeping(state: Arc<AppState>) {
                     }
                     Ok(_) => {}
                     Err(e) => tracing::warn!(error = %e, "job prune failed"),
+                }
+                // App scan rows follow the job retention (detections the detection retention).
+                match state
+                    .db
+                    .prune_app_scans(crate::db::now_ms().saturating_sub(ms), det)
+                    .await
+                {
+                    Ok(n) if n > 0 => {
+                        tracing::info!(
+                            event = "apps.pruned",
+                            removed = n,
+                            "old app scan rows deleted"
+                        )
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e, "app scan prune failed"),
                 }
             }
             let days = state.cfg.audit_retention_days;

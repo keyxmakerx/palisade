@@ -16,7 +16,7 @@ use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 mod common;
-use common::{EICAR, fake_clamd, silent_clamd};
+use common::{EICAR, EICAR_SHA256, fake_clamd, silent_clamd};
 const BOUNDARY: &str = "XtestBOUNDARYx";
 
 async fn app(extra: &[&str]) -> (Router, Arc<AppState>, String, String) {
@@ -130,6 +130,66 @@ async fn uploads_stream_to_clamd() {
         .find(|j| j.target == "notes.txt")
         .expect("basename only");
     assert_eq!(ok.verdict.as_deref(), Some("OK"));
+}
+
+/// Signature explainer: an upload's detection keeps the file's SHA-256 (hashed while it
+/// streamed), and the pages explain the name and link the hash to VirusTotal only as a link.
+#[tokio::test]
+async fn detections_record_the_hash_and_explain_the_signature() {
+    let base = std::env::temp_dir().join(format!("palisade-sig-{}", palisade::db::new_id()));
+    std::fs::create_dir_all(&base).expect("mkdir");
+    std::fs::write(base.join("eicar.com"), EICAR).expect("write");
+    let roots = base.to_str().expect("utf8").to_owned();
+    let (app, st, c, t) = app(&["--scan-roots", &roots]).await;
+    let res = app
+        .clone()
+        .oneshot(upload(&c, multipart(Some(&t), &[("eicar.com", EICAR)])))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    let rows = st
+        .db
+        .list_detections(&Default::default(), 0, 10)
+        .await
+        .expect("list");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].sha256.as_deref(), Some(EICAR_SHA256));
+    let job = rows[0].job_id.clone();
+
+    let vt = format!("https://www.virustotal.com/gui/file/{EICAR_SHA256}");
+    for uri in [format!("/jobs/{job}"), "/detections".to_owned()] {
+        let page = get_text(&app, &uri, &c).await;
+        assert!(page.contains("class=\"sig-explain\""), "{uri}");
+        assert!(
+            page.contains("Test file"),
+            "{uri}: EICAR is explained as harmless"
+        );
+        assert!(
+            page.contains(&format!(
+                "href=\"{vt}\" target=\"_blank\" rel=\"noopener noreferrer\""
+            )),
+            "{uri}"
+        );
+        assert!(page.contains("nothing is uploaded"), "{uri}");
+        assert!(!page.contains("style="), "CSP: no inline styles");
+    }
+    let csv = get_text(&app, "/detections.csv", &c).await;
+    assert!(csv.starts_with("found_at,path,signature,type,host,job_id,sha256\n"));
+    assert!(csv.contains(EICAR_SHA256));
+
+    // A path scan: clamd read the file itself, so there is no hash and no link.
+    palisade::scan::start(st.clone()).await;
+    let id = queue_scan(&app, &c, &t, &roots).await;
+    wait_finished(&st, &id).await;
+    let page = get_text(&app, &format!("/jobs/{id}"), &c).await;
+    assert!(page.contains("Palisade never saw its bytes"));
+    assert!(!page.contains("virustotal.com"));
+
+    // The admin switch hides the link but keeps the hash.
+    st.hide_vt.store(true, std::sync::atomic::Ordering::Relaxed);
+    let page = get_text(&app, &format!("/jobs/{job}"), &c).await;
+    assert!(page.contains(EICAR_SHA256));
+    assert!(!page.contains("virustotal.com"));
 }
 
 #[tokio::test]

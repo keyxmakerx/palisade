@@ -25,7 +25,7 @@ pub struct Entry {
     id: String,
     host: String,
     path: String,
-    signature: String,
+    sv: crate::signature::SigView,
     state: &'static str,
     held: bool,
     why: String,
@@ -73,6 +73,7 @@ async fn show(st: &AppState, nav: Nav) -> Response {
     let held: Vec<_> = items.iter().filter(|i| i.state == q::HELD).collect();
     let held_bytes: i64 = held.iter().filter_map(|i| i.size_bytes).sum();
     let held_n = held.len();
+    let links = st.vt_links();
     let entries = items
         .into_iter()
         .map(|i| Entry {
@@ -95,11 +96,11 @@ async fn show(st: &AppState, nav: Nav) -> Response {
                 .to_owned(),
             when: fmt_ts(i.updated_at),
             by: i.updated_by.unwrap_or_default(),
+            sv: crate::signature::SigView::new(&i.signature, i.sha256.as_deref(), links),
             sha256: i.sha256.unwrap_or_default(),
             size: super::scan::fmt_size(i.size_bytes),
             id: i.id,
             path: i.original_path,
-            signature: i.signature,
         })
         .collect();
     let code = if nav.error.is_some() {

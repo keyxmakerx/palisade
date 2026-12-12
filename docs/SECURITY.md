@@ -45,6 +45,7 @@ A stolen session cookie alone cannot add its own sign-in method or make a new ad
 
 `POST /api/v1/tokens` with HTTP Basic needs no separate confirmation: the password on that request is the proof, and Basic is refused for accounts with a second factor anyway.
 - adding, changing or removing an alert destination (it receives detection details).
+- adding, changing or removing an app for the shared clamd (listing a network lets whatever runs there use the scanner).
 
 What counts as confirmation: a current authenticator code (if you have one), else your password, else your directory password (LDAP). SSO users sign in again at the provider, which is asked for a fresh login (`prompt=login`, `max_age=0`) and must return a recent `auth_time`. Confirmations are kept in memory, so a restart forgets them.
 
@@ -93,6 +94,40 @@ An agent host without clamd can send its files to this server's clamd ([how](AGE
 - Caps bound what one agent can cost: file size, files at once per agent and overall, a byte rate per agent, and a lowest upload pace (`RELAY_MIN_KBPS`), so a trickle cannot hold a slot. A cut or oversized upload never yields a verdict. Only clamd being unreachable pauses the endpoint; one agent's file that clamd drops does not.
 - clamd's port 3310 is never exposed: files go agent to Palisade over HTTPS, then Palisade to clamd.
 
+## Shared clamd for apps
+
+With `APP_CLAMD_LISTEN` set, Palisade speaks the clamd protocol to apps such as Nextcloud and mailcow ([how](APPS.md)). The clamd protocol has no authentication and no encryption, so:
+
+- The listener is off by default. Keep it on a private Docker network or LAN, and never publish port 3310 to the internet. With Docker, do not add it to `ports:`; apps on the same network reach it by name. A published port can make every client look like the network's gateway, so apps could no longer be told apart.
+- Apps are known only by their source address. An admin lists each app's addresses or networks in Admin > Apps, after "Confirm it's you"; changes are audited (`APP_CREATE`, `APP_UPDATE`, `APP_DELETE`) and apply at once. A connection from any other address is closed without a reply and logged once per address every 10 minutes (`appscan.refused`). Until the app list has been read, every connection is refused.
+- A network wider than an IPv4 /8 or an IPv6 /32 is refused, so "anyone" cannot be allowed by mistake. Two apps cannot list the same network. The most specific network names the app; a disabled app still claims its own addresses.
+- A listed network's first address (`172.18.0.1` in `172.18.0.0/16`; networks wider than /31, or /127 for IPv6, not loopback) is refused, because on Docker it is the bridge gateway that forwards published ports for any client. An app that really connects from it must list that address alone. Saving such a network says so.
+- Only `PING`, `VERSION`, `VERSIONCOMMANDS` and `INSTREAM` are served. Path scans (`SCAN`, `CONTSCAN`, `MULTISCAN`, `ALLMATCHSCAN`, `FILDES`) are refused, because they would let an app read any file clamd can see; so are `STATS`, `RELOAD`, `SHUTDOWN` and sessions.
+- Each stream goes to clamd in small pieces and stays in memory only: never on disk, never in a log. Palisade keeps the size, verdict, signature and duration, and for a detection the file's SHA-256 on its job. The clamd protocol carries no file names.
+- Caps: a largest file per app (never above `CLAMD_MAX_STREAM_MB`), requests per minute and connections at once per app, `APP_CLAMD_MAX_CONNECTIONS` overall, 30 s to send a command, 60 s between pieces of a stream and 30 minutes per scan. A stream over its cap gets clamd's own `INSTREAM size limit exceeded. ERROR`. A cut, stalled or oversized stream never gets `OK`, and neither does anything clamd did not answer.
+- Anyone who can send from a listed address can use the scanner and fill that app's history. Give each app the narrowest address you can, ideally the container's own.
+
+## Weekly digest and last visit
+
+- The digest uses the alert destinations, with the same address checks, pinned addresses, no redirects and sealed URLs and tokens. Turning it on, changing it and **Send a digest now** are admin-only, need the form's CSRF token and are audited; "Send a digest now" shares the limit of 5 test sends a minute.
+- It carries counts, names and check reasons, never file paths, file contents, URLs or tokens. In its text, names are cleaned of bidirectional control characters and backticks.
+- Each user's last-seen time is stored on their user row. The "Since your last visit" panel shows only what that user's role already sees on the dashboard, and links only to pages the role may open.
+
+## Signature explainer and VirusTotal links
+
+- Signature names are explained offline, from the name alone; nothing is looked up.
+- A detection's SHA-256 is recorded only when Palisade streamed the file's bytes itself (uploads, relay mode, watched files with non-UTF-8 names), hashed in the same pass as the scan. A hash from an agent is kept only when it is 64 lowercase hex digits.
+- "Look up on VirusTotal" is a plain link to `https://www.virustotal.com/gui/file/<sha256>`, opened with `rel="noopener noreferrer"`. The server never contacts VirusTotal and never uploads a file. Clicking it tells VirusTotal the hash and the viewer's address; the page says so. `HIDE_VIRUSTOTAL_LINKS=true` (or Admin > Settings) removes the link.
+
+## Pending OS updates
+
+- The check is read-only. It runs the host's package manager from a fixed path with fixed arguments, no shell, a cleared environment (`LANG=C`), a 2-minute timeout and an 8 MiB output cap. It never refreshes the index or changes a package.
+- Running as root it starts no package manager; it reads the apt files itself or reports nothing.
+- On Linux the package manager gets none of the agent's ambient capabilities (a relay unit's `CAP_DAC_READ_SEARCH`), runs from `/` in its own process group, and is the first process killed when memory runs short; its whole group is killed on a timeout. The agent unit has `OOMPolicy=continue`, so that kill never stops the agent.
+- The package list (names and versions) shows on Coverage to operators and admins; viewers see the counts only.
+- An agent sends the result only to a server that asks for it. The server clips every field and drops a result it cannot read without failing the heartbeat.
+- `agent install --refresh-updates` is off by default. It adds a daily root job that runs one fixed index-refresh command and installs nothing.
+
 ## HTTP and host names
 
 - With `PUBLIC_URL` set, requests for any other host name get 421, which shuts out DNS rebinding. `localhost`, `127.0.0.1` and `[::1]` are always accepted; add other names (say the mesh IP your CLI uses) to `ALLOWED_HOSTS`. Health, metrics and agent routes are exempt.
@@ -105,6 +140,7 @@ An agent host without clamd can send its files to this server's clamd ([how](AGE
 - "That path does not exist inside the allowed folders." is said only when the path is missing and its nearest existing folder, symlinks resolved, is inside a root. A path with `..` or `.` parts always gets the generic answer.
 - An API token narrowed to some roots always gets the generic answer for a missing path.
 - Job reasons are fixed texts chosen by code ("clamd refused the connection", "clamd can't see this path"); clamd's raw reply is never stored as the reason.
+
 ## Sealed secrets and the secret key
 
 - Secrets Palisade must read back (TOTP seeds, alert destination URLs and tokens) are sealed with AES-256-GCM. The key is `DATA_DIR/secret.key` or the file in `SECRET_KEY_FILE` (a Docker secret works), mode 600. A stolen database alone reveals none of them.

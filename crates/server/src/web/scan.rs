@@ -829,11 +829,12 @@ fn known(v: Option<String>, allowed: &[&str]) -> Option<String> {
     v.filter(|v| allowed.contains(&v.as_str()))
 }
 
-pub(crate) const KINDS: [&str; 4] = [
+pub(crate) const KINDS: [&str; 5] = [
     crate::scan::KIND_UPLOAD,
     crate::scan::KIND_PATH,
     crate::scan::KIND_WATCH,
     crate::schedule::KIND_CONTROL,
+    crate::appscan::KIND,
 ];
 const STATUSES: [&str; 3] = [jobs::QUEUED, jobs::RUNNING, jobs::FINISHED];
 const VERDICTS: [&str; 3] = [jobs::OK, jobs::VIRUS_FOUND, jobs::ERROR];
@@ -958,8 +959,8 @@ struct JobDetail {
     size: String,
     started: String,
     finished: String,
-    /// Path, signature and, for admins, the detection id to quarantine.
-    detections: Vec<(String, String, Option<i64>)>,
+    /// Path, the signature explained and, for admins, the detection id to quarantine.
+    detections: Vec<(String, crate::signature::SigView, Option<i64>)>,
     errors: Vec<(String, String)>,
     more_errors: usize,
     omitted: i64,
@@ -1010,26 +1011,33 @@ async fn job_page(State(st): State<Arc<AppState>>, auth: Auth, Path(id): Path<St
         None
     };
     const SHOW: usize = 1000;
-    // Detection ids, so an admin can quarantine a file from here.
-    let ids: std::collections::HashMap<(String, String), i64> = if u.role.allows(Role::Admin) {
-        st.db
-            .detections_for_job(&job.id)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|d| ((d.path, d.signature), d.id))
-            .collect()
-    } else {
-        std::collections::HashMap::new()
-    };
+    // Detection ids (so an admin can quarantine a file from here) and file hashes.
+    // An app's file never reached this server's disk, so it has nothing to quarantine.
+    let admin = u.role.allows(Role::Admin) && job.kind != crate::appscan::KIND;
+    let rows: std::collections::HashMap<(String, String), (i64, Option<String>)> = st
+        .db
+        .detections_for_job(&job.id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| ((d.path, d.signature), (d.id, d.sha256)))
+        .collect();
+    // An upload or app scan is one file: its hash is the job's, also for detections stored before hashes were.
+    let whole = (job.kind == scan::KIND_UPLOAD || job.kind == crate::appscan::KIND)
+        .then_some(job.sha256.as_deref())
+        .flatten();
+    let links = st.vt_links();
     let detections = job
         .detections
         .iter()
         .flat_map(|(p, sigs)| sigs.iter().map(move |s| (p.clone(), s.clone())))
         .take(SHOW)
         .map(|(p, s)| {
-            let id = ids.get(&(p.clone(), s.clone())).copied();
-            (p, s, id)
+            let row = rows.get(&(p.clone(), s.clone()));
+            let id = row.filter(|_| admin).map(|r| r.0);
+            let sha = row.and_then(|r| r.1.as_deref()).or(whole);
+            let sv = crate::signature::SigView::new(&s, sha, links);
+            (p, sv, id)
         })
         .collect();
     let errors = job

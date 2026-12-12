@@ -58,7 +58,27 @@ pub struct PollRequest {
     /// This host has no clamd and relays files to the server (its AGENT_RELAY); older agents omit it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub relay: bool,
+    /// Pending OS updates on this host, sent after each check and only to a server that
+    /// lists [`FEATURE_UPDATES`]. Older agents omit it; older servers ignore it.
+    /// A snapshot this server cannot read is dropped, never the heartbeat with it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_updates"
+    )]
+    pub updates: Option<crate::updates::Snapshot>,
 }
+
+fn lenient_updates<'de, D>(d: D) -> Result<Option<crate::updates::Snapshot>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+/// In [`PollResponse::features`]: this server stores pending-updates snapshots.
+pub const FEATURE_UPDATES: &str = "updates";
 
 /// `POST /agent/v1/enroll`: trade an enrollment code for an agent token.
 #[derive(Debug, Serialize, Deserialize)]
@@ -114,6 +134,10 @@ pub struct PollResponse {
     /// For an agent in relay mode: whether and how it may relay right now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<RelayGrant>,
+    /// Optional fields this server understands in a poll (see [`FEATURE_UPDATES`]); an agent
+    /// sends them only when listed here, so it never sends a server more than it reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
 }
 
 /// What the server lets a relay agent send. The server checks every file again.
@@ -164,6 +188,9 @@ pub struct Report {
 pub struct Entry {
     pub path: String,
     pub text: String,
+    /// SHA-256 of a detected file whose bytes were streamed (relay); older sides omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -230,6 +257,7 @@ impl Report {
                 .map(|d| Entry {
                     path: d.path,
                     text: d.signature,
+                    sha256: d.sha256,
                 })
                 .collect(),
             errors: r
@@ -238,6 +266,7 @@ impl Report {
                 .map(|e| Entry {
                     path: e.path,
                     text: e.message,
+                    sha256: None,
                 })
                 .collect(),
         }
@@ -273,6 +302,7 @@ impl Report {
                 text: format!(
                     "{dropped} more result line(s) were dropped by the agent; its log has them all."
                 ),
+                sha256: None,
             });
         }
     }
@@ -305,6 +335,8 @@ impl Report {
                 .map(|d| clamd::Detection {
                     path: clean(&d.path, 4096),
                     signature: clean(&d.text, 256),
+                    // Only a well-formed hash is kept: it ends up in a link.
+                    sha256: d.sha256.filter(|h| crate::signature::is_sha256(h)),
                 })
                 .collect(),
             errors,
@@ -323,11 +355,13 @@ mod tests {
             detections: vec![Entry {
                 path: "/d/x".into(),
                 text: "Eicar".into(),
+                sha256: None,
             }],
             errors: (0..50_000)
                 .map(|i| Entry {
                     path: format!("/d/{i}/{}", "p".repeat(400)),
                     text: "Permission denied".into(),
+                    sha256: None,
                 })
                 .collect(),
         };
@@ -349,17 +383,23 @@ mod tests {
             detections: vec![Entry {
                 path: "/d/a\u{1b}[31m".into(),
                 text: "X".repeat(1000),
+                sha256: Some("AB".repeat(32)),
             }],
             errors: (0..MAX_ENTRIES + 5)
                 .map(|i| Entry {
                     path: format!("/d/{i}"),
                     text: "e".into(),
+                    sha256: None,
                 })
                 .collect(),
         }
         .into_report();
         assert_eq!(r.detections[0].path, "/d/a[31m");
         assert_eq!(r.detections[0].signature.len(), 256);
+        assert_eq!(
+            r.detections[0].sha256, None,
+            "only lowercase hex hashes are kept"
+        );
         assert_eq!(r.errors.len(), MAX_ENTRIES + 1);
         assert!(
             r.errors

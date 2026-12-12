@@ -519,6 +519,7 @@ async fn eicar_failures_alert_once_and_recoveries_once() {
                 vec![clamd::Detection {
                     path: "stream".into(),
                     signature: "Eicar-Test-Signature".into(),
+                    sha256: None,
                 }]
             } else {
                 Vec::new()
