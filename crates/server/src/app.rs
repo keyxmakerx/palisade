@@ -66,6 +66,8 @@ pub struct AppState {
     pub apps: crate::appscan::Apps,
     /// HIDE_VIRUSTOTAL_LINKS; changes live from Settings.
     pub hide_vt: std::sync::atomic::AtomicBool,
+    /// Audit hash chain verification results and the forwarders.
+    pub audit: crate::auditlog::State,
 }
 
 #[derive(Debug, Clone)]
@@ -159,6 +161,7 @@ impl AppState {
             stepups: std::sync::Mutex::default(),
             installs: crate::install::Pending::default(),
             apps: crate::appscan::Apps::default(),
+            audit: crate::auditlog::State::default(),
         }
     }
 
@@ -328,6 +331,7 @@ pub fn preflight(cfg: &Config) -> anyhow::Result<()> {
         }
     }
     crate::webhook::Target::from_config(cfg)?;
+    crate::auditlog::Destinations::from_config(cfg)?;
     if cfg.metrics_token().is_some_and(|t| t.len() < 16) {
         anyhow::bail!(
             "METRICS_TOKEN must be at least 16 characters; make one with: openssl rand -hex 32 > metrics_token"
@@ -415,6 +419,8 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
         .prepare(&state.db, &cfg.data_dir, cfg.sealed_key_reset)
         .await?;
     crate::webhook::reload(&state).await;
+    crate::auditlog::start(&state)?;
+    crate::auditlog::spawn(state.clone());
     spawn_housekeeping(state.clone());
     crate::scan::start(state.clone()).await;
     crate::schedule::spawn(state.clone());

@@ -538,6 +538,7 @@ pub async fn render(st: &AppState) -> String {
     }
     agent_gauges(st, &mut o).await;
     crate::appscan::metrics(st, &mut o);
+    crate::auditlog::metrics(st, &mut o);
     o.head(
         "clamav_clamd_endpoint_info",
         "gauge",

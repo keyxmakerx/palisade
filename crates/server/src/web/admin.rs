@@ -26,6 +26,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/admin/users/{id}/delete", post(delete_user))
         .route("/admin/audit", get(audit_page))
         .route("/admin/audit.csv", get(audit_csv))
+        .route("/admin/audit/verify", post(audit_verify))
 }
 
 /// Admin + valid CSRF token, or an error response.
@@ -433,10 +434,88 @@ struct AuditView {
     ip: String,
 }
 
+/// One audit forwarding destination's counters.
+struct SinkView {
+    name: &'static str,
+    sent: u64,
+    dropped: u64,
+    queued: usize,
+    error: String,
+}
+
+/// The hash chain card.
+struct ChainView {
+    /// ok, broken or unknown (not verified since this server started).
+    status: &'static str,
+    checked_at: String,
+    checked: i64,
+    unchecked: i64,
+    first_broken: String,
+    reason: String,
+    head_seq: i64,
+    head_hash: String,
+    sinks: Vec<SinkView>,
+}
+
+async fn chain_view(st: &AppState) -> ChainView {
+    use std::sync::atomic::Ordering;
+    let sinks = st
+        .audit
+        .forwarder()
+        .map(|f| {
+            f.lanes
+                .iter()
+                .map(|l| SinkView {
+                    name: l.name,
+                    sent: l.stats.sent.load(Ordering::Relaxed),
+                    dropped: l.stats.dropped_full.load(Ordering::Relaxed)
+                        + l.stats.dropped_failed.load(Ordering::Relaxed),
+                    queued: l.queued(),
+                    error: l.stats.last_error().unwrap_or_default(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    match st.audit.last() {
+        Some(v) => ChainView {
+            status: if v.ok { "ok" } else { "broken" },
+            checked_at: fmt_ts(v.at),
+            checked: v.checked,
+            unchecked: v.unchecked,
+            first_broken: v.first_broken.map(|i| i.to_string()).unwrap_or_default(),
+            reason: v.reason.unwrap_or_default(),
+            head_seq: v.head_seq,
+            head_hash: v.head_hash,
+            sinks,
+        },
+        None => {
+            let (head_seq, head_hash) = st
+                .db
+                .audit_chain_head()
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            ChainView {
+                status: "unknown",
+                checked_at: String::new(),
+                checked: 0,
+                unchecked: 0,
+                first_broken: String::new(),
+                reason: String::new(),
+                head_seq,
+                head_hash,
+                sinks,
+            }
+        }
+    }
+}
+
 #[derive(Template)]
 #[template(path = "admin_audit.html")]
 struct AuditPage {
     nav: Nav,
+    chain: ChainView,
     rows: Vec<AuditView>,
     q: AuditQuery,
     actions: Vec<String>,
@@ -559,6 +638,7 @@ async fn audit_page(
         StatusCode::OK,
         &AuditPage {
             nav: Nav::new("audit", &s, &u),
+            chain: chain_view(&st).await,
             rows: rows.into_iter().map(audit_view).collect(),
             actions: st.db.audit_actions().await.unwrap_or_default(),
             pages: ((total + AUDIT_PAGE - 1) / AUDIT_PAGE).max(1),
@@ -567,6 +647,59 @@ async fn audit_page(
             q,
         },
     )
+}
+
+/// "Verify audit log": check the hash chain now and show the result on the page.
+async fn audit_verify(
+    State(st): State<Arc<AppState>>,
+    auth: Auth,
+    info: RequestInfo,
+    Form(f): Form<CsrfForm>,
+) -> Response {
+    let (s, u) = match admin_post(auth, f.csrf.as_deref()) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let (outcome, details) = match crate::auditlog::verify_now(&st).await {
+        // Another check is running; its result shows on the page.
+        None => return Redirect::to("/admin/audit").into_response(),
+        Some(Err(_)) => {
+            return super::ux::back(
+                &s,
+                "/admin/audit",
+                Some("Could not read the audit log to verify it.".into()),
+                None,
+            );
+        }
+        Some(Ok(v)) if v.ok => (
+            "OK",
+            format!(
+                "{} chained event(s) verified; head {} {}",
+                v.checked, v.head_seq, v.head_hash
+            ),
+        ),
+        Some(Ok(v)) => (
+            "ALERT",
+            format!(
+                "broken at row {}: {}",
+                v.first_broken.unwrap_or(0),
+                v.reason.unwrap_or_default()
+            ),
+        ),
+    };
+    st.db
+        .audit(AuditEntry {
+            username: Some(u.username.clone()),
+            action: "AUDIT_VERIFY",
+            outcome,
+            details: Some(details),
+            transport: Some("UI"),
+            ip: Some(info.ip.to_string()),
+            user_agent: info.user_agent.clone(),
+            ..Default::default()
+        })
+        .await;
+    Redirect::to("/admin/audit").into_response()
 }
 
 async fn audit_csv(
