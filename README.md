@@ -95,10 +95,12 @@ With `DATABASE_URL` pointing at PostgreSQL, MySQL or MariaDB, back up that datab
 ## Agents
 
 1. Turn on HTTPS on the server (`TLS_SELF_SIGNED=true` is enough), then make an enrollment code under **Admin > Agents** (or add an agent there and copy its token). The page shows it once, with ready commands.
-2. On the other host, save the code in a file and either start the compose file the page gives (it brings its own clamd), or run `sudo palisade agent install --server https://SERVER:8080 --code-file enroll-code --roots /data` on a host without Docker (systemd, OpenRC or any supervisor). The agent swaps the code for its own token and logs `agent.connected` once it reaches the server.
+2. On the other host, save the code in a file and either start the compose file the page gives (it brings its own clamd), or run `sudo palisade agent install --server https://SERVER:8080 --code-file enroll-code --roots /data` on a host without Docker (systemd, OpenRC or any supervisor), with the static `palisade-$(uname -m)` binary from the [latest release](https://github.com/keyxmakerx/palisade/releases/latest) (check it with its `.sha256` file). The agent swaps the code for its own token and logs `agent.connected` once it reaches the server.
 3. Choose the agent under **Run on** when you scan a path or add a schedule.
 
-[Agents](docs/AGENTS.md) covers each way in detail, with notes for Debian, Ubuntu, Fedora, RHEL, Alpine, Arch and NixOS.
+[Agents](docs/AGENTS.md) covers each way in detail, with steps for Debian, Ubuntu, Fedora, RHEL, Alpine, Arch, Raspberry Pi OS and NixOS.
+
+The image and the binaries run on 64-bit x86 and 64-bit ARM (`amd64`/`x86_64` and `arm64`/`aarch64`, including a Raspberry Pi with a 64-bit OS). A binary for 32-bit ARMv7 (`armv7l`) is also built; there is no 32-bit image.
 
 Each agent scans only its own `SCAN_ROOTS`, and does only what its host allows in `AGENT_ALLOW`. The server cannot widen either. Every agent setting is listed in [Configuration](docs/CONFIGURATION.md#agents).
 

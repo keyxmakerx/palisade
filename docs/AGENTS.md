@@ -10,6 +10,17 @@ An agent is the same `palisade` binary run with `agent` on another host, next to
 | A host without Docker (systemd, OpenRC, or none) | `sudo palisade agent install --server https://SERVER:8080 --code-file enroll-code --roots /data` |
 | Anything else | `palisade agent enroll` to get a token, then run `palisade agent` under any supervisor |
 
+### Supported systems
+
+| | |
+|---|---|
+| CPU | 64-bit x86 (`x86_64`, `amd64`), 64-bit ARM (`aarch64`, `arm64`: Raspberry Pi 3, 4 and 5 with a 64-bit OS, Ampere, Graviton), and 32-bit ARMv7 (`armv7l`) as a binary only |
+| Docker image | `ghcr.io/keyxmakerx/palisade:latest` holds `amd64` and `arm64`; Docker picks the right one |
+| Binary | One static file per CPU on each [release](https://github.com/keyxmakerx/palisade/releases): no libc, OpenSSL or other library needed, so the same file runs on Debian, Ubuntu, Fedora, RHEL, Alpine, Arch and others |
+| Service manager | systemd, OpenRC, or none (runit, s6, supervisord, a container) |
+
+32-bit ARM: the `armv7l` binary is built and started in CI, but the test suite runs on 64-bit only, so prefer a 64-bit OS where the board allows it. There is no 32-bit image (the official clamav image has none either). ARMv6 (`armv6l`: Raspberry Pi Zero and 1) is not supported. A Raspberry Pi with a 32-bit OS but a 64-bit kernel shows `aarch64` in `uname -m` and runs the `aarch64` binary. A clamd with the full signature set needs about 1.5 GB of memory, so on small boards point `--clamd` at a clamd on another host.
+
 You can still add an agent by hand in **Admin > Agents** and copy its token. Enrollment codes save that step and the hand-copied fingerprint.
 
 Turn on HTTPS on the server first: `TLS_SELF_SIGNED=true` is enough. Over plain HTTP the code and the token would travel unencrypted, so agents refuse it unless `AGENT_ALLOW_PLAINTEXT=true` is set on the agent host (only for a private VPN or mesh).
@@ -65,7 +76,24 @@ The agent waits for the clamav service's healthcheck, which passes once signatur
 
 ## Without Docker
 
-Put the `palisade` binary for the host's architecture (`uname -m`: `x86_64` or `aarch64`) in `/usr/local/bin`, save the code in `enroll-code`, then:
+### Get the binary
+
+Each release has `palisade-x86_64`, `palisade-aarch64` and `palisade-armv7l`, each with a `.sha256` file. The names match `uname -m`:
+
+```sh
+a=$(uname -m)
+curl -fLO "https://github.com/keyxmakerx/palisade/releases/latest/download/palisade-$a"
+curl -fLO "https://github.com/keyxmakerx/palisade/releases/latest/download/palisade-$a.sha256"
+sha256sum -c "palisade-$a.sha256"   # must print OK
+sudo install -m 0755 "palisade-$a" /usr/local/bin/palisade
+palisade --version
+```
+
+`sha256sum -c` failing means the download is damaged or not ours: delete it and do not run it. For a fixed version, replace `latest/download` with `download/vX.Y.Z`. Every push to `main` also keeps the binaries as build artifacts of the `rust` workflow.
+
+### Install the agent
+
+Save the code in `enroll-code`, then:
 
 ```sh
 sudo palisade agent install --server https://SERVER:8080 --code-file enroll-code --roots /srv/media,/data
@@ -131,9 +159,56 @@ The agent asks its clamd to scan a path, so clamd has to read that path by the s
 | Fedora, RHEL, Rocky, Alma | `dnf install clamd clamav-update` (EPEL on RHEL); `systemctl enable --now clamd@scan` | Uncomment `LocalSocket /run/clamd.scan/clamd.sock` in `/etc/clamd.d/scan.conf`. The unit joins `virusgroup` to reach the socket. For SELinux: `setsebool -P antivirus_can_scan_system 1` |
 | Alpine | `apk add clamav-daemon freshclam`; `rc-update add clamd` | OpenRC; socket `/run/clamav/clamd.sock` (check `LocalSocket` in `/etc/clamav/clamd.conf`) |
 | Arch | `pacman -S clamav`; `systemctl enable --now clamav-daemon clamav-freshclam` | Socket `/run/clamav/clamd.ctl`; uncomment `LocalSocket` in `/etc/clamav/clamd.conf` if needed |
+| Raspberry Pi OS (64-bit) | As Debian | `uname -m` says `aarch64`. clamd needs about 1.5 GB of memory for its signatures, so use a Pi with 2 GB or more, or point the agent at a clamd on another host |
 | NixOS | `services.clamav.daemon.enable = true;` | `/etc` is managed by Nix, so `install` cannot write there. Run `palisade agent install --init none --prefix /tmp/pa ...` to see the settings and copy them into a `systemd.services.palisade-agent` entry, or use the Docker agent |
 
 Any other distribution works with `--clamd tcp://127.0.0.1:3310` or the right `unix://` socket.
+
+## Step by step on bare metal
+
+Each recipe assumes the binary is in `/usr/local/bin/palisade` ([Get the binary](#get-the-binary)), the code is saved in `enroll-code`, and `/data` is the folder to scan. Replace `SERVER` with the address from **Admin > Agents**.
+
+**Debian, Ubuntu, Raspberry Pi OS (64-bit)** (systemd):
+
+```sh
+sudo apt install clamav-daemon clamav-freshclam
+sudo palisade agent install --server https://SERVER:8080 --code-file enroll-code --roots /data
+sudo systemctl daemon-reload && sudo systemctl enable --now palisade-agent
+```
+
+**Fedora, RHEL, Rocky, Alma** (systemd; on RHEL enable EPEL first):
+
+```sh
+sudo dnf install clamd clamav-update
+sudo sed -i 's/^#LocalSocket /LocalSocket /' /etc/clamd.d/scan.conf
+sudo freshclam && sudo systemctl enable --now clamd@scan
+sudo setsebool -P antivirus_can_scan_system 1
+sudo palisade agent install --server https://SERVER:8080 --code-file enroll-code --roots /data
+sudo systemctl daemon-reload && sudo systemctl enable --now palisade-agent
+```
+
+**Alpine** (OpenRC, musl). The binary is static, so it needs no glibc compatibility package:
+
+```sh
+sudo apk add clamav-daemon freshclam
+sudo freshclam && sudo rc-update add clamd default && sudo rc-service clamd start
+sudo palisade agent install --server https://SERVER:8080 --code-file enroll-code --roots /data
+# run the "Add its user" line the command prints, then:
+sudo rc-update add palisade-agent default && sudo rc-service palisade-agent start
+```
+
+**Arch** (systemd):
+
+```sh
+sudo pacman -S clamav
+sudo freshclam && sudo systemctl enable --now clamav-daemon clamav-freshclam
+sudo palisade agent install --server https://SERVER:8080 --code-file enroll-code --roots /data
+sudo systemctl daemon-reload && sudo systemctl enable --now palisade-agent
+```
+
+Then delete `enroll-code`. The agent logs `agent.connected` once it reaches the server: `journalctl -u palisade-agent -f` with systemd, syslog (`/var/log/messages` on Alpine) with OpenRC.
+
+On Alpine without `sudo`, use `doas` or a root shell.
 
 ## Enrolling the same host again
 

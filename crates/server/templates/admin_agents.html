@@ -51,6 +51,7 @@
 <div class="code-block"><pre><code id="code-compose">{{ k.compose }}</code></pre><button class="btn btn-sm code-copy" type="button" data-copy="code-compose"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div>
 </details>{% endif %}
 <h3 class="sub-title mt-3">{{ nav.t("Without Docker (systemd, OpenRC or any supervisor)") }}</h3>
+<p class="small mb-1">{{ nav.t("First put the static palisade binary for the host's CPU (x86_64, aarch64 or armv7l) in /usr/local/bin.") }} <a href="https://github.com/keyxmakerx/palisade/blob/main/docs/AGENTS.md#get-the-binary" rel="noopener noreferrer" target="_blank">{{ nav.t("Download and checksum steps") }} <span class="visually-hidden">{{ nav.t("(opens in a new tab)") }}</span><i class="fas fa-external-link-alt small" aria-hidden="true"></i></a></p>
 <div class="code-block"><pre><code id="code-install">{{ k.install }}</code></pre><button class="btn btn-sm code-copy" type="button" data-copy="code-install"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div>
 <p class="small text-muted">{{ nav.t("It writes /etc/palisade-agent and a service for this host, then prints the commands that start it. clamd on that host must be able to read the same folders.") }}</p>
 <h3 class="sub-title mt-3">{{ nav.t("Only the token") }}</h3>
