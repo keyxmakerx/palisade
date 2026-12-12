@@ -58,7 +58,14 @@ pub struct PollRequest {
     /// This host has no clamd and relays files to the server (its AGENT_RELAY); older agents omit it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub relay: bool,
+    /// Pending OS updates on this host, sent after each check and only to a server that
+    /// lists [`FEATURE_UPDATES`]. Older agents omit it; older servers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updates: Option<crate::updates::Snapshot>,
 }
+
+/// In [`PollResponse::features`]: this server stores pending-updates snapshots.
+pub const FEATURE_UPDATES: &str = "updates";
 
 /// `POST /agent/v1/enroll`: trade an enrollment code for an agent token.
 #[derive(Debug, Serialize, Deserialize)]
@@ -114,6 +121,10 @@ pub struct PollResponse {
     /// For an agent in relay mode: whether and how it may relay right now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<RelayGrant>,
+    /// Optional fields this server understands in a poll (see [`FEATURE_UPDATES`]); an agent
+    /// sends them only when listed here, so it never sends a server more than it reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
 }
 
 /// What the server lets a relay agent send. The server checks every file again.

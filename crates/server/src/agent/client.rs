@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -49,6 +49,11 @@ struct Agent {
     canary_states: std::sync::Mutex<Option<crate::canary::States>>,
     /// Palisade host-check units on this host, read every 5 minutes and after each action.
     host_units: std::sync::Mutex<Option<crate::hostchecks::UnitStates>>,
+    /// Pending OS updates: the latest check, numbered, and the number the server has.
+    updates: std::sync::Mutex<Option<(u64, crate::updates::Snapshot)>>,
+    updates_sent: AtomicU64,
+    /// The server said on its last answer that it stores updates (protocol feature).
+    server_takes_updates: std::sync::atomic::AtomicBool,
     /// A firewall plan the host is waiting to hear we still reach the server for.
     firewall_pending: std::sync::Mutex<Option<(String, std::time::Instant)>>,
     /// AGENT_RELAY: no clamd here; files go to the server's clamd over this link.
@@ -182,6 +187,9 @@ fn build(cfg: Config) -> anyhow::Result<Agent> {
         canaries: tokio::sync::watch::channel(Vec::new()).0,
         canary_states: std::sync::Mutex::new(None),
         host_units: std::sync::Mutex::new(None),
+        updates: std::sync::Mutex::new(None),
+        updates_sent: AtomicU64::new(0),
+        server_takes_updates: std::sync::atomic::AtomicBool::new(false),
         firewall_pending: std::sync::Mutex::new(None),
         relay,
         cfg,
@@ -208,6 +216,7 @@ pub async fn run(mut cfg: Config) -> anyhow::Result<()> {
     spawn_integrity(a.clone());
     spawn_falco(a.clone());
     spawn_host_units(a.clone());
+    spawn_updates(a.clone());
     spawn_firewall(a.clone());
     spawn_sender(a.clone());
     tokio::select! {
@@ -274,9 +283,21 @@ async fn poll_loop(a: Arc<Agent>) {
                 .map(|k| (*k).to_owned())
                 .collect(),
             relay: a.relay.is_some(),
+            updates: None,
         };
+        let (mut req, sending) = (req, updates_to_send(&a));
+        req.updates = sending.as_ref().map(|(_, s)| s.clone());
         match poll_once(&a, &req).await {
             Ok(resp) => {
+                if let Some((n, _)) = sending {
+                    a.updates_sent.store(n, Ordering::Relaxed);
+                }
+                a.server_takes_updates.store(
+                    resp.features
+                        .iter()
+                        .any(|f| f == super::proto::FEATURE_UPDATES),
+                    Ordering::Relaxed,
+                );
                 if let Some(l) = &a.relay {
                     l.set_grant(resp.relay.clone());
                 }
@@ -543,6 +564,7 @@ pub async fn check(cfg: Config) -> Result<(), String> {
             .map(|k| (*k).to_owned())
             .collect(),
         relay: a.relay.is_some(),
+        updates: None,
     };
     match poll_once(&a, &req).await {
         Ok(_) => Ok(()),
@@ -1353,6 +1375,43 @@ fn spawn_host_units(a: Arc<Agent>) {
     });
 }
 
+/// Check this host's pending OS updates every UPDATES_CHECK_MINUTES (read-only; 0 turns it off).
+fn spawn_updates(a: Arc<Agent>) {
+    let Some(every) = crate::updates::interval(&a.cfg) else {
+        return;
+    };
+    tokio::spawn(async move {
+        let mut n = 0u64;
+        loop {
+            let s = crate::updates::check().await;
+            crate::updates::log(&s, None);
+            n += 1;
+            if let Ok(mut g) = a.updates.lock() {
+                *g = Some((n, s));
+            }
+            tokio::time::sleep(every).await;
+        }
+    });
+}
+
+/// The latest updates check, when the server takes them and does not have this one yet.
+fn updates_to_send(a: &Agent) -> Option<(u64, crate::updates::Snapshot)> {
+    should_send_updates(
+        a.server_takes_updates.load(Ordering::Relaxed),
+        a.updates_sent.load(Ordering::Relaxed),
+        a.updates.lock().ok()?.clone()?,
+    )
+}
+
+/// Protocol rule: only to a server that listed the feature, and each check once.
+fn should_send_updates(
+    server_takes: bool,
+    sent: u64,
+    latest: (u64, crate::updates::Snapshot),
+) -> Option<(u64, crate::updates::Snapshot)> {
+    (server_takes && latest.0 != sent).then_some(latest)
+}
+
 fn ok(r: Report) -> ResultRequest {
     ResultRequest {
         report: Some(r),
@@ -1886,6 +1945,20 @@ impl rustls::client::danger::ServerCertVerifier for Pinned {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn updates_go_only_to_a_server_that_takes_them_and_once_per_check() {
+        let snap = || (3, crate::updates::Snapshot::default());
+        assert!(
+            should_send_updates(false, 0, snap()).is_none(),
+            "an older server never gets the field"
+        );
+        assert_eq!(should_send_updates(true, 2, snap()).map(|x| x.0), Some(3));
+        assert!(
+            should_send_updates(true, 3, snap()).is_none(),
+            "already delivered"
+        );
+    }
 
     fn cfg(extra: &[&str]) -> Config {
         let mut a = vec!["x", "agent"];

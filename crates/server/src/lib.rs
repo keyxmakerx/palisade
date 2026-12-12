@@ -39,6 +39,7 @@ pub mod timefmt;
 pub mod timeline;
 pub mod tls;
 pub mod update;
+pub mod updates;
 pub mod watch;
 pub mod web;
 pub mod webhook;
