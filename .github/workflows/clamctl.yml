@@ -23,6 +23,7 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: '1.26.x'
+          check-latest: true  # take the newest patch release, so stdlib fixes land at once
           cache: false
       - name: govulncheck (pinned; the Go checksum database checks the download)
         run: |
@@ -45,6 +46,7 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: '1.26.x'
+          check-latest: true  # take the newest patch release, so stdlib fixes land at once
           cache: false
       - run: go vet ./...
       - run: go test -race -count=1 ./...
@@ -63,6 +65,7 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: '1.26.x'
+          check-latest: true  # take the newest patch release, so stdlib fixes land at once
           cache: false
       - run: go run ./tools/build.go
         working-directory: cli
