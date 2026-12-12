@@ -24,6 +24,7 @@ pub mod quarantine;
 pub mod schedules;
 pub mod sessions;
 pub mod settings;
+pub mod sigsets;
 pub mod stats;
 pub mod tokens;
 pub mod updates;

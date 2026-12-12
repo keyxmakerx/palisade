@@ -180,6 +180,10 @@ Older agents simply send no updates; older servers never ask for them.
 
 The agent asks its clamd to scan a path, so clamd has to read that path by the same name, with its own user (often `clamav` or `clamscan`). With Docker, mount the folder at the same path in both containers. Without Docker, make sure clamd's user can read the folders, and that any AppArmor or SELinux policy lets it.
 
+## Extra signatures on agents
+
+An agent with its own clamd can load the extra signature sets enabled on the server. The host opts in with `AGENT_SIGNATURES_DIR`; see [Extra signatures](SIGNATURES.md#agents).
+
 ## Agents without their own clamd (relay mode)
 
 A clamd needs 1 to 2 GiB of memory, too much for a Raspberry Pi or a 1 GB VM. Such a host can run the agent alone and send its files to the server's clamd instead.

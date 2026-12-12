@@ -62,6 +62,10 @@ struct Agent {
     signing: Option<super::approval::Signing>,
     /// Warned once that the server does not hold jobs for approvals.
     warned_unsigned_server: std::sync::atomic::AtomicBool,
+    /// AGENT_SIGNATURES_DIR: extra signatures from the server go into this host's clamd.
+    sigs: Option<Arc<crate::sigsets::agent::Sync>>,
+    /// The server said on its last answer that it takes extra-signature reports.
+    server_takes_signatures: std::sync::atomic::AtomicBool,
 }
 
 /// Check the agent settings and build the HTTP client, without connecting.
@@ -176,7 +180,33 @@ fn build(cfg: Config) -> anyhow::Result<Agent> {
         scan_timeout: cfg.clamd_scan_timeout(),
         ..clamd::Limits::default()
     };
+    let sigs = match &cfg.agent_signatures_dir {
+        Some(_) if cfg.agent_relay => {
+            tracing::warn!(
+                event = "config.warning",
+                "AGENT_SIGNATURES_DIR is ignored with AGENT_RELAY=true: relayed files are scanned by the server's clamd, which has the server's signatures"
+            );
+            None
+        }
+        Some(dir) => {
+            tracing::info!(event = "agent.signatures", dir = %dir.display(), "AGENT_SIGNATURES_DIR is set: extra signatures enabled on the server are installed into this host's clamd");
+            Some(Arc::new(crate::sigsets::agent::Sync::new(
+                crate::sigsets::agent::Link {
+                    http: http.clone(),
+                    base: base.clone(),
+                    token: token.clone(),
+                },
+                dir.clone(),
+                clamd::Client::new(cfg.clamd_endpoint.clone(), limits.clone()),
+                cfg.signatures_max_mb,
+                Duration::from_secs(cfg.signatures_reload_secs),
+            )))
+        }
+        None => None,
+    };
     Ok(Agent {
+        sigs,
+        server_takes_signatures: std::sync::atomic::AtomicBool::new(false),
         http,
         fresh,
         policy,
@@ -227,6 +257,9 @@ pub async fn run(mut cfg: Config) -> anyhow::Result<()> {
     spawn_falco(a.clone());
     spawn_host_units(a.clone());
     spawn_updates(a.clone());
+    if let Some(s) = a.sigs.clone() {
+        tokio::spawn(s.run());
+    }
     spawn_firewall(a.clone());
     spawn_sender(a.clone());
     tokio::select! {
@@ -295,6 +328,11 @@ async fn poll_loop(a: Arc<Agent>) {
             relay: a.relay.is_some(),
             updates: None,
             signing: signing_info(&a),
+            signatures: a
+                .sigs
+                .as_ref()
+                .filter(|_| a.server_takes_signatures.load(Ordering::Relaxed))
+                .map(|s| s.report()),
         };
         let (mut req, sending) = (req, updates_to_send(&a));
         req.updates = sending.as_ref().map(|(_, s)| s.clone());
@@ -309,6 +347,15 @@ async fn poll_loop(a: Arc<Agent>) {
                         .any(|f| f == super::proto::FEATURE_UPDATES),
                     Ordering::Relaxed,
                 );
+                a.server_takes_signatures.store(
+                    resp.features
+                        .iter()
+                        .any(|f| f == super::proto::FEATURE_SIGNATURES),
+                    Ordering::Relaxed,
+                );
+                if let Some(s) = &a.sigs {
+                    s.want(resp.signatures.clone());
+                }
                 if let Some(l) = &a.relay {
                     l.set_grant(resp.relay.clone());
                 }
@@ -586,6 +633,7 @@ pub async fn check(cfg: Config) -> Result<(), String> {
         relay: a.relay.is_some(),
         updates: None,
         signing: signing_info(&a),
+        signatures: None,
     };
     match poll_once(&a, &req).await {
         Ok(_) => Ok(()),

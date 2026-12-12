@@ -5,16 +5,16 @@ use std::sync::Arc;
 
 use askama::Template;
 use axum::Router;
-use axum::extract::{Query, State};
+use axum::extract::{Form, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use serde::Deserialize;
 
 use super::admin::fmt_ts;
 use super::scan::{Names, endpoint_names, parse_source, range_since};
 use super::session::Auth;
-use super::{Nav, error_page, render};
+use super::{Nav, RequestInfo, error_page, render};
 use crate::app::AppState;
 use crate::auth::Role;
 use crate::db::stats::{DetectionFilter, DetectionRow};
@@ -26,6 +26,7 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/detections", get(page))
         .route("/detections.csv", get(csv))
+        .route("/detections/{id}/false-positive", post(false_positive))
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -54,6 +55,7 @@ pub struct Row {
     kind: String,
     host: String,
     job_id: String,
+    false_positive: bool,
 }
 
 #[derive(Template)]
@@ -354,7 +356,84 @@ fn view(d: DetectionRow, names: &Names, links: bool) -> Row {
         path: d.path,
         kind: d.kind,
         job_id: d.job_id,
+        false_positive: d.triage.as_deref() == Some(crate::db::sigsets::FALSE_POSITIVE),
     }
+}
+
+#[derive(Deserialize)]
+struct FpForm {
+    #[serde(rename = "_csrf")]
+    csrf: Option<String>,
+    /// 1 marks a false positive, 0 opens it again.
+    #[serde(default)]
+    fp: String,
+    /// The list to go back to (`/detections?...` only).
+    #[serde(default)]
+    back: String,
+}
+
+/// Where to return after marking: the detections list with its filters, nothing else.
+fn back_to(raw: &str) -> String {
+    let ok = raw == "/detections"
+        || (raw.starts_with("/detections?")
+            && raw.len() <= 2048
+            && !raw.contains("//")
+            && !raw.chars().any(|c| c.is_control() || c == '\\'));
+    if ok {
+        raw.to_owned()
+    } else {
+        "/detections".to_owned()
+    }
+}
+
+/// Mark a detection as a false positive, or open it again. It only changes the counts
+/// (Admin > Extra signatures); nothing is rescanned or released.
+async fn false_positive(
+    State(st): State<Arc<AppState>>,
+    auth: Auth,
+    info: RequestInfo,
+    Path(id): Path<i64>,
+    Form(f): Form<FpForm>,
+) -> Response {
+    let (s, u) = match auth.require(Role::Operator) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if !super::csrf::token_ok(&s.csrf_token, f.csrf.as_deref()) {
+        return error_page(
+            StatusCode::FORBIDDEN,
+            "Your session form expired. Reload and try again.",
+        );
+    }
+    let back = back_to(&f.back);
+    let mark = f.fp == "1";
+    let sig = match st.db.detection_signature(id).await {
+        Ok(Some((sig, _))) => sig,
+        Ok(None) => return super::ux::back(&s, &back, Some("No such detection.".into()), None),
+        Err(_) => return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable."),
+    };
+    let triage = mark.then_some(crate::db::sigsets::FALSE_POSITIVE);
+    if st
+        .db
+        .set_detection_triage(id, triage, &u.username)
+        .await
+        .is_err()
+    {
+        return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
+    }
+    let action = if mark {
+        "DETECTION_FALSE_POSITIVE"
+    } else {
+        "DETECTION_REOPENED"
+    };
+    super::admin::audit(&st, &u, &info, action, format!("detection {id}: {sig}")).await;
+    tracing::info!(event = "detection.triage", id, signature = %sig, false_positive = mark, by = %u.username, "detection marked");
+    let msg = if mark {
+        "Marked as a false positive. It counts against its rule under Admin > Extra signatures; the file was not touched."
+    } else {
+        "No longer marked as a false positive."
+    };
+    super::ux::back(&s, &back, None, Some(msg.into()))
 }
 
 /// Spreadsheet-safe CSV cell: quoted, and formulas neutralised.
@@ -417,6 +496,24 @@ async fn csv(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn marking_returns_only_to_the_detections_list() {
+        assert_eq!(
+            super::back_to("/detections?range=7d&q=x"),
+            "/detections?range=7d&q=x"
+        );
+        assert_eq!(super::back_to("/detections"), "/detections");
+        for bad in [
+            "https://evil.example/",
+            "//evil.example",
+            "/detections?//x",
+            "/admin",
+            "",
+        ] {
+            assert_eq!(super::back_to(bad), "/detections", "{bad}");
+        }
+    }
+
     #[test]
     fn csv_cells_cannot_become_formulas() {
         assert_eq!(super::cell("=cmd()"), "\"'=cmd()\"");

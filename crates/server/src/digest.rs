@@ -608,6 +608,7 @@ fn check_label(kind: &str) -> &'static str {
         "agent_version" => "Agent version",
         "app" => "App",
         "updates" => "Pending updates",
+        "extra_signatures" => "Extra signatures",
         _ => "Last scheduled run",
     }
 }

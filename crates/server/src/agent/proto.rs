@@ -71,6 +71,14 @@ pub struct PollRequest {
     /// public keys only. Older agents omit it; older servers ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing: Option<SigningInfo>,
+    /// Extra signatures on this host, from an agent with AGENT_SIGNATURES_DIR, sent only to a
+    /// server that lists [`FEATURE_SIGNATURES`]. Agents that did not opt in never send it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_signatures"
+    )]
+    pub signatures: Option<crate::sigsets::AgentReport>,
 }
 
 /// What an agent host requires approvals for, and whose keys it trusts. Set on that host only.
@@ -98,6 +106,14 @@ impl SigningInfo {
     }
 }
 
+fn lenient_signatures<'de, D>(d: D) -> Result<Option<crate::sigsets::AgentReport>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.and_then(|v| serde_json::from_value(v).ok()))
+}
+
 fn lenient_updates<'de, D>(d: D) -> Result<Option<crate::updates::Snapshot>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -108,6 +124,8 @@ where
 
 /// In [`PollResponse::features`]: this server stores pending-updates snapshots.
 pub const FEATURE_UPDATES: &str = "updates";
+/// In [`PollResponse::features`]: this server shows extra-signature reports from agents.
+pub const FEATURE_SIGNATURES: &str = "signatures";
 
 /// `POST /agent/v1/enroll`: trade an enrollment code for an agent token.
 #[derive(Debug, Serialize, Deserialize)]
@@ -167,6 +185,10 @@ pub struct PollResponse {
     /// sends them only when listed here, so it never sends a server more than it reads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<String>,
+    /// The extra-signature generation (a hash) the server wants on hosts that opted in
+    /// with AGENT_SIGNATURES_DIR; others ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signatures: Option<String>,
 }
 
 /// What the server lets a relay agent send. The server checks every file again.

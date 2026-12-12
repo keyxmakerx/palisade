@@ -118,6 +118,19 @@ With `APP_CLAMD_LISTEN` set, Palisade speaks the clamd protocol to apps such as 
 - Caps: a largest file per app (never above `CLAMD_MAX_STREAM_MB`), requests per minute and connections at once per app, `APP_CLAMD_MAX_CONNECTIONS` overall, 30 s to send a command, 60 s between pieces of a stream and 30 minutes per scan. A stream over its cap gets clamd's own `INSTREAM size limit exceeded. ERROR`. A cut, stalled or oversized stream never gets `OK`, and neither does anything clamd did not answer.
 - Anyone who can send from a listed address can use the scanner and fill that app's history. Give each app the narrowest address you can, ideally the container's own.
 
+## Extra signatures
+
+Extra signature sets change what clamd reports, so ([how it works](SIGNATURES.md)):
+
+- Adding a set, turning one on or off, removing one, and switching a rule off or on again are admin-only and need "Confirm it's you". Each is audited (`SIGSET_CREATE`, `SIGSET_ENABLE`, `SIGSET_DISABLE`, `SIGSET_DELETE`, `SIGNATURE_IGNORE`, `SIGNATURE_UNIGNORE`). Free sets are added off; nothing is turned on by itself.
+- Sets can only add detections. Types that switch signatures off or trust files (`.ign`, `.ign2`, `.fp`, `.sfp`, `.crb`), `.ftm`, signed databases, archives and programs are refused. YARA `import` and `include` are refused. Names starting with `Palisade.` are reserved for Palisade's load marker.
+- Downloads are `https://` only, with no user name or password in the URL, and only from public addresses: private, loopback, link-local and other special addresses are refused, `WEBHOOK_ALLOWED_CIDRS` does not apply, the checked address is the one connected to, and each redirect (up to three) is checked again. Size is capped while the file arrives. An optional pinned SHA-256 must match. The URL's host, not the whole URL, goes to the audit log.
+- Every file is checked line by line before it is kept or installed. A file that fails is never stored.
+- Palisade writes only `palisade-*` files in clamd's folder, through a temporary file and a rename. A change counts only once clamd reports a marker signature made for that exact list of files; otherwise the last good files are put back.
+- **Disable this rule** writes the rule name to Palisade's own `.ign2`. Only rules found in one of the extra sets can be switched off this way, never an official signature.
+- Marking a detection as a false positive needs the operator role and the form's CSRF token. It only counts; nothing is rescanned, released or deleted.
+- Agents install sets only when their host sets `AGENT_SIGNATURES_DIR`. They fetch over their pinned link, check the list's hash, each file's name, size and SHA-256, and the file's format again before installing.
+
 ## Weekly digest and last visit
 
 - The digest uses the alert destinations, with the same address checks, pinned addresses, no redirects and sealed URLs and tokens. Turning it on, changing it and **Send a digest now** are admin-only, need the form's CSRF token and are audited; "Send a digest now" shares the limit of 5 test sends a minute.

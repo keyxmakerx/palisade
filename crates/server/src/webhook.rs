@@ -168,14 +168,14 @@ impl Policy {
     }
 
     /// Public addresses only.
-    fn strict() -> Self {
+    pub(crate) fn strict() -> Self {
         Self {
             allow_private: false,
             cidrs: Vec::new(),
         }
     }
 
-    fn permits(&self, ip: IpAddr) -> bool {
+    pub(crate) fn permits(&self, ip: IpAddr) -> bool {
         if self.cidrs.iter().any(|c| c.contains(ip)) {
             return true;
         }
