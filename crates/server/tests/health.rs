@@ -455,6 +455,47 @@ async fn a_clamd_outage_sends_one_alert_instead_of_one_per_job() {
 }
 
 #[tokio::test]
+async fn a_paused_endpoint_holds_job_alerts_before_the_sampler_looks() {
+    let (_, st) = app_with(&[]).await;
+    let ep = st.db.list_endpoints().await.expect("eps")[0].clone();
+    let failed = |st: Arc<AppState>| async move {
+        let job = st
+            .db
+            .create_job(NewJob {
+                kind: palisade::scan::KIND_PATH,
+                target: "/scan/a",
+                endpoint_id: None,
+                schedule_id: None,
+                agent_id: None,
+                submitted_by: None,
+                transport: "SCHEDULER",
+                running: true,
+            })
+            .await
+            .expect("job");
+        let o = palisade::scan::failure(
+            palisade::scan::CLAMD_UNREACHABLE,
+            "clamd could not be reached.",
+        );
+        let e = palisade::scan::event("scan.finished", &job, "default", &o);
+        palisade::health::notify_job(&st, &job, "default", e).await
+    };
+    // The sampler has said nothing; the runner has paused the endpoint.
+    st.runner
+        .health
+        .failed_with(ep.id, palisade::scan::CLAMD_UNREACHABLE);
+    let seen = palisade::health::clamd_reachability(&st).await;
+    assert!(
+        seen.iter().any(|s| s.name == ep.name && !s.available),
+        "{seen:?}"
+    );
+    for _ in 0..3 {
+        assert_eq!(failed(st.clone()).await, JobAlert::Held);
+    }
+    assert_eq!(events(&st), vec!["health.clamd_down"]);
+}
+
+#[tokio::test]
 async fn eicar_failures_alert_once_and_recoveries_once() {
     let (_, st) = app_with(&[]).await;
     let new = |st: Arc<AppState>| async move {

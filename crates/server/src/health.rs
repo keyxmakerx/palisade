@@ -231,11 +231,44 @@ impl Inputs {
     }
 }
 
-/// HOOK(w2): clamd reachability as the health checks see it. Today this is the
-/// metrics sampler's last word (every 30 s). Swap in the endpoint pause/backoff
-/// state here once it exists; nothing else needs to change.
-pub fn clamd_reachability(st: &AppState) -> Vec<Sample> {
-    st.metrics.samples()
+/// clamd reachability as the health checks see it: the metrics sampler's last
+/// word (every 30 s), and an endpoint the scan runner has paused counts as down
+/// at once, even when the sampler last saw it answer.
+pub async fn clamd_reachability(st: &AppState) -> Vec<Sample> {
+    let mut samples = st.metrics.samples();
+    let paused = st.runner.health.paused();
+    if paused.is_empty() {
+        return samples;
+    }
+    let Ok(eps) = st.db.list_endpoints().await else {
+        return samples;
+    };
+    for ep in eps.into_iter().filter(|e| paused.contains(&e.id)) {
+        match samples.iter_mut().find(|s| s.name == ep.name) {
+            Some(s) => s.available = false,
+            None => samples.push(Sample {
+                name: ep.name,
+                available: false,
+                last_success_ms: None,
+                signatures_ms: None,
+            }),
+        }
+    }
+    samples
+}
+
+/// The scan runner has paused endpoint `ep` (by name) because clamd stopped answering.
+async fn runner_down(st: &AppState, ep: &str) -> bool {
+    let paused = st.runner.health.paused();
+    if paused.is_empty() {
+        return false;
+    }
+    st.db
+        .list_endpoints()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|e| e.name == ep && paused.contains(&e.id))
 }
 
 /// When the signatures in a clamd VERSION reply were built (unix ms).
@@ -266,7 +299,7 @@ fn covers(outer: &str, inner: &str) -> bool {
 
 /// Read what the checks need. Database only: nothing is probed.
 pub async fn gather(st: &AppState, now: i64) -> Inputs {
-    let samples = clamd_reachability(st);
+    let samples = clamd_reachability(st).await;
     let started = st.health.started;
     let endpoints = st
         .db
@@ -1164,7 +1197,7 @@ pub struct Observed {
 pub async fn observe(st: &AppState, now: i64) -> Option<Observed> {
     let eps = st.db.list_endpoints().await.ok()?;
     let agents = st.db.list_agents().await.ok()?;
-    let samples = clamd_reachability(st);
+    let samples = clamd_reachability(st).await;
     let mut o = Observed::default();
     for e in eps.iter().filter(|e| e.enabled) {
         let (ck, sk) = (
@@ -1395,8 +1428,10 @@ fn outage_failure(job: &Job, e: &Event) -> bool {
 pub async fn notify_job(st: &AppState, job: &Job, ep: &str, e: Event) -> JobAlert {
     if outage_failure(job, &e) {
         let key = format!("clamd:{ep}");
+        // The runner's pause is the fresher word; the sampler may not have looked yet.
+        let paused = runner_down(st, ep).await;
         let mut g = st.health.alerter(&st.db).await;
-        if g.loaded && g.is_bad(&key) {
+        if g.loaded && (g.is_bad(&key) || paused) {
             if let Some(t) = g.track_mut(&key) {
                 t.held = t.held.saturating_add(1);
             }

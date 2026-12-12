@@ -111,7 +111,7 @@ Precedence: if `WEBHOOK_URL` or `WEBHOOK_URL_FILE` is set, only those destinatio
 Health alerts go to the same destinations when a state changes: `health.clamd_down` / `health.clamd_up`, `health.signatures_stale` / `health.signatures_fresh`, `health.agent_offline` / `health.agent_online`, `health.agent_version_mismatch` / `health.agent_version_ok`, and `eicar.control_failed` / `health.eicar_passing`.
 - A problem alerts once it has lasted `HEALTH_ALERT_DELAY_SECS`. Its recovery alerts at once. The same state never alerts twice, also not after a restart.
 - An EICAR failure alerts on the first failed run for that host, not on every run.
-- While clamd is down, failed scans on it are held back: one `health.clamd_down` says how many jobs wait, and the recovery says how many failure alerts were held.
+- While clamd is down, failed scans on it are held back (down means the 30 s check saw it fail, or the scan runner paused the endpoint): one `health.clamd_down` says how many jobs wait, and the recovery says how many failure alerts were held.
 - Each change is also logged once, with the event name in the `event` field.
 
 ## CrowdSec
