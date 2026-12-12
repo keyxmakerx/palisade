@@ -212,6 +212,14 @@ fn plain(what: &str, v: &str) -> anyhow::Result<String> {
     Ok(v.to_owned())
 }
 
+/// True for a folder the systemd unit replaces with the service's own private copy
+/// (PrivateTmp, PrivateDevices), where the agent would see nothing of the host.
+pub fn private_under_systemd(root: &str) -> bool {
+    ["/tmp", "/var/tmp", "/dev"]
+        .iter()
+        .any(|d| Path::new(root).starts_with(d))
+}
+
 /// Everything the files are made from, checked.
 pub struct Plan {
     pub init: InitSystem,
@@ -223,6 +231,8 @@ pub struct Plan {
     pub bin: String,
     /// No clamd here: files go to the server's clamd (AGENT_RELAY).
     pub relay: bool,
+    /// Relay with read access to every file (CAP_DAC_READ_SEARCH): the agent reads files itself.
+    pub read_all: bool,
     /// The host's systemd version (`systemctl --version`); None when unknown, which
     /// gets the unit that works on every version.
     pub systemd_version: Option<u32>,
@@ -328,6 +338,13 @@ impl Plan {
         if roots.is_empty() {
             anyhow::bail!("give --roots with the folders this agent may scan");
         }
+        if init == InitSystem::Systemd
+            && let Some(r) = roots.iter().find(|r| private_under_systemd(r))
+        {
+            anyhow::bail!(
+                "--roots {r}: the systemd unit gives the agent its own private /tmp, /var/tmp and /dev, so it would see an empty folder there and scan nothing. Scan it with --init none under another supervisor, or with the Docker agent"
+            );
+        }
         let clamd = match &a.clamd {
             Some(e) => e.to_string(),
             None => default_clamd(distro).to_owned(),
@@ -371,6 +388,7 @@ impl Plan {
             allow,
             bin,
             relay: a.relay,
+            read_all: a.relay && !a.no_read_all,
             systemd_version: match init {
                 InitSystem::Systemd => detect_systemd_version(&a.prefix),
                 _ => None,
@@ -446,6 +464,15 @@ impl Plan {
         } else {
             ""
         };
+        // A relay agent reads the files itself (a clamd host has clamd read them): read-only
+        // access to every file, never write, or files only root can read go unscanned.
+        let caps = if self.read_all {
+            "# Relay: the agent reads files itself; this lets it read (never write) every file. Install with --no-read-all to drop it.\n\
+             CapabilityBoundingSet=CAP_DAC_READ_SEARCH\n\
+             AmbientCapabilities=CAP_DAC_READ_SEARCH\n"
+        } else {
+            "CapabilityBoundingSet=\nAmbientCapabilities=\n"
+        };
         format!(
             "# Palisade agent: scans this host's folders with the local clamd and reports to the server.
 [Unit]
@@ -466,9 +493,7 @@ Restart=on-failure
 RestartSec=10
 MemoryMax=512M
 NoNewPrivileges=yes
-CapabilityBoundingSet=
-AmbientCapabilities=
-ProtectSystem=strict
+{caps}ProtectSystem=strict
 ProtectHome=read-only
 ReadOnlyPaths={read_only}
 PrivateTmp=yes
@@ -500,6 +525,11 @@ WantedBy=multi-user.target
 
     /// An OpenRC script: supervised, its own user, the token copied to /run for that user.
     pub fn openrc_script(&self) -> String {
+        let caps = if self.read_all {
+            "# Relay: read (never write) every file; needs OpenRC 0.45 or later.\ncapabilities=\"^cap_dac_read_search\"\n"
+        } else {
+            ""
+        };
         format!(
             "#!/sbin/openrc-run
 # Palisade agent: scans this host's folders with the local clamd and reports to the server.
@@ -508,7 +538,7 @@ supervisor=supervise-daemon
 command={bin}
 command_args=agent
 command_user={SERVICE}:{SERVICE}
-respawn_delay=10
+{caps}respawn_delay=10
 output_logger=\"logger -t {SERVICE} -p daemon.info\"
 error_logger=\"logger -t {SERVICE} -p daemon.err\"
 
@@ -702,6 +732,12 @@ pub fn next_steps(plan: &Plan, prefix: &Path, enrolled: bool) -> Vec<String> {
         out.push(
             "Relay mode: allow relay for this agent in Admin > Agents on the server; until then its scans are refused.".to_owned(),
         );
+        if !plan.read_all || plan.init == InitSystem::None {
+            out.push(format!(
+                "The user {SERVICE} must be able to read {}; files it cannot read are reported as not scanned.",
+                plan.roots.join(", ")
+            ));
+        }
     } else {
         out.push(format!(
             "clamd's own user (often clamav) must be able to read {} by the same paths.",
@@ -819,6 +855,45 @@ mod tests {
             .expect("plan")
             .env_file();
         assert!(!env.contains("AGENT_RELAY") && env.contains("CLAMD_ENDPOINT="));
+    }
+
+    #[test]
+    fn relay_units_can_read_files_and_never_see_a_private_tmp() {
+        let root = temp_root();
+        let unit = |extra: &[&str]| {
+            let mut a = vec!["--init", "systemd"];
+            a.extend_from_slice(extra);
+            Plan::new(&args(&root, &a)).expect("plan").systemd_unit()
+        };
+        let relay = unit(&["--relay"]);
+        assert!(relay.contains("\nCapabilityBoundingSet=CAP_DAC_READ_SEARCH\n"));
+        assert!(relay.contains("\nAmbientCapabilities=CAP_DAC_READ_SEARCH\n"));
+        assert!(
+            relay.contains("\nNoNewPrivileges=yes\n") && relay.contains("\nProtectSystem=strict\n")
+        );
+        for u in [unit(&[]), unit(&["--relay", "--no-read-all"])] {
+            assert!(
+                u.contains("\nCapabilityBoundingSet=\n") && u.contains("\nAmbientCapabilities=\n")
+            );
+            assert!(!u.contains("CAP_DAC"));
+        }
+        let rc = Plan::new(&args(&root, &["--init", "openrc", "--relay"]))
+            .expect("plan")
+            .openrc_script();
+        assert!(rc.contains("capabilities=\"^cap_dac_read_search\""));
+        // The unit's /tmp, /var/tmp and /dev are its own: such a root would look empty.
+        for r in ["/tmp", "/var/tmp/x", "/dev/shm"] {
+            let mut a = args(&root, &["--init", "systemd", "--relay"]);
+            a.roots = vec![r.into()];
+            let e = Plan::new(&a).err().expect("refused").to_string();
+            assert!(e.contains("private"), "{e}");
+            a.init = InitSystem::Openrc;
+            assert!(
+                Plan::new(&a).is_ok(),
+                "{r} is fine without the unit's sandbox"
+            );
+        }
+        assert!(!private_under_systemd("/tmpfiles") && !private_under_systemd("/srv/tmp"));
     }
 
     #[test]

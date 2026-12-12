@@ -203,6 +203,31 @@ pub struct AgentObs {
     pub agent: Agent,
     /// Set when the agent was refused for its protocol version.
     pub version_hint: Option<String>,
+    /// Why relay was last refused for this host as a whole (`RELAY_PLAINTEXT`, `RELAY_NOT_ALLOWED`).
+    pub relay_refused: Option<&'static str>,
+}
+
+impl AgentObs {
+    /// A relay host whose files cannot go to this server now, and why.
+    fn relay_blocked(&self) -> Option<&'static str> {
+        let a = &self.agent;
+        if !a.relay_mode {
+            None
+        } else if !a.relay_allowed {
+            Some(crate::scan::RELAY_NOT_ALLOWED)
+        } else {
+            self.relay_refused
+        }
+    }
+}
+
+/// Why a relay host's scans are refused, in a sentence.
+fn relay_blocked_text(code: &str) -> &'static str {
+    if code == crate::scan::RELAY_PLAINTEXT {
+        "This host has no clamd of its own and its link to this server is not HTTPS, so its files are not sent and its scans are refused: serve HTTPS (TLS_SELF_SIGNED=true) or have the proxy report it (TRUSTED_PROXIES)."
+    } else {
+        "This host has no clamd of its own and relay is off for it, so its scans are refused: allow relay for it in Admin > Agents."
+    }
 }
 
 /// Everything the checks read, gathered once.
@@ -356,6 +381,7 @@ pub async fn gather(st: &AppState, now: i64) -> Inputs {
             .into_iter()
             .map(|a| AgentObs {
                 version_hint: st.agents.version_hint(a.id),
+                relay_refused: st.agents.relay.state(a.id),
                 agent: a,
             })
             .collect(),
@@ -381,17 +407,12 @@ pub async fn gather(st: &AppState, now: i64) -> Inputs {
 }
 
 /// The check of a relay agent's scanner: relay allowed, and the server clamd it uses answers.
-fn relay_check(i: &Inputs, a: &Agent) -> Check {
+fn relay_check(i: &Inputs, o: &AgentObs) -> Check {
+    let a = &o.agent;
     let key = format!("agent_clamd:{}", a.id);
-    if !a.relay_allowed {
-        return Check::new(
-            key,
-            "clamd",
-            &a.name,
-            Level::Fail,
-            "This host has no clamd of its own and relay is off for it, so its scans are refused: allow relay for it in Admin > Agents.",
-        )
-        .fix("/admin/agents");
+    if let Some(code) = o.relay_blocked() {
+        return Check::new(key, "clamd", &a.name, Level::Fail, relay_blocked_text(code))
+            .fix("/admin/agents");
     }
     let ep = i
         .relay_endpoint
@@ -618,25 +639,29 @@ fn coverage_checks(i: &Inputs, out: &mut Vec<Check>) {
             out.push(c);
         }
     }
-    for a in i
+    for o in i
         .agents
         .iter()
-        .map(|a| &a.agent)
-        .filter(|a| a.enabled && a.last_seen_at.is_some())
+        .filter(|o| o.agent.enabled && o.agent.last_seen_at.is_some())
     {
+        let a = &o.agent;
         let key = format!("coverage:agent:{}", a.id);
         let s = i
             .schedules
             .iter()
             .find(|s| s.enabled && s.agent_id == Some(a.id));
-        if a.relay_mode && !a.relay_allowed {
+        if let Some(code) = o.relay_blocked() {
             out.push(
                 Check::new(
                     key,
                     "coverage",
                     &a.name,
                     Level::Fail,
-                    "No clamd on this host and relay is off for it, so nothing on it is scanned.",
+                    if code == crate::scan::RELAY_PLAINTEXT {
+                        "No clamd on this host and its link to this server is not HTTPS, so nothing on it is scanned."
+                    } else {
+                        "No clamd on this host and relay is off for it, so nothing on it is scanned."
+                    },
                 )
                 .fix("/admin/agents"),
             );
@@ -745,7 +770,7 @@ fn agent_checks(i: &Inputs, now: i64, out: &mut Vec<Check>) {
         // The agent's own clamd, from its last heartbeat (it asks clamd once a minute).
         // A relay host has none: its files go to this server's clamd.
         if online && o.version_hint.is_none() && a.relay_mode {
-            out.push(relay_check(i, a));
+            out.push(relay_check(i, o));
         } else if online && o.version_hint.is_none() {
             match a.clamd_version.as_deref() {
                 None => out.push(
@@ -1263,8 +1288,9 @@ pub async fn observe(st: &AppState, now: i64) -> Option<Observed> {
         o.known.insert(sk.clone());
         let reporting = online && st.agents.version_hint(a.id).is_none();
         // A relay host has no clamd: only a refused relay is its own problem (the server clamd alerts by itself).
+        let relay_refused = st.agents.relay.state(a.id);
         let own_bad = if a.relay_mode {
-            !a.relay_allowed
+            !a.relay_allowed || relay_refused.is_some()
         } else {
             a.clamd_version.is_none()
         };
@@ -1272,7 +1298,12 @@ pub async fn observe(st: &AppState, now: i64) -> Option<Observed> {
             key: ck,
             bad: reporting.then_some(own_bad),
             subject: a.name.clone(),
-            problem: if a.relay_mode {
+            problem: if a.relay_mode && a.relay_allowed && relay_refused == Some(crate::scan::RELAY_PLAINTEXT) {
+                format!(
+                    "Agent {} has no clamd and its link to this server is not HTTPS, so its scans are refused.",
+                    a.name
+                )
+            } else if a.relay_mode {
                 format!(
                     "Agent {} has no clamd and relay is off for it, so its scans are refused.",
                     a.name
@@ -1557,6 +1588,7 @@ mod tests {
                 relay_allowed: false,
             },
             version_hint: None,
+            relay_refused: None,
         }
     }
 
@@ -1778,6 +1810,18 @@ mod tests {
         assert_eq!(level(&compute(&i, NOW), "agent_clamd:1"), Level::Fail);
         i.relay_endpoint = Some("gone".into());
         assert_eq!(level(&compute(&i, NOW), "agent_clamd:1"), Level::Fail);
+        // Allowed, but the server refuses relay over plain HTTP: never "Protected".
+        i.relay_endpoint = Some("default".into());
+        i.endpoints[0].sample.as_mut().expect("sample").available = true;
+        i.agents[0].relay_refused = Some(crate::scan::RELAY_PLAINTEXT);
+        let c = compute(&i, NOW);
+        assert_eq!(level(&c, "agent_clamd:1"), Level::Fail);
+        assert_eq!(level(&c, "coverage:agent:1"), Level::Fail);
+        assert!(
+            c.iter()
+                .any(|c| c.key == "agent_clamd:1" && c.reason.contains("HTTPS"))
+        );
+        assert_ne!(head(&i), Headline::Protected);
     }
 
     #[test]

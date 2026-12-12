@@ -763,6 +763,8 @@ async fn toggle(
     }
     if on {
         st.agents.clear_problem(a.id);
+    } else {
+        st.agents.relay.stop(a.id);
     }
     let what = if on { "enabled" } else { "disabled" };
     audit(
@@ -809,6 +811,7 @@ async fn rotate(
         Ok(Some(secret)) => {
             audit(&st, &me, &info, "AGENT_ROTATE", a.name.clone()).await;
             st.agents.clear_problem(a.id);
+            st.agents.relay.stop(a.id);
             // What the agent reported keeps the compose close to what it runs now.
             let mut c = Choices::defaults(server_url(&st, &headers));
             if let Some(r) = a.roots.first().and_then(|r| clean_folder(r)) {
@@ -906,6 +909,9 @@ async fn relay(
     } else {
         "relay turned off"
     };
+    if !on {
+        st.agents.relay.stop(a.id);
+    }
     audit(&st, &me, &info, "AGENT_RELAY", format!("{} {what}", a.name)).await;
     tracing::warn!(event = "agent.relay_changed", agent = %a.name, allowed = on, by = %me.username, "relay setting changed");
     let msg = if on {

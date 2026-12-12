@@ -195,7 +195,8 @@ impl Db {
         })
     }
 
-    /// Give an agent a new token because it enrolled again with `code_id`. A host
+    /// Give an agent a new token because it enrolled again with `code_id`, with relay
+    /// off until an admin allows it again. A host
     /// secret is recorded when the agent has none yet (enrolled before they existed).
     /// With `replace_secret` (a code made for this agent) the host secret sent replaces the stored one.
     pub async fn re_enroll_agent(
@@ -209,10 +210,10 @@ impl Db {
         let prefix: String = secret.chars().take(SECRET_PREFIX.len() + 4).collect();
         let r = sqlx::query(self.sql(if replace_secret {
             "UPDATE agents SET token_hash = ?, prefix = ?, enroll_code_id = ?, enrolled_at = ?, \
-             host_secret_hash = ? WHERE id = ?"
+             relay_allowed = 0, host_secret_hash = ? WHERE id = ?"
         } else {
             "UPDATE agents SET token_hash = ?, prefix = ?, enroll_code_id = ?, enrolled_at = ?, \
-             host_secret_hash = COALESCE(host_secret_hash, ?) WHERE id = ?"
+             relay_allowed = 0, host_secret_hash = COALESCE(host_secret_hash, ?) WHERE id = ?"
         }))
         .bind(hash_secret(&secret))
         .bind(&prefix)
@@ -225,11 +226,15 @@ impl Db {
         Ok((r.rows_affected() == 1).then_some(secret))
     }
 
-    /// Replace an agent's secret; the old one stops working at once.
+    /// Replace an agent's secret; the old one stops working at once. Relay is turned
+    /// off with it: whoever holds the new token must be allowed again.
     pub async fn rotate_agent_secret(&self, id: i64) -> Result<Option<String>, DbError> {
         let secret = format!("{SECRET_PREFIX}{}", random_secret());
         let prefix: String = secret.chars().take(SECRET_PREFIX.len() + 4).collect();
-        let r = sqlx::query(self.sql("UPDATE agents SET token_hash = ?, prefix = ? WHERE id = ?"))
+        let r =
+            sqlx::query(self.sql(
+                "UPDATE agents SET token_hash = ?, prefix = ?, relay_allowed = 0 WHERE id = ?",
+            ))
             .bind(hash_secret(&secret))
             .bind(&prefix)
             .bind(id)

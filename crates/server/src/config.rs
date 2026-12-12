@@ -109,6 +109,9 @@ pub struct InstallArgs {
     /// No clamd on this host: send files over HTTPS to the server's clamd (AGENT_RELAY=true).
     #[arg(long)]
     pub relay: bool,
+    /// With --relay: do not let the service read every file (CAP_DAC_READ_SEARCH); files it cannot read are reported as not scanned.
+    #[arg(long, requires = "relay")]
+    pub no_read_all: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -851,6 +854,16 @@ pub struct Config {
     /// Relay mode: most MiB per second one agent may send; 0 is no limit.
     #[arg(long, env = "RELAY_AGENT_RATE_MB", default_value_t = 20, global = true)]
     pub relay_agent_rate_mb: u64,
+
+    /// Relay mode: slowest average upload, in KiB/s, before a relayed file is dropped.
+    #[arg(
+        long,
+        env = "RELAY_MIN_KBPS",
+        default_value_t = 64,
+        value_parser = clap::value_parser!(u64).range(1..=1_048_576),
+        global = true
+    )]
+    pub relay_min_kbps: u64,
 
     /// Relay mode: name of the clamd endpoint relayed files go to (default: the default endpoint).
     #[arg(long, env = "RELAY_ENDPOINT", global = true)]

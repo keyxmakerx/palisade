@@ -217,6 +217,7 @@ async fn retry(
     let Ok(Some(token)) = st.db.re_enroll_agent(a.id, code.id, None, false).await else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
     };
+    st.agents.relay.stop(a.id);
     tracing::info!(event = "agent.enroll_retried", agent = %a.name, ip = %ip, code = %code.prefix, "enrollment tried again before the agent connected; new token, no use spent");
     audit(
         st,
@@ -343,6 +344,7 @@ async fn re_enroll(
         return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
     };
     st.agents.clear_problem(a.id);
+    st.agents.relay.stop(a.id);
     tracing::warn!(event = "agent.re_enrolled", agent = %a.name, ip = %ip, code = %code.prefix, "agent re-enrolled; its old token stopped working");
     audit(
         st,

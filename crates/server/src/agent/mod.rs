@@ -14,6 +14,7 @@ pub mod policy;
 pub mod proto;
 pub mod relay;
 pub mod relay_client;
+pub mod relay_fs;
 
 use std::path::{Component, Path};
 use std::sync::Arc;
@@ -359,6 +360,12 @@ async fn poll(
         .unwrap_or(false)
     {
         tracing::info!(event = "agent.relay_mode", agent = %c.agent.name, relay = req.relay, allowed = c.agent.relay_allowed, "agent changed relay mode (its AGENT_RELAY)");
+        // Opting in is not sticky: a host that stops relaying needs an admin to allow it again.
+        if !req.relay && c.agent.relay_allowed {
+            let _ = st.db.set_agent_relay_allowed(c.agent.id, false).await;
+            st.agents.relay.stop(c.agent.id);
+            tracing::warn!(event = "agent.relay_changed", agent = %c.agent.name, allowed = false, by = "agent", "the host stopped relaying; relay stays off for it until an admin allows it again");
+        }
     }
     // Relay hosts hear whether they may send files; refused relay work fails here with the reason.
     let secure = relay::secure(&st, &headers);
@@ -455,12 +462,17 @@ async fn cancelled(st: &AppState, a: &Agent, running: &[String]) -> Vec<String> 
     out
 }
 
-/// Job kinds that need clamd, so a relay agent cannot run them while relay is refused.
-fn needs_clamd(kind: &str) -> bool {
-    matches!(
-        kind,
-        scan::KIND_PATH | crate::schedule::KIND_CONTROL | crate::quarantine::KIND
-    )
+/// Jobs that need clamd, so a relay agent cannot run them while relay is refused.
+/// Of quarantine steps only a move scans (to check the file is still infected).
+fn needs_clamd(kind: &str, target: &str) -> bool {
+    match kind {
+        scan::KIND_PATH | crate::schedule::KIND_CONTROL => true,
+        crate::quarantine::KIND => !matches!(
+            serde_json::from_str::<crate::quarantine::Op>(target),
+            Ok(crate::quarantine::Op::Restore { .. } | crate::quarantine::Op::Delete { .. })
+        ),
+        _ => false,
+    }
 }
 
 async fn claim(
@@ -487,7 +499,7 @@ async fn claim(
             scan::finish(st, &j, &a.name, o).await;
             continue;
         }
-        if let Some(code) = relay_blocked.filter(|_| needs_clamd(&j.kind)) {
+        if let Some(code) = relay_blocked.filter(|_| needs_clamd(&j.kind, &j.target)) {
             tracing::warn!(event = "relay.refused", agent = %a.name, job_id = %j.id, code, "job not sent: this relay agent may not relay files now");
             scan::finish(
                 st,
@@ -577,11 +589,19 @@ async fn result(
     }
     let o = match (req.report, req.failure) {
         // A permission problem on every file is named as such.
-        (Some(r), _) if job.kind == scan::KIND_PATH => {
-            relay_client::name_too_large(scan::path_outcome(r.into_report(), &job.target))
+        (Some(r), f) if job.kind == scan::KIND_PATH => {
+            let mut o =
+                relay_client::name_too_large(scan::path_outcome(r.into_report(), &job.target));
+            // A relayed walk that stopped early: what it found counts, the reason names the job.
+            if let Some(f) = f.filter(|_| o.verdict == jobs::ERROR) {
+                let why = failure_outcome(&f, c.agent.relay_mode);
+                o.error_code = why.error_code;
+                o.error_message = why.error_message;
+            }
+            o
         }
         (Some(r), _) => scan::outcome(r.into_report()),
-        (None, Some(f)) => failure_outcome(&f),
+        (None, Some(f)) => failure_outcome(&f, c.agent.relay_mode),
         (None, None) => scan::failure(scan::SCAN_FAILED, "The agent sent an empty result."),
     };
     stored_reply(scan::finish(&st, &job, &c.agent.name, o).await)
@@ -684,7 +704,7 @@ async fn events(
                     scan::LIMIT_EXCEEDED,
                     "The file is larger than the agent's CLAMD_MAX_STREAM_MB.",
                 ),
-                (None, Some(f)) => failure_outcome(&f),
+                (None, Some(f)) => failure_outcome(&f, c.agent.relay_mode),
                 (None, None) => scan::failure(scan::SCAN_FAILED, "The agent sent an empty result."),
             };
             return stored_reply(scan::finish(&st, &job, &c.agent.name, o).await);
@@ -693,7 +713,8 @@ async fn events(
     StatusCode::NO_CONTENT.into_response()
 }
 
-fn failure_outcome(f: &Failure) -> jobs::Outcome {
+/// The outcome for a failure code an agent sent; `relay` when the host relays to this server.
+fn failure_outcome(f: &Failure, relay: bool) -> jobs::Outcome {
     use crate::hostchecks as hc;
     match f.code.as_str() {
         hc::NO_BUS => scan::failure(hc::NO_BUS, hc::message(hc::NO_BUS)),
@@ -781,6 +802,11 @@ fn failure_outcome(f: &Failure) -> jobs::Outcome {
         super::agent::policy::RATE_LIMITED => scan::failure(
             super::agent::policy::RATE_LIMITED,
             "This agent refused: too many actions of that kind in the last hour.",
+        ),
+        // A relay host has no clamd: the endpoint missing is this server's.
+        scan::CONFIGURATION_UNAVAILABLE if relay => scan::failure(
+            scan::CONFIGURATION_UNAVAILABLE,
+            "This server has no usable clamd endpoint for relayed files: check RELAY_ENDPOINT, or the default endpoint in Admin > Endpoints.",
         ),
         scan::CONFIGURATION_UNAVAILABLE => scan::failure(
             scan::CONFIGURATION_UNAVAILABLE,
@@ -879,6 +905,42 @@ async fn fail_where(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_quarantine_move_needs_clamd() {
+        use crate::quarantine::{KIND, Op};
+        let t = |op: Op| serde_json::to_string(&op).expect("json");
+        let (id, path) = ("ab12".to_owned(), "/data/x".to_owned());
+        assert!(needs_clamd(
+            KIND,
+            &t(Op::Move {
+                id: id.clone(),
+                path: path.clone()
+            })
+        ));
+        assert!(!needs_clamd(
+            KIND,
+            &t(Op::Restore {
+                id: id.clone(),
+                path
+            })
+        ));
+        assert!(!needs_clamd(KIND, &t(Op::Delete { id })));
+        assert!(needs_clamd(KIND, "not json"), "unknown steps are held back");
+        assert!(needs_clamd(scan::KIND_PATH, "/data"));
+        assert!(!needs_clamd(crate::hostchecks::KIND, ""));
+    }
+
+    #[test]
+    fn a_relay_hosts_missing_endpoint_is_the_servers() {
+        let f = Failure {
+            code: scan::CONFIGURATION_UNAVAILABLE.into(),
+        };
+        let relay = failure_outcome(&f, true).error_message.unwrap_or_default();
+        assert!(relay.contains("RELAY_ENDPOINT"), "{relay}");
+        let own = failure_outcome(&f, false).error_message.unwrap_or_default();
+        assert!(own.contains("agent's clamd"), "{own}");
+    }
 
     #[test]
     fn roots_are_checked_lexically() {
