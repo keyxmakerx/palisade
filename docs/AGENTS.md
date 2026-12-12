@@ -78,22 +78,22 @@ The agent waits for the clamav service's healthcheck, which passes once signatur
 
 ### Get the binary
 
-Each release has `palisade-x86_64`, `palisade-aarch64` and `palisade-armv7l`, each with a `.sha256` file and GitHub build provenance. The names match `uname -m`. Alpine has no `curl` by default: use `wget` (built in) or `apk add curl`.
+Each release has `palisade-x86_64`, `palisade-aarch64` and `palisade-armv7l`, a `SHA256SUMS` file signed with cosign, and GitHub build provenance. The names match `uname -m`. `get-palisade.sh` from the release downloads the right binary and checks it against `SHA256SUMS`; it needs only `curl` or `wget` and `sha256sum`, `shasum` or `openssl` (Alpine has `wget` and `sha256sum` built in):
 
 ```sh
-a=$(uname -m)
-curl -fLO "https://github.com/keyxmakerx/palisade/releases/latest/download/palisade-$a"
-curl -fLO "https://github.com/keyxmakerx/palisade/releases/latest/download/palisade-$a.sha256"
-sha256sum -c "palisade-$a.sha256"   # must print OK
-sudo install -m 0755 "palisade-$a" /usr/local/bin/palisade
+curl -fsSLO https://github.com/keyxmakerx/palisade/releases/latest/download/get-palisade.sh
+sh get-palisade.sh            # or: sh get-palisade.sh vX.Y.Z
+sudo install -m 0755 "palisade-$(uname -m)" /usr/local/bin/palisade
 palisade --version
 ```
 
-`sha256sum -c` failing means the download is damaged: delete it and do not run it. The `.sha256` file comes from the same place as the binary, so it catches a broken download, not a tampered one. To check that the binary was built by this repository's release workflow, verify its provenance with the GitHub CLI:
+A checksum mismatch deletes the download and stops. A checksum from the same place as the binary catches a broken download, not a tampered one, so the script also checks the signature on `SHA256SUMS` when `cosign` is installed (`PALISADE_REQUIRE_SIGNATURE=1` makes that a must). Without cosign, check where the binary was built with the GitHub CLI:
 
 ```sh
-gh attestation verify "palisade-$a" --repo keyxmakerx/palisade
+gh attestation verify "palisade-$(uname -m)" --repo keyxmakerx/palisade
 ```
+
+[Verifying releases](VERIFY.md) has the commands to do each step by hand. Each binary still has its own `.sha256` file for older instructions.
 
 For a fixed version, replace `latest/download` with `download/vX.Y.Z`. Every push to `main` also keeps the binaries as build artifacts of the `rust` workflow (without provenance).
 

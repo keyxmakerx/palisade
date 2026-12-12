@@ -4,11 +4,30 @@ on:
     paths: ['cli/**', 'crates/**', 'Cargo.lock', 'scripts/test-clamctl-integration.py', '.github/workflows/clamctl.yml']
   pull_request:
     paths: ['cli/**', 'crates/**', 'Cargo.lock', 'scripts/test-clamctl-integration.py', '.github/workflows/clamctl.yml']
+  schedule:
+    - cron: '17 5 * * 1'  # weekly govulncheck, for advisories published after the last change
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
+  govulncheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: cli
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: govulncheck (pinned; the Go checksum database checks the download)
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          "$(go env GOPATH)/bin/govulncheck" ./...
   test:
+    if: github.event_name != 'schedule'
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
@@ -18,8 +37,8 @@ jobs:
       run:
         working-directory: cli
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: '1.26.x'
           cache: false
@@ -28,14 +47,14 @@ jobs:
       - run: go build -trimpath -o clamctl-test${{ runner.os == 'Windows' && '.exe' || '' }} ./cmd/clamctl
       - name: Executable smoke test
         shell: bash
-        run: ./clamctl-test* --version
+        run: ./clamctl-test${{ runner.os == 'Windows' && '.exe' || '' }} --version
   build:
     needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: '1.26.x'
           cache: false
@@ -47,7 +66,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo build --locked --release -p palisade
       - run: python3 scripts/test-clamctl-integration.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: clamctl-v2.1.0-all-platforms
           path: |

@@ -128,6 +128,15 @@ With `APP_CLAMD_LISTEN` set, Palisade speaks the clamd protocol to apps such as 
 - An agent sends the result only to a server that asks for it. The server clips every field and drops a result it cannot read without failing the heartbeat.
 - `agent install --refresh-updates` is off by default. It adds a daily root job that runs one fixed index-refresh command and installs nothing.
 
+## Releases and images
+
+- Release binaries, `SHA256SUMS`, `get-palisade.sh` and the images are signed in CI with cosign keyless signing (Sigstore, GitHub OIDC). No signing key exists to leak. Only the jobs that sign get `id-token: write`, and only on pushes to `main` and release tags.
+- Each binary has GitHub build provenance and a CycloneDX SBOM attestation; each image has build provenance and an SPDX SBOM attestation per platform. The SBOM files are release assets too.
+- `get-palisade.sh` stops and deletes the download when its SHA-256 does not match `SHA256SUMS`. With cosign on the host it first checks that `SHA256SUMS` was signed by this repository's release workflow; without cosign it says so. Some busybox builds of `wget` do not check TLS certificates, so it warns when it falls back to one without cosign.
+- A re-run of the release job never replaces an asset. A signature bundle already on the release stays only if it verifies this build's file.
+- Every GitHub Action is pinned by commit SHA (a test checks this). syft is pinned by version and SHA-256; govulncheck and cargo-cyclonedx by version, checked by the Go checksum database and crates.io.
+- [VERIFY.md](VERIFY.md) has the commands and the exact certificate identity.
+
 ## HTTP and host names
 
 - With `PUBLIC_URL` set, requests for any other host name get 421, which shuts out DNS rebinding. `localhost`, `127.0.0.1` and `[::1]` are always accepted; add other names (say the mesh IP your CLI uses) to `ALLOWED_HOSTS`. Health, metrics and agent routes are exempt.

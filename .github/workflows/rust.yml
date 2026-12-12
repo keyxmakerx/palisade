@@ -28,6 +28,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --all-targets
+      - name: The release download script is POSIX sh
+        run: shellcheck -s sh scripts/get-palisade.sh
 
   migrations:
     runs-on: ubuntu-latest
@@ -182,10 +184,99 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  sbom:
+    # CycloneDX SBOM of each palisade binary, from Cargo.lock for its target (no dev-dependencies).
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - name: Install cargo-cyclonedx (crates.io checksums, its own lock file)
+        run: cargo install --locked cargo-cyclonedx --version 0.5.10
+      - name: One SBOM per release binary
+        run: |
+          set -eu
+          ts="$(TZ=UTC0 git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)"
+          mkdir -p sbom
+          for t in x86_64:x86_64-unknown-linux-musl aarch64:aarch64-unknown-linux-musl armv7l:armv7-unknown-linux-musleabihf; do
+            arch="${t%%:*}"; target="${t#*:}"
+            cargo cyclonedx --manifest-path crates/server/Cargo.toml --format json --spec-version 1.5 \
+              --target "$target" --override-filename "palisade-$arch.cdx"
+            # The same commit gives the same bytes: no random serial number, the commit's time.
+            jq --arg ts "$ts" 'del(.serialNumber) | .metadata.timestamp = $ts' \
+              "crates/server/palisade-$arch.cdx.json" > "sbom/palisade-$arch.cdx.json"
+            test "$(jq '.components | length' "sbom/palisade-$arch.cdx.json")" -gt 100
+          done
+          ls -l sbom
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sbom-palisade
+          path: sbom/
+          if-no-files-found: error
+
+  clamctl:
+    # clamctl for the release: govulncheck first, then the six builds under flat names, and their SBOM.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: govulncheck (known vulnerabilities in code clamctl reaches)
+        working-directory: cli
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          "$(go env GOPATH)/bin/govulncheck" ./...
+      - name: Build
+        working-directory: cli
+        run: |
+          set -eu
+          go run ./tools/build.go -out "$RUNNER_TEMP/clamctl"
+          out="$GITHUB_WORKSPACE/dist-clamctl"
+          mkdir -p "$out"
+          cd "$RUNNER_TEMP/clamctl"
+          sha256sum -c SHA256SUMS
+          for d in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 windows_amd64 windows_arm64; do
+            exe=""; case "$d" in windows_*) exe=.exe ;; esac
+            n="clamctl-$(printf '%s' "$d" | tr _ -)$exe"
+            install -m 0755 "$d/clamctl$exe" "$out/$n"
+            (cd "$out" && sha256sum "$n" > "$n.sha256")
+          done
+          ls -l "$out"
+      - name: Install syft 1.57.2 (release archive pinned by SHA-256)
+        run: |
+          set -eu
+          curl -fsSLo "$RUNNER_TEMP/syft.tar.gz" https://github.com/anchore/syft/releases/download/v1.57.2/syft_1.57.2_linux_amd64.tar.gz
+          echo "ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b  $RUNNER_TEMP/syft.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/syft"
+          tar -xzf "$RUNNER_TEMP/syft.tar.gz" -C "$RUNNER_TEMP/syft" syft
+          echo "$RUNNER_TEMP/syft" >> "$GITHUB_PATH"
+      - name: SBOM of the clamctl binaries (the Go module list each binary carries)
+        env:
+          SYFT_CHECK_FOR_APP_UPDATE: 'false'
+        run: |
+          set -eu
+          ts="$(TZ=UTC0 git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)"
+          syft scan dir:dist-clamctl -q -o "cyclonedx-json=$RUNNER_TEMP/clamctl.cdx.json"
+          jq --arg ts "$ts" 'del(.serialNumber) | .metadata.timestamp = $ts' \
+            "$RUNNER_TEMP/clamctl.cdx.json" > dist-clamctl/clamctl.cdx.json
+          jq -e '[.components[] | select(.name == "stdlib")] | length > 0' dist-clamctl/clamctl.cdx.json >/dev/null
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: clamctl-release
+          path: dist-clamctl/
+          if-no-files-found: error
+
   image:
     needs: [check, migrations, db, ldap, deny, compose, binaries]
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     permissions:
       contents: read
       packages: write
@@ -289,6 +380,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        id: push
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
@@ -299,15 +391,105 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
 
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
+  sign-image:
+    # Signs the pushed image with cosign (keyless) and attests its provenance and per-platform SBOMs.
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: [image]
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write  # signatures and attestations are stored next to the image
+      id-token: write  # Sigstore certificate for this workflow (keyless)
+      attestations: write
+    env:
+      DIGEST: ${{ needs.image.outputs.digest }}
+    steps:
+      - name: The image job pushed a digest
+        run: |
+          printf '%s\n' "$DIGEST" | grep -Eqx 'sha256:[0-9a-f]{64}' || { echo "the image job gave no digest" >&2; exit 1; }
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign the image by digest (cosign keyless)
+        run: cosign sign --yes "$IMAGE@$DIGEST"
+      - name: The signature verifies as docs/VERIFY.md says
+        run: |
+          cosign verify "$IMAGE@$DIGEST" \
+            --certificate-identity-regexp '^https://github\.com/keyxmakerx/palisade/\.github/workflows/rust\.yml@refs/(heads/main|tags/v[0-9][0-9A-Za-z.+-]*)$' \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
+      - name: Build provenance for the image (gh attestation verify)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ env.DIGEST }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Digest of each platform's image
+        id: plat
+        run: |
+          set -eu
+          docker buildx imagetools inspect --raw "$IMAGE@$DIGEST" > "$RUNNER_TEMP/index.json"
+          for a in amd64 arm64; do
+            d="$(jq -r --arg a "$a" '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $a) | .digest] | if length == 1 then .[0] else "" end' "$RUNNER_TEMP/index.json")"
+            printf '%s\n' "$d" | grep -Eqx 'sha256:[0-9a-f]{64}' || { echo "no single linux/$a image in $DIGEST" >&2; exit 1; }
+            echo "$a=$d" >> "$GITHUB_OUTPUT"
+          done
+      - name: Install syft 1.57.2 (release archive pinned by SHA-256)
+        run: |
+          set -eu
+          curl -fsSLo "$RUNNER_TEMP/syft.tar.gz" https://github.com/anchore/syft/releases/download/v1.57.2/syft_1.57.2_linux_amd64.tar.gz
+          echo "ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b  $RUNNER_TEMP/syft.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/syft"
+          tar -xzf "$RUNNER_TEMP/syft.tar.gz" -C "$RUNNER_TEMP/syft" syft
+          echo "$RUNNER_TEMP/syft" >> "$GITHUB_PATH"
+      - name: SBOM of each platform's image (SPDX)
+        env:
+          SYFT_CHECK_FOR_APP_UPDATE: 'false'
+          AMD64: ${{ steps.plat.outputs.amd64 }}
+          ARM64: ${{ steps.plat.outputs.arm64 }}
+        run: |
+          set -eu
+          syft scan "registry:$IMAGE@$AMD64" --platform linux/amd64 -q -o spdx-json=image-amd64.spdx.json
+          syft scan "registry:$IMAGE@$ARM64" --platform linux/arm64 -q -o spdx-json=image-arm64.spdx.json
+      - name: Attest the amd64 SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.plat.outputs.amd64 }}
+          sbom-path: image-amd64.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest the arm64 SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.plat.outputs.arm64 }}
+          sbom-path: image-arm64.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sbom-image
+          path: image-*.spdx.json
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [image, sign-image, sbom, clamctl]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
-      id-token: write  # build provenance (Sigstore), this job only
+      id-token: write  # Sigstore: provenance, SBOM attestations and cosign signatures
       attestations: write
+    env:
+      # Who may have signed these files: this workflow, at this tag (docs/VERIFY.md has the regexp for any tag).
+      IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/rust.yml@${{ github.ref }}
+      ISSUER: https://token.actions.githubusercontent.com
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -315,15 +497,89 @@ jobs:
           pattern: palisade-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sbom-palisade
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: clamctl-release
+          path: dist
       - name: The binaries are the ones built and tested
-        run: cd dist && sha256sum -c palisade-*.sha256
+        run: cd dist && sha256sum -c palisade-*.sha256 clamctl-*.sha256
+      - name: Release files and SHA256SUMS
+        run: |
+          set -eu
+          mkdir release
+          for a in x86_64 aarch64 armv7l; do
+            cp "dist/palisade-$a" "dist/palisade-$a.sha256" "dist/palisade-$a.cdx.json" release/
+          done
+          for p in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64.exe windows-arm64.exe; do
+            cp "dist/clamctl-$p" "dist/clamctl-$p.sha256" release/
+          done
+          cp dist/clamctl.cdx.json release/
+          install -m 0755 scripts/get-palisade.sh release/get-palisade.sh
+          # One file that lists every asset; get-palisade.sh checks binaries against it.
+          (cd release && sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS")
+          mv "$RUNNER_TEMP/SHA256SUMS" release/SHA256SUMS
+          cat release/SHA256SUMS
       - name: Build provenance for the binaries (gh attestation verify)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            dist/palisade-x86_64
-            dist/palisade-aarch64
-            dist/palisade-armv7l
+            release/palisade-x86_64
+            release/palisade-aarch64
+            release/palisade-armv7l
+            release/clamctl-linux-amd64
+            release/clamctl-linux-arm64
+            release/clamctl-darwin-amd64
+            release/clamctl-darwin-arm64
+            release/clamctl-windows-amd64.exe
+            release/clamctl-windows-arm64.exe
+            release/get-palisade.sh
+            release/SHA256SUMS
+      - name: Attest the x86_64 SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release/palisade-x86_64
+          sbom-path: release/palisade-x86_64.cdx.json
+      - name: Attest the aarch64 SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release/palisade-aarch64
+          sbom-path: release/palisade-aarch64.cdx.json
+      - name: Attest the armv7l SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release/palisade-armv7l
+          sbom-path: release/palisade-armv7l.cdx.json
+      - name: Attest the clamctl SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            release/clamctl-linux-amd64
+            release/clamctl-linux-arm64
+            release/clamctl-darwin-amd64
+            release/clamctl-darwin-arm64
+            release/clamctl-windows-amd64.exe
+            release/clamctl-windows-arm64.exe
+          sbom-path: release/clamctl.cdx.json
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign SHA256SUMS, the binaries and the script (cosign keyless, one bundle each)
+        run: |
+          set -eu
+          cd release
+          for f in SHA256SUMS get-palisade.sh palisade-x86_64 palisade-aarch64 palisade-armv7l \
+            clamctl-linux-amd64 clamctl-linux-arm64 clamctl-darwin-amd64 clamctl-darwin-arm64 \
+            clamctl-windows-amd64.exe clamctl-windows-arm64.exe; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f" >/dev/null
+            # Checked the way docs/VERIFY.md and get-palisade.sh check it.
+            cosign verify-blob --bundle "$f.sigstore.json" \
+              --certificate-identity-regexp '^https://github\.com/keyxmakerx/palisade/\.github/workflows/rust\.yml@refs/tags/v[0-9][0-9A-Za-z.+-]*$' \
+              --certificate-oidc-issuer "$ISSUER" "$f"
+          done
+          set -- ./*.sigstore.json
+          test "$#" -eq 11
       - name: Publish the GitHub release (drives the dashboard's update notice)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -332,15 +588,24 @@ jobs:
           tag="$GITHUB_REF_NAME"
           # A draft until every asset is attached, so no one downloads a half-made release.
           gh release view "$tag" >/dev/null 2>&1 \
-            || gh release create "$tag" --verify-tag --generate-notes --title "$tag" --draft
+            || gh release create "$tag" --verify-tag --generate-notes --title "$tag" --draft \
+              --notes "How to check these files: https://github.com/$GITHUB_REPOSITORY/blob/$tag/docs/VERIFY.md"
           have="$(gh release view "$tag" --json assets --jq '.assets[].name')"
-          for f in dist/palisade-*; do
+          for f in release/*; do
             n="$(basename "$f")"
             if printf '%s\n' "$have" | grep -qxF "$n"; then
               # A re-run never replaces an asset; one that differs from this build stops the job.
               d="$(mktemp -d)"
               gh release download "$tag" --pattern "$n" --dir "$d"
-              cmp "$f" "$d/$n" || { echo "$n on the release differs from this build; not replaced" >&2; exit 1; }
+              case "$n" in
+                *.sigstore.json)
+                  # Signing again gives new bytes, so the bundle already there must verify this build's file.
+                  cosign verify-blob --bundle "$d/$n" --certificate-identity "$IDENTITY" \
+                    --certificate-oidc-issuer "$ISSUER" "release/${n%.sigstore.json}" \
+                    || { echo "$n on the release does not verify this build; not replaced" >&2; exit 1; } ;;
+                *)
+                  cmp "$f" "$d/$n" || { echo "$n on the release differs from this build; not replaced" >&2; exit 1; } ;;
+              esac
             else
               gh release upload "$tag" "$f"
             fi
