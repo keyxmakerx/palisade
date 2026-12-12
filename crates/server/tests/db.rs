@@ -6,8 +6,8 @@ use palisade::db::{Db, new_id, now_ms};
 /// Tests share the external databases; open them one at a time.
 static OPEN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn databases() -> Vec<Db> {
-    let _guard = OPEN.lock().await;
+/// A fresh SQLite file, then every URL in `TEST_DATABASE_URLS`.
+fn database_urls() -> Vec<String> {
     let dir = std::env::temp_dir().join(format!("palisade-test-{}", new_id()));
     std::fs::create_dir_all(&dir).expect("tmp dir");
     let mut urls = vec![format!("sqlite://{}", dir.join("t.db").display())];
@@ -20,8 +20,13 @@ async fn databases() -> Vec<Db> {
                 .map(String::from),
         );
     }
+    urls
+}
+
+async fn databases() -> Vec<Db> {
+    let _guard = OPEN.lock().await;
     let mut out = Vec::new();
-    for url in urls {
+    for url in database_urls() {
         let db = Db::open(&url, 4)
             .await
             .unwrap_or_else(|e| panic!("{}: {e}", palisade::db::redact_url(&url)));
@@ -1429,4 +1434,415 @@ async fn apps_scans_stats_and_prune() {
         assert!(db.app_scans(a.id, 100).await.expect("list").is_empty());
         db.close().await;
     }
+}
+
+// ---- audit hash chain ----
+
+/// The chain links rows in order on every backend, and a whole-log check passes
+/// (other tests write to the shared databases meanwhile; their rows are chained too).
+#[tokio::test]
+async fn audit_rows_are_hash_chained_on_every_backend() {
+    use palisade::db::audit::AuditEntry;
+    for db in databases().await {
+        let kind = db.kind();
+        let before = db
+            .audit_chain_head()
+            .await
+            .expect("head")
+            .expect("chain row");
+        for i in 0..5 {
+            db.audit(AuditEntry {
+                username: Some("ädmin".into()),
+                action: "TEST_CHAIN",
+                outcome: "OK",
+                details: Some(format!("row {i} ✓ \"quoted\" 日本")),
+                endpoint_id: (i % 2 == 0).then_some(i64::from(i)),
+                ip: Some("2001:db8::1".into()),
+                ..Default::default()
+            })
+            .await;
+        }
+        let after = db
+            .audit_chain_head()
+            .await
+            .expect("head")
+            .expect("chain row");
+        assert!(after.0 >= before.0 + 5, "{kind:?}");
+        assert_ne!(after.1, before.1, "{kind:?}");
+        let v = db.verify_audit_chain().await.expect("verify");
+        assert!(v.ok, "{kind:?}: {v:?}");
+        assert!(v.checked >= 5, "{kind:?}: {v:?}");
+        assert_eq!(v.head_seq, after.0.max(v.head_seq), "{kind:?}");
+        db.close().await;
+    }
+}
+
+/// Writers on several connections and on two separate pools (two server instances
+/// sharing the database) never fork the chain: sequences stay unique and linked.
+#[tokio::test]
+async fn concurrent_audit_inserts_never_fork_the_chain() {
+    use palisade::db::audit::AuditEntry;
+    let _guard = OPEN.lock().await;
+    for url in database_urls() {
+        let a = Db::open(&url, 4).await.expect("a");
+        let b = Db::open(&url, 4).await.expect("b");
+        let kind = a.kind();
+        let start = a.audit_chain_head().await.expect("q").expect("row").0;
+        let mut tasks = Vec::new();
+        for i in 0..40 {
+            let db = if i % 2 == 0 { a.clone() } else { b.clone() };
+            tasks.push(tokio::spawn(async move {
+                db.audit(AuditEntry {
+                    action: "TEST_RACE",
+                    outcome: "OK",
+                    details: Some(format!("writer {i}")),
+                    ..Default::default()
+                })
+                .await;
+            }));
+        }
+        for t in tasks {
+            t.await.expect("task");
+        }
+        let end = a.audit_chain_head().await.expect("q").expect("row").0;
+        assert!(end >= start + 40, "{kind:?}: {start} -> {end}");
+        let v = a.verify_audit_chain().await.expect("verify");
+        assert!(v.ok, "{kind:?}: {v:?}");
+        let unchained: i64 = sqlx::query_scalar(a.sql(
+            "SELECT COUNT(*) FROM audit_events WHERE action = 'TEST_RACE' AND row_hash IS NULL",
+        ))
+        .fetch_one(a.pool())
+        .await
+        .expect("count");
+        assert_eq!(unchained, 0, "{kind:?}");
+        a.close().await;
+        b.close().await;
+    }
+}
+
+/// A private SQLite database with `n` chained rows; returns it and their ids.
+async fn chained(n: usize) -> (Db, Vec<i64>) {
+    use palisade::db::audit::AuditEntry;
+    let dir = std::env::temp_dir().join(format!("palisade-chain-{}", new_id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let db = Db::open(&format!("sqlite://{}", dir.join("c.db").display()), 2)
+        .await
+        .expect("db");
+    for i in 0..n {
+        db.audit(AuditEntry {
+            username: Some("admin".into()),
+            action: "TEST",
+            outcome: "OK",
+            details: Some(format!("event {i}")),
+            ..Default::default()
+        })
+        .await;
+    }
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM audit_events ORDER BY id")
+        .fetch_all(db.pool())
+        .await
+        .expect("ids");
+    assert_eq!(ids.len(), n);
+    (db, ids)
+}
+
+async fn run(db: &Db, sql: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+        .execute(db.pool())
+        .await
+        .expect("sql");
+}
+
+#[tokio::test]
+async fn a_changed_row_breaks_the_chain_at_that_row() {
+    let (db, ids) = chained(6).await;
+    let v = db.verify_audit_chain().await.expect("v");
+    assert!(v.ok && v.checked == 6 && v.unchecked == 0, "{v:?}");
+    run(
+        &db,
+        &format!(
+            "UPDATE audit_events SET details = 'nothing to see' WHERE id = {}",
+            ids[2]
+        ),
+    )
+    .await;
+    let v = db.verify_audit_chain().await.expect("v");
+    assert!(!v.ok);
+    assert_eq!(v.first_broken, Some(ids[2]));
+    assert_eq!(v.checked, 2);
+    assert!(
+        v.reason.as_deref().unwrap_or("").contains("content"),
+        "{v:?}"
+    );
+    // Recomputing that row's own hash is not enough: the next row still links to the old one.
+    run(
+        &db,
+        &format!(
+            "UPDATE audit_events SET details = 'event 2' WHERE id = {}",
+            ids[2]
+        ),
+    )
+    .await;
+    assert!(db.verify_audit_chain().await.expect("v").ok);
+    run(
+        &db,
+        &format!(
+            "UPDATE audit_events SET username = 'mallory', row_hash = 'ff' WHERE id = {}",
+            ids[1]
+        ),
+    )
+    .await;
+    let v = db.verify_audit_chain().await.expect("v");
+    assert_eq!(v.first_broken, Some(ids[1]), "{v:?}");
+}
+
+#[tokio::test]
+async fn a_deleted_row_breaks_the_chain_at_the_next_row() {
+    let (db, ids) = chained(6).await;
+    run(
+        &db,
+        &format!("DELETE FROM audit_events WHERE id = {}", ids[3]),
+    )
+    .await;
+    let v = db.verify_audit_chain().await.expect("v");
+    assert!(!v.ok);
+    assert_eq!(v.first_broken, Some(ids[4]), "{v:?}");
+    assert!(
+        v.reason.as_deref().unwrap_or("").contains("missing"),
+        "{v:?}"
+    );
+}
+
+#[tokio::test]
+async fn reordered_rows_break_the_chain() {
+    let (db, ids) = chained(6).await;
+    // Swap the places of rows 2 and 3 (their sequence numbers), as a reordering would.
+    run(
+        &db,
+        &format!(
+            "UPDATE audit_events SET chain_seq = -1 WHERE id = {}",
+            ids[2]
+        ),
+    )
+    .await;
+    run(
+        &db,
+        &format!(
+            "UPDATE audit_events SET chain_seq = 3 WHERE id = {}",
+            ids[3]
+        ),
+    )
+    .await;
+    run(
+        &db,
+        &format!(
+            "UPDATE audit_events SET chain_seq = 4 WHERE id = {}",
+            ids[2]
+        ),
+    )
+    .await;
+    let v = db.verify_audit_chain().await.expect("v");
+    assert!(!v.ok);
+    assert_eq!(v.first_broken, Some(ids[2]), "{v:?}");
+    // Swapping whole contents (ids stay) breaks the links instead.
+    let (db, ids) = chained(4).await;
+    run(
+        &db,
+        &format!("UPDATE audit_events SET id = -5 WHERE id = {}", ids[1]),
+    )
+    .await;
+    run(
+        &db,
+        &format!(
+            "UPDATE audit_events SET id = {} WHERE id = {}",
+            ids[1], ids[2]
+        ),
+    )
+    .await;
+    run(
+        &db,
+        &format!("UPDATE audit_events SET id = {} WHERE id = -5", ids[2]),
+    )
+    .await;
+    let v = db.verify_audit_chain().await.expect("v");
+    assert_eq!(v.first_broken, Some(ids[1]), "{v:?}");
+}
+
+#[tokio::test]
+async fn removing_the_newest_rows_or_unchained_rows_are_caught() {
+    let (db, ids) = chained(5).await;
+    run(
+        &db,
+        &format!("DELETE FROM audit_events WHERE id >= {}", ids[3]),
+    )
+    .await;
+    let v = db.verify_audit_chain().await.expect("v");
+    assert!(!v.ok);
+    assert_eq!(v.first_broken, Some(ids[2]), "{v:?}");
+    assert!(v.reason.as_deref().unwrap_or("").contains("end"), "{v:?}");
+
+    let (db, _) = chained(2).await;
+    run(
+        &db,
+        "INSERT INTO audit_events (at, action, outcome) VALUES (1, 'FORGED', 'OK')",
+    )
+    .await;
+    let v = db.verify_audit_chain().await.expect("v");
+    assert!(!v.ok);
+    assert!(
+        v.reason.as_deref().unwrap_or("").contains("not chained"),
+        "{v:?}"
+    );
+}
+
+/// Rows from before migration 0012 stay as they are and are reported as not covered.
+#[tokio::test]
+async fn rows_from_before_the_chain_are_kept_and_not_covered() {
+    use palisade::db::audit::AuditEntry;
+    let dir = std::env::temp_dir().join(format!("palisade-prechain-{}", new_id()));
+    let m = dir.join("m");
+    std::fs::create_dir_all(&m).expect("dir");
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/sqlite");
+    for e in std::fs::read_dir(&src).expect("read") {
+        let name = e.expect("entry").file_name();
+        if name.to_string_lossy().as_ref() < "0012" {
+            std::fs::copy(src.join(&name), m.join(&name)).expect("copy");
+        }
+    }
+    let url = format!("sqlite://{}?mode=rwc", dir.join("old.db").display());
+    let old = Db::connect(&url, 1).await.expect("connect");
+    sqlx::migrate::Migrator::new(m.as_path())
+        .await
+        .expect("migrator")
+        .run(old.pool())
+        .await
+        .expect("0001-0011");
+    for i in 0..3 {
+        sqlx::query("INSERT INTO audit_events (at, username, action, outcome, details) VALUES (?, 'admin', 'OLD', 'OK', ?)")
+            .bind(1_000 + i)
+            .bind(format!("old {i}"))
+            .execute(old.pool())
+            .await
+            .expect("old row");
+    }
+    old.close().await;
+    let db = Db::open(&url, 1).await.expect("upgrade");
+    let v = db.verify_audit_chain().await.expect("v");
+    assert!(v.ok, "{v:?}");
+    assert_eq!((v.checked, v.unchecked, v.head_seq), (0, 3, 0));
+    db.audit(AuditEntry {
+        action: "NEW",
+        outcome: "OK",
+        ..Default::default()
+    })
+    .await;
+    let v = db.verify_audit_chain().await.expect("v");
+    assert!(v.ok, "{v:?}");
+    assert_eq!((v.checked, v.unchecked, v.head_seq), (1, 3, 1));
+    let old_rows: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT row_hash FROM audit_events WHERE action = 'OLD'")
+            .fetch_all(db.pool())
+            .await
+            .expect("q");
+    assert!(
+        old_rows.iter().all(Option::is_none),
+        "old rows are not rewritten"
+    );
+    // Retention removes old rows without touching the chain's start.
+    assert_eq!(db.prune_audit(2_000).await.expect("prune"), 3);
+    assert!(db.verify_audit_chain().await.expect("v").ok);
+}
+
+/// Retention deletes a verified prefix and anchors verification at the last deleted row.
+#[tokio::test]
+async fn pruning_keeps_the_chain_verifiable_from_a_checkpoint() {
+    use palisade::db::audit::AuditEntry;
+    let (db, ids) = chained(3).await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let cut = now_ms();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    for _ in 0..3 {
+        db.audit(AuditEntry {
+            action: "LATER",
+            outcome: "OK",
+            ..Default::default()
+        })
+        .await;
+    }
+    assert_eq!(db.prune_audit(cut).await.expect("prune"), 3);
+    let anchor: (Option<i64>, Option<i64>) =
+        sqlx::query_as("SELECT anchor_id, anchor_seq FROM audit_chain WHERE id = 1")
+            .fetch_one(db.pool())
+            .await
+            .expect("q");
+    assert_eq!(anchor, (Some(ids[2]), Some(3)));
+    let v = db.verify_audit_chain().await.expect("v");
+    assert!(v.ok, "{v:?}");
+    assert_eq!((v.checked, v.unchecked, v.head_seq), (3, 0, 6));
+    // Everything old: the head itself becomes the anchor, and new rows chain on.
+    assert_eq!(db.prune_audit(now_ms() + 1).await.expect("prune"), 3);
+    let v = db.verify_audit_chain().await.expect("v");
+    assert!(v.ok && v.checked == 0, "{v:?}");
+    db.audit(AuditEntry {
+        action: "AFTER",
+        outcome: "OK",
+        ..Default::default()
+    })
+    .await;
+    let v = db.verify_audit_chain().await.expect("v");
+    assert!(v.ok && v.checked == 1 && v.head_seq == 7, "{v:?}");
+    // The anchor cannot be moved back to hide a deleted row.
+    run(
+        &db,
+        "UPDATE audit_chain SET anchor_hash = 'ab' WHERE id = 1",
+    )
+    .await;
+    assert!(!db.verify_audit_chain().await.expect("v").ok);
+}
+
+/// A broken row and everything after it survive retention as evidence.
+#[tokio::test]
+async fn pruning_stops_at_a_broken_row() {
+    let (db, ids) = chained(4).await;
+    run(
+        &db,
+        &format!(
+            "UPDATE audit_events SET details = 'x' WHERE id = {}",
+            ids[1]
+        ),
+    )
+    .await;
+    assert_eq!(db.prune_audit(now_ms() + 1).await.expect("prune"), 1);
+    let left: Vec<i64> = sqlx::query_scalar("SELECT id FROM audit_events ORDER BY id")
+        .fetch_all(db.pool())
+        .await
+        .expect("q");
+    assert_eq!(left, ids[1..].to_vec());
+    let v = db.verify_audit_chain().await.expect("v");
+    assert_eq!(v.first_broken, Some(ids[1]), "{v:?}");
+}
+
+/// After a reported break an admin can re-anchor; the rows stay and new ones verify.
+#[tokio::test]
+async fn reanchor_accepts_a_known_break() {
+    use palisade::db::audit::AuditEntry;
+    let (db, ids) = chained(4).await;
+    run(
+        &db,
+        &format!("DELETE FROM audit_events WHERE id = {}", ids[1]),
+    )
+    .await;
+    assert!(!db.verify_audit_chain().await.expect("v").ok);
+    let a = db.reanchor_audit_chain().await.expect("reanchor");
+    assert_eq!(a.seq, 4);
+    let v = db.verify_audit_chain().await.expect("v");
+    assert!(v.ok && v.checked == 0 && v.unchecked == 3, "{v:?}");
+    db.audit(AuditEntry {
+        action: "NEXT",
+        outcome: "OK",
+        ..Default::default()
+    })
+    .await;
+    let v = db.verify_audit_chain().await.expect("v");
+    assert!(v.ok && v.checked == 1 && v.head_seq == 5, "{v:?}");
 }

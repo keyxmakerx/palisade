@@ -68,6 +68,8 @@ pub enum DbError {
 pub struct Db {
     pool: AnyPool,
     kind: Kind,
+    /// Where chained audit rows go once stored (the forwarders), when set.
+    audit_sink: audit::SinkSlot,
 }
 
 impl Db {
@@ -99,7 +101,11 @@ impl Db {
             });
         }
         let pool = opts.connect(&url).await?;
-        Ok(Self { pool, kind })
+        Ok(Self {
+            pool,
+            kind,
+            audit_sink: audit::SinkSlot::default(),
+        })
     }
 
     pub async fn migrate(&self) -> Result<(), DbError> {
