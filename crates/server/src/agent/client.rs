@@ -1380,18 +1380,23 @@ async fn quarantine_job(a: &Agent, j: &Assignment) -> ResultRequest {
     let dir = a.cfg.quarantine_dir.as_deref();
     let r = match op {
         q::Op::Move { id, path } => {
-            let moved =
-                match &a.relay {
-                    Some(l) => q::move_in_checked(
-                        |real| async move { super::relay_client::still_infected(l, &real).await },
+            let moved = match &a.relay {
+                Some(l) => {
+                    q::move_in_checked(
+                        |real| async move {
+                            super::relay_client::still_infected(l, &real)
+                                .await
+                                .ok_or(())
+                        },
                         &a.cfg.scan_roots,
                         dir,
                         &id,
                         &path,
                     )
-                    .await,
-                    None => q::move_in(&a.clamd, &a.cfg.scan_roots, dir, &id, &path).await,
-                };
+                    .await
+                }
+                None => q::move_in(&a.clamd, &a.cfg.scan_roots, dir, &id, &path).await,
+            };
             match moved {
                 Ok(held) => {
                     tracing::warn!(event = "quarantine.moved", path = %path, sha256 = %held.sha256, size = held.size, "infected file moved into quarantine");

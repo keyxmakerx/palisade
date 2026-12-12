@@ -915,11 +915,11 @@ pub async fn control(link: &Link) -> ResultRequest {
     }
 }
 
-/// Whether relayed clamd still finds `real` infected, for a quarantine move.
-pub async fn still_infected(link: &Link, real: &Path) -> Result<bool, ()> {
+/// Whether relayed clamd still finds `real` infected, for a quarantine move; None if it can't tell.
+pub async fn still_infected(link: &Link, real: &Path) -> Option<bool> {
     match link.file(real).await {
-        Ok(Verdict::Report(r)) => Ok(found(&r)),
-        _ => Err(()),
+        Ok(Verdict::Report(r)) => Some(found(&r)),
+        _ => None,
     }
 }
 

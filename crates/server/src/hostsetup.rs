@@ -147,8 +147,7 @@ pub async fn run(h: &HostSetup) -> anyhow::Result<()> {
             );
         }
         println!(
-            "Renamed the host user clamv (uid {}) to palisade with usermod, as the polkit rule now names it.",
-            h.uid
+            "Renamed the host user clamv to palisade with usermod, as the polkit rule now names it."
         );
     }
     let (palisade, holder) = passwd(&h.root, h.uid);
