@@ -294,7 +294,7 @@ async fn poll_loop(a: Arc<Agent>) {
                 .collect(),
             relay: a.relay.is_some(),
             updates: None,
-            signing: a.signing.as_ref().map(super::approval::Signing::info),
+            signing: signing_info(&a),
         };
         let (mut req, sending) = (req, updates_to_send(&a));
         req.updates = sending.as_ref().map(|(_, s)| s.clone());
@@ -585,7 +585,7 @@ pub async fn check(cfg: Config) -> Result<(), String> {
             .collect(),
         relay: a.relay.is_some(),
         updates: None,
-        signing: a.signing.as_ref().map(super::approval::Signing::info),
+        signing: signing_info(&a),
     };
     match poll_once(&a, &req).await {
         Ok(_) => Ok(()),
@@ -1187,7 +1187,20 @@ async fn execute(a: Arc<Agent>, j: Assignment, _permit: OwnedSemaphorePermit) {
     a.freed.notify_one();
 }
 
+/// What this host needs approvals for, as the server hears it: only actions AGENT_ALLOW lets
+/// through, so jobs it refuses anyway fail at once instead of waiting for an approval.
+fn signing_info(a: &Agent) -> Option<super::proto::SigningInfo> {
+    let mut info = a.signing.as_ref()?.info();
+    info.kinds.retain(|k| {
+        super::policy::ALL
+            .iter()
+            .any(|p| p.name() == k && a.policy.allows(*p))
+    });
+    Some(info)
+}
+
 /// A job this host runs only with a signed approval must carry a valid one, used once.
+/// One AGENT_ALLOW refuses anyway is left to it (its refusal names what to add).
 fn check_approval(
     a: &Agent,
     j: &Assignment,
@@ -1196,7 +1209,7 @@ fn check_approval(
     let (Some(s), Some(p)) = (&a.signing, perm) else {
         return Ok(());
     };
-    if !s.requires(p) {
+    if !s.requires(p) || !a.policy.allows(p) {
         return Ok(());
     }
     let job = super::approval::JobRef {

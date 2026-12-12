@@ -140,7 +140,7 @@ pub struct InstallArgs {
     pub require_signed_jobs: Option<std::path::PathBuf>,
     /// With --require-signed-jobs: the address users open Palisade at; needed when it lists passkeys.
     #[arg(long, requires = "require_signed_jobs")]
-    pub approval_origin: Option<url::Url>,
+    pub approval_origin: Option<String>,
     /// With --require-signed-jobs: the AGENT_ALLOW actions that need an approval (default: timers,baseline,firewall,quarantine).
     #[arg(long, requires = "require_signed_jobs")]
     pub signed: Option<String>,

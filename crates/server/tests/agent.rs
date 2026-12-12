@@ -987,7 +987,10 @@ async fn pending_updates_ride_on_the_heartbeat_without_breaking_old_peers() {
     // An old agent (protocol 1, no updates field): accepted, told the feature exists.
     let (s, v) = call(HELLO.to_owned()).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(v["features"], serde_json::json!([FEATURE_UPDATES]));
+    assert_eq!(
+        v["features"],
+        serde_json::json!([FEATURE_UPDATES, palisade::agent::approval::FEATURE])
+    );
     assert!(srv.st.db.list_updates().await.expect("list").is_empty());
 
     // A new agent sends a snapshot: stored, cleaned, with the security clock started.
@@ -1169,11 +1172,12 @@ async fn signed_jobs_wait_for_an_approval_the_agent_checks() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let signing = signing.expect("the agent reported what it needs approvals for");
-    assert_eq!(
-        signing.kinds,
-        ["timers", "baseline", "firewall", "quarantine"]
-    );
+    // Of the default kinds, only those AGENT_ALLOW lets through wait for an approval.
+    assert_eq!(signing.kinds, ["quarantine"]);
     assert_eq!(signing.keys.len(), 1);
+    let fw = queue(&srv.st, "FIREWALL", r#"{"op":"remove"}"#, agent.id).await;
+    let fw = wait_done(&srv.st, &fw.id).await;
+    assert_eq!(fw.error_code.as_deref(), Some("AGENT_REFUSED"), "{fw:?}");
 
     // A plain scan needs no approval.
     let scan = queue(&srv.st, "PATH", root.to_str().expect("utf8"), agent.id).await;

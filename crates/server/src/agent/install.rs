@@ -263,7 +263,17 @@ impl SigningPlan {
         let passkeys = parsed
             .iter()
             .any(|k| matches!(k, super::approval::TrustedKey::Passkey { .. }));
-        let origin = match &a.approval_origin {
+        let url = a
+            .approval_origin
+            .as_deref()
+            .map(url::Url::parse)
+            .transpose()
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "--approval-origin must be an address like https://palisade.example.com"
+                )
+            })?;
+        let origin = match &url {
             Some(u) => {
                 let (o, _) = super::approval::origin_parts(u).map_err(|e| anyhow::anyhow!(e))?;
                 Some(plain("--approval-origin", &o)?)
@@ -285,7 +295,7 @@ impl SigningPlan {
         super::approval::Signing::new(
             std::collections::BTreeSet::new(),
             parsed,
-            a.approval_origin.as_ref(),
+            url.as_ref(),
             "",
             None,
         )
