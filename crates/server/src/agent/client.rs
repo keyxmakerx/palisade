@@ -197,9 +197,11 @@ fn build(cfg: Config) -> anyhow::Result<Agent> {
                     token: token.clone(),
                 },
                 dir.clone(),
+                &cfg.data_dir,
                 clamd::Client::new(cfg.clamd_endpoint.clone(), limits.clone()),
                 cfg.signatures_max_mb,
                 Duration::from_secs(cfg.signatures_reload_secs),
+                Duration::from_secs(cfg.agent_signatures_jitter_secs),
             )))
         }
         None => None,

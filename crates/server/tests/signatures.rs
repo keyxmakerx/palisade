@@ -15,7 +15,7 @@ use palisade::config::Cli;
 use palisade::db::Db;
 use palisade::db::jobs::{NewJob, Outcome};
 use palisade::db::sigsets::{FALSE_POSITIVE, NewSigSet};
-use palisade::sigsets::install::{IGNORE_FILE, MARKER_FILE};
+use palisade::sigsets::install::{LEGACY_IGNORE_FILE, MARKER_FILE};
 use tower::ServiceExt;
 
 mod common;
@@ -410,7 +410,7 @@ async fn admins_add_checked_sets_after_confirming_and_clamd_loads_them() {
     let page = html(&e.app, get(PAGE, &c)).await.1;
     assert!(page.contains("loaded"), "this server's clamd has it");
 
-    // Switching a rule off writes a local .ign2; the set is untouched.
+    // Switching a rule off leaves it out of clamd's copy; the kept set is untouched.
     let p = post(
         &e.app,
         "/admin/signatures/ignore",
@@ -440,11 +440,19 @@ async fn admins_add_checked_sets_after_confirming_and_clamd_loads_them() {
     assert!(p.contains("in none of the extra sets"), "{p}");
     palisade::sigsets::sync(&e.st, true).await;
     assert_eq!(e.st.sigsets.status().error, None);
-    let ign = std::fs::read_to_string(e.sigdir.join(IGNORE_FILE)).expect("ign2");
-    assert_eq!(ign, "Local.Test.Hello\n");
+    assert_eq!(
+        names(&e.sigdir),
+        vec![MARKER_FILE.to_owned(), file.clone()],
+        "no ignore file is written"
+    );
     assert_eq!(
         std::fs::read_to_string(e.sigdir.join(&file)).expect("set"),
-        installed
+        "Local.Test.Bye:0:*:676f6f64627965\n"
+    );
+    assert_eq!(
+        std::fs::read(palisade::sigsets::content_path(&e.st, &set)).expect("kept"),
+        installed.as_bytes(),
+        "the kept set is unchanged"
     );
     let p = post(
         &e.app,
@@ -462,7 +470,11 @@ async fn admins_add_checked_sets_after_confirming_and_clamd_loads_them() {
         "{p}"
     );
     palisade::sigsets::sync(&e.st, true).await;
-    assert!(!e.sigdir.join(IGNORE_FILE).exists());
+    assert_eq!(
+        std::fs::read_to_string(e.sigdir.join(&file)).expect("set"),
+        installed,
+        "back in full"
+    );
 
     // Off: clamd drops it, and with no set on nothing of Palisade's is left in its folder.
     let p = post(
@@ -733,10 +745,11 @@ async fn agents_install_sets_only_when_their_host_opts_in() {
         .await
         .expect("ignore");
     let g = palisade::sigsets::build(&e.st).await.expect("build");
-    assert_eq!(g.files.len(), 2, "the set and the ignore file");
+    assert_eq!(g.files.len(), 1, "the set without the rule switched off");
 
     let root = tmp("root");
     let root_s = root.to_str().expect("utf8").to_owned();
+    let agent_data = tmp("agent-data");
     let agent_cli = |token: &str, clamd: u16, extra: &[&str]| {
         let ep = format!("tcp://127.0.0.1:{clamd}");
         let mut args = vec![
@@ -756,6 +769,8 @@ async fn agents_install_sets_only_when_their_host_opts_in() {
         args.extend_from_slice(extra);
         let mut cli = Cli::parse_from(args);
         cli.config.agent_allow_plaintext = true;
+        cli.config.agent_signatures_jitter_secs = 0;
+        cli.config.data_dir = agent_data.join(token);
         cli
     };
 
@@ -766,6 +781,9 @@ async fn agents_install_sets_only_when_their_host_opts_in() {
             .await
             .expect("agent");
     let ydir = tmp("agent-db");
+    // What older versions left in clamd's folder goes; the agent's copies live in its DATA_DIR.
+    std::fs::write(ydir.join(LEGACY_IGNORE_FILE), "Win.Test.EICAR_HDB-1\n").expect("old");
+    std::fs::create_dir_all(ydir.join(".palisade-good")).expect("old good");
     let (yclamd, reloads) = loading_clamd(ydir.clone()).await;
     let ydir_s = ydir.to_str().expect("utf8").to_owned();
     let cli = agent_cli(&ytok, yclamd, &["--agent-signatures-dir", ydir_s.as_str()]);
@@ -792,17 +810,22 @@ async fn agents_install_sets_only_when_their_host_opts_in() {
         Some(g.hash.as_str()),
         "the agent confirmed the same generation"
     );
-    assert_eq!(
-        names(&ydir),
-        vec![IGNORE_FILE.to_owned(), MARKER_FILE.to_owned(), file.clone()]
+    assert_eq!(names(&ydir), vec![MARKER_FILE.to_owned(), file.clone()]);
+    assert!(!ydir.join(".palisade-good").exists());
+    assert!(!ydir.join(".palisade-staging").exists());
+    let ydata = agent_data.join(&ytok);
+    assert!(
+        ydata.join("signatures/good").join(&file).is_file(),
+        "the last good copy is in the agent's DATA_DIR"
     );
     assert_eq!(
         std::fs::read(ydir.join(&file)).expect("set"),
         std::fs::read(&g.files.iter().find(|f| f.name == file).expect("f").src).expect("src")
     );
     assert_eq!(
-        std::fs::read_to_string(ydir.join(IGNORE_FILE)).expect("ign2"),
-        "Local.Test.Bye\n"
+        std::fs::read_to_string(ydir.join(&file)).expect("set"),
+        "Local.Test.Hello:0:*:68656c6c6f20776f726c64\n",
+        "the rule switched off is not in the agent's copy either"
     );
     assert!(*reloads.lock().expect("lock") >= 1);
     assert_eq!(
@@ -893,6 +916,50 @@ async fn agent_endpoints_need_an_agent_and_serve_only_listed_files() {
     .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(b.as_bytes(), v.content.as_slice());
+    // Only a few downloads at once: the next agent is asked to come back later.
+    let slots: Vec<_> = (0..palisade::sigsets::MAX_DOWNLOADS)
+        .map(|_| e.st.sigsets.download_slot().expect("slot"))
+        .collect();
+    let res = e
+        .app
+        .clone()
+        .oneshot(call(
+            format!("/agent/v1/signatures/files/{name}"),
+            Some(token.clone()),
+        ))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        res.headers()[header::RETRY_AFTER],
+        palisade::sigsets::BUSY_RETRY_SECS.to_string()
+    );
+    drop(slots);
+    // A big file is sent in pieces, whole, and its slot is free again afterwards.
+    let big = "Local.Big:0:*:4142\n".repeat(60_000);
+    let v2 = palisade::sigsets::format::validate("ndb", big.as_bytes(), 4 << 20).expect("big");
+    palisade::sigsets::store(&e.st, &set, &v2)
+        .await
+        .expect("store");
+    let set = e.st.db.list_sigsets().await.expect("l").remove(0);
+    assert_eq!(set.content_sha256.as_deref(), Some(v2.sha256.as_str()));
+    palisade::sigsets::build(&e.st).await.expect("build");
+    let (s, b) = html(
+        &e.app,
+        call(
+            format!("/agent/v1/signatures/files/{name}"),
+            Some(token.clone()),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b.len(), v2.content.len());
+    assert_eq!(b.as_bytes(), v2.content.as_slice());
+    let all: Vec<_> = (0..palisade::sigsets::MAX_DOWNLOADS)
+        .map(|_| e.st.sigsets.download_slot())
+        .collect();
+    assert!(all.iter().all(Option::is_some), "every slot was given back");
+    drop(all);
     for bad in ["palisade-set999.ndb", "..%2F..%2Ft.db", "t.db"] {
         let (s, _) = html(
             &e.app,
@@ -904,4 +971,66 @@ async fn agent_endpoints_need_an_agent_and_serve_only_listed_files() {
         .await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{bad}");
     }
+}
+
+/// A set may name a rule like an official signature. Switching it off must only drop it
+/// from that set's copy, never write a list clamd would apply to every database.
+#[tokio::test]
+async fn switching_off_a_rule_named_like_an_official_one_spares_the_official_one() {
+    let e = env(true, &[]).await;
+    std::fs::write(e.sigdir.join("main.cvd"), "Win.Test.EICAR_HDB-1 official").expect("cvd");
+    let set =
+        e.st.db
+            .create_sigset(
+                &NewSigSet {
+                    name: "Shady",
+                    kind: "ndb",
+                    source: "upload",
+                    url: None,
+                    pin_sha256: None,
+                    enabled: true,
+                },
+                "boss",
+            )
+            .await
+            .expect("set");
+    let v = palisade::sigsets::format::validate(
+        "ndb",
+        b"Win.Test.EICAR_HDB-1:0:*:4142\nShady.Other:0:*:4143\n",
+        1 << 20,
+    )
+    .expect("valid");
+    palisade::sigsets::store(&e.st, &set, &v)
+        .await
+        .expect("store");
+    e.st.db
+        .add_signature_ignore("Win.Test.EICAR_HDB-1", None, "boss")
+        .await
+        .expect("ignore");
+    palisade::sigsets::sync(&e.st, true).await;
+    assert_eq!(e.st.sigsets.status().error, None);
+    let file = format!("palisade-set{}.ndb", set.id);
+    assert_eq!(
+        names(&e.sigdir),
+        vec!["main.cvd".to_owned(), MARKER_FILE.to_owned(), file.clone()]
+    );
+    for n in names(&e.sigdir) {
+        let ext = n.rsplit('.').next().unwrap_or("");
+        assert!(
+            !["ign", "ign2", "fp", "sfp"].contains(&ext),
+            "{n} could switch signatures off"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(e.sigdir.join(&file)).expect("set"),
+        "Shady.Other:0:*:4143\n"
+    );
+    // Every rule of a set off: the set is left out, not installed empty.
+    e.st.db
+        .add_signature_ignore("Shady.Other", None, "boss")
+        .await
+        .expect("ignore");
+    palisade::sigsets::sync(&e.st, true).await;
+    assert_eq!(e.st.sigsets.status().error, None);
+    assert_eq!(names(&e.sigdir), vec!["main.cvd".to_owned()]);
 }

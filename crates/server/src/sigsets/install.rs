@@ -2,7 +2,10 @@
 //! that clamd loaded them.
 //!
 //! Each file is written next to its final name and renamed into place, so clamd
-//! never reads half a file. Palisade only ever touches files named `palisade-*`.
+//! never reads half a file. Palisade only ever touches files named `palisade-*` there,
+//! and never follows a symlink in that folder: the clamav user can write to it, so a
+//! link there must not make Palisade read, change or delete a file elsewhere. Staged
+//! and last good copies live in Palisade's own DATA_DIR, never in clamd's folder.
 //! After a RELOAD, a marker signature made for this exact generation must match a
 //! marker file streamed to clamd: only then is the generation kept as the last good
 //! one. If clamd does not load it in time (a broken file, a clamd that cannot read
@@ -15,8 +18,11 @@ use super::format::{RESERVED_PREFIX, sha256_hex};
 
 /// Every file Palisade writes into clamd's folder starts with this.
 pub const PREFIX: &str = "palisade-";
-/// The switched-off rules.
-pub const IGNORE_FILE: &str = "palisade-ignore.ign2";
+/// Where older versions listed switched-off rules; removed on start. clamd matched
+/// `.ign2` names across all its databases, so rules are now dropped from the copies.
+pub const LEGACY_IGNORE_FILE: &str = "palisade-ignore.ign2";
+/// Older versions kept their staged and last good copies here, inside clamd's folder.
+pub const LEGACY_DIRS: [&str; 2] = [".palisade-staging", ".palisade-good"];
 /// The load marker of the current generation.
 pub const MARKER_FILE: &str = "palisade-marker.hsb";
 
@@ -50,7 +56,7 @@ pub fn valid_file_name(name: &str) -> bool {
         && stem
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        && (super::format::known_kind(ext).is_some() || ext == "ign2")
+        && super::format::known_kind(ext).is_some()
         && name != MARKER_FILE
 }
 
@@ -150,16 +156,75 @@ pub struct Applier {
     pub every: Duration,
 }
 
-/// A folder for Palisade's own copies: group-writable and setgid on Unix, so it stays
-/// usable when clamd's image hands its folder (and this one inside it) to its own user.
-pub fn shared_dir(p: &Path) -> std::io::Result<()> {
+/// A folder for Palisade's own copies, in DATA_DIR: a real folder, never a symlink.
+pub fn private_dir(p: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(p)?;
+    let m = std::fs::symlink_metadata(p)?;
+    if !m.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "{} is not a plain folder (a symlink?)",
+            p.display()
+        )));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o2775));
+        if m.permissions().mode() & 0o022 != 0 {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
+        }
     }
     Ok(())
+}
+
+/// Open a file in clamd's folder for reading only if it is a regular file itself, not a
+/// symlink, pipe or device (`O_NOFOLLOW` on Linux, so a link swapped in is not followed).
+fn open_plain(p: &Path) -> std::io::Result<std::fs::File> {
+    if !std::fs::symlink_metadata(p)?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
+    }
+    let f = o.open(p)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(f)
+}
+
+/// Remove what older versions left in clamd's folder: the `.ign2` list and the staged
+/// and last good copies. A symlink is removed as a link, never followed.
+pub fn remove_legacy(dir: &Path) {
+    let ign = dir.join(LEGACY_IGNORE_FILE);
+    if std::fs::symlink_metadata(&ign).is_ok() {
+        match std::fs::remove_file(&ign) {
+            Ok(()) => {
+                tracing::info!(event = "signatures.legacy_removed", path = %ign.display(), "removed the switched-off rule list older versions kept in clamd's folder")
+            }
+            Err(e) => {
+                tracing::warn!(event = "signatures.legacy_remove_failed", path = %ign.display(), error = %e, "could not remove the old switched-off rule list")
+            }
+        }
+    }
+    for d in LEGACY_DIRS {
+        let p = dir.join(d);
+        let Ok(m) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        // remove_dir_all does not follow symlinks inside; a link itself is only unlinked.
+        let r = if m.is_dir() {
+            std::fs::remove_dir_all(&p)
+        } else {
+            std::fs::remove_file(&p)
+        };
+        if let Err(e) = r {
+            tracing::warn!(event = "signatures.legacy_remove_failed", path = %p.display(), error = %e, "could not remove a folder older versions kept in clamd's folder");
+        }
+    }
 }
 
 /// Copy `src` to `dst` through a temporary file in `dst`'s folder, with `mode`.
@@ -207,13 +272,19 @@ fn readable(_: &std::fs::File) -> std::io::Result<()> {
 
 /// A file already in place but left unreadable to clamd (an older umask) is opened up.
 fn keep_readable(p: &Path) {
-    if let Ok(f) = std::fs::File::open(p) {
+    if let Ok(f) = open_plain(p) {
         let _ = readable(&f);
     }
 }
 
+/// Whether `path` is a regular file (not a symlink) holding exactly `sha`.
 fn file_matches(path: &Path, sha: &str) -> bool {
-    std::fs::read(path).is_ok_and(|b| sha256_hex(&b) == sha)
+    use std::io::Read;
+    let Ok(mut f) = open_plain(path) else {
+        return false;
+    };
+    let mut b = Vec::new();
+    f.read_to_end(&mut b).is_ok() && sha256_hex(&b) == sha
 }
 
 impl Applier {
@@ -313,11 +384,13 @@ impl Applier {
                 || file_matches(&self.dir.join(MARKER_FILE), &sha256_hex(line.as_bytes())))
     }
 
-    /// Names of the `palisade-*` files in clamd's folder (and our leftover temporary files).
+    /// Names of the `palisade-*` entries in clamd's folder that are not folders (files,
+    /// and symlinks someone put there, which are only ever unlinked or replaced).
     fn ours(&self) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(&self.dir)
             .map(|rd| {
                 rd.filter_map(Result::ok)
+                    .filter(|e| e.file_type().is_ok_and(|t| !t.is_dir()))
                     .map(|e| e.file_name().to_string_lossy().into_owned())
                     .filter(|n| n.starts_with(PREFIX))
                     .collect()
@@ -369,7 +442,7 @@ impl Applier {
 
     /// Replace the kept copies with `g`.
     fn keep_as_good(&self, g: &Generation) -> std::io::Result<()> {
-        shared_dir(&self.good)?;
+        private_dir(&self.good)?;
         for f in &g.files {
             let dst = self.good.join(&f.name);
             if f.src != dst && !file_matches(&dst, &f.sha256) {
@@ -534,7 +607,16 @@ pub(crate) mod tests {
     #[test]
     fn file_names_are_ours_only() {
         assert!(valid_file_name("palisade-set1.ndb"));
-        assert!(valid_file_name(IGNORE_FILE));
+        assert!(valid_file_name("palisade-set2.yara"));
+        // Nothing that can switch a signature off is ever ours to write.
+        for n in [
+            LEGACY_IGNORE_FILE,
+            "palisade-x.ign",
+            "palisade-x.fp",
+            "palisade-x.sfp",
+        ] {
+            assert!(!valid_file_name(n), "{n}");
+        }
         assert!(!valid_file_name(MARKER_FILE));
         assert!(!valid_file_name("main.cvd"));
         assert!(!valid_file_name("palisade-../x.ndb"));
@@ -609,16 +691,15 @@ pub(crate) mod tests {
             "no temporary files are left"
         );
 
-        // A set and an ignore file, then nothing at all: our files leave, clamd reloads.
+        // Two sets, with an old ignore list left behind; then nothing at all: our files
+        // leave, the old list too, and clamd reloads.
+        std::fs::write(dir.join(LEGACY_IGNORE_FILE), "Local.A\n").expect("ign2");
         let g2 = Generation::new(vec![
             file(&src, "palisade-set1.ndb", "Local.B:0:*:4142\n"),
-            file(&src, IGNORE_FILE, "Local.A\n"),
+            file(&src, "palisade-set3.ndb", "Local.C:0:*:4142\n"),
         ]);
         assert_eq!(ap.apply(&g2).await, Ok(Outcome::Applied));
-        assert_eq!(
-            std::fs::read_to_string(dir.join(IGNORE_FILE)).expect("ign2"),
-            "Local.A\n"
-        );
+        assert!(!dir.join(LEGACY_IGNORE_FILE).exists());
         assert_eq!(ap.apply(&Generation::empty()).await, Ok(Outcome::Applied));
         let left: Vec<String> = std::fs::read_dir(&dir)
             .expect("ls")
@@ -683,6 +764,58 @@ pub(crate) mod tests {
             assert_eq!(m & 0o777, 0o644, "{n}");
         }
         for d in [dir, good, src] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinks_in_clamds_folder_are_never_followed() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (dir, good, src, outside) = (tmp("db"), tmp("good"), tmp("src"), tmp("outside"));
+        let (port, _) = loading_clamd(dir.clone()).await;
+        let ap = applier(&dir, &good, port);
+        // A link with our name to a file elsewhere that holds exactly the set: once it
+        // was taken as in place and made world-readable through the link.
+        let secret = outside.join("secret");
+        std::fs::write(&secret, "Local.A:0:*:4142\n").expect("w");
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        symlink(&secret, dir.join("palisade-set1.ndb")).expect("link");
+        // A link to delete: only the link goes.
+        let other = outside.join("other");
+        std::fs::write(&other, "keep me").expect("w");
+        symlink(&other, dir.join("palisade-set9.ndb")).expect("link");
+        let g = Generation::new(vec![file(&src, "palisade-set1.ndb", "Local.A:0:*:4142\n")]);
+        assert_eq!(ap.apply(&g).await, Ok(Outcome::Applied));
+        let m = std::fs::symlink_metadata(dir.join("palisade-set1.ndb")).expect("meta");
+        assert!(m.is_file(), "the link was replaced by a real file");
+        assert_eq!(
+            std::fs::metadata(&secret).expect("m").permissions().mode() & 0o777,
+            0o600,
+            "the file behind the link was not touched"
+        );
+        assert!(std::fs::symlink_metadata(dir.join("palisade-set9.ndb")).is_err());
+        assert_eq!(std::fs::read_to_string(&other).expect("r"), "keep me");
+
+        // Old staged and good copies in clamd's folder: a real folder is removed, a
+        // symlinked one only unlinked, and nothing behind it is touched.
+        std::fs::create_dir_all(dir.join(".palisade-staging")).expect("mkdir");
+        std::fs::write(dir.join(".palisade-staging/palisade-set1.ndb"), "x").expect("w");
+        symlink(&outside, dir.join(".palisade-good")).expect("link");
+        std::fs::write(dir.join(LEGACY_IGNORE_FILE), "Win.Test.EICAR_HDB-1\n").expect("w");
+        remove_legacy(&dir);
+        for n in [".palisade-staging", ".palisade-good", LEGACY_IGNORE_FILE] {
+            assert!(std::fs::symlink_metadata(dir.join(n)).is_err(), "{n}");
+        }
+        assert!(secret.exists() && other.exists());
+
+        // Our own copies never live behind a link.
+        let linked = tmp("linked");
+        let _ = std::fs::remove_dir(&linked);
+        symlink(&outside, &linked).expect("link");
+        assert!(private_dir(&linked).is_err());
+        for d in [dir, good, src, outside, linked] {
+            let _ = std::fs::remove_file(&d);
             let _ = std::fs::remove_dir_all(d);
         }
     }

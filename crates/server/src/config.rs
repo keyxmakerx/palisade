@@ -1072,6 +1072,16 @@ pub struct Config {
     /// Agent mode: this host's clamd database folder; set it to install the extra signatures enabled on the server here too.
     #[arg(long, env = "AGENT_SIGNATURES_DIR", global = true)]
     pub agent_signatures_dir: Option<std::path::PathBuf>,
+
+    /// Agent mode: longest random wait (seconds) before fetching new extra signatures; for tests.
+    #[arg(
+        long,
+        hide = true,
+        default_value_t = 60,
+        value_parser = clap::value_parser!(u64).range(0..=600),
+        global = true
+    )]
+    pub agent_signatures_jitter_secs: u64,
 }
 
 /// A comma-separated list of TCP/UDP ports; empty is an empty list.

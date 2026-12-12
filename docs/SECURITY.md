@@ -123,13 +123,15 @@ With `APP_CLAMD_LISTEN` set, Palisade speaks the clamd protocol to apps such as 
 Extra signature sets change what clamd reports, so ([how it works](SIGNATURES.md)):
 
 - Adding a set, turning one on or off, removing one, and switching a rule off or on again are admin-only and need "Confirm it's you". Each is audited (`SIGSET_CREATE`, `SIGSET_ENABLE`, `SIGSET_DISABLE`, `SIGSET_DELETE`, `SIGNATURE_IGNORE`, `SIGNATURE_UNIGNORE`). Free sets are added off; nothing is turned on by itself.
-- Sets can only add detections. Types that switch signatures off or trust files (`.ign`, `.ign2`, `.fp`, `.sfp`, `.crb`), `.ftm`, signed databases, archives and programs are refused. YARA `import` and `include` are refused. Names starting with `Palisade.` are reserved for Palisade's load marker.
+- Sets can only add detections. Types that switch signatures off or trust files (`.ign`, `.ign2`, `.fp`, `.sfp`, `.crb`), `.ftm`, signed databases, archives and programs are refused. YARA `import` and `include` are refused anywhere outside comments and strings, and every rule declaration is counted. Names starting with `Palisade.` are reserved for Palisade's load marker.
 - Downloads are `https://` only, with no user name or password in the URL, and only from public addresses: private, loopback, link-local and other special addresses are refused, `WEBHOOK_ALLOWED_CIDRS` does not apply, the checked address is the one connected to, and each redirect (up to three) is checked again. Size is capped while the file arrives. An optional pinned SHA-256 must match. The URL's host, not the whole URL, goes to the audit log.
 - Every file is checked line by line before it is kept or installed. A file that fails is never stored.
 - Palisade writes only `palisade-*` files in clamd's folder, through a temporary file and a rename. A change counts only once clamd reports a marker signature made for that exact list of files; otherwise the last good files are put back.
-- **Disable this rule** writes the rule name to Palisade's own `.ign2`. Only rules found in one of the extra sets can be switched off this way, never an official signature.
+- The clamav user can write to clamd's folder, so Palisade never follows a symlink there: a link with one of its names is replaced or unlinked, never read through, changed or chmodded. Staged and last good copies live in `DATA_DIR/signatures` on the server and on agents, never in clamd's folder. Old `.palisade-staging` and `.palisade-good` folders there are removed on start (a symlink only unlinked).
+- **Disable this rule** leaves the rule out of the copy of its set that clamd gets. No `.ign2` is written: clamd matches those names across every database, so a set could name a rule like an official signature and switch both off. Only rules found in one of the extra sets can be switched off this way, never an official signature.
 - Marking a detection as a false positive needs the operator role and the form's CSRF token. It only counts; nothing is rescanned, released or deleted.
-- Agents install sets only when their host sets `AGENT_SIGNATURES_DIR`. They fetch over their pinned link, check the list's hash, each file's name, size and SHA-256, and the file's format again before installing.
+- Agents install sets only when their host sets `AGENT_SIGNATURES_DIR`. They fetch over their pinned link, check the list's hash, each file's name, size and SHA-256, and the file's format again before installing. They refuse `.ign`, `.ign2`, `.fp` and `.sfp` from the server, so even a compromised server cannot switch a signature off on a host this way.
+- The server streams signature files to agents and sends at most four at once; the rest get 503 with `Retry-After`.
 
 ## Weekly digest and last visit
 

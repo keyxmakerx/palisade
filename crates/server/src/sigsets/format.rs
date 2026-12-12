@@ -8,8 +8,6 @@
 //! reads files. A file is refused as a whole when one line is wrong: a half-checked
 //! set is never installed.
 
-use std::sync::LazyLock;
-
 use sha2::{Digest, Sha256};
 
 /// Prefix of names Palisade itself uses (the load marker); no set may define one.
@@ -185,12 +183,173 @@ fn line_name<'a>(kind: &str, line: &'a str) -> Result<&'a str, &'static str> {
     }
 }
 
-static YARA_RULE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"^\s*(?:(?:private|global)\s+)*rule\s+([A-Za-z_][A-Za-z0-9_]*)\b")
-        .expect("static regex")
-});
-static YARA_DIRECTIVE: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"^\s*(?:import|include)\b").expect("static regex"));
+/// One rule in a YARA file: its name, and the bytes it spans (modifiers to closing brace).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YaraRule {
+    pub name: String,
+    pub start: usize,
+    pub end: usize,
+    /// 1-based line of its `rule` keyword.
+    pub line: usize,
+}
+
+/// What [`yara_scan`] finds in a YARA file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct YaraScan {
+    pub rules: Vec<YaraRule>,
+    /// Bare identifiers used inside rule bodies (rule names another rule refers to are among them).
+    pub used: std::collections::HashSet<String>,
+}
+
+fn ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Read a YARA file token by token, skipping comments, text strings and regular
+/// expressions: refuse `include` and `import` wherever they stand, and find every rule.
+/// Not a full parser: clamd still has the last word, and a file it refuses is rolled back.
+pub fn yara_scan(text: &str) -> Result<YaraScan, String> {
+    let b = text.as_bytes();
+    let line_at = |p: usize| b[..p.min(b.len())].iter().filter(|&&c| c == b'\n').count() + 1;
+    let mut out = YaraScan::default();
+    let mut depth: usize = 0;
+    let mut i = 0;
+    // The last token, to tell a regular expression (`= /re/`, `matches /re/`) from division.
+    let mut prev: &str = "";
+    // A rule being read: (name, start, line), and whether its body opened.
+    let mut open: Option<(String, usize, usize)> = None;
+    let mut want_name: Option<(usize, usize)> = None;
+    let mut modifiers: Option<usize> = None;
+    // Inside a rule's condition, where other rules can be named.
+    let mut in_condition = false;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            let Some(e) = text[i + 2..].find("*/") else {
+                return Err(format!("Line {}: a comment is not closed.", line_at(i)));
+            };
+            i += 2 + e + 2;
+            continue;
+        }
+        if c == b'"' || (c == b'/' && (prev == "=" || prev == "matches")) {
+            // A text string or a regular expression: up to the same unescaped character.
+            let start = i;
+            i += 1;
+            loop {
+                match b.get(i) {
+                    None | Some(b'\n') => {
+                        return Err(format!(
+                            "Line {}: a string or regular expression is not closed.",
+                            line_at(start)
+                        ));
+                    }
+                    Some(b'\\') => i += 2,
+                    Some(&x) if x == c => {
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+            prev = "string";
+            continue;
+        }
+        if ident_byte(c)
+            || (matches!(c, b'$' | b'#' | b'@' | b'!')
+                && b.get(i + 1).is_some_and(|&x| ident_byte(x) || x == b'*'))
+        {
+            let start = i;
+            i += 1;
+            while i < b.len() && (ident_byte(b[i]) || b[i] == b'*') {
+                i += 1;
+            }
+            let tok = &text[start..i];
+            if tok == "include" || tok == "import" {
+                return Err(format!(
+                    "Line {}: import and include are not accepted (clamd has no YARA modules, and include could read other files).",
+                    line_at(start)
+                ));
+            }
+            if depth == 0 {
+                if let Some((s, l)) = want_name.take() {
+                    if !(c.is_ascii_alphabetic() || c == b'_') {
+                        return Err(format!("Line {l}: a rule has no valid name."));
+                    }
+                    open = Some((tok.to_owned(), s, l));
+                } else if tok == "private" || tok == "global" {
+                    modifiers.get_or_insert(start);
+                } else if tok == "rule" {
+                    if open.is_some() {
+                        return Err(format!(
+                            "Line {}: a rule starts before the one above it has a body.",
+                            line_at(start)
+                        ));
+                    }
+                    want_name = Some((modifiers.take().unwrap_or(start), line_at(start)));
+                } else {
+                    modifiers = None;
+                }
+            } else if tok == "condition" {
+                in_condition = true;
+            } else if in_condition && (c.is_ascii_alphabetic() || c == b'_') {
+                out.used.insert(tok.to_owned());
+            }
+            prev = tok;
+            continue;
+        }
+        match c {
+            b'{' => depth += 1,
+            b'}' => {
+                if depth == 0 {
+                    return Err(format!(
+                        "Line {}: a closing brace has no opening one.",
+                        line_at(i)
+                    ));
+                }
+                depth -= 1;
+                if depth == 0 {
+                    in_condition = false;
+                }
+                if depth == 0
+                    && let Some((name, start, line)) = open.take()
+                {
+                    out.rules.push(YaraRule {
+                        name,
+                        start,
+                        end: i + 1,
+                        line,
+                    });
+                }
+            }
+            _ => {}
+        }
+        if depth == 0 && c != b'}' && c != b':' && open.is_none() {
+            modifiers = None;
+        }
+        if let Some((_, l)) = want_name {
+            return Err(format!("Line {l}: a rule has no valid name."));
+        }
+        prev = match c {
+            b'=' => "=",
+            _ => "",
+        };
+        i += 1;
+    }
+    if depth != 0 || open.is_some() || want_name.is_some() {
+        return Err("The file ends inside a rule: a brace is not closed.".into());
+    }
+    Ok(out)
+}
 
 /// Check `raw` as a file of type `kind` and return it normalised. `max` caps its size.
 pub fn validate(kind: &str, raw: &[u8], max: u64) -> Result<Validated, String> {
@@ -220,32 +379,15 @@ pub fn validate(kind: &str, raw: &[u8], max: u64) -> Result<Validated, String> {
     }
     let mut out = String::with_capacity(text.len());
     let mut rules: u64 = 0;
-    for (i, line) in text.split('\n').enumerate() {
+    // `lines` drops the empty piece after a final line end, so checking a stored file
+    // again gives the same bytes (an agent compares them).
+    for (i, line) in text.lines().enumerate() {
         let line = line.strip_suffix('\r').unwrap_or(line);
         let n = i + 1;
         if line.len() > MAX_LINE {
             return Err(format!("Line {n} is longer than {} KiB.", MAX_LINE / 1024));
         }
         if kind == "yara" {
-            if YARA_DIRECTIVE.is_match(line) {
-                return Err(format!(
-                    "Line {n}: import and include are not accepted (clamd has no YARA modules, and include could read other files)."
-                ));
-            }
-            if let Some(c) = YARA_RULE.captures(line) {
-                let name = &c[1];
-                if format!("YARA.{name}").starts_with(RESERVED_PREFIX)
-                    || name.starts_with("Palisade")
-                {
-                    return Err(format!(
-                        "Line {n}: names starting with Palisade are reserved."
-                    ));
-                }
-                if name.len() > MAX_NAME - 5 {
-                    return Err(format!("Line {n}: the rule name is too long."));
-                }
-                rules += 1;
-            }
             out.push_str(line);
             out.push('\n');
             continue;
@@ -272,6 +414,24 @@ pub fn validate(kind: &str, raw: &[u8], max: u64) -> Result<Validated, String> {
         out.push_str(t);
         out.push('\n');
     }
+    if kind == "yara" {
+        let scan = yara_scan(&out)?;
+        for r in &scan.rules {
+            if r.name.starts_with("Palisade") {
+                return Err(format!(
+                    "Line {}: names starting with Palisade are reserved.",
+                    r.line
+                ));
+            }
+            if r.name.len() > MAX_NAME - 5 {
+                return Err(format!("Line {}: the rule name is too long.", r.line));
+            }
+        }
+        rules = scan.rules.len() as u64;
+        if rules > MAX_RULES {
+            return Err(format!("More than {MAX_RULES} signatures in one file."));
+        }
+    }
     if rules == 0 {
         return Err("The file holds no signatures of this type.".into());
     }
@@ -287,17 +447,95 @@ fn is_bidi(c: char) -> bool {
     crate::webhook::is_bidi_control(c)
 }
 
-/// The names clamd reports for the signatures in one line of a stored (validated)
-/// file, without `.UNOFFICIAL`: a YARA rule reports as `YARA.<rule>`.
+/// The name clamd reports for the signature on one line of a stored (validated) file
+/// of a line-based type, without `.UNOFFICIAL`. YARA files are read whole: [`names_in`].
 pub fn names_in_line(kind: &str, line: &str) -> Option<String> {
     if kind == "yara" {
-        return YARA_RULE.captures(line).map(|c| format!("YARA.{}", &c[1]));
+        return None;
     }
     let t = line.trim();
     if t.is_empty() || t.starts_with('#') {
         return None;
     }
     line_name(kind, t).ok().map(str::to_owned)
+}
+
+/// The names clamd reports for the signatures in a stored file: a YARA rule reports
+/// as `YARA.<rule>`.
+pub fn names_in(kind: &str, content: &str) -> Vec<String> {
+    if kind == "yara" {
+        return yara_scan(content)
+            .map(|s| {
+                s.rules
+                    .into_iter()
+                    .map(|r| format!("YARA.{}", r.name))
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    content
+        .lines()
+        .filter_map(|l| names_in_line(kind, l))
+        .collect()
+}
+
+/// A stored file without the signatures switched off (`off`: base names, YARA rules
+/// as `YARA.<rule>`), and how many signatures are left. The set's file itself is never
+/// changed: this makes the copy clamd gets. A YARA rule another rule refers to stays,
+/// since dropping it would break the whole file; it is listed in `kept`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Filtered {
+    pub content: Vec<u8>,
+    pub rules: u64,
+    pub dropped: u64,
+    pub kept: Vec<String>,
+}
+
+pub fn without(
+    kind: &str,
+    content: &[u8],
+    off: &std::collections::HashSet<String>,
+) -> Result<Filtered, String> {
+    let text = std::str::from_utf8(content).map_err(|_| "not text".to_owned())?;
+    let mut out = String::with_capacity(text.len());
+    let (mut rules, mut dropped, mut kept) = (0u64, 0u64, Vec::new());
+    if kind == "yara" {
+        let scan = yara_scan(text)?;
+        let mut at = 0;
+        for r in &scan.rules {
+            let name = format!("YARA.{}", r.name);
+            if !off.contains(&name) {
+                rules += 1;
+                continue;
+            }
+            if scan.used.contains(&r.name) {
+                kept.push(name);
+                rules += 1;
+                continue;
+            }
+            out.push_str(&text[at..r.start]);
+            at = r.end;
+            dropped += 1;
+        }
+        out.push_str(&text[at..]);
+    } else {
+        for line in text.split_inclusive('\n') {
+            match names_in_line(kind, line) {
+                Some(n) if off.contains(&n) => dropped += 1,
+                Some(_) => {
+                    rules += 1;
+                    out.push_str(line);
+                }
+                None => out.push_str(line),
+            }
+        }
+    }
+    Ok(Filtered {
+        content: out.into_bytes(),
+        rules,
+        dropped,
+        kept,
+    })
 }
 
 /// A detection name as written in a signature file: without clamd's `.UNOFFICIAL`.
@@ -308,29 +546,6 @@ pub fn base_name(reported: &str) -> &str {
 /// Whether a detection name can come from an extra set (third-party or YARA).
 pub fn is_extra(reported: &str) -> bool {
     reported.ends_with(".UNOFFICIAL") || reported.starts_with("YARA.")
-}
-
-/// The `.ign2` file for the switched-off rules: one name per line, as clamd checks
-/// them while loading. A YARA rule is listed with and without `YARA.`.
-pub fn ign2(names: &[String]) -> Vec<u8> {
-    let mut lines: Vec<String> = Vec::new();
-    for n in names {
-        let b = base_name(n);
-        if !valid_name(b) || b.starts_with(RESERVED_PREFIX) {
-            continue;
-        }
-        lines.push(b.to_owned());
-        if let Some(rule) = b.strip_prefix("YARA.") {
-            lines.push(rule.to_owned());
-        }
-    }
-    lines.sort();
-    lines.dedup();
-    let mut s = lines.join("\n");
-    if !s.is_empty() {
-        s.push('\n');
-    }
-    s.into_bytes()
 }
 
 #[cfg(test)]
@@ -480,11 +695,16 @@ mod tests {
         let ok = "// Ünïcode comment\nrule Suspicious_PowerShell : tag {\n  strings: $a = \"IEX\"\n  condition: $a\n}\nprivate rule helper { condition: true }\n";
         let v = validate("yara", ok.as_bytes(), MB).expect("valid");
         assert_eq!(v.rules, 2);
-        let names: Vec<String> = ok
-            .lines()
-            .filter_map(|l| names_in_line("yara", l))
-            .collect();
-        assert_eq!(names, ["YARA.Suspicious_PowerShell", "YARA.helper"]);
+        assert_eq!(v.content, ok.as_bytes(), "already normal");
+        assert_eq!(
+            validate("yara", &v.content, MB).expect("again").content,
+            v.content,
+            "checking a stored file again changes nothing"
+        );
+        assert_eq!(
+            names_in("yara", ok),
+            ["YARA.Suspicious_PowerShell", "YARA.helper"]
+        );
         assert!(
             validate(
                 "yara",
@@ -508,16 +728,80 @@ mod tests {
     }
 
     #[test]
-    fn ign2_lists_base_names_once() {
-        let out = ign2(&[
-            "Sanesecurity.Junk.1.UNOFFICIAL".into(),
-            "Sanesecurity.Junk.1".into(),
-            "YARA.Rule_a.UNOFFICIAL".into(),
-            "Palisade.Marker.x".into(),
-            "bad name".into(),
-        ]);
-        assert_eq!(out, b"Rule_a\nSanesecurity.Junk.1\nYARA.Rule_a\n");
-        assert!(ign2(&[]).is_empty());
+    fn yara_include_and_import_are_refused_anywhere_but_in_comments_and_strings() {
+        for bad in [
+            "rule a { condition: true } include \"/etc/shadow\"\n",
+            "/* note */ include \"x.yar\"\nrule a { condition: true }\n",
+            "rule a { condition: true }\n  /* x */import \"pe\"\n",
+            "rule a { condition: true }\n\tinclude\n\"y\"\n",
+            "rule a {\n condition:\n true\n}\ninclude \"z\"",
+        ] {
+            let e = validate("yara", bad.as_bytes(), MB).expect_err(bad);
+            assert!(e.contains("import and include"), "{bad}: {e}");
+        }
+        // The words in comments, strings and regular expressions are only text.
+        let fine = "// include \"x\"\n/* import \"pe\"\n*/\nrule a {\n  meta: note = \"include \\\" import\"\n  strings:\n    $include = /include\\/ \\{import/\n    $h = { 4D 5A ?? }\n  condition: $include or $h\n}\n";
+        let v = validate("yara", fine.as_bytes(), MB).expect("valid");
+        assert_eq!(v.rules, 1);
+        // Unclosed comments and strings are refused, not guessed at.
+        assert!(validate("yara", b"rule a { condition: true } /* open\n", MB).is_err());
+        assert!(
+            validate(
+                "yara",
+                b"rule a { strings: $a = \"open condition: $a }\n",
+                MB
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn every_yara_rule_is_counted_wherever_it_starts() {
+        let text = "rule a { condition: true } rule b { condition: a }\nglobal private rule c : t1 t2 { condition: false } private rule Palisade_x { condition: true }\n";
+        let e = validate("yara", text.as_bytes(), MB).expect_err("reserved");
+        assert!(e.contains("reserved"), "{e}");
+        let text = "rule a { condition: true } rule b { condition: a }\nglobal private rule c { condition: false }\n";
+        let v = validate("yara", text.as_bytes(), MB).expect("valid");
+        assert_eq!(v.rules, 3);
+        let s = yara_scan(text).expect("scan");
+        let names: Vec<&str> = s.rules.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c"]);
+        assert_eq!(
+            &text[s.rules[2].start..s.rules[2].end],
+            "global private rule c { condition: false }"
+        );
+        assert!(s.used.contains("a") && !s.used.contains("c"));
+        assert!(validate("yara", b"rule { condition: true }\n", MB).is_err());
+        assert!(validate("yara", b"rule a { condition: true\n", MB).is_err());
+    }
+
+    #[test]
+    fn switched_off_rules_leave_the_copy_clamd_gets() {
+        let off: std::collections::HashSet<String> = [
+            "Local.B".to_owned(),
+            "YARA.b".to_owned(),
+            "YARA.a".to_owned(),
+        ]
+        .into();
+        let ndb = b"Local.A:0:*:4142\nLocal.B:0:*:4143\nLocal.C:0:*:4144\n";
+        let f = without("ndb", ndb, &off).expect("ndb");
+        assert_eq!(f.content, b"Local.A:0:*:4142\nLocal.C:0:*:4144\n");
+        assert_eq!((f.rules, f.dropped), (2, 1));
+        // A YARA rule another one uses stays (dropping it would break the file).
+        let yara =
+            "rule a { condition: true }\nrule b { condition: true }\nrule c { condition: a }\n";
+        let f = without("yara", yara.as_bytes(), &off).expect("yara");
+        let text = String::from_utf8(f.content).expect("utf8");
+        assert_eq!(
+            text,
+            "rule a { condition: true }\n\nrule c { condition: a }\n"
+        );
+        assert_eq!((f.rules, f.dropped), (2, 1));
+        assert_eq!(f.kept, ["YARA.a"]);
+        assert!(validate("yara", text.as_bytes(), MB).is_ok());
+        // Nothing to drop: the same bytes.
+        let none = std::collections::HashSet::new();
+        assert_eq!(without("ndb", ndb, &none).expect("same").content, ndb);
         assert_eq!(base_name("A.B.UNOFFICIAL"), "A.B");
         assert!(
             is_extra("A.B.UNOFFICIAL") && is_extra("YARA.x") && !is_extra("Win.Trojan.Agent-1")

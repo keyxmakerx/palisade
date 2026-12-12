@@ -9,8 +9,10 @@
 //! ([`install`]). Agents with `AGENT_SIGNATURES_DIR` fetch the same files over
 //! their own link and install them the same way ([`agent`]).
 //!
-//! Rules an admin switches off go into `palisade-ignore.ign2`, so a set is never
-//! edited. Sets can only add detections: types that allow or ignore are refused.
+//! Rules an admin switches off are left out of the copy clamd gets; the kept set is
+//! never edited. No `.ign2` is written: clamd matches those names across every
+//! database, so a set could name a rule like an official one and switch both off.
+//! Sets can only add detections: types that allow or ignore are refused.
 
 pub mod agent;
 pub mod fetch;
@@ -32,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use crate::app::AppState;
 use crate::db::now_ms;
 use crate::db::sigsets::SigSet;
-use install::{Applier, File, Generation, IGNORE_FILE};
+use install::{Applier, File, Generation};
 
 /// Most sets one server keeps.
 pub const MAX_SETS: i64 = 20;
@@ -43,6 +45,10 @@ const TICK: Duration = Duration::from_secs(300);
 /// How long a generation clamd refused waits before it is tried again.
 const RETRY_FAILED_MS: i64 = 3_600_000;
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(330);
+/// Agent downloads served at once; more are told to come back (503, Retry-After).
+pub const MAX_DOWNLOADS: usize = 4;
+/// What a busy server asks agents to wait, in seconds.
+pub const BUSY_RETRY_SECS: u64 = 10;
 
 /// A free set an admin can add with one click. Never added or turned on by itself.
 #[derive(Debug, Clone, Copy)]
@@ -184,6 +190,19 @@ pub struct Central {
     busy: tokio::sync::Mutex<()>,
     /// Detection names found in the set files: (key of the files, name to set id).
     names: Mutex<(String, HashMap<String, Option<i64>>)>,
+    /// Copies without switched-off rules, by set id: (key of set and rules off, the file).
+    filtered: Mutex<HashMap<i64, (String, Option<File>)>>,
+    /// Agent downloads running now.
+    downloads: Downloads,
+}
+
+/// A cap on agent downloads served at once.
+pub struct Downloads(Arc<tokio::sync::Semaphore>);
+
+impl Default for Downloads {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(MAX_DOWNLOADS)))
+    }
 }
 
 impl Central {
@@ -213,6 +232,11 @@ impl Central {
 
     pub fn agent(&self, id: i64) -> Option<AgentReport> {
         self.agents.lock().ok()?.get(&id).cloned()
+    }
+
+    /// A download slot, if one is free.
+    pub fn download_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.downloads.0.clone().try_acquire_owned().ok()
     }
 }
 
@@ -300,14 +324,28 @@ pub async fn refresh(st: &AppState, s: &SigSet) -> Result<u64, String> {
     }
 }
 
-/// The generation the server wants: every enabled set with content, plus the ignore
-/// file when any rule is switched off.
+/// The generation the server wants: every enabled set with content, each without the
+/// rules switched off.
 pub async fn build(st: &AppState) -> Result<Generation, String> {
     let sets = st
         .db
         .list_sigsets()
         .await
         .map_err(|_| "database unavailable".to_owned())?;
+    // An ignore list from an older version is not used any more.
+    let _ = std::fs::remove_file(base(st).join("sets").join(install::LEGACY_IGNORE_FILE));
+    let mut off: Vec<String> = st
+        .db
+        .list_signature_ignores()
+        .await
+        .map_err(|_| "database unavailable".to_owned())?
+        .into_iter()
+        .map(|i| format::base_name(&i.signature).to_owned())
+        .collect();
+    off.sort();
+    off.dedup();
+    let off_key = format::sha256_hex(off.join("\n").as_bytes());
+    let off: std::collections::HashSet<String> = off.into_iter().collect();
     let mut files = Vec::new();
     for s in sets.iter().filter(|s| s.enabled) {
         let (Some(sha), Some(bytes)) = (&s.content_sha256, s.content_bytes) else {
@@ -318,34 +356,23 @@ pub async fn build(st: &AppState) -> Result<Generation, String> {
             tracing::warn!(event = "signatures.content_missing", set = %s.name, path = %src.display(), "the kept copy of this set is missing; it is left out until it downloads again");
             continue;
         }
-        files.push(File {
+        let whole = File {
             name: file_name(s),
             sha256: sha.clone(),
             bytes: u64::try_from(bytes).unwrap_or(0),
             src,
-        });
-    }
-    if !files.is_empty() {
-        let ignores: Vec<String> = st
-            .db
-            .list_signature_ignores()
-            .await
-            .map_err(|_| "database unavailable".to_owned())?
-            .into_iter()
-            .map(|i| i.signature)
-            .collect();
-        let body = format::ign2(&ignores);
-        if !body.is_empty() {
-            let src = base(st).join("sets").join(IGNORE_FILE);
-            crate::agent::client::write_atomic(&src, &body, 0o600)
-                .map_err(|e| format!("cannot write {}: {e}", src.display()))?;
-            files.push(File {
-                name: IGNORE_FILE.to_owned(),
-                sha256: format::sha256_hex(&body),
-                bytes: body.len() as u64,
-                src,
-            });
+        };
+        if off.is_empty() {
+            files.push(whole);
+            continue;
         }
+        if let Some(f) = without_off(st, s, whole, &off, &off_key).await? {
+            files.push(f);
+        }
+    }
+    // Copies for sets no longer in use go.
+    if let Ok(mut c) = st.sigsets.filtered.lock() {
+        c.retain(|id, _| sets.iter().any(|s| s.id == *id && s.enabled));
     }
     let g = Generation::new(files);
     let moved = match st.sigsets.current.lock() {
@@ -361,6 +388,60 @@ pub async fn build(st: &AppState) -> Result<Generation, String> {
         st.agents.poke();
     }
     Ok(g)
+}
+
+/// Set `s`'s file for clamd without the rules in `off`: the kept file itself when none of
+/// them is in it, a filtered copy otherwise, and None when no rule is left.
+async fn without_off(
+    st: &AppState,
+    s: &SigSet,
+    whole: File,
+    off: &std::collections::HashSet<String>,
+    off_key: &str,
+) -> Result<Option<File>, String> {
+    let key = format!("{}:{off_key}", whole.sha256);
+    if let Ok(c) = st.sigsets.filtered.lock()
+        && let Some((k, f)) = c.get(&s.id)
+        && *k == key
+        && f.as_ref().is_none_or(|f| f.src.is_file())
+    {
+        return Ok(f.clone());
+    }
+    let out_dir = base(st).join("out");
+    let (kind, name, off) = (s.kind.clone(), s.name.clone(), off.clone());
+    let dst = out_dir.join(&whole.name);
+    let r = tokio::task::spawn_blocking(move || -> Result<Option<File>, String> {
+        let body = std::fs::read(&whole.src)
+            .map_err(|e| format!("cannot read {}: {e}", whole.src.display()))?;
+        let f = format::without(&kind, &body, &off).map_err(|e| format!("{name}: {e}"))?;
+        if !f.kept.is_empty() {
+            tracing::warn!(event = "signatures.rule_kept", set = %name, rules = %f.kept.join(","), "these switched-off YARA rules stay: other rules in the set use them");
+        }
+        if f.dropped == 0 {
+            let _ = std::fs::remove_file(&dst);
+            return Ok(Some(whole));
+        }
+        if f.rules == 0 {
+            let _ = std::fs::remove_file(&dst);
+            tracing::info!(event = "signatures.set_all_off", set = %name, "every rule of this set is switched off; it is left out");
+            return Ok(None);
+        }
+        install::private_dir(&out_dir).map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
+        crate::agent::client::write_atomic(&dst, &f.content, 0o600)
+            .map_err(|e| format!("cannot write {}: {e}", dst.display()))?;
+        Ok(Some(File {
+            name: whole.name,
+            sha256: format::sha256_hex(&f.content),
+            bytes: f.content.len() as u64,
+            src: dst,
+        }))
+    })
+    .await
+    .map_err(|_| "the filter task failed".to_owned())??;
+    if let Ok(mut c) = st.sigsets.filtered.lock() {
+        c.insert(s.id, (key, r.clone()));
+    }
+    Ok(r)
 }
 
 /// The installer for this server's clamd, when SIGNATURES_DIR is set.
@@ -484,6 +565,9 @@ async fn refresh_due(st: &AppState) {
 /// Download due sets and keep clamd in step, every few minutes and after each change.
 pub fn spawn(st: Arc<AppState>) {
     tokio::spawn(async move {
+        if let Some(dir) = &st.cfg.signatures_dir {
+            install::remove_legacy(dir);
+        }
         // Let clamd start first.
         tokio::time::sleep(Duration::from_secs(20)).await;
         loop {
@@ -536,6 +620,17 @@ pub async fn attribute(
         use std::io::BufRead;
         let mut found: HashMap<String, i64> = HashMap::new();
         for (id, kind, p) in files {
+            if kind == "yara" {
+                let Ok(text) = std::fs::read_to_string(&p) else {
+                    continue;
+                };
+                for n in format::names_in(&kind, &text) {
+                    if want.contains(&n) {
+                        found.entry(n).or_insert(id);
+                    }
+                }
+                continue;
+            }
             let Ok(f) = std::fs::File::open(&p) else {
                 continue;
             };
@@ -605,20 +700,112 @@ async fn file(
     let Some(f) = g.files.iter().find(|f| f.name == name) else {
         return (StatusCode::NOT_FOUND, "no such file").into_response();
     };
-    match tokio::fs::read(&f.src).await {
-        Ok(b) if format::sha256_hex(&b) == f.sha256 => {
-            tracing::info!(event = "signatures.agent_download", agent = %c.agent().name, file = %f.name, bytes = b.len(), "agent fetched an extra signature file");
+    // A new generation reaches every agent at once: serve a few, ask the rest to come back.
+    let Some(slot) = st.sigsets.download_slot() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [
+                (header::RETRY_AFTER, BUSY_RETRY_SECS.to_string()),
+                (header::CACHE_CONTROL, "no-store".to_owned()),
+            ],
+            "busy",
+        )
+            .into_response();
+    };
+    let (src, sha) = (f.src.clone(), f.sha256.clone());
+    // Hash the open file, then send that same file: a copy renamed into place meanwhile
+    // does not mix in. The file is read in pieces, never held whole.
+    let opened =
+        tokio::task::spawn_blocking(move || -> std::io::Result<Option<(std::fs::File, u64)>> {
+            use sha2::Digest;
+            use std::io::{Read, Seek};
+            let mut file = std::fs::File::open(&src)?;
+            let mut h = sha2::Sha256::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut n: u64 = 0;
+            loop {
+                let k = file.read(&mut buf)?;
+                if k == 0 {
+                    break;
+                }
+                h.update(&buf[..k]);
+                n += k as u64;
+            }
+            if format::hex(&h.finalize()) != sha {
+                return Ok(None);
+            }
+            file.rewind()?;
+            Ok(Some((file, n)))
+        })
+        .await;
+    match opened {
+        Ok(Ok(Some((file, n)))) => {
+            tracing::info!(event = "signatures.agent_download", agent = %c.agent().name, file = %f.name, bytes = n, "agent fetched an extra signature file");
             (
                 [
                     (header::CONTENT_TYPE, "application/octet-stream"),
                     (header::CACHE_CONTROL, "no-store"),
                 ],
-                b,
+                axum::body::Body::new(FileBody {
+                    file: tokio::fs::File::from_std(file),
+                    left: n,
+                    buf: vec![0u8; 64 * 1024],
+                    _slot: slot,
+                }),
             )
                 .into_response()
         }
         // Changed under us: the agent asks again after the next poll.
         _ => (StatusCode::CONFLICT, "changed").into_response(),
+    }
+}
+
+/// A file sent in pieces; holds its download slot until the last piece is out or the
+/// agent hangs up.
+struct FileBody {
+    file: tokio::fs::File,
+    left: u64,
+    buf: Vec<u8>,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl http_body::Body for FileBody {
+    type Data = axum::body::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        use std::task::Poll;
+        use tokio::io::AsyncRead;
+        let this = &mut *self;
+        if this.left == 0 {
+            return Poll::Ready(None);
+        }
+        let want = usize::try_from(this.left).map_or(this.buf.len(), |l| l.min(this.buf.len()));
+        let mut rb = tokio::io::ReadBuf::new(&mut this.buf[..want]);
+        match std::pin::Pin::new(&mut this.file).poll_read(cx, &mut rb) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
+            Poll::Ready(Ok(())) => {
+                let got = rb.filled();
+                if got.is_empty() {
+                    return Poll::Ready(Some(Err(std::io::ErrorKind::UnexpectedEof.into())));
+                }
+                this.left -= got.len() as u64;
+                let chunk = axum::body::Bytes::copy_from_slice(got);
+                Poll::Ready(Some(Ok(http_body::Frame::data(chunk))))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.left == 0
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(self.left)
     }
 }
 
@@ -655,7 +842,7 @@ mod tests {
         assert!(!valid_set_name("../etc"));
         assert!(!valid_set_name(&"a".repeat(65)));
         assert_eq!(set_of_file("palisade-set12.ndb"), Some(12));
-        assert_eq!(set_of_file("palisade-ignore.ign2"), None);
+        assert_eq!(set_of_file(install::LEGACY_IGNORE_FILE), None);
         for p in PRESETS {
             assert!(fetch::check_url(p.url).is_ok(), "{}", p.key);
             assert!(format::kind_from_name(p.url).is_some(), "{}", p.key);

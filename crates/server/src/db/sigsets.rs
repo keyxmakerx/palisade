@@ -1,4 +1,4 @@
-//! Extra signature sets, rules switched off locally (`.ign2`), and false-positive
+//! Extra signature sets, rules switched off locally, and false-positive
 //! marks on detections with the counts per rule.
 
 use sqlx::Row;

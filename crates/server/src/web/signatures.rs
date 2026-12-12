@@ -1,6 +1,6 @@
 //! Admin > Extra signatures: third-party and local signature sets for clamd
 //! (Sanesecurity, URLhaus, your own `.ndb` or YARA rules), their false-positive
-//! counts per set and per rule, and rules switched off with a local `.ign2`.
+//! counts per set and per rule, and rules switched off (left out of clamd's copy).
 //!
 //! Adding, turning on or off and removing a set, and switching a rule off or on
 //! again, need a fresh "Confirm it's you": each one changes what clamd detects.
@@ -691,8 +691,15 @@ async fn ignore(
         }
         let sets = st.db.list_sigsets().await.map_err(|_| "Service unavailable.".to_owned())?;
         let owner = sigsets::attribute(&st, &sets, std::slice::from_ref(&base)).await;
-        if owner.get(&base).copied().flatten().is_none() {
+        let Some(set_id) = owner.get(&base).copied().flatten() else {
             return Err("This rule is in none of the extra sets, so there is nothing to switch off.".to_owned());
+        };
+        // A YARA rule others refer to cannot leave the file without breaking it.
+        if let (Some(rule), Some(set)) = (base.strip_prefix("YARA."), sets.iter().find(|x| x.id == set_id)) {
+            let text = std::fs::read_to_string(sigsets::content_path(&st, set)).unwrap_or_default();
+            if format::yara_scan(&text).is_ok_and(|y| y.used.contains(rule)) {
+                return Err(format!("Other rules in {} use {base}, so it cannot be switched off alone. Switch the set off instead.", set.name));
+            }
         }
         let n = st.db.list_signature_ignores().await.map_err(|_| "Service unavailable.".to_owned())?;
         if n.len() >= sigsets::MAX_IGNORES {
@@ -709,7 +716,7 @@ async fn ignore(
         }
         st.sigsets.changed();
         audit(&st, &me, &info, "SIGNATURE_IGNORE", format!("{base}: {reason}")).await;
-        tracing::warn!(event = "signatures.rule_ignored", signature = %base, by = %me.username, "an extra signature rule was switched off with .ign2");
+        tracing::warn!(event = "signatures.rule_ignored", signature = %base, by = %me.username, "an extra signature rule was switched off; it is left out of the copy clamd gets");
         Ok(format!("{base} is off; clamd stops reporting it in a moment. The set itself is unchanged."))
     }
     .await;

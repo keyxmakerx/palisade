@@ -85,7 +85,7 @@ Operators and admins can mark a detection as a **False positive** in **Detection
 
 **Admin > Extra signatures** shows, for each set and each rule from an extra set: hits, false positives, the false-positive rate and the last hit. Extra-set detections are the ones clamd names `<rule>.UNOFFICIAL` or `YARA.<rule>`.
 
-**Disable this rule** switches one rule off without editing the set. Palisade lists it in its own `palisade-ignore.ign2` in clamd's folder. The set stays as downloaded, so the next update keeps the rule off. **Switch on again** takes it out. Only rules that are in one of your extra sets can be switched off here; official signatures cannot.
+**Disable this rule** switches one rule off without editing the set. Palisade leaves that rule out of the copy it writes into clamd's folder; the kept set stays as downloaded, so the next update keeps the rule off. **Switch on again** puts it back. Only rules that are in one of your extra sets can be switched off here, and only in those sets: an official signature with the same name keeps working. A YARA rule that other rules use cannot be switched off alone. A set with every rule off is left out. Palisade writes no `.ign2` (older versions did; it is removed on start).
 
 ## Agents
 
@@ -104,8 +104,8 @@ services:
 
 Then run `docker compose exec -u root clamav chmod g+w /var/lib/clamav` on that host once.
 
-- The agent hears about a change on its next poll. It downloads the files over its pinned connection to the server.
-- It checks each file again (name, size, SHA-256 and format), then installs them the same way as the server: marker, reload, roll back on failure.
+- The agent hears about a change on its next poll. After a random wait of up to a minute, so agents do not all come at once, it downloads the files over its pinned connection to the server. The server sends a few downloads at a time and asks the rest to come back (HTTP 503 with `Retry-After`); agents wait and try again.
+- It checks each file again (name, size, SHA-256 and format), then installs them the same way as the server: marker, reload, roll back on failure. It refuses any file that could switch signatures off (`.ign`, `.ign2`, `.fp`, `.sfp`), whatever the server sends. Its staged and last good copies stay in its own `DATA_DIR/signatures`, not in clamd's folder.
 - It reports what its clamd loaded. **Hosts** shows *loaded*, *not loaded* (with the reason) or *waiting* for each agent.
 - An agent without `AGENT_SIGNATURES_DIR` downloads and writes nothing. It shows as *not applied on this host*.
 - Relay-mode agents have no clamd; the server's clamd scans their files.

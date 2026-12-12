@@ -45,7 +45,7 @@
 </tbody></table></div>{% endif %}
 </section>
 <section class="card mt-3">
-<div class="card-head"><h2 class="card-title"><i class="fas fa-list-ol" aria-hidden="true"></i> {{ nav.t("Rules that matched") }}</h2><p class="card-sub">{{ nav.t("Detections by third-party and YARA rules. Switching a rule off writes it to a local ignore file (.ign2); the set itself is never edited.") }}</p></div>
+<div class="card-head"><h2 class="card-title"><i class="fas fa-list-ol" aria-hidden="true"></i> {{ nav.t("Rules that matched") }}</h2><p class="card-sub">{{ nav.t("Detections by third-party and YARA rules. Switching a rule off leaves it out of the copy clamd loads; the set itself is never edited.") }}</p></div>
 {% if rules.is_empty() %}<div class="card-body"><p class="text-muted mb-0">{{ nav.t("No detections by extra rules yet.") }}</p></div>
 {% else %}<div class="table-responsive"><table class="table table-sm align-middle ops-table">
 <thead><tr><th>{{ nav.t("Rule") }}</th><th>{{ nav.t("Set") }}</th><th class="text-end">{{ nav.t("Hits") }}</th><th class="text-end">{{ nav.t("False positives") }}</th><th class="text-end">{{ nav.t("FP rate") }}</th><th>{{ nav.t("Last") }}</th><th><span class="visually-hidden">{{ nav.t("Actions") }}</span></th></tr></thead>
@@ -62,7 +62,7 @@
 </tbody></table></div>{% endif %}
 </section>
 {% if !ignores.is_empty() %}<section class="card mt-3">
-<div class="card-head"><h2 class="card-title"><i class="fas fa-ban" aria-hidden="true"></i> {{ nav.t("Switched-off rules") }}</h2><p class="card-sub">{{ nav.t("Listed in palisade-ignore.ign2 next to the sets.") }}</p></div>
+<div class="card-head"><h2 class="card-title"><i class="fas fa-ban" aria-hidden="true"></i> {{ nav.t("Switched-off rules") }}</h2><p class="card-sub">{{ nav.t("Left out of the copies of the sets that clamd loads.") }}</p></div>
 <div class="table-responsive"><table class="table table-sm align-middle ops-table">
 <thead><tr><th>{{ nav.t("Rule") }}</th><th>{{ nav.t("Why") }}</th><th>{{ nav.t("By") }}</th><th>{{ nav.t("When") }}</th><th><span class="visually-hidden">{{ nav.t("Actions") }}</span></th></tr></thead>
 <tbody>
