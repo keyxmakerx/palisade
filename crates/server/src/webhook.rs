@@ -519,6 +519,12 @@ impl Target {
         Err(last)
     }
 
+    /// POST `body` to this destination's own URL once, with the same address checks
+    /// and pinning (audit forwarding over OTLP).
+    pub(crate) async fn post_json(&self, body: &serde_json::Value) -> Result<u16, String> {
+        self.post(self.url.clone(), body, 1).await
+    }
+
     /// One attempt, bounded by [`TEST_TIMEOUT`], for "Send test".
     async fn deliver_test(&self, e: &Event) -> Result<u16, String> {
         tokio::time::timeout(TEST_TIMEOUT, self.deliver(e, 1))

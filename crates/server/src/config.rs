@@ -28,6 +28,22 @@ pub enum Command {
     Agent(AgentArgs),
     /// Install the host-check and firewall units on the host mounted at --root; run once as root.
     HostSetup(HostSetup),
+    /// Check the audit log's hash chain in the database (DATABASE_URL or DATA_DIR).
+    Audit(AuditArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct AuditArgs {
+    #[command(subcommand)]
+    pub action: AuditAction,
+}
+
+#[derive(Debug, Clone, Copy, Subcommand)]
+pub enum AuditAction {
+    /// Verify the hash chain read-only; prints OK and the head, or the first broken row (exit 1).
+    Verify,
+    /// After a reported break: start verification again after the newest row (audited).
+    Reanchor,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -943,6 +959,22 @@ pub struct Config {
         global = true
     )]
     pub app_clamd_silent_days: u64,
+
+    /// Forward audit events to syslog (RFC 5424): udp://host:514, tcp://host:514 or tls://host:6514.
+    #[arg(long, env = "AUDIT_SYSLOG_URL", global = true)]
+    pub audit_syslog_url: Option<String>,
+
+    /// PEM CA certificate(s) for a tls:// syslog URL; when set, only these are trusted.
+    #[arg(long, env = "AUDIT_SYSLOG_CA_FILE", global = true)]
+    pub audit_syslog_ca_file: Option<std::path::PathBuf>,
+
+    /// Forward audit events as OTLP/HTTP JSON logs, e.g. https://collector:4318/v1/logs.
+    #[arg(long, env = "AUDIT_OTLP_URL", hide_env_values = true, global = true)]
+    pub audit_otlp_url: Option<String>,
+
+    /// File holding a bearer token sent to AUDIT_OTLP_URL.
+    #[arg(long, env = "AUDIT_OTLP_TOKEN_FILE", global = true)]
+    pub audit_otlp_token_file: Option<std::path::PathBuf>,
 }
 
 /// A comma-separated list of TCP/UDP ports; empty is an empty list.

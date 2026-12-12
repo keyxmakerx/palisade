@@ -52,7 +52,7 @@ Problems that do not stop Palisade are logged once at start as `config.warning`,
 | `WATCH_REALTIME` | `true` | Scan files in watched folders as soon as they are written |
 | `CANARY_FILES` | empty | Comma-separated decoy files; any access logs `canary.tripped` at ERROR, adds a `CANARY_TRIPPED` audit entry and calls the webhook |
 | `JOB_RETENTION_DAYS` | `90` | `0` keeps jobs forever |
-| `AUDIT_RETENTION_DAYS` | `365` | `0` keeps audit events forever |
+| `AUDIT_RETENTION_DAYS` | `365` | `0` keeps audit events forever; the hash chain stays verifiable ([Audit log](#audit-log)) |
 | `DETECTION_RETENTION_DAYS` | `365` | Jobs that found malware are kept at least this long; `0` keeps them forever |
 | `HIDE_VIRUSTOTAL_LINKS` | `false` | Hide the "Look up on VirusTotal" link next to a detection's SHA-256 (see below). Can also be switched under Admin > Settings, which applies at once |
 
@@ -115,7 +115,7 @@ Destinations: a plain `https://…` URL gets the JSON event, and Discord webhook
 Destinations can also be added in **Admin > Integrations** (up to 5): pick the kind, paste the URL, optionally a bearer token (JSON, ntfy, Gotify), and choose what each one gets (detections, clean scans, intrusion signals, service health; new kinds of alerts count as service health). The URL and token are stored encrypted with `SECRET_KEY_FILE` and never shown again. Changes apply at once, without a restart. Each destination has a **Send test** button that sends one marked test message and shows the answer (HTTP status or error), at most 5 a minute. Adding, changing or removing one needs "Confirm it's you" and is audited without the URL or token.
 
 Precedence: if `WEBHOOK_URL` or `WEBHOOK_URL_FILE` is set, only those destinations are used. They show as "set by environment" and cannot be edited in the UI, and destinations added in the UI are kept but not used (and cannot be added or edited) until the variable is removed. `WEBHOOK_EVENTS` applies to environment destinations. `WEBHOOK_IGNORE_SIGNATURES`, `WEBHOOK_ALLOWED_CIDRS` and `WEBHOOK_ALLOW_PRIVATE` apply to all of them. The address checks run when a destination is saved and again on every send.
-Health alerts go to the same destinations when a state changes: `health.clamd_down` / `health.clamd_up`, `health.signatures_stale` / `health.signatures_fresh`, `health.agent_offline` / `health.agent_online`, `health.agent_version_mismatch` / `health.agent_version_ok`, and `eicar.control_failed` / `health.eicar_passing`.
+Health alerts go to the same destinations when a state changes: `health.clamd_down` / `health.clamd_up`, `health.signatures_stale` / `health.signatures_fresh`, `health.agent_offline` / `health.agent_online`, `health.agent_version_mismatch` / `health.agent_version_ok`, `health.audit_chain_broken` / `health.audit_chain_ok`, and `eicar.control_failed` / `health.eicar_passing`.
 - A problem alerts once it has lasted `HEALTH_ALERT_DELAY_SECS`. Its recovery alerts at once. The same state never alerts twice, also not after a restart.
 - An EICAR failure alerts on the first failed run for that host, not on every run.
 - While clamd is down, failed scans on it are held back (down means the 30 s check saw it fail, or the scan runner paused the endpoint): one `health.clamd_down` says how many jobs wait, and the recovery says how many failure alerts were held.
@@ -129,7 +129,8 @@ Turn it on in **Admin > Integrations > Weekly digest** (off by default) and pick
 - agents that are offline, never connected, refused or on another version;
 - signature age per clamd endpoint and agent;
 - protection checks that fail or need a look, failed jobs by reason;
-- schedules that did not start when expected (an hour late or more), and health changes.
+- schedules that did not start when expected (an hour late or more), and health changes;
+- the audit log's chain head and whether it verifies, so each digest is an off-box record of the log's history.
 
 It holds counts, host, schedule and signature names and check reasons. It holds no file paths, file contents, URLs or tokens. **Send a digest now** sends one at once to see it; it does not change the schedule. Each digest is sent at most once: the time it was due is claimed in the database first, so servers that share one database send it once, and a restart never sends it again. After downtime, one catch-up digest goes out at start, however many weeks were missed. A changed schedule starts from its next time. A digest whose send was cut off by a crash is not sent again. Health changes are kept 90 days for the digest and the dashboard.
 
@@ -232,6 +233,21 @@ Each app also has its own largest file (never above `CLAMD_MAX_STREAM_MB`), requ
 ## Metrics
 
 `METRICS_TOKEN(_FILE)` (16+ characters) enables `/metrics` and `/actuator/prometheus`, read with `Authorization: Bearer <token>`. Without a token both return 404. See `dashboards/prometheus.yml.example`. `docker-compose.full.yml` generates the token into the `palisade-secrets` volume; mount that volume into Prometheus and use the file as its `bearer_token_file`.
+
+## Audit log
+
+Every audit event is chained to the one before it with SHA-256 and checked daily; a break raises `health.audit_chain_broken` (see [SECURITY.md](SECURITY.md#tamper-evident-audit-log)). Forwarding sends each event, with its hash, to a log server as it is written:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `AUDIT_SYSLOG_URL` | unset | Syslog (RFC 5424, facility authpriv): `udp://host:514`, `tcp://host:514` or `tls://host:6514` |
+| `AUDIT_SYSLOG_CA_FILE` | unset | PEM CA for `tls://`; when set, only this CA is trusted, else the public roots |
+| `AUDIT_OTLP_URL` | unset | OTLP/HTTP collector, e.g. `https://otel:4318` (`/v1/logs` is added to a bare address); JSON encoding |
+| `AUDIT_OTLP_TOKEN_FILE` | unset | File holding a bearer token for the collector |
+
+They are set in the environment only. A bad value stops the start with the variable's name. OTLP goes through the alert address checks: a collector on a private address needs `WEBHOOK_ALLOWED_CIDRS` (or `WEBHOOK_ALLOW_PRIVATE`). Each destination queues up to 1,000 events; when it is full, new events are not forwarded (they stay in the database) and `clamav_audit_forward_dropped_total{sink,reason}` counts them. Sending retries 6 times with backoff, then drops the batch. Forwarding never slows a request down. **Admin > Audit log** shows what was sent, waiting and dropped.
+
+Syslog messages carry `id`, `seq`, `action`, `outcome`, `hash` and `prev` as structured data (`palisade@32473`) and the whole row as JSON. TCP and TLS use octet counting (RFC 6587). After each verification and each retention checkpoint, an `audit-head` or `audit-checkpoint` message carries the chain head. OTLP log records carry the same fields as `audit.*` attributes. Metrics: `clamav_audit_forward_sent_total`, `clamav_audit_forward_queued`, `clamav_audit_chain_ok` (1 intact, 0 broken, -1 not checked yet).
 
 ## OIDC single sign-on
 

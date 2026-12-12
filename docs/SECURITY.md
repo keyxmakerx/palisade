@@ -150,6 +150,26 @@ With `APP_CLAMD_LISTEN` set, Palisade speaks the clamd protocol to apps such as 
 - An API token narrowed to some roots always gets the generic answer for a missing path.
 - Job reasons are fixed texts chosen by code ("clamd refused the connection", "clamd can't see this path"); clamd's raw reply is never stored as the reason.
 
+## Tamper-evident audit log
+
+Every audit event (sign-ins, setting changes, scans, host actions) is chained to the one before it, so a row changed, removed or reordered in the database is found.
+
+- Each row stores its sequence number, the previous row's hash and its own: SHA-256 over the previous hash and every field of the row (time, user, action, outcome, details, job, transport, endpoint, address, user agent), each length-prefixed so no two rows encode alike. The exact encoding is in `crates/server/src/db/audit.rs` (`ChainedRow::expected_hash`).
+- Plain SHA-256, not a keyed HMAC: anyone with a copy of the database can check it without `secret.key` (which also opens the 2FA seeds and alert tokens), and events written while the key is missing, or after `SEALED_KEY_RESET`, still chain. The cost: someone who can write to the database could rebuild a consistent chain. The off-box copies below catch that: a rebuilt chain cannot match hashes that were already sent elsewhere.
+- Each insert holds the lock on the chain head row while it links and stores the event, so servers sharing one PostgreSQL or MySQL database never fork the chain. A unique index on the sequence number backs that up. If an event cannot be chained, it is still stored, unchained, and logged (`audit.unchained`); verification then reports it.
+- Events from before this version (migration 0012) stay exactly as they were. They count as "older events not covered"; the chain starts after them.
+- Retention (`AUDIT_RETENTION_DAYS`) deletes only the oldest events, and only after checking them. The last deleted event's sequence and hash become the checkpoint verification starts from; it is logged (`audit.checkpoint`) and forwarded. A broken event and everything after it are never deleted.
+- Palisade verifies the chain two minutes after start and then daily, and when an admin presses **Verify audit log** in **Admin > Audit log** or calls `GET /api/v1/audit/verify` (`audit:read`); both are audited (`AUDIT_VERIFY`). A break logs `audit.chain_broken`, names the first broken row, raises the health alert `health.audit_chain_broken` and sets `clamav_audit_chain_ok` to 0.
+- External anchors: with `AUDIT_SYSLOG_URL` or `AUDIT_OTLP_URL` every event leaves the host with its hash as it is written, and the chain head follows each verification. The weekly digest carries the chain head too. Forwarded events hold the same fields as the database row and no secrets. OTLP uses the alert address checks; `tls://` syslog can trust only the CA in `AUDIT_SYSLOG_CA_FILE`. `udp://` and `tcp://` syslog are unencrypted: use them on a private network only.
+
+### Verify offline
+
+1. On the server: `docker compose exec palisade /app/palisade audit verify` (or `palisade audit verify` with the same `DATABASE_URL` or `DATA_DIR`). It only reads; SQLite is opened read-only. It prints `OK` and the chain head, or `BROKEN at row N` with the reason and exits 1.
+2. Elsewhere: restore a copy of the database from a backup (SQLite: `palisade.db` from the `DATA_DIR` backup), then run `DATABASE_URL=sqlite:///path/to/palisade.db palisade audit verify` on any machine. No key is needed.
+3. Compare the printed head with your off-box copy: the newest `audit-head` message in syslog or OTLP, or the latest digest. At the same sequence number the hash must be the same. Forwarded events can also be checked one by one: recompute each hash from the JSON and check that `prev` is the hash before it.
+
+After a reported break, keep the output and compare the rows with a forwarded copy or a backup. `palisade audit reanchor` then accepts the log as it is: older rows stay but are no longer verified, verification starts after the newest row, and the step is audited (`AUDIT_REANCHOR`). Press **Verify audit log** afterwards to clear the alert. Upgrade every server that shares a database together: an older server still running writes unchained events, which verification reports.
+
 ## Sealed secrets and the secret key
 
 - Secrets Palisade must read back (TOTP seeds, alert destination URLs and tokens) are sealed with AES-256-GCM. The key is `DATA_DIR/secret.key` or the file in `SECRET_KEY_FILE` (a Docker secret works), mode 600. A stolen database alone reveals none of them.

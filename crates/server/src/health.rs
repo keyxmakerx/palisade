@@ -1308,6 +1308,7 @@ fn events_for(key: &str) -> (&'static str, &'static str) {
         "signatures" | "agent_signatures" => ("health.signatures_stale", "health.signatures_fresh"),
         "agent" => ("health.agent_offline", "health.agent_online"),
         "agent_version" => ("health.agent_version_mismatch", "health.agent_version_ok"),
+        "audit_chain" => ("health.audit_chain_broken", "health.audit_chain_ok"),
         _ => ("eicar.control_failed", "health.eicar_passing"),
     }
 }
@@ -1315,7 +1316,7 @@ fn events_for(key: &str) -> (&'static str, &'static str) {
 /// True for the problem half of a health event.
 pub fn is_problem(event: &str) -> bool {
     event == "eicar.control_failed"
-        || ["_down", "_stale", "_offline", "_mismatch"]
+        || ["_down", "_stale", "_offline", "_mismatch", "_broken"]
             .iter()
             .any(|s| event.ends_with(s))
 }
@@ -1337,6 +1338,8 @@ pub fn title_of(event: &str, s: &str) -> String {
         "health.agent_version_mismatch" => format!("Agent {s} refused: version mismatch"),
         "health.agent_version_ok" => format!("Agent {s} connects again"),
         "health.eicar_passing" => format!("EICAR check passes again on {s}"),
+        "health.audit_chain_broken" => "Audit log hash chain broken: possible tampering".to_owned(),
+        "health.audit_chain_ok" => "Audit log hash chain verifies again".to_owned(),
         "eicar.control_failed" => format!("EICAR check failed on {s}"),
         other => other.to_owned(),
     }
@@ -1566,6 +1569,9 @@ pub async fn observe(st: &AppState, now: i64) -> Option<Observed> {
             recovery: format!("Agent {} connects again.", a.name),
         });
     }
+    let audit = crate::auditlog::health_observation(st);
+    o.known.insert(audit.key.clone());
+    o.items.push(audit);
     Some(o)
 }
 
@@ -2216,6 +2222,12 @@ mod tests {
             "health.signatures_fresh"
         );
         assert_eq!(events_for("eicar:agent:1").1, "health.eicar_passing");
+        assert_eq!(
+            events_for("audit_chain"),
+            ("health.audit_chain_broken", "health.audit_chain_ok")
+        );
+        assert!(is_problem("health.audit_chain_broken"));
+        assert!(!is_problem("health.audit_chain_ok"));
         let e = health_event("health.agent_offline", "nas", "x");
         assert_eq!(title(&e), "Agent nas offline");
         assert!(e.is_alert());

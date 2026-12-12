@@ -288,6 +288,14 @@ paths:
       responses:
         '200': {description: Sanitized audit events; no IP addresses or details}
         '403': {description: Insufficient privilege}
+  /audit/verify:
+    get:
+      tags: [Administration]
+      summary: Admin role OR audit:read token; verify the audit log hash chain now (read-only, audited)
+      responses:
+        '200': {description: "ok, checked, unchecked, firstBrokenId, reason, headSeq, headHash, checkedAt"}
+        '403': {description: Insufficient privilege}
+        '409': {description: A verification is already running}
   /tokens:
     get:
       tags: [Administration]

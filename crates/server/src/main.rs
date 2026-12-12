@@ -52,6 +52,10 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::Audit(a) => {
+            logging::init(&cli.config);
+            palisade::auditlog::cli(&cli.config, a.action).await
+        }
         Command::Serve => {
             logging::init(&cli.config);
             match app::serve(cli.config).await {

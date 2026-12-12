@@ -77,6 +77,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/v1/schedules/{id}/run", post(agents::run_schedule))
         .route("/api/v1/scans/paths", post(scan_path))
         .route("/api/v1/audit", get(audit))
+        .route("/api/v1/audit/verify", get(audit_verify))
         .route("/api/v1/tokens", get(list_tokens).post(create_token))
         .route("/api/v1/tokens/{id}", delete(revoke_token))
         .route("/api/v1/openapi.yaml", get(openapi))
@@ -1107,6 +1108,48 @@ async fn audit(
         }
         Err(_) => unavailable(),
     }
+}
+
+/// Verify the audit log's hash chain now. Read-only; one check at a time per instance.
+async fn audit_verify(State(st): State<Arc<AppState>>, p: Principal) -> Response {
+    if let Err(r) = p.require("audit:read") {
+        return r;
+    }
+    let v = match crate::auditlog::verify_now(&st).await {
+        None => {
+            return err(
+                StatusCode::CONFLICT,
+                "busy",
+                "A verification is already running; try again shortly.",
+            );
+        }
+        Some(Err(_)) => return unavailable(),
+        Some(Ok(v)) => v,
+    };
+    st.db
+        .audit(AuditEntry {
+            username: Some(p.name()),
+            action: "AUDIT_VERIFY",
+            outcome: if v.ok { "OK" } else { "ALERT" },
+            details: Some(match v.first_broken {
+                Some(id) if !v.ok => format!("broken at row {id}"),
+                _ if !v.ok => "broken".to_owned(),
+                _ => format!("{} chained event(s) verified", v.checked),
+            }),
+            transport: Some(p.transport()),
+            ip: Some(p.ip.to_string()),
+            user_agent: p.user_agent.clone(),
+            ..Default::default()
+        })
+        .await;
+    ok(
+        StatusCode::OK,
+        json!({
+            "ok": v.ok, "checked": v.checked, "unchecked": v.unchecked,
+            "firstBrokenId": v.first_broken, "reason": v.reason,
+            "headSeq": v.head_seq, "headHash": v.head_hash, "checkedAt": rfc3339(v.at),
+        }),
+    )
 }
 
 // ---- tokens (admin browser session only) ----

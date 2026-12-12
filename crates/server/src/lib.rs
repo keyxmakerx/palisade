@@ -10,6 +10,7 @@ pub mod agent;
 pub mod api;
 pub mod app;
 pub mod appscan;
+pub mod auditlog;
 pub mod auth;
 pub mod canary;
 pub mod cancel;

@@ -271,6 +271,40 @@ pub struct HealthChanges {
     pub latest: Vec<Change>,
 }
 
+/// The audit chain head when the digest was built.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditChain {
+    pub seq: i64,
+    pub hash: String,
+    /// ok or broken (verified just now or at the last daily check), or unknown.
+    pub status: &'static str,
+    pub first_broken: Option<i64>,
+}
+
+/// Verify the chain (or take the last result while one runs) and give its head.
+async fn audit_chain(st: &AppState) -> Option<AuditChain> {
+    let v = match crate::auditlog::verify_now(st).await {
+        Some(Ok(v)) => Some(v),
+        _ => st.audit.last(),
+    };
+    if let Some(v) = v.filter(|v| !v.head_hash.is_empty()) {
+        return Some(AuditChain {
+            seq: v.head_seq,
+            hash: v.head_hash,
+            status: if v.ok { "ok" } else { "broken" },
+            first_broken: v.first_broken,
+        });
+    }
+    let (seq, hash) = st.db.audit_chain_head().await.ok().flatten()?;
+    Some(AuditChain {
+        seq,
+        hash,
+        status: "unknown",
+        first_broken: None,
+    })
+}
+
 /// One digest. Serialized as is for JSON destinations.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -293,6 +327,9 @@ pub struct Digest {
     /// Enabled schedules whose last expected run in the period did not start.
     pub missed_schedules: Vec<Missed>,
     pub health_changes: HealthChanges,
+    /// The audit log's hash-chain head, so the message is an off-box anchor of its history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_chain: Option<AuditChain>,
     /// The same digest as plain text.
     pub text: String,
     #[serde(skip)]
@@ -525,6 +562,7 @@ pub async fn build(st: &AppState, settings: &Settings, end: i64, trigger: &'stat
         },
         missed_schedules: missed,
         health_changes,
+        audit_chain: audit_chain(st).await,
         text: String::new(),
         zone: Some(settings.zone.clone()),
         start_ms: start,
@@ -704,6 +742,19 @@ pub fn text(d: &Digest) -> String {
         for c in h.latest.iter().take(5) {
             l.push(format!("- {} {}", at(&c.at), clean(&c.title)));
         }
+    }
+    if let Some(a) = &d.audit_chain {
+        let state = match (a.status, a.first_broken) {
+            ("ok", _) => "verified".to_owned(),
+            ("broken", Some(id)) => format!("BROKEN at row {id}"),
+            ("broken", None) => "BROKEN".to_owned(),
+            _ => "not verified yet".to_owned(),
+        };
+        l.push(format!(
+            "Audit log: {state}; chain head {} `{}`",
+            a.seq,
+            clean(&a.hash)
+        ));
     }
     l.join("\n")
 }
@@ -1045,6 +1096,7 @@ mod tests {
             failed_jobs: FailedJobs::default(),
             missed_schedules: Vec::new(),
             health_changes: HealthChanges::default(),
+            audit_chain: None,
             text: String::new(),
             zone: None,
             start_ms: 0,
@@ -1090,5 +1142,32 @@ mod tests {
             "{t}"
         );
         assert!(!t.contains("Last scheduled run"), "{t}");
+    }
+
+    #[test]
+    fn the_audit_chain_head_is_in_text_and_json() {
+        let mut d = sample();
+        d.text = text(&d);
+        assert!(!d.text.contains("Audit log"));
+        assert!(summary(&d).json.get("auditChain").is_none());
+        d.audit_chain = Some(AuditChain {
+            seq: 42,
+            hash: "ab".repeat(32),
+            status: "broken",
+            first_broken: Some(7),
+        });
+        d.text = text(&d);
+        assert!(
+            d.text.ends_with(&format!(
+                "Audit log: BROKEN at row 7; chain head 42 `{}`",
+                "ab".repeat(32)
+            )),
+            "{}",
+            d.text
+        );
+        let j = summary(&d).json;
+        assert_eq!(j["auditChain"]["seq"], 42);
+        assert_eq!(j["auditChain"]["status"], "broken");
+        assert_eq!(j["auditChain"]["firstBroken"], 7);
     }
 }

@@ -47,6 +47,7 @@ flowchart LR
 | `healthcheck` | Probes `/healthz` for the container `HEALTHCHECK` (the image has no curl) |
 | `reset-admin` | Writes a new admin password to a file and prints only its path |
 | `host-setup` | Run once as root with the host's `/` mounted; installs the fixed systemd units and polkit rule for managed checks and the firewall |
+| `audit verify`, `audit reanchor` | Checks the audit log's hash chain in the database (read-only), or accepts a reported break |
 
 Every option is a flag or an environment variable (`crates/server/src/config.rs`, clap with `env`). Secrets also take a `*_FILE` form.
 
@@ -144,7 +145,7 @@ These read what the host already produces and feed the Timeline, Coverage page a
 - **Webhooks** (`webhook.rs`) go to up to five destinations (JSON, Discord, Slack or Mattermost, ntfy, Gotify). Each request is pinned to an address that passed the SSRF policy, follows no redirects, and is tried up to three times.
 - **Weekly digest** (`digest.rs`): a summary of the last 7 days through the same destinations. The send is claimed in the database first, so it goes out once across restarts and instances.
 - **Metrics** (`metrics.rs`): `/metrics` behind a bearer token, with the original Java metric names so existing dashboards keep working, plus per-agent gauges. clamd is sampled in the background, never per scrape.
-- **Audit log**: every sign-in, setting change, scan, cancel and host action, with retention.
+- **Audit log**: every sign-in, setting change, scan, cancel and host action, with retention. Rows are hash-chained and verified daily; `auditlog.rs` forwards them to syslog or OTLP ([SECURITY.md](SECURITY.md#tamper-evident-audit-log)).
 
 ## Data
 
