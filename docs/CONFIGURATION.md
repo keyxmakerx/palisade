@@ -252,9 +252,9 @@ cargo test                 # SQLite; set TEST_DATABASE_URLS to also test other d
 docker build -t palisade .
 ```
 
-CI builds and tests on every push, checks dependencies with `cargo deny`, runs CodeQL and Trivy, starts the image once, and publishes `ghcr.io/keyxmakerx/palisade:latest` (amd64 and arm64) plus a short commit tag for rollback.
+CI builds and tests on every push, checks dependencies with `cargo deny`, runs CodeQL and Trivy, starts the image once, and publishes `ghcr.io/keyxmakerx/palisade:edge` from `main` (amd64 and arm64) plus a short commit tag for rollback.
 
-Releases: set `version` in `Cargo.toml`, merge, then push a tag `vX.Y.Z` on that commit. CI checks the tag matches, publishes `:X.Y.Z` and `:X.Y`, and creates the GitHub release that the dashboard's update notice looks for. Compose files stay on `:latest`.
+Releases: set `version` in `Cargo.toml`, merge, then push a tag `vX.Y.Z` on that commit. CI checks the tag matches, publishes `:X.Y.Z`, `:X.Y` and `:latest`, and creates the GitHub release that the dashboard's update notice looks for. Compose files stay on `:latest`, which moves only on a release, so a migration merged to `main` never reaches them early. Use `:edge` to follow `main`.
 
 Binaries: CI cross-compiles static musl binaries with `cargo zigbuild` for `x86_64`, `aarch64` and `armv7l`, checks they need no libraries, and starts each one over HTTPS (the ARM ones under qemu-user). The `amd64` and `arm64` images copy these same files (checked against their `.sha256`), so nothing is emulated during the build; `docker build .` still compiles from source for the local platform. Releases carry `palisade-x86_64`, `palisade-aarch64`, `palisade-armv7l` and their `.sha256` files; every other run keeps them as build artifacts. To build one yourself: `pip install ziglang cargo-zigbuild`, `rustup target add aarch64-unknown-linux-musl`, then `cargo zigbuild --release --target aarch64-unknown-linux-musl -p palisade`.
 
