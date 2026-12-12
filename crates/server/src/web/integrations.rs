@@ -673,6 +673,10 @@ async fn save_digest(
         Ok(x) => x,
         Err(r) => return r,
     };
+    // Same step-up as the destinations the digest goes to.
+    if !super::mfa::is_confirmed(&st, &s) {
+        return super::ux::back(&s, PAGE, Some(CONFIRM_FIRST.into()), None);
+    }
     let Ok(old) = st.db.digest_settings().await else {
         return super::error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
     };

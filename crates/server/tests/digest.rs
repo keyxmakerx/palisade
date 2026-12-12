@@ -757,6 +757,35 @@ async fn settings_card_saves_respects_env_locks_and_sends_now() {
         "{html}"
     );
 
+    // Saving needs a fresh "Confirm it's you", like the destinations it goes to.
+    assert!(html.contains("changing alert destinations or the weekly digest"));
+    let r = post(
+        &app,
+        "/admin/integrations/digest",
+        &format!("_csrf={csrf}&enabled=1&day=5&hour=20&zone=Asia%2FTokyo"),
+        &c,
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    assert!(!st.db.digest_settings().await.expect("row").enabled);
+    let (_, html) = get(&app, "/admin/integrations", &c).await;
+    assert!(html.contains("Confirm it&#39;s you first"), "{html}");
+    let pw_enc: String = pw()
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    let r = post(
+        &app,
+        "/account/confirm",
+        &format!("_csrf={csrf}&next=/admin/integrations&proof={pw_enc}"),
+        &c,
+    )
+    .await;
+    assert_eq!(r.headers()[header::LOCATION], "/admin/integrations");
+
     // Save: on, Friday, hour 20 (ignored: DIGEST_HOUR wins), Asia/Tokyo.
     let r = post(
         &app,

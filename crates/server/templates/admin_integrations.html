@@ -5,7 +5,7 @@
 <p class="page-sub">{{ nav.t("Where alerts go, and how Prometheus and Grafana read Palisade's metrics.") }}</p></div>
 {% if self.any() %}<div class="page-actions"><form method="post" action="/admin/integrations/webhook/test"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-primary" type="submit"><i class="fas fa-paper-plane" aria-hidden="true"></i> {{ nav.t("Send test message") }}</button></form></div>{% endif %}</div>
 {% if env_set && !ui.is_empty() %}<div class="callout callout-warn mt-3" role="status"><i class="fas fa-lock callout-icon" aria-hidden="true"></i><div class="callout-body"><code>WEBHOOK_URL</code> {{ nav.t("is set in the environment, so the destinations added here are not used. Remove it to use them.") }}</div></div>{% endif %}
-{% if !env_set || !ui.is_empty() %}{% include "_confirm.html" %}{% endif %}
+{% include "_confirm.html" %}
 {% if !env_set %}<details class="card add-panel mt-3" id="add-alert"{% if !self.any() || nav.error.is_some() %} open{% endif %}>
 <summary class="card-head"><h2 class="card-title"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Add alert destination") }}</h2><span class="card-sub">{{ nav.t("Webhook, Discord, Slack, Mattermost, ntfy or Gotify; up to") }} {{ max }}.</span><i class="fas fa-chevron-down add-panel-chevron" aria-hidden="true"></i></summary>
 <div class="card-body">
