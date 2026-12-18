@@ -328,7 +328,7 @@ pub fn parse(raw: &str) -> Snapshot {
         if f.len() >= 3 {
             snap.status = Some(ApplyStatus {
                 state: crate::agent::proto::clean(f[0], 16),
-                at: f[1].parse::<i64>().unwrap_or(0) * 1000,
+                at: f[1].parse::<i64>().unwrap_or(0).saturating_mul(1000),
                 hash: crate::agent::proto::clean(f[2], 64),
                 via: f
                     .get(3)
@@ -961,6 +961,13 @@ rolled_back 1763100000 abc123
             (st.state.as_str(), st.at),
             ("rolled_back", 1_763_100_000_000)
         );
+    }
+
+    #[test]
+    fn a_huge_status_time_does_not_overflow() {
+        // Found by the firewall_snapshot fuzz target.
+        let s = parse("### status\napplied 99999999999999999 abc nft\n");
+        assert_eq!(s.status.expect("status").at, i64::MAX);
     }
 
     #[test]

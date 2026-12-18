@@ -1,0 +1,42 @@
+# cargo-fuzz targets for the text Palisade parses from outside or writes for root; see README.md.
+[package]
+name = "palisade-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "LGPL-2.1-or-later"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+regex = "1"
+clamd = { path = "../crates/clamd" }
+palisade = { path = "../crates/server" }
+
+# Its own workspace, so the main build and `cargo test` never need nightly.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "clamd_reply"
+path = "fuzz_targets/clamd_reply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "firewall_plan"
+path = "fuzz_targets/firewall_plan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "firewall_snapshot"
+path = "fuzz_targets/firewall_snapshot.rs"
+test = false
+doc = false
+bench = false

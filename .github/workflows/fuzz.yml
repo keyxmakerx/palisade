@@ -1,0 +1,40 @@
+name: fuzz
+# The clamd reply parser and the firewall plan/snapshot code, a few minutes per target; see fuzz/README.md.
+on:
+  pull_request:
+  schedule:
+    - cron: '41 3 * * 2'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [clamd_reply, firewall_plan, firewall_snapshot]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: nightly
+      - run: cargo install --locked cargo-fuzz --version 0.13.2
+      - name: Fuzz ${{ matrix.target }}  # longer on the weekly run
+        env:
+          SECS: ${{ github.event_name == 'schedule' && '1800' || '240' }}
+        run: cargo +nightly fuzz run "${{ matrix.target }}" -- -max_total_time="$SECS"
+      - if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/
+          retention-days: 30

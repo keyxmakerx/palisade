@@ -1,0 +1,30 @@
+name: semgrep
+# A second, non-Claude static review: Semgrep's community rules, results in Security > Code scanning.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '23 4 * * 3'
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    container:
+      image: semgrep/semgrep:latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Scan  # findings are reported, not fatal, until the first baseline is triaged
+        run: semgrep scan --config p/rust --config p/secrets --config p/github-actions --config p/dockerfile --metrics off --sarif --output semgrep.sarif .
+      - uses: github/codeql-action/upload-sarif@9418214df1f2c4b8128c770156c409013b07d6b9 # v3
+        if: always()
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
