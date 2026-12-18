@@ -174,7 +174,7 @@ pub fn hash(body: &str) -> String {
 pub fn owner(family: &str, table: &str, chains: &[String]) -> &'static str {
     let any = |p: &str| chains.iter().any(|c| c.starts_with(p));
     match (family, table) {
-        ("inet", "palisade") => "palisade",
+        ("inet", "palisade" | "palisade_ban") => "palisade",
         (_, t) if t.starts_with("crowdsec") => "CrowdSec",
         (_, "firewalld") => "firewalld",
         _ if any("CROWDSEC") => "CrowdSec",
@@ -461,6 +461,48 @@ pub fn confirm(dir: &Path, hash: &str) {
     if std::fs::write(&tmp, hash).is_ok() {
         let _ = std::fs::rename(&tmp, dir.join("confirm"));
     }
+}
+
+/// Drop every packet from `ip` for `secs` through Palisade's own timed set,
+/// `inet palisade_ban`, which the ban unit adds next to (never inside) the plan's table.
+pub async fn ban(dir: &Path, ip: IpAddr, secs: u32) -> Result<(), crate::hostchecks::RunError> {
+    let fail = |message: String| crate::hostchecks::RunError {
+        code: crate::hostchecks::FAILED,
+        message,
+    };
+    let ip = ip.to_canonical();
+    if !(60..=7 * 86_400).contains(&secs) {
+        return Err(fail("a ban lasts one minute to seven days".into()));
+    }
+    let line = ban_line(ip, secs);
+    let tmp = dir.join(".ban.tmp");
+    let io = |e: std::io::Error| fail(format!("cannot write the ban to {}: {e}", dir.display()));
+    std::fs::write(&tmp, &line).map_err(io)?;
+    let _ = std::fs::remove_file(dir.join("ban-status"));
+    std::fs::rename(&tmp, dir.join("ban")).map_err(io)?;
+    crate::hostchecks::run(unit("firewall.ban")).await?;
+    let want = ip.to_string();
+    for _ in 0..40 {
+        if let Ok(s) = std::fs::read_to_string(dir.join("ban-status")) {
+            let f: Vec<&str> = s.split_whitespace().collect();
+            return match f.as_slice() {
+                ["ok", _, a, ..] if *a == want => Ok(()),
+                _ => Err(fail(format!(
+                    "the ban unit said: {}",
+                    s.lines().next().unwrap_or_default()
+                ))),
+            };
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Err(fail("the ban unit did not answer within 10 seconds".into()))
+}
+
+/// What the ban unit reads: family, canonical address, seconds.
+pub fn ban_line(ip: IpAddr, secs: u32) -> String {
+    let ip = ip.to_canonical();
+    let fam = if ip.is_ipv4() { "ip" } else { "ip6" };
+    format!("{fam} {ip} {secs}\n")
 }
 
 pub async fn remove() -> Result<(), crate::hostchecks::RunError> {
@@ -1152,6 +1194,23 @@ udp UNCONN 0 0 0.0.0.0:68 0.0.0.0:* users:((\"systemd\",pid=1,fd=9))\n",
                 docker: false
             }])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn ban_lines_are_canonical_and_owned_by_palisade() {
+        let ip = |s: &str| s.parse::<IpAddr>().expect("ip");
+        assert_eq!(ban_line(ip("203.0.113.7"), 14400), "ip 203.0.113.7 14400\n");
+        assert_eq!(
+            ban_line(ip("::ffff:203.0.113.7"), 60),
+            "ip 203.0.113.7 60\n"
+        );
+        assert_eq!(ban_line(ip("2001:DB8::1"), 600), "ip6 2001:db8::1 600\n");
+        assert_eq!(owner("inet", "palisade_ban", &[]), "palisade");
+        // The ban unit's own pattern, kept in step with ban_line.
+        let script = include_str!("../../../examples/host-checks/firewall-ban");
+        assert!(
+            script.contains("(ip [0-9]{1,3}(\\.[0-9]{1,3}){3}|ip6 [0-9a-f:]{2,39}) [0-9]{2,6}")
         );
     }
 

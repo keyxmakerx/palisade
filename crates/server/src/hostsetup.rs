@@ -25,7 +25,7 @@ macro_rules! ex {
     };
 }
 
-const SCRIPTS: [(&str, &str); 11] = [
+const SCRIPTS: [(&str, &str); 12] = [
     ex!("mirror-facts"),
     ex!("drift-check"),
     ex!("aide-check"),
@@ -37,9 +37,10 @@ const SCRIPTS: [(&str, &str); 11] = [
     ex!("firewall-snapshot"),
     ex!("firewall-apply"),
     ex!("firewall-remove"),
+    ex!("firewall-ban"),
 ];
 
-const UNIT_FILES: [(&str, &str); 15] = [
+const UNIT_FILES: [(&str, &str); 16] = [
     ex!("palisade-mirror-facts.service"),
     ex!("palisade-drift-check.service"),
     ex!("palisade-drift-check.timer"),
@@ -55,6 +56,7 @@ const UNIT_FILES: [(&str, &str); 15] = [
     ex!("palisade-firewall-snapshot.service"),
     ex!("palisade-firewall-apply.service"),
     ex!("palisade-firewall-remove.service"),
+    ex!("palisade-firewall-ban.service"),
 ];
 
 const RULES: &str = include_str!("../../../examples/host-checks/50-palisade-host-checks.rules");

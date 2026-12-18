@@ -669,3 +669,225 @@ async fn bad_lapi_urls_are_refused() {
     let cli = Cli::parse_from(["palisade", "--crowdsec-lapi-url", "http://crowdsec:8080"]);
     assert!(palisade::crowdsec::Console::from_config(&cli.config).is_err());
 }
+
+/// A request as if it came straight from `ip`.
+fn from(mut r: Request<Body>, ip: &str) -> Request<Body> {
+    r.headers_mut().insert(
+        header::HOST,
+        axum::http::HeaderValue::from_static("nas.example.com"),
+    );
+    r.extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+            ip.parse().expect("ip"),
+            40000,
+        )));
+    r
+}
+
+/// Wait for the decoy worker to record `n` uses.
+async fn trips(st: &AppState, n: usize) -> Vec<palisade::db::honeytokens::Trip> {
+    for _ in 0..100 {
+        let t = st.db.recent_trips(50).await.expect("trips");
+        if t.len() >= n {
+            return t;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("expected {n} honeytoken uses");
+}
+
+fn after<'a>(page: &'a str, key: &str) -> &'a str {
+    page.split(key)
+        .nth(1)
+        .and_then(|s| s.split(['\n', '<', ' ']).next())
+        .expect(key)
+}
+
+#[tokio::test]
+async fn honeytokens_alert_quietly_and_ban_with_a_passkey() {
+    let (url, fake) = fake_lapi().await;
+    let pw = fake.lock().expect("lock").password.clone();
+    let (app, st, c) = app_with(&[
+        "--crowdsec-lapi-url",
+        &url,
+        "--crowdsec-password",
+        &pw,
+        "--crowdsec-read-only",
+        "false",
+        "--public-url",
+        ORIGIN,
+    ])
+    .await;
+    palisade::web::decoys::spawn(st.clone());
+    palisade::crowdsec::tick(&st, true).await;
+
+    // One of each, shown once on the answer itself.
+    let res = app
+        .clone()
+        .oneshot(post_req("/admin/decoys", "host=&kind=all&label=", &c))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let page = body(res).await;
+    assert!(page.contains("Plant these now"));
+    let token = after(&page, "PALISADE_API_TOKEN=").to_owned();
+    let user = after(&page, "user: ").to_owned();
+    let link = page
+        .split(&format!("{ORIGIN}/"))
+        .filter_map(|s| s.split(['\n', '<']).next())
+        .find(|s| s.contains('/') && !s.starts_with("login"))
+        .expect("link")
+        .to_owned();
+    assert!(token.starts_with("pal_") && user.contains('-'));
+    let again = body(
+        app.clone()
+            .oneshot(get_req("/admin/decoys", &c))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(!again.contains(&token) && again.contains("Planted decoys"));
+
+    // A decoy token gets exactly the answer a wrong token gets.
+    let api = |secret: &str| {
+        from(
+            Request::get("/api/v1/auth")
+                .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+                .body(Body::empty())
+                .expect("req"),
+            "203.0.113.50",
+        )
+    };
+    let wrong = app.clone().oneshot(api("pal_wrong")).await.expect("res");
+    // The error body carries a millisecond timestamp; compare everything else.
+    let untimed = |b: String| {
+        let mut v: Value = serde_json::from_str(&b).expect("json");
+        v.as_object_mut().expect("object").remove("timestamp");
+        v
+    };
+    let (ws, wb) = (wrong.status(), untimed(body(wrong).await));
+    let res = app.clone().oneshot(api(&token)).await.expect("res");
+    assert_eq!((res.status(), untimed(body(res).await)), (ws, wb));
+    let t = trips(&st, 1).await;
+    assert_eq!(
+        (t[0].ip.as_str(), t[0].via.as_str()),
+        ("203.0.113.50", "API_TOKEN")
+    );
+    // The same address again within a minute is not recorded twice.
+    let _ = app.clone().oneshot(api(&token)).await.expect("res");
+
+    // A decoy link is a plain 404; a decoy sign-in a plain failure.
+    let res = app
+        .clone()
+        .oneshot(from(
+            Request::get(format!("/{link}"))
+                .body(Body::empty())
+                .expect("req"),
+            "198.51.100.77",
+        ))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let res = app
+        .clone()
+        .oneshot(from(
+            Request::post("/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("username={user}&password=guess")))
+                .expect("req"),
+            "198.51.100.78",
+        ))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let t = trips(&st, 3).await;
+    assert_eq!(t.len(), 3, "{t:?}");
+    let audit = st
+        .db
+        .audit_by_action("HONEYTOKEN_TRIPPED", 0)
+        .await
+        .expect("audit");
+    assert_eq!(audit.len(), 3);
+
+    // Banning needs a passkey; the trip's address goes to CrowdSec for 4 hours.
+    let api_trip = t
+        .iter()
+        .find(|x| x.via == "API_TOKEN")
+        .expect("trip")
+        .id
+        .clone();
+    let page = body(
+        app.clone()
+            .oneshot(get_req("/admin/decoys", &c))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(page.contains(&format!(
+        "data-stepup=\"decoys.ban\" data-item=\"{api_trip}\""
+    )));
+    let mut k = passkey(&st).await;
+    let (code, v) = confirm(
+        &app,
+        &mut k,
+        json!({"action": "decoys.ban", "item": api_trip}),
+        &c,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert!(
+        v["message"]
+            .as_str()
+            .expect("m")
+            .contains("through CrowdSec"),
+        "{v}"
+    );
+    {
+        let f = fake.lock().expect("lock");
+        let d = &f.posted.last().expect("posted")["decisions"][0];
+        assert_eq!(
+            (d["value"].as_str(), d["duration"].as_str()),
+            (Some("203.0.113.50"), Some("4h"))
+        );
+    }
+    let tr = st.db.trip(&api_trip).await.expect("q").expect("trip");
+    assert_eq!(tr.ban_via.as_deref(), Some("crowdsec"));
+    let (code, _) = confirm(
+        &app,
+        &mut k,
+        json!({"action": "decoys.ban", "item": "no-such-trip"}),
+        &c,
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+
+    // A retired decoy is just a wrong token again.
+    let id = st
+        .db
+        .list_honeytokens()
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|h| h.kind == "api_token")
+        .expect("token")
+        .id;
+    let res = app
+        .clone()
+        .oneshot(post_req(&format!("/admin/decoys/{id}/revoke"), "", &c))
+        .await
+        .expect("res");
+    assert!(follow(&app, res, &c).await.contains("retired"));
+    let _ = app
+        .clone()
+        .oneshot(from(
+            Request::get("/api/v1/auth")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("req"),
+            "192.0.2.200",
+        ))
+        .await
+        .expect("res");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(st.db.recent_trips(50).await.expect("t").len(), 3);
+}

@@ -611,7 +611,7 @@ fn clip(s: &str, n: usize) -> String {
 /// 1 (min) to 5 (urgent), on ntfy's scale.
 fn severity(e: &Event) -> u8 {
     match (e.event, e.verdict.as_str()) {
-        ("canary.tripped" | "incident.correlated", _) => 5,
+        ("canary.tripped" | "honeytoken.tripped" | "incident.correlated", _) => 5,
         ("falco.alert", _) if matches!(e.kind.as_str(), "CRITICAL" | "ALERT" | "EMERGENCY") => 5,
         ("falco.alert" | "crowdsec.lapi_down", _) => 4,
         ("crowdsec.lapi_up", _) => 2,
@@ -652,6 +652,7 @@ fn title(e: &Event) -> String {
     let t = match (e.event, e.verdict.as_str()) {
         ("test", _) => "Test from palisade".to_owned(),
         ("canary.tripped", _) => format!("Canary file touched on {}", e.endpoint),
+        ("honeytoken.tripped", _) => format!("Honeytoken from {} used", e.endpoint),
         ("eicar.control_failed", _) => format!("EICAR check failed on {}", e.endpoint),
         ("falco.alert", _) => format!("Falco: {} on {}", e.target, e.endpoint),
         ("incident.correlated", _) => format!("Incident on {}", e.endpoint),
@@ -706,6 +707,12 @@ fn discord_text(e: &Event) -> String {
             clean(&e.endpoint),
             clean(&e.target),
             e.error.as_deref().unwrap_or("accessed")
+        ),
+        ("honeytoken.tripped", _) => format!(
+            "**Honeytoken used**: `{}` planted on `{}`. Someone has secrets from that host. {}",
+            clean(&e.target),
+            clean(&e.endpoint),
+            clean(e.error.as_deref().unwrap_or_default())
         ),
         ("eicar.control_failed", _) => format!(
             "**EICAR check failed** on `{}`: scan results cannot be trusted.",
@@ -791,8 +798,10 @@ fn discord_text(e: &Event) -> String {
             lines.extend(m.lines().map(|f| format!("- `{}`", clean(f))));
         }
         Some(m)
-            if !matches!(e.event, "canary.tripped" | "crowdsec.lapi_down")
-                && !e.event.starts_with("health.") =>
+            if !matches!(
+                e.event,
+                "canary.tripped" | "honeytoken.tripped" | "crowdsec.lapi_down"
+            ) && !e.event.starts_with("health.") =>
         {
             lines.push(format!("Reason: {}", clean(m)))
         }
@@ -817,7 +826,7 @@ pub struct Delivery {
 pub enum Category {
     /// Finished scans: detections, failures and unscannable files (clean ones optional).
     Scans,
-    /// Canary hits, Falco alerts, correlated incidents, file-integrity findings.
+    /// Canary and honeytoken hits, Falco alerts, correlated incidents, file-integrity findings.
     Intrusion,
     /// Everything else: EICAR checks, CrowdSec, clamd and agent state.
     Health,
@@ -826,9 +835,11 @@ pub enum Category {
 pub fn category(event: &str) -> Category {
     match event {
         "scan.finished" => Category::Scans,
-        "canary.tripped" | "falco.alert" | "incident.correlated" | "integrity.findings" => {
-            Category::Intrusion
-        }
+        "canary.tripped"
+        | "honeytoken.tripped"
+        | "falco.alert"
+        | "incident.correlated"
+        | "integrity.findings" => Category::Intrusion,
         _ => Category::Health,
     }
 }

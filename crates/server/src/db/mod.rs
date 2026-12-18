@@ -15,6 +15,7 @@ pub mod enrollments;
 pub mod falco;
 pub mod firewall;
 pub mod health;
+pub mod honeytokens;
 pub mod identities;
 pub mod integrity;
 pub mod jobs;
