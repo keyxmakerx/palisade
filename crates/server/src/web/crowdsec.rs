@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use askama::Template;
 use axum::Router;
-use axum::extract::{Form, Path, Query, State};
+use axum::extract::{Form, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -26,9 +26,9 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/crowdsec", get(overview))
         .route("/crowdsec/alerts", get(alerts))
-        .route("/crowdsec/decisions", get(decisions).post(add))
-        .route("/crowdsec/decisions/{id}/delete", post(delete))
-        .route("/crowdsec/decisions/remove", post(remove_value))
+        .route("/crowdsec/decisions", get(decisions).post(needs_passkey))
+        .route("/crowdsec/decisions/{id}/delete", post(needs_passkey))
+        .route("/crowdsec/decisions/remove", post(needs_passkey))
         .route("/crowdsec/refresh", post(refresh))
 }
 
@@ -661,6 +661,7 @@ struct DecisionsPage {
     writable: bool,
     /// An admin could edit bans here if "Advanced features" were on.
     editing_off: bool,
+    read_only: bool,
     durations: Vec<(&'static str, &'static str)>,
 }
 
@@ -699,6 +700,7 @@ fn show_decisions(st: &AppState, nav: Nav, q: &Q) -> Response {
             break;
         }
     }
+    let nav_admin = nav.is_admin;
     let editable = nav.is_admin && !st.cfg.crowdsec_read_only && c.configured();
     let writable = editable && st.advanced();
     let status = if nav.error.is_some() {
@@ -718,6 +720,7 @@ fn show_decisions(st: &AppState, nav: Nav, q: &Q) -> Response {
             rows,
             writable,
             editing_off: editable && !writable,
+            read_only: nav_admin && st.cfg.crowdsec_read_only && c.configured(),
             durations: vec![
                 ("1h", "1 hour"),
                 ("4h", "4 hours"),
@@ -742,85 +745,15 @@ fn result(
 }
 
 #[derive(Deserialize)]
-struct AddForm {
-    #[serde(rename = "_csrf")]
-    csrf: Option<String>,
-    #[serde(default)]
-    value: String,
-    #[serde(default)]
-    kind: String,
-    #[serde(default)]
-    duration: String,
-    #[serde(default)]
-    custom: String,
-    #[serde(default)]
-    reason: String,
-}
-
-async fn add(
-    State(st): State<Arc<AppState>>,
-    auth: Auth,
-    info: RequestInfo,
-    Form(f): Form<AddForm>,
-) -> Response {
-    let (s, me) = match admin_post(auth, f.csrf.as_deref()) {
-        Ok(x) => x,
-        Err(r) => return r,
-    };
-    if let Some(r) = super::settings::advanced_refusal(&st) {
-        return r;
-    }
-    let duration = if f.custom.trim().is_empty() {
-        f.duration.as_str()
-    } else {
-        f.custom.as_str()
-    };
-    let ban =
-        match crate::crowdsec::check_ban(&f.value, &f.kind, duration, &f.reason, Some(info.ip)) {
-            Ok(b) => b,
-            Err(m) => return result(&st, &s, &me, Some(m), None),
-        };
-    if let Err(e) = st.crowdsec.ban(&ban, &me.username).await {
-        return result(&st, &s, &me, Some(format!("CrowdSec refused: {e}")), None);
-    }
-    tracing::warn!(event = "crowdsec.ban", user = %me.username, value = %ban.value, kind = %ban.kind, duration = %ban.duration, reason = %ban.reason, "CrowdSec decision added");
-    audit(
-        &st,
-        &me,
-        &info,
-        "CROWDSEC_BAN",
-        format!(
-            "{} {} {} ({})",
-            ban.kind, ban.value, ban.duration, ban.reason
-        ),
-    )
-    .await;
-    crate::crowdsec::tick(&st, false).await;
-    result(
-        &st,
-        &s,
-        &me,
-        None,
-        Some(format!(
-            "{} on {} for {}.",
-            ban.kind, ban.value, ban.duration
-        )),
-    )
-}
-
-#[derive(Deserialize)]
 struct PlainForm {
     #[serde(rename = "_csrf")]
     csrf: Option<String>,
-    #[serde(default)]
-    value: String,
 }
 
-async fn delete(
+/// Bans and unbans go through `/integrity/confirm` with a passkey; a plain form post is refused.
+async fn needs_passkey(
     State(st): State<Arc<AppState>>,
     auth: Auth,
-    info: RequestInfo,
-    Path(id): Path<i64>,
     Form(f): Form<PlainForm>,
 ) -> Response {
     let (s, me) = match admin_post(auth, f.csrf.as_deref()) {
@@ -830,62 +763,110 @@ async fn delete(
     if let Some(r) = super::settings::advanced_refusal(&st) {
         return r;
     }
-    let what = st
-        .crowdsec
-        .active()
-        .into_iter()
-        .find(|d| d.id == id)
-        .map_or_else(
-            || format!("decision {id}"),
-            |d| format!("{} {}", d.kind, d.value),
-        );
-    match st.crowdsec.unban(id).await {
-        Ok(n) => {
-            tracing::warn!(event = "crowdsec.unban", user = %me.username, decision = id, what = %what, deleted = n, "CrowdSec decision removed");
-            audit(&st, &me, &info, "CROWDSEC_UNBAN", format!("{what} (#{id})")).await;
-            crate::crowdsec::tick(&st, false).await;
-            result(&st, &s, &me, None, Some(format!("Removed {what}.")))
-        }
-        Err(e) => result(&st, &s, &me, Some(format!("CrowdSec refused: {e}")), None),
-    }
+    let msg = if st.cfg.crowdsec_read_only {
+        "CROWDSEC_READ_ONLY is on."
+    } else {
+        "Bans and unbans need your passkey: use the buttons on this page."
+    };
+    result(&st, &s, &me, Some(msg.into()), None)
 }
 
-async fn remove_value(
-    State(st): State<Arc<AppState>>,
-    auth: Auth,
-    info: RequestInfo,
-    Form(f): Form<PlainForm>,
-) -> Response {
-    let (s, me) = match admin_post(auth, f.csrf.as_deref()) {
-        Ok(x) => x,
-        Err(r) => return r,
-    };
-    if let Some(r) = super::settings::advanced_refusal(&st) {
-        return r;
+/// Whether bans can be changed at all right now; checked before and after the passkey.
+pub(super) fn editable(st: &AppState) -> Result<(), String> {
+    if !st.advanced() {
+        return Err(super::settings::ADVANCED_OFF.into());
     }
-    let value = f.value.trim().to_owned();
-    match st.crowdsec.unban_value(&value).await {
-        Ok(n) => {
-            tracing::warn!(event = "crowdsec.unban", user = %me.username, value = %value, deleted = n, "CrowdSec decisions removed");
+    if !st.crowdsec.configured() {
+        return Err("CrowdSec is not configured.".into());
+    }
+    if st.cfg.crowdsec_read_only {
+        return Err("CROWDSEC_READ_ONLY is on.".into());
+    }
+    Ok(())
+}
+
+/// A ban or unban, called after a passkey confirmation.
+pub(super) async fn confirm(
+    st: &Arc<AppState>,
+    me: &User,
+    info: &RequestInfo,
+    action: &str,
+    item: &str,
+    ban: Option<crate::crowdsec::Ban>,
+) -> Result<String, String> {
+    use crate::crowdsec::{BAN, UNBAN, UNBAN_ALL};
+    editable(st)?;
+    let msg = match action {
+        BAN => {
+            let b = ban.ok_or("Unknown item.")?;
+            // Checked again: the admin's address may have changed since the form was read.
+            let ban = crate::crowdsec::check_ban(
+                &b.value,
+                &b.kind,
+                &b.duration,
+                &b.reason,
+                Some(info.ip),
+            )?;
+            st.crowdsec
+                .ban(&ban, &me.username)
+                .await
+                .map_err(|e| format!("CrowdSec refused: {e}"))?;
+            tracing::warn!(event = "crowdsec.ban", user = %me.username, value = %ban.value, kind = %ban.kind, duration = %ban.duration, reason = %ban.reason, "CrowdSec decision added with a passkey");
             audit(
-                &st,
-                &me,
-                &info,
+                st,
+                me,
+                info,
+                "CROWDSEC_BAN",
+                format!(
+                    "{} {} {} ({})",
+                    ban.kind, ban.value, ban.duration, ban.reason
+                ),
+            )
+            .await;
+            format!("{} on {} for {}.", ban.kind, ban.value, ban.duration)
+        }
+        UNBAN => {
+            let id: i64 = item.parse().map_err(|_| "Unknown item.".to_owned())?;
+            let what = st
+                .crowdsec
+                .active()
+                .into_iter()
+                .find(|d| d.id == id)
+                .map_or_else(
+                    || format!("decision {id}"),
+                    |d| format!("{} {}", d.kind, d.value),
+                );
+            let n = st
+                .crowdsec
+                .unban(id)
+                .await
+                .map_err(|e| format!("CrowdSec refused: {e}"))?;
+            tracing::warn!(event = "crowdsec.unban", user = %me.username, decision = id, what = %what, deleted = n, "CrowdSec decision removed with a passkey");
+            audit(st, me, info, "CROWDSEC_UNBAN", format!("{what} (#{id})")).await;
+            format!("Removed {what}.")
+        }
+        UNBAN_ALL => {
+            let value = item.trim();
+            let n = st
+                .crowdsec
+                .unban_value(value)
+                .await
+                .map_err(|e| format!("CrowdSec refused: {e}"))?;
+            tracing::warn!(event = "crowdsec.unban", user = %me.username, value = %value, deleted = n, "CrowdSec decisions removed with a passkey");
+            audit(
+                st,
+                me,
+                info,
                 "CROWDSEC_UNBAN",
                 format!("all on {value} ({n})"),
             )
             .await;
-            crate::crowdsec::tick(&st, false).await;
-            result(
-                &st,
-                &s,
-                &me,
-                None,
-                Some(format!("Removed {n} decision(s) on {value}.")),
-            )
+            format!("Removed {n} decision(s) on {value}.")
         }
-        Err(e) => result(&st, &s, &me, Some(format!("CrowdSec refused: {e}")), None),
-    }
+        _ => return Err("Unknown action.".into()),
+    };
+    crate::crowdsec::tick(st, false).await;
+    Ok(msg)
 }
 
 async fn refresh(

@@ -477,8 +477,8 @@ pub struct Config {
     #[arg(long, env = "CROWDSEC_INCLUDE_CAPI", default_value_t = false, action = clap::ArgAction::Set, global = true)]
     pub crowdsec_include_capi: bool,
 
-    /// Show CrowdSec without the ban and unban buttons.
-    #[arg(long, env = "CROWDSEC_READ_ONLY", default_value_t = false, action = clap::ArgAction::Set, global = true)]
+    /// Show CrowdSec without the ban and unban buttons; on until an operator opts in.
+    #[arg(long, env = "CROWDSEC_READ_ONLY", default_value_t = true, action = clap::ArgAction::Set, global = true)]
     pub crowdsec_read_only: bool,
 
     /// Hours of CrowdSec alerts kept in memory (1 to 720).

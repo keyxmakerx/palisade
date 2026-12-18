@@ -395,8 +395,8 @@ pub const GUIDES: &[Guide] = &[
                 "(umask 077; mkdir -p secrets; openssl rand -hex 24 > secrets/crowdsec_pw)",
             ),
             (
-                "To hide the ban and unban buttons, also set",
-                "CROWDSEC_READ_ONLY: \"true\"",
+                "Bans are read-only by default. To add and remove them here (each with your passkey), also set",
+                "CROWDSEC_READ_ONLY: \"false\"",
             ),
         ],
         page: Some(("/crowdsec", "CrowdSec")),

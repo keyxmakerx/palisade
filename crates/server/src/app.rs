@@ -87,6 +87,8 @@ pub struct Stepup {
     pub action: &'static str,
     /// The thing acted on when it is not a host, e.g. a quarantine entry id.
     pub item: String,
+    /// A CrowdSec ban checked when the confirmation was asked for.
+    pub ban: Option<crate::crowdsec::Ban>,
     pub expires: i64,
 }
 

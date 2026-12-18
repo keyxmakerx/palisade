@@ -246,6 +246,11 @@ pub fn parse_alert(v: &Value, now: i64) -> Option<Alert> {
     })
 }
 
+/// Step-up actions: each needs a fresh passkey.
+pub const BAN: &str = "crowdsec.ban";
+pub const UNBAN: &str = "crowdsec.unban";
+pub const UNBAN_ALL: &str = "crowdsec.unban_all";
+
 /// What a ban request becomes once checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ban {
