@@ -125,6 +125,31 @@ pub fn diff(base: &BTreeMap<String, String>, now: &BTreeMap<String, String>) -> 
     added.into_iter().chain(changed).chain(removed).collect()
 }
 
+/// Whether a finding alerts (the rest is listed on Host Checks and stored): a new
+/// uid 0 account, SSH key, sudo rule, privileged container or public listener, and
+/// the rootkit signs the check always names. Compose drift is listed only.
+pub fn high_risk(f: &str) -> bool {
+    let Some((what, rest)) = f.split_once(": ") else {
+        return false;
+    };
+    match what {
+        "added" | "changed" => {
+            let key = rest.split(" (").next().unwrap_or(rest);
+            let key = key.split(": ").next().unwrap_or(key);
+            key.starts_with("key ")
+                || key.starts_with("file /etc/sudoers")
+                || ["group sudo", "group wheel", "group admin", "group root"].contains(&key)
+                || key.starts_with("privileged ")
+                || key.starts_with("docker-socket ")
+                || key.starts_with("host-pid ")
+                || (what == "added" && wildcard(key))
+                || (key.starts_with("user ") && rest.contains("-> uid=0 "))
+        }
+        "removed" | "present at the first check" => false,
+        _ => !f.starts_with("container "),
+    }
+}
+
 /// The report this server stores for one drift run.
 pub fn report(state: &State, base: Option<&BTreeMap<String, String>>, ran_at: i64) -> Report {
     let mut findings: Vec<String> = state.alerts.clone();
@@ -153,11 +178,12 @@ pub fn report(state: &State, base: Option<&BTreeMap<String, String>>, ran_at: i6
         Some(b) => {
             let d = diff(b, &state.items);
             let n = d.len();
+            let high = d.iter().filter(|f| high_risk(f)).count();
             findings.extend(d);
-            let s = if n == 0 {
-                "matches the accepted baseline".to_owned()
-            } else {
-                format!("{n} change(s) since the accepted baseline")
+            let s = match (n, high) {
+                (0, _) => "matches the accepted baseline".to_owned(),
+                (n, 0) => format!("{n} change(s) since the accepted baseline"),
+                (n, h) => format!("{n} change(s) since the accepted baseline, {h} high-risk"),
             };
             (s, n)
         }
@@ -211,7 +237,11 @@ pub async fn record(st: &AppState, agent: Option<i64>, host: &str, raw: &str, ra
     if last.as_ref().is_some_and(|l| l.report.ran_at == ran_at) {
         return; // already have this run
     }
-    let notify = last.is_none_or(|l| l.report.findings != r.findings);
+    // Alert only for a high-risk finding the last run did not already have.
+    let notify = r
+        .findings
+        .iter()
+        .any(|f| high_risk(f) && last.as_ref().is_none_or(|l| !l.report.findings.contains(f)));
     if first || accepting {
         let by = if accepting {
             pin.as_ref().and_then(|p| p.accept_by.clone())
@@ -363,5 +393,43 @@ Palisade drift check done\n";
         let r = report(&quiet, Some(&s.items), 2);
         assert!(r.ok && r.summary == "matches the accepted baseline");
         assert_ne!(hash(&s.items), hash(&now));
+    }
+
+    #[test]
+    fn only_high_risk_drift_alerts() {
+        for (f, want) in [
+            ("added: key root 1a2b (ssh-ed25519 x)", true),
+            ("changed: key root 1a2b: a -> b", true),
+            ("changed: file /etc/sudoers.d/90-x: aa -> bb", true),
+            ("added: file /etc/sudoers.d/90-x (aa)", true),
+            ("changed: group sudo: alice -> alice,mallory", true),
+            ("added: privileged web (on)", true),
+            ("added: docker-socket web (mounted)", true),
+            (
+                "added: listen tcp 0.0.0.0:8080 (python3), open on every address",
+                true,
+            ),
+            ("added: listen tcp 127.0.0.1:8080 (python3)", false),
+            (
+                "changed: user bob: uid=1000 gid=1000 home=/home/bob shell=/bin/sh -> uid=0 gid=0 home=/home/bob shell=/bin/sh",
+                true,
+            ),
+            (
+                "changed: user bob: uid=1000 gid=1000 home=/a shell=/bin/sh -> uid=1000 gid=1000 home=/b shell=/bin/sh",
+                false,
+            ),
+            ("added: module usb_storage", false),
+            ("changed: unit /etc/systemd/system/x.service: a -> b", false),
+            ("removed: key root 1a2b", false),
+            ("present at the first check: privileged web (on)", false),
+            ("kernel module hidden from /proc/modules: x", true),
+            ("account with uid 0 other than root: toor", true),
+            (
+                "container web no longer matches its compose file (a.yml): recreate it or check what changed",
+                false,
+            ),
+        ] {
+            assert_eq!(high_risk(f), want, "{f}");
+        }
     }
 }

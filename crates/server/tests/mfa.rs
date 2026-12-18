@@ -1408,4 +1408,16 @@ async fn drift_is_compared_with_the_state_this_server_keeps() {
         (pin.pinned_by.as_deref(), pin.accept_until),
         (Some("admin"), 0)
     );
+
+    // A low-risk change is listed but does not alert.
+    record(
+        &st,
+        None,
+        "host",
+        &run(&format!("{key}module usb_storage\t\n")),
+        7,
+    )
+    .await;
+    assert_eq!(last().await.findings, vec!["added: module usb_storage"]);
+    assert_eq!(alerts().await, before + 1);
 }
