@@ -33,7 +33,7 @@
 </div>
 
 <section class="card mt-3">
-<div class="card-head"><h2 class="card-title"><i class="fas fa-plug" aria-hidden="true"></i> {{ nav.t("Listening ports") }}</h2><p class="card-sub">{{ nav.t("Ports published by Docker containers pass through Docker's own chains before this table sees them; Palisade does not change those. Restrict them in the compose file instead.") }}</p></div>
+<div class="card-head"><h2 class="card-title"><i class="fas fa-plug" aria-hidden="true"></i> {{ nav.t("Listening ports") }}</h2><p class="card-sub">{{ nav.t("Traffic to ports Docker publishes is forwarded to the container, so the input rules never see it. Tick Docker on a rule to filter that traffic too (plain nftables hosts only), or restrict the port in the compose file.") }}</p></div>
 <div class="table-responsive">
 <table class="table table-sm align-middle">
 <thead><tr><th>{{ nav.t("Port") }}</th><th>{{ nav.t("Address") }}</th><th>{{ nav.t("Process") }}</th><th>{{ nav.t("With Palisade's plan") }}</th></tr></thead>
@@ -42,7 +42,7 @@
 <td class="small text-nowrap tabular"><strong>{{ p.port }}</strong>/{{ p.proto }}</td>
 <td class="small"><code>{{ p.addr }}</code></td>
 <td class="small text-break">{{ p.process }}</td>
-<td class="small">{% if p.exposed %}<span class="text-warning-strong"><i class="fas fa-globe" aria-hidden="true"></i> {{ p.plan }}</span>{% else %}<span class="text-muted">{{ p.plan }}</span>{% endif %}</td>
+<td class="small">{% if p.docker == Some(false) %}<span class="badge badge-warn" title="{{ nav.t("Docker forwards this port past the input rules. Add a rule with Docker ticked, or restrict it in the compose file.") }}"><i class="fab fa-docker" aria-hidden="true"></i> {{ nav.t("not covered (Docker)") }}</span> {% else if p.docker == Some(true) %}<span class="badge badge-ok"><i class="fab fa-docker" aria-hidden="true"></i> {{ nav.t("covered (Docker)") }}</span> {% endif %}{% if p.exposed %}<span class="text-warning-strong"><i class="fas fa-globe" aria-hidden="true"></i> {{ p.plan }}</span>{% else %}<span class="text-muted">{{ p.plan }}</span>{% endif %}</td>
 </tr>{% else %}<tr><td colspan="4" class="text-muted">{{ nav.t("Nothing read yet.") }}</td></tr>{% endfor %}
 </tbody></table>
 </div></section>
@@ -68,7 +68,7 @@
 <tbody>
 {% for r in rules %}<tr>
 <td class="small text-nowrap tabular"><strong>{{ r.port }}</strong>/{{ r.proto }}</td>
-<td class="small text-break">{{ r.allow }}</td>
+<td class="small text-break">{{ r.allow }}{% if r.docker %} <span class="badge badge-muted"><i class="fab fa-docker" aria-hidden="true"></i> {{ nav.t("and Docker") }}</span>{% endif %}</td>
 <td class="text-end">{% if advanced %}<form class="d-inline" method="post" action="/admin/firewall/rules/delete"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><input type="hidden" name="host" value="{{ host }}"><input type="hidden" name="port" value="{{ r.port }}"><input type="hidden" name="proto" value="{{ r.proto }}"><button class="btn btn-sm btn-ghost" type="submit" title="{{ nav.t("Remove from the plan; nothing changes on the host until you apply") }}"><i class="fas fa-times" aria-hidden="true"></i> {{ nav.t("remove") }}</button></form>{% endif %}</td>
 </tr>{% else %}<tr><td colspan="3" class="text-muted">{{ nav.t("No rules yet.") }}</td></tr>{% endfor %}
 </tbody></table></div>
@@ -78,6 +78,7 @@
 <div class="field"><label class="form-label" for="fw-port">{{ nav.t("Port") }}</label><input class="form-control" id="fw-port" name="port" inputmode="numeric" required></div>
 <div class="field"><label class="form-label" for="fw-proto">{{ nav.t("Protocol") }}</label><select class="form-select" id="fw-proto" name="proto"><option value="tcp">{{ nav.t("tcp") }}</option><option value="udp">{{ nav.t("udp") }}</option></select></div>
 <div class="field field-wide"><label class="form-label" for="fw-allow">{{ nav.t("Allowed from (CIDRs, comma separated)") }}</label><input class="form-control" id="fw-allow" name="allow" placeholder="100.82.0.0/16, 192.168.1.0/24" aria-describedby="fw-allow-help"><div class="form-text" id="fw-allow-help">{{ nav.t("Empty closes the port to everyone.") }}</div></div>
+<div class="field field-wide"><label class="form-check-inline small"><input class="form-check-input" type="checkbox" name="docker" value="1"> {{ nav.t("Also filter traffic Docker forwards to a container published on this port (plain nftables hosts only)") }}</label></div>
 <div class="form-actions"><button class="btn btn-outline-primary" type="submit"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Add to plan") }}</button></div>
 </form>{% endif %}
 <details class="disclosure mt-3"><summary>{{ nav.t("What gets loaded") }}</summary><div class="code-block mt-2"><pre id="fw-preview"><code>{{ preview }}</code></pre><button type="button" class="btn btn-sm code-copy" data-copy="fw-preview"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div></details>

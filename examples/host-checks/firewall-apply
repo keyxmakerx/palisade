@@ -18,8 +18,9 @@ owner=$(stat -c %u "$dir")
 head -c 65536 <&3 >"$plan"
 exec 3<&-
 hash=$(sha256sum "$plan" | cut -d' ' -f1)
-# Only the lines Palisade's generator writes: one input chain that lets listed networks reach a port and drops the rest.
-allowed='^(  chain input \{|    type filter hook input priority -5; policy accept;|    ct state established,related accept|    iif "lo" accept|    (tcp|udp) dport [0-9]{1,5} ip saddr \{ [0-9./, ]+ \} accept|    (tcp|udp) dport [0-9]{1,5} ip6 saddr \{ [0-9a-f:./, ]+ \} accept|    (tcp|udp) dport [0-9]{1,5} drop|  \})$'
+# Only the lines Palisade's generator writes: one input chain that lets listed networks reach a port and drops the rest,
+# and, for rules that cover Docker, a forward chain doing the same for connections Docker DNATed to a published port.
+allowed='^(  chain (input|forward) \{|    type filter hook (input|forward) priority -5; policy accept;|    ct status dnat meta l4proto (tcp|udp) ct original proto-dst [0-9]{1,5} ip saddr \{ [0-9./, ]+ \} accept|    ct status dnat meta l4proto (tcp|udp) ct original proto-dst [0-9]{1,5} ip6 saddr \{ [0-9a-f:./, ]+ \} accept|    ct status dnat meta l4proto (tcp|udp) ct original proto-dst [0-9]{1,5} drop|    ct state established,related accept|    iif "lo" accept|    (tcp|udp) dport [0-9]{1,5} ip saddr \{ [0-9./, ]+ \} accept|    (tcp|udp) dport [0-9]{1,5} ip6 saddr \{ [0-9a-f:./, ]+ \} accept|    (tcp|udp) dport [0-9]{1,5} drop|  \})$'
 if grep -Evq "$allowed" "$plan"; then
   status refused "$hash"; exit 1
 fi
@@ -36,6 +37,10 @@ tables=$(unshare --net sh -c "nft -f '$full' && nft list tables" 2>/dev/null) ||
 [ "$tables" = "table inet palisade" ] || { status refused "$hash"; exit 1; }
 . /usr/local/libexec/palisade/firewall-lib
 how=$(backend)
+# ufw and firewalld rules can't express the Docker forward chain, so such a plan loads only through plain nftables.
+if grep -q '^  chain forward' "$plan" && [ "$how" != nft ]; then
+  status refused "$hash" "$how"; exit 1
+fi
 prev=$state/applied.nft
 rm -f "$dir/confirm"
 case "$how" in

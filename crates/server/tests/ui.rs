@@ -1213,6 +1213,74 @@ async fn this_servers_aide_report_is_read_and_shown() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Docker's published ports are marked per port until a rule covers Docker traffic.
+#[tokio::test]
+async fn docker_published_ports_say_whether_the_plan_covers_them() {
+    let (app, st) = app().await;
+    let (c, t) = admin_cookie(&st).await;
+    st.advanced
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    st.firewalls.set(
+        None,
+        "### nft\ntable inet filter {\n}\n### listening\n\
+         tcp LISTEN 0 4096 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=1,fd=3))\n\
+         tcp LISTEN 0 4096 0.0.0.0:8080 0.0.0.0:* users:((\"docker-proxy\",pid=2,fd=4))\n"
+            .into(),
+    );
+    let page = |app: Router| {
+        let c = c.clone();
+        async move {
+            body(
+                app.oneshot(get("/admin/firewall", Some(&c)))
+                    .await
+                    .expect("res"),
+            )
+            .await
+        }
+    };
+    let html = page(app.clone()).await;
+    assert_eq!(
+        html.matches("not covered (Docker)</span>").count(),
+        1,
+        "{html}"
+    );
+    // A rule without Docker ticked still leaves it uncovered.
+    let res = send(
+        app.clone(),
+        form(
+            "/admin/firewall/rules",
+            &format!("_csrf={t}&host=&port=8080&proto=tcp&allow=192.168.1.0%2F24"),
+            Some(&c),
+        ),
+    )
+    .await
+    .expect("res");
+    assert!(body(res).await.contains("Added 8080/tcp"));
+    assert!(
+        page(app.clone())
+            .await
+            .contains("not covered (Docker)</span>")
+    );
+    let res = send(
+        app.clone(),
+        form(
+            "/admin/firewall/rules",
+            &format!("_csrf={t}&host=&port=8080&proto=tcp&allow=192.168.1.0%2F24&docker=1"),
+            Some(&c),
+        ),
+    )
+    .await
+    .expect("res");
+    assert!(body(res).await.contains("Added 8080/tcp"));
+    let html = page(app.clone()).await;
+    assert!(
+        !html.contains("not covered (Docker)</span>") && html.contains("covered (Docker)</span>")
+    );
+    assert!(html.contains("ct status dnat meta l4proto tcp ct original proto-dst 8080"));
+    let plan = st.db.firewall_plan(None).await.expect("plan");
+    assert!(plan.rules[0].docker);
+}
+
 #[tokio::test]
 async fn firewall_plan_is_checked_and_previewed() {
     let (app, st) = app().await;
