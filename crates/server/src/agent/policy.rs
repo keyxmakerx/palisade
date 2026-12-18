@@ -167,6 +167,12 @@ mod tests {
     fn jobs_need_the_right_permission() {
         assert_eq!(classify("HOSTCHECK", "aide.check"), Some(Perm::Checks));
         assert_eq!(classify("HOSTCHECK", "aide.accept"), Some(Perm::Baseline));
+        assert_eq!(classify("HOSTCHECK", "drift.accept"), Some(Perm::Baseline));
+        assert_eq!(classify("HOSTCHECK", "drift.check"), Some(Perm::Checks));
+        assert_eq!(
+            classify("HOSTCHECK", "packages.timer.on"),
+            Some(Perm::Timers)
+        );
         assert_eq!(classify("HOSTCHECK", "aide.timer.on"), Some(Perm::Timers));
         assert_eq!(
             classify("HOSTCHECK", "aide.timer.at 03:30"),

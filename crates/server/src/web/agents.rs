@@ -522,7 +522,7 @@ fn compose(c: &Choices, cred: Cred, fingerprint: Option<&str>, plaintext: bool) 
                 .to_owned(),
         );
         vols.push(
-            "      # - /var/log/palisade:/var/log/palisade:ro  # package check, after host-setup"
+            "      # - /var/log/palisade:/var/log/palisade:ro  # package and drift checks, after host-setup"
                 .to_owned(),
         );
     }

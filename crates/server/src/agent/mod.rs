@@ -769,6 +769,11 @@ async fn events(
         AgentEvent::Firewall { snapshot } => {
             st.firewalls.set(Some(c.agent.id), snapshot);
         }
+        AgentEvent::Drift { snapshot, ran_at } => {
+            if snapshot.len() <= crate::drift::MAX_REPORT && ran_at > 0 {
+                crate::drift::record(&st, Some(c.agent.id), &c.agent.name, &snapshot, ran_at).await;
+            }
+        }
         AgentEvent::Integrity { report } => {
             if let Some(r) = report.cleaned() {
                 crate::integrity::record(&st, Some(c.agent.id), &c.agent.name, r).await;

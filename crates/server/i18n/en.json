@@ -1355,5 +1355,10 @@
   "packages": "packages",
   "Check packages": "Check packages",
   "For the package check, which compares installed programs with their dpkg or rpm hashes, also mount": "For the package check, which compares installed programs with their dpkg or rpm hashes, also mount",
-  "read-only.": "read-only."
+  "read-only.": "read-only.",
+  "drift": "drift",
+  "every four hours": "every four hours",
+  "Check drift": "Check drift",
+  "Accept current state": "Accept current state",
+  "Drift checks compare accounts, SSH keys, sudo and sshd files, units, cron, SUID programs, kernel modules, listening ports and containers with the state you accepted, which this server keeps.": "Drift checks compare accounts, SSH keys, sudo and sshd files, units, cron, SUID programs, kernel modules, listening ports and containers with the state you accepted, which this server keeps."
 }

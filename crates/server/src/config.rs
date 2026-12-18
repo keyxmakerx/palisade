@@ -444,6 +444,15 @@ pub struct Config {
     )]
     pub packages_log: std::path::PathBuf,
 
+    /// Palisade's own drift check on this host (accounts, keys, listeners, units, containers).
+    #[arg(
+        long,
+        env = "DRIFT_REPORT",
+        default_value = "/var/log/palisade/drift.txt",
+        global = true
+    )]
+    pub drift_report: std::path::PathBuf,
+
     /// Falco JSON alerts on this host (json_output with file_output, mounted read-only).
     #[arg(
         long,

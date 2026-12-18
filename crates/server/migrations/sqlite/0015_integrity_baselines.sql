@@ -1,4 +1,5 @@
--- The AIDE database and rkhunter properties hash each host last had accepted, kept here so a baseline rebuilt on the host alerts.
+-- Baselines this server keeps for each host (agent_id 0 is this server), so a host cannot quietly replace its own.
+-- integrity_baselines: the AIDE database, rkhunter properties and drift hashes last accepted; drift_baselines: the drift state itself.
 CREATE TABLE integrity_baselines (
     agent_id BIGINT NOT NULL,
     tool VARCHAR(16) NOT NULL,
@@ -8,4 +9,10 @@ CREATE TABLE integrity_baselines (
     accept_until BIGINT NOT NULL,
     accept_by VARCHAR(255),
     PRIMARY KEY (agent_id, tool)
+);
+CREATE TABLE drift_baselines (
+    agent_id BIGINT NOT NULL PRIMARY KEY,
+    items_json TEXT NOT NULL,
+    accepted_at BIGINT NOT NULL,
+    accepted_by VARCHAR(255)
 );

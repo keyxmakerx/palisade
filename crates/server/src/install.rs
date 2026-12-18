@@ -328,7 +328,9 @@ impl Plan {
             );
         }
         if self.managed() {
-            l("      - /var/log/palisade:/var/log/palisade:ro  # Palisade's package check");
+            l(
+                "      - /var/log/palisade:/var/log/palisade:ro  # Palisade's package and drift checks",
+            );
         }
         if self.aide || self.rkhunter {
             l(

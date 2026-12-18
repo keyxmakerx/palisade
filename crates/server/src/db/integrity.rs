@@ -228,6 +228,48 @@ impl Db {
     }
 }
 
+impl Db {
+    /// The drift state last accepted for a host (`agent_id` 0 is this server), as JSON.
+    pub async fn drift_baseline(&self, agent_id: i64) -> Result<Option<String>, DbError> {
+        Ok(sqlx::query_scalar::<_, String>(
+            self.sql("SELECT items_json FROM drift_baselines WHERE agent_id = ?"),
+        )
+        .bind(agent_id)
+        .fetch_optional(self.pool())
+        .await?)
+    }
+
+    pub async fn set_drift_baseline(
+        &self,
+        agent_id: i64,
+        items_json: &str,
+        by: Option<&str>,
+    ) -> Result<(), DbError> {
+        let now = now_ms();
+        let r = sqlx::query(self.sql(
+            "UPDATE drift_baselines SET items_json = ?, accepted_at = ?, accepted_by = ? WHERE agent_id = ?",
+        ))
+        .bind(items_json)
+        .bind(now)
+        .bind(by)
+        .bind(agent_id)
+        .execute(self.pool())
+        .await?;
+        if r.rows_affected() == 0 {
+            sqlx::query(self.sql(
+                "INSERT INTO drift_baselines (agent_id, items_json, accepted_at, accepted_by) VALUES (?, ?, ?, ?)",
+            ))
+            .bind(agent_id)
+            .bind(items_json)
+            .bind(now)
+            .bind(by)
+            .execute(self.pool())
+            .await?;
+        }
+        Ok(())
+    }
+}
+
 /// A baseline hash held by the server, so the host cannot quietly replace it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pin {

@@ -25,7 +25,8 @@ macro_rules! ex {
     };
 }
 
-const SCRIPTS: [(&str, &str); 9] = [
+const SCRIPTS: [(&str, &str); 10] = [
+    ex!("drift-check"),
     ex!("aide-check"),
     ex!("rkhunter-check"),
     ex!("packages-check"),
@@ -37,7 +38,9 @@ const SCRIPTS: [(&str, &str); 9] = [
     ex!("firewall-remove"),
 ];
 
-const UNIT_FILES: [(&str, &str); 12] = [
+const UNIT_FILES: [(&str, &str); 14] = [
+    ex!("palisade-drift-check.service"),
+    ex!("palisade-drift-check.timer"),
     ex!("palisade-packages-check.service"),
     ex!("palisade-packages-check.timer"),
     ex!("palisade-timer-set.service"),

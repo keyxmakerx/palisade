@@ -110,6 +110,7 @@ pub fn accept_tool(action: &str) -> Option<&'static str> {
     match action {
         "aide.accept" => Some(AIDE),
         "rkhunter.propupd" => Some(RKHUNTER),
+        "drift.accept" => Some(crate::drift::TOOL),
         _ => None,
     }
 }
@@ -372,7 +373,12 @@ pub fn watch<F, Fut>(
 }
 
 /// Store a run, log it and alert on findings. `agent` None is this server.
-pub async fn record(st: &AppState, agent: Option<i64>, host: &str, mut r: Report) {
+pub async fn record(st: &AppState, agent: Option<i64>, host: &str, r: Report) {
+    record_as(st, agent, host, r, true).await;
+}
+
+/// [`record`], with `notify` false to store and log a run without alerting again.
+pub async fn record_as(st: &AppState, agent: Option<i64>, host: &str, mut r: Report, notify: bool) {
     let key = agent.unwrap_or(0);
     let pin = match st.db.integrity_pin(key, &r.tool).await {
         Ok(p) => p,
@@ -410,6 +416,9 @@ pub async fn record(st: &AppState, agent: Option<i64>, host: &str, mut r: Report
         return;
     }
     tracing::warn!(event = "integrity.findings", host = %host, tool = %r.tool, summary = %r.summary, first = r.findings.first().map_or("", String::as_str), "integrity check found changes");
+    if !notify {
+        return;
+    }
     st.db
         .audit(AuditEntry {
             action: "INTEGRITY_FINDINGS",

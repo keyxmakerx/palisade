@@ -5,7 +5,7 @@ rc=0
 dat=/var/lib/rkhunter/db/rkhunter.dat
 log=/var/log/rkhunter.log
 if [ -f "$dat" ] && [ ! -L "$dat" ] && [ -f "$log" ] && [ ! -L "$log" ]; then
-  set -- $(sha256sum "$dat")
-  echo "[$(date +%H:%M:%S)] Palisade baseline: $1 rkhunter.dat" >>"$log"
+  sum=$(sha256sum "$dat" | cut -c1-64)
+  echo "[$(date +%H:%M:%S)] Palisade baseline: $sum rkhunter.dat" >>"$log"
 fi
 exit "$rc"

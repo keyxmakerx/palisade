@@ -1355,5 +1355,10 @@
   "packages": "пакети",
   "Check packages": "Перевірити пакети",
   "For the package check, which compares installed programs with their dpkg or rpm hashes, also mount": "Для перевірки пакетів, яка порівнює встановлені програми з їхніми хешами dpkg або rpm, також змонтуйте",
-  "read-only.": "лише для читання."
+  "read-only.": "лише для читання.",
+  "drift": "дрейф",
+  "every four hours": "кожні чотири години",
+  "Check drift": "Перевірити дрейф",
+  "Accept current state": "Прийняти поточний стан",
+  "Drift checks compare accounts, SSH keys, sudo and sshd files, units, cron, SUID programs, kernel modules, listening ports and containers with the state you accepted, which this server keeps.": "Перевірки дрейфу порівнюють облікові записи, ключі SSH, файли sudo і sshd, юніти, cron, програми SUID, модулі ядра, відкриті порти й контейнери зі станом, який ви прийняли і який зберігає цей сервер."
 }

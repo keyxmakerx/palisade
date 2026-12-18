@@ -257,6 +257,7 @@ pub async fn run(mut cfg: Config) -> anyhow::Result<()> {
     spawn_realtime(a.clone()).await;
     spawn_canaries(a.clone());
     spawn_integrity(a.clone());
+    spawn_drift(a.clone());
     spawn_falco(a.clone());
     spawn_host_units(a.clone());
     spawn_updates(a.clone());
@@ -1940,6 +1941,15 @@ fn spawn_falco(a: Arc<Agent>) {
     crate::falco::follow(path, min, move |alerts| {
         let a = a.clone();
         async move { send_event(&a, AgentEvent::Falco { alerts }) }
+    });
+}
+
+/// Send each new drift report to the server, which keeps the baseline and compares.
+fn spawn_drift(a: Arc<Agent>) {
+    let path = a.cfg.drift_report.clone();
+    crate::drift::watch(path, move |snapshot, ran_at| {
+        let a = a.clone();
+        async move { send_event(&a, AgentEvent::Drift { snapshot, ran_at }) }
     });
 }
 

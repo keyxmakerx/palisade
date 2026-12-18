@@ -1355,5 +1355,10 @@
   "packages": "paquetes",
   "Check packages": "Comprobar paquetes",
   "For the package check, which compares installed programs with their dpkg or rpm hashes, also mount": "Para la comprobación de paquetes, que compara los programas instalados con sus hashes de dpkg o rpm, monte también",
-  "read-only.": "en solo lectura."
+  "read-only.": "en solo lectura.",
+  "drift": "deriva",
+  "every four hours": "cada cuatro horas",
+  "Check drift": "Comprobar deriva",
+  "Accept current state": "Aceptar el estado actual",
+  "Drift checks compare accounts, SSH keys, sudo and sshd files, units, cron, SUID programs, kernel modules, listening ports and containers with the state you accepted, which this server keeps.": "Las comprobaciones de deriva comparan cuentas, claves SSH, archivos de sudo y sshd, unidades, cron, programas SUID, módulos del kernel, puertos a la escucha y contenedores con el estado que aceptó, que guarda este servidor."
 }

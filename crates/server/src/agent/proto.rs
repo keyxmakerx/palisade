@@ -286,6 +286,11 @@ pub enum AgentEvent {
     Integrity {
         report: crate::integrity::Report,
     },
+    /// What the host's drift check unit wrote, with the report's mtime (unix ms).
+    Drift {
+        snapshot: String,
+        ran_at: i64,
+    },
     /// What the host's firewall snapshot unit wrote.
     Firewall {
         snapshot: String,
