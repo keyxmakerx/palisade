@@ -1347,5 +1347,20 @@
   "· updating every 5 s": "· updating every 5 s",
   "· window": "· window",
   "← Agents": "← Agents",
-  "← All jobs": "← All jobs"
+  "← All jobs": "← All jobs",
+  "This server keeps each baseline's hash, so one rebuilt on the host without that raises an alert.": "This server keeps each baseline's hash, so one rebuilt on the host without that raises an alert.",
+  "Kept on this server, so a baseline rebuilt on the host raises an alert": "Kept on this server, so a baseline rebuilt on the host raises an alert",
+  "baseline": "baseline",
+  "accepting the next one": "accepting the next one",
+  "packages": "packages",
+  "Check packages": "Check packages",
+  "For the package check, which compares installed programs with their dpkg or rpm hashes, also mount": "For the package check, which compares installed programs with their dpkg or rpm hashes, also mount",
+  "read-only.": "read-only.",
+  "drift": "drift",
+  "every four hours": "every four hours",
+  "Check drift": "Check drift",
+  "Accept current state": "Accept current state",
+  "Drift checks compare accounts, SSH keys, sudo and sshd files, units, cron, SUID programs, kernel modules, listening ports and containers with the state you accepted, which this server keeps.": "Drift checks compare accounts, SSH keys, sudo and sshd files, units, cron, SUID programs, kernel modules, listening ports and containers with the state you accepted, which this server keeps.",
+  "Compares key programs with Debian's or Ubuntu's own packages, fetched by this server": "Compares key programs with Debian's or Ubuntu's own packages, fetched by this server",
+  "Check against the distro": "Check against the distro"
 }

@@ -1,0 +1,29 @@
+# Palisade: drift check; reads accounts, keys, units, listeners and containers, no network, report to /var/log/palisade/drift.txt.
+[Unit]
+Description=Palisade host check: drift
+ConditionPathExists=/usr/local/libexec/palisade/drift-check
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/palisade/drift-check
+StandardOutput=truncate:/var/log/palisade/drift.txt
+StandardError=journal
+Nice=19
+IOSchedulingClass=idle
+ProtectSystem=strict
+ReadWritePaths=/var/log/palisade
+PrivateTmp=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

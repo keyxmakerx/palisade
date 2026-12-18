@@ -24,6 +24,7 @@ fn from_row(r: &AnyRow) -> Result<StoredReport, DbError> {
             ok: r.try_get::<i64, _>("ok")? != 0,
             summary: r.try_get("summary")?,
             findings: serde_json::from_str(&findings).unwrap_or_default(),
+            baseline: None,
         },
     })
 }
@@ -121,4 +122,161 @@ impl Db {
             .await?;
         Ok(r.rows_affected())
     }
+
+    /// The pinned baseline hash of one host's tool. `agent_id` 0 is this server.
+    pub async fn integrity_pin(&self, agent_id: i64, tool: &str) -> Result<Option<Pin>, DbError> {
+        let r = sqlx::query(self.sql(
+            "SELECT sha256, pinned_at, pinned_by, accept_until, accept_by FROM integrity_baselines \
+             WHERE agent_id = ? AND tool = ?",
+        ))
+        .bind(agent_id)
+        .bind(tool)
+        .fetch_optional(self.pool())
+        .await?;
+        r.map(|r| {
+            Ok(Pin {
+                sha256: r.try_get("sha256")?,
+                pinned_at: r.try_get("pinned_at")?,
+                pinned_by: r.try_get("pinned_by")?,
+                accept_until: r.try_get("accept_until")?,
+                accept_by: r.try_get("accept_by")?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Every pin, for the Host Checks page.
+    pub async fn integrity_pins(&self) -> Result<Vec<(i64, String, Pin)>, DbError> {
+        let rows = sqlx::query(self.sql(
+            "SELECT agent_id, tool, sha256, pinned_at, pinned_by, accept_until, accept_by \
+             FROM integrity_baselines ORDER BY agent_id, tool",
+        ))
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    r.try_get("agent_id")?,
+                    r.try_get("tool")?,
+                    Pin {
+                        sha256: r.try_get("sha256")?,
+                        pinned_at: r.try_get("pinned_at")?,
+                        pinned_by: r.try_get("pinned_by")?,
+                        accept_until: r.try_get("accept_until")?,
+                        accept_by: r.try_get("accept_by")?,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// Pin a new hash and close any open acceptance.
+    pub async fn set_integrity_pin(
+        &self,
+        agent_id: i64,
+        tool: &str,
+        sha256: &str,
+        by: Option<&str>,
+    ) -> Result<(), DbError> {
+        let now = now_ms();
+        let r = sqlx::query(self.sql(
+            "UPDATE integrity_baselines SET sha256 = ?, pinned_at = ?, pinned_by = ?, accept_until = 0, accept_by = NULL \
+             WHERE agent_id = ? AND tool = ?",
+        ))
+        .bind(sha256)
+        .bind(now)
+        .bind(by)
+        .bind(agent_id)
+        .bind(tool)
+        .execute(self.pool())
+        .await?;
+        if r.rows_affected() == 0 {
+            sqlx::query(self.sql(
+                "INSERT INTO integrity_baselines (agent_id, tool, sha256, pinned_at, pinned_by, accept_until, accept_by) \
+                 VALUES (?, ?, ?, ?, ?, 0, NULL)",
+            ))
+            .bind(agent_id)
+            .bind(tool)
+            .bind(sha256)
+            .bind(now)
+            .bind(by)
+            .execute(self.pool())
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Let the next new hash from this host's tool replace the pin until `until`.
+    /// Does nothing when the tool was never pinned: its first report pins it.
+    pub async fn open_integrity_accept(
+        &self,
+        agent_id: i64,
+        tool: &str,
+        until: i64,
+        by: &str,
+    ) -> Result<bool, DbError> {
+        let r = sqlx::query(self.sql(
+            "UPDATE integrity_baselines SET accept_until = ?, accept_by = ? WHERE agent_id = ? AND tool = ?",
+        ))
+        .bind(until)
+        .bind(by)
+        .bind(agent_id)
+        .bind(tool)
+        .execute(self.pool())
+        .await?;
+        Ok(r.rows_affected() > 0)
+    }
+}
+
+impl Db {
+    /// The drift state last accepted for a host (`agent_id` 0 is this server), as JSON.
+    pub async fn drift_baseline(&self, agent_id: i64) -> Result<Option<String>, DbError> {
+        Ok(sqlx::query_scalar::<_, String>(
+            self.sql("SELECT items_json FROM drift_baselines WHERE agent_id = ?"),
+        )
+        .bind(agent_id)
+        .fetch_optional(self.pool())
+        .await?)
+    }
+
+    pub async fn set_drift_baseline(
+        &self,
+        agent_id: i64,
+        items_json: &str,
+        by: Option<&str>,
+    ) -> Result<(), DbError> {
+        let now = now_ms();
+        let r = sqlx::query(self.sql(
+            "UPDATE drift_baselines SET items_json = ?, accepted_at = ?, accepted_by = ? WHERE agent_id = ?",
+        ))
+        .bind(items_json)
+        .bind(now)
+        .bind(by)
+        .bind(agent_id)
+        .execute(self.pool())
+        .await?;
+        if r.rows_affected() == 0 {
+            sqlx::query(self.sql(
+                "INSERT INTO drift_baselines (agent_id, items_json, accepted_at, accepted_by) VALUES (?, ?, ?, ?)",
+            ))
+            .bind(agent_id)
+            .bind(items_json)
+            .bind(now)
+            .bind(by)
+            .execute(self.pool())
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+/// A baseline hash held by the server, so the host cannot quietly replace it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pin {
+    pub sha256: String,
+    pub pinned_at: i64,
+    pub pinned_by: Option<String>,
+    /// Until when (unix ms) a changed hash is taken as an accepted baseline; 0 when closed.
+    pub accept_until: i64,
+    pub accept_by: Option<String>,
 }

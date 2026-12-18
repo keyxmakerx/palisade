@@ -1278,3 +1278,146 @@ async fn agent_jobs_are_approved_with_a_passkey_or_an_offline_key() {
         .expect("res");
     assert_eq!(res.status(), StatusCode::BAD_REQUEST, "used up");
 }
+
+#[tokio::test]
+async fn a_baseline_rebuilt_on_the_host_alerts_until_accepted_here() {
+    use palisade::integrity::{Report, record};
+    let (_app, st) = app(&[]).await;
+    let run = |at: i64, hash: &str| Report {
+        tool: "aide".into(),
+        ran_at: at,
+        ok: true,
+        summary: "no changes".into(),
+        findings: Vec::new(),
+        baseline: Some(hash.repeat(64)),
+    };
+    let audits = |a: &'static str| {
+        let st = st.clone();
+        async move { st.db.audit_by_action(a, 0).await.expect("audit").len() }
+    };
+    record(&st, None, "host", run(1, "a")).await;
+    assert_eq!(audits("INTEGRITY_BASELINE_PINNED").await, 1);
+    record(&st, None, "host", run(2, "a")).await;
+    assert!(st.db.latest_integrity().await.expect("latest")[0].report.ok);
+
+    // Replaced on the host: an alert, every run, and the pin stays.
+    for at in [3, 4] {
+        record(&st, None, "host", run(at, "b")).await;
+        let last = &st.db.latest_integrity().await.expect("latest")[0].report;
+        assert!(!last.ok && last.findings[0].starts_with("baseline replaced outside Palisade"));
+    }
+    assert_eq!(audits("INTEGRITY_BASELINE_REPLACED").await, 2);
+    let pin = st
+        .db
+        .integrity_pin(0, "aide")
+        .await
+        .expect("pin")
+        .expect("pin");
+    assert_eq!(pin.sha256, "a".repeat(64));
+
+    // An accept from Palisade lets the next new hash become the pin.
+    st.db
+        .open_integrity_accept(0, "aide", palisade::db::now_ms() + 60_000, "admin")
+        .await
+        .expect("open");
+    record(&st, None, "host", run(5, "b")).await;
+    assert!(st.db.latest_integrity().await.expect("latest")[0].report.ok);
+    let pin = st
+        .db
+        .integrity_pin(0, "aide")
+        .await
+        .expect("pin")
+        .expect("pin");
+    assert_eq!(
+        (pin.sha256, pin.pinned_by.as_deref(), pin.accept_until),
+        ("b".repeat(64), Some("admin"), 0)
+    );
+    assert_eq!(audits("INTEGRITY_BASELINE_ACCEPTED").await, 1);
+}
+
+#[tokio::test]
+async fn drift_is_compared_with_the_state_this_server_keeps() {
+    use palisade::drift::record;
+    let (_app, st) = app(&[]).await;
+    let run = |extra: &str| {
+        format!(
+            "Palisade drift check t\nuser root\tuid=0 gid=0 home=/root shell=/bin/bash\n\
+             ?listen tcp 0.0.0.0:22\tsshd\n{extra}Palisade drift check done\n"
+        )
+    };
+    let last = || {
+        let st = st.clone();
+        async move {
+            st.db
+                .latest_integrity()
+                .await
+                .expect("latest")
+                .into_iter()
+                .find(|r| r.report.tool == "drift")
+                .expect("drift run")
+                .report
+        }
+    };
+    let alerts = || {
+        let st = st.clone();
+        async move {
+            st.db
+                .audit_by_action("INTEGRITY_FINDINGS", 0)
+                .await
+                .expect("audit")
+                .len()
+        }
+    };
+    record(&st, None, "host", &run(""), 1).await;
+    let r = last().await;
+    assert!(
+        !r.ok && r.findings[0].starts_with("present at the first check: listen tcp 0.0.0.0:22")
+    );
+    assert!(st.db.drift_baseline(0).await.expect("base").is_some());
+    record(&st, None, "host", &run(""), 2).await;
+    assert!(last().await.ok, "same state, nothing to say");
+
+    // A new key alerts once; the same news on the next run is stored quietly.
+    let key = "key root 1a2b\tssh-ed25519 intruder\n";
+    let before = alerts().await;
+    record(&st, None, "host", &run(key), 3).await;
+    assert_eq!(
+        last().await.findings,
+        vec!["added: key root 1a2b (ssh-ed25519 intruder)"]
+    );
+    record(&st, None, "host", &run(key), 4).await;
+    assert_eq!(last().await.ran_at, 4);
+    assert_eq!(alerts().await, before + 1);
+
+    // Accepted from Palisade: the next run becomes the baseline.
+    st.db
+        .open_integrity_accept(0, "drift", palisade::db::now_ms() + 60_000, "admin")
+        .await
+        .expect("open");
+    record(&st, None, "host", &run(key), 5).await;
+    assert!(last().await.ok);
+    record(&st, None, "host", &run(key), 6).await;
+    assert!(last().await.ok, "the key is part of the accepted state now");
+    let pin = st
+        .db
+        .integrity_pin(0, "drift")
+        .await
+        .expect("pin")
+        .expect("pin");
+    assert_eq!(
+        (pin.pinned_by.as_deref(), pin.accept_until),
+        (Some("admin"), 0)
+    );
+
+    // A low-risk change is listed but does not alert.
+    record(
+        &st,
+        None,
+        "host",
+        &run(&format!("{key}module usb_storage\t\n")),
+        7,
+    )
+    .await;
+    assert_eq!(last().await.findings, vec!["added: module usb_storage"]);
+    assert_eq!(alerts().await, before + 1);
+}

@@ -1,0 +1,11 @@
+#!/bin/sh
+# Run rkhunter's check, then name its properties file's hash so Palisade can keep the baseline off this host.
+rc=0
+/usr/bin/rkhunter --check --skip-keypress --nocolors --report-warnings-only || rc=$?
+dat=/var/lib/rkhunter/db/rkhunter.dat
+log=/var/log/rkhunter.log
+if [ -f "$dat" ] && [ ! -L "$dat" ] && [ -f "$log" ] && [ ! -L "$log" ]; then
+  sum=$(sha256sum "$dat" | cut -c1-64)
+  echo "[$(date +%H:%M:%S)] Palisade baseline: $sum rkhunter.dat" >>"$log"
+fi
+exit "$rc"

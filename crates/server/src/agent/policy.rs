@@ -14,7 +14,7 @@ pub const RATE_LIMITED: &str = "AGENT_RATE_LIMITED";
 pub enum Perm {
     Scan,
     Canaries,
-    /// Read-only checks: run AIDE or rkhunter, read the firewall.
+    /// Read-only checks: run AIDE, rkhunter or the package check, read the firewall.
     Checks,
     /// Switch or reschedule the daily timers.
     Timers,
@@ -167,6 +167,12 @@ mod tests {
     fn jobs_need_the_right_permission() {
         assert_eq!(classify("HOSTCHECK", "aide.check"), Some(Perm::Checks));
         assert_eq!(classify("HOSTCHECK", "aide.accept"), Some(Perm::Baseline));
+        assert_eq!(classify("HOSTCHECK", "drift.accept"), Some(Perm::Baseline));
+        assert_eq!(classify("HOSTCHECK", "drift.check"), Some(Perm::Checks));
+        assert_eq!(
+            classify("HOSTCHECK", "packages.timer.on"),
+            Some(Perm::Timers)
+        );
         assert_eq!(classify("HOSTCHECK", "aide.timer.on"), Some(Perm::Timers));
         assert_eq!(
             classify("HOSTCHECK", "aide.timer.at 03:30"),
