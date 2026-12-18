@@ -960,7 +960,8 @@ struct JobDetail {
     started: String,
     finished: String,
     /// Path, the signature explained and, for admins, the detection id to quarantine.
-    detections: Vec<(String, crate::signature::SigView, Option<i64>)>,
+    /// (path, signature, detection id for the quarantine button, under QUARANTINE_NEVER)
+    detections: Vec<(String, crate::signature::SigView, Option<i64>, bool)>,
     errors: Vec<(String, String)>,
     more_errors: usize,
     omitted: i64,
@@ -1039,7 +1040,8 @@ async fn job_page(State(st): State<Arc<AppState>>, auth: Auth, Path(id): Path<St
             let id = row.filter(|_| admin).map(|r| r.0);
             let sha = row.and_then(|r| r.1.as_deref()).or(whole);
             let sv = crate::signature::SigView::new(&s, sha, links);
-            (p, sv, id)
+            let protected = crate::quarantine::listed(&st.cfg.quarantine_never, &p);
+            (p, sv, id, protected)
         })
         .collect();
     let errors = job

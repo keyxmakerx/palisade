@@ -435,6 +435,10 @@ pub struct Config {
     #[arg(long, env = "QUARANTINE_DIR", global = true)]
     pub quarantine_dir: Option<std::path::PathBuf>,
 
+    /// Comma-separated folders quarantine never moves files out of, whatever the verdict; detections there can only be reported.
+    #[arg(long, env = "QUARANTINE_NEVER", value_delimiter = ',', global = true)]
+    pub quarantine_never: Vec<std::path::PathBuf>,
+
     /// Quarantine every new detection on its own, on this server and on agents that allow it.
     #[arg(long, env = "QUARANTINE_AUTO", default_value_t = false, global = true)]
     pub quarantine_auto: bool,
@@ -1229,6 +1233,21 @@ impl Config {
 
     /// SCAN_ROOTS entries that will not work, each with how to fix it. Missing roots are not
     /// fatal: path scans inside them fail until the folder is mounted.
+    /// A relative QUARANTINE_NEVER entry would protect nothing, so it stops the start.
+    pub fn check_quarantine_never(&self) -> anyhow::Result<()> {
+        if let Some(p) = self
+            .quarantine_never
+            .iter()
+            .find(|p| !p.as_os_str().is_empty() && !p.is_absolute())
+        {
+            anyhow::bail!(
+                "QUARANTINE_NEVER entry {} is not an absolute path; write it as it appears inside the container, e.g. /scan/photos",
+                p.display()
+            );
+        }
+        Ok(())
+    }
+
     pub fn scan_root_problems(&self) -> Vec<String> {
         self.scan_roots
             .iter()

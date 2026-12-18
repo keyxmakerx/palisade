@@ -349,6 +349,7 @@ pub fn preflight(cfg: &Config) -> anyhow::Result<()> {
     }
     crate::webhook::Target::from_config(cfg)?;
     crate::auditlog::Destinations::from_config(cfg)?;
+    cfg.check_quarantine_never()?;
     if cfg.metrics_token().is_some_and(|t| t.len() < 16) {
         anyhow::bail!(
             "METRICS_TOKEN must be at least 16 characters; make one with: openssl rand -hex 32 > metrics_token"
@@ -855,6 +856,10 @@ mod tests {
             e.contains("METRICS_TOKEN_FILE") && e.contains("mount the file"),
             "{e}"
         );
+        let e =
+            preflight(&cfg(&["--quarantine-never", "/scan/photos,photos"])).expect_err("relative");
+        assert!(e.to_string().contains("QUARANTINE_NEVER entry photos"));
+        assert!(preflight(&cfg(&["--quarantine-never", "/scan/photos"])).is_ok());
         let e = preflight(&cfg(&["--metrics-token", "short"]))
             .expect_err("short")
             .to_string();

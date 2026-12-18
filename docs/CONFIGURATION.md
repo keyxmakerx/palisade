@@ -176,6 +176,8 @@ Changing the firewall plan, applying it and removing Palisade's table, on this s
 
 Off until `QUARANTINE_DIR` is set (on the server, or on an agent that also allows `quarantine`). An admin then moves a detection there from **Detections**: clamd must still find the file infected, and the scan root must be mounted read-write. The copy is kept read-only with its SHA-256. Restore (to the original path, never over a file) and delete each need a passkey. `QUARANTINE_AUTO=true` moves every new detection automatically. Each step is logged and audited.
 
+`QUARANTINE_NEVER` lists folders quarantine never moves files out of, whatever the verdict, e.g. `QUARANTINE_NEVER=/scan/photos,/scan/drive` (paths as the container sees them; a relative entry stops the start). Detections there show **protected** instead of a quarantine button and can only be marked as false positives; recover such files from a backup rather than removing them. `QUARANTINE_AUTO` skips them too. The server's list is checked for every host's detections by path; an agent checks its own `QUARANTINE_NEVER` again, on the resolved path, so a link inside a scan root can't lead into a protected folder.
+
 ## Agents
 
 Set these on the agent host. Setup steps, including enrollment codes and hosts without Docker, are in [Agents](AGENTS.md).
@@ -218,7 +220,7 @@ Relay mode limits, set on the server:
 
 The agent writes its own JSON line for every job it runs (`agent.action`) or refuses (`agent.action_refused`), and limits each kind per hour (scans 600, canaries and checks 60, timers 20, firewall 6, baseline 4, quarantine 120); a refused or limited job fails with `AGENT_REFUSED` or `AGENT_RATE_LIMITED`. Firewall applies and baseline accepts stay off until that host enables them.
 
-`CLAMD_ENDPOINT`, `SCAN_ROOTS`, `SCAN_CONCURRENCY`, `CLAMD_MAX_STREAM_MB`, `CLAMD_SCAN_TIMEOUT_MINUTES`, `CLAMD_RETRY_MAX_MINUTES` (the agent waits for its own clamd inside the job), `CLAMD_CONF_FILE` (its `ExcludePath` rules), `CANARY_FILES`, `QUARANTINE_DIR`, `WATCH_REALTIME` and `LOG_*` apply to the agent as they do to the server. Changing `TLS_SELF_SIGNED_NAMES` makes a new certificate; the server logs `tls.cert_replaced` and Admin > Agents shows the new fingerprint every agent needs. Prometheus gets `clamav_agent_up`, `clamav_agent_last_seen_timestamp`, `clamav_agent_jobs_queued` and friends, one series per agent.
+`CLAMD_ENDPOINT`, `SCAN_ROOTS`, `SCAN_CONCURRENCY`, `CLAMD_MAX_STREAM_MB`, `CLAMD_SCAN_TIMEOUT_MINUTES`, `CLAMD_RETRY_MAX_MINUTES` (the agent waits for its own clamd inside the job), `CLAMD_CONF_FILE` (its `ExcludePath` rules), `CANARY_FILES`, `QUARANTINE_DIR`, `QUARANTINE_NEVER`, `WATCH_REALTIME` and `LOG_*` apply to the agent as they do to the server. Changing `TLS_SELF_SIGNED_NAMES` makes a new certificate; the server logs `tls.cert_replaced` and Admin > Agents shows the new fingerprint every agent needs. Prometheus gets `clamav_agent_up`, `clamav_agent_last_seen_timestamp`, `clamav_agent_jobs_queued` and friends, one series per agent.
 
 ## Shared clamd for apps
 

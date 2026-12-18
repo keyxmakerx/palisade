@@ -7,6 +7,7 @@
 {% if !enabled %}{% let g = crate::web::setup::guide("quarantine") %}{% include "_empty.html" %}
 <p class="small text-muted mt-2">{{ nav.t("Agents keep their own") }} <code>QUARANTINE_DIR</code> {{ nav.t("and need") }} <code>quarantine</code> {{ nav.t("in") }} <code>AGENT_ALLOW</code>.</p>{% endif %}
 {% if enabled %}<p class="small text-muted mt-2"><i class="fas fa-folder" aria-hidden="true"></i> {{ nav.t("This server keeps quarantined files in") }} <code>{{ dir }}</code>.</p>{% endif %}
+{% if !never.is_empty() %}<div class="callout callout-info mt-3" role="status"><i class="fas fa-shield-alt callout-icon" aria-hidden="true"></i><div class="callout-body">{{ nav.t("Never moved, whatever the verdict (QUARANTINE_NEVER); detections there can only be marked as false positives:") }} {% for d in never %}<code>{{ d }}</code>{% if !loop.last %}, {% endif %}{% endfor %}</div></div>{% endif %}
 {% if held > 0 %}<div class="callout callout-warn mt-3" role="status"><i class="fas fa-box callout-icon" aria-hidden="true"></i><div class="callout-body"><strong>{{ held }}</strong> {{ nav.t("file(s) in quarantine,") }} <strong>{{ held_size }}</strong> {{ nav.t("in total. Delete files you no longer need to free the space.") }}</div></div>{% endif %}
 <div id="passkey-error" class="alert alert-danger mt-3 d-none" role="alert"></div>
 <div id="stepup-ok" class="alert alert-success mt-3 d-none" role="status"></div>
