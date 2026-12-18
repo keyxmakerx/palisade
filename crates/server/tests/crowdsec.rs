@@ -759,9 +759,15 @@ async fn honeytokens_alert_quietly_and_ban_with_a_passkey() {
         )
     };
     let wrong = app.clone().oneshot(api("pal_wrong")).await.expect("res");
-    let (ws, wb) = (wrong.status(), body(wrong).await);
+    // The error body carries a millisecond timestamp; compare everything else.
+    let untimed = |b: String| {
+        let mut v: Value = serde_json::from_str(&b).expect("json");
+        v.as_object_mut().expect("object").remove("timestamp");
+        v
+    };
+    let (ws, wb) = (wrong.status(), untimed(body(wrong).await));
     let res = app.clone().oneshot(api(&token)).await.expect("res");
-    assert_eq!((res.status(), body(res).await), (ws, wb));
+    assert_eq!((res.status(), untimed(body(res).await)), (ws, wb));
     let t = trips(&st, 1).await;
     assert_eq!(
         (t[0].ip.as_str(), t[0].via.as_str()),
