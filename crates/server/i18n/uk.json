@@ -1347,5 +1347,9 @@
   "· updating every 5 s": "· оновлюється кожні 5 с",
   "· window": "· вікно",
   "← Agents": "← Агенти",
-  "← All jobs": "← Усі завдання"
+  "← All jobs": "← Усі завдання",
+  "This server keeps each baseline's hash, so one rebuilt on the host without that raises an alert.": "Цей сервер зберігає хеш кожної бази, тож база, перебудована на хості без цього кроку, викликає сповіщення.",
+  "Kept on this server, so a baseline rebuilt on the host raises an alert": "Зберігається на цьому сервері, тож база, перебудована на хості, викликає сповіщення",
+  "baseline": "база",
+  "accepting the next one": "наступну буде прийнято"
 }

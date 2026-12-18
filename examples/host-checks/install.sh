@@ -80,7 +80,7 @@ fi
 install -d -m 0755 /usr/local/libexec/palisade /var/log/aide
 install -d -m 0750 -o palisade -g root /var/lib/palisade/firewall /var/lib/palisade/timers
 install -d -m 0755 /etc/systemd/system/palisade-aide-check.timer.d /etc/systemd/system/palisade-rkhunter-check.timer.d
-for s in aide-accept firewall-snapshot firewall-apply firewall-remove firewall-lib timer-set; do
+for s in aide-check rkhunter-check aide-accept firewall-snapshot firewall-apply firewall-remove firewall-lib timer-set; do
   install -m 0755 "$here/$s" "/usr/local/libexec/palisade/$s"
 done
 for u in palisade-aide-check.service palisade-aide-check.timer palisade-aide-accept.service \

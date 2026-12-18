@@ -1347,5 +1347,9 @@
   "· updating every 5 s": "· se actualizează la fiecare 5 s",
   "· window": "· fereastră",
   "← Agents": "← Agenți",
-  "← All jobs": "← Toate joburile"
+  "← All jobs": "← Toate joburile",
+  "This server keeps each baseline's hash, so one rebuilt on the host without that raises an alert.": "Acest server păstrează hash-ul fiecărei baseline, așa că una refăcută pe gazdă fără acest pas declanșează o alertă.",
+  "Kept on this server, so a baseline rebuilt on the host raises an alert": "Păstrat pe acest server, așa că o baseline refăcută pe gazdă declanșează o alertă",
+  "baseline": "baseline",
+  "accepting the next one": "următoarea va fi acceptată"
 }

@@ -27,6 +27,9 @@ pub struct Report {
     pub summary: String,
     #[serde(default)]
     pub findings: Vec<String>,
+    /// SHA-256 (hex) of the tool's baseline as Palisade's check unit read it after the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<String>,
 }
 
 impl Report {
@@ -45,7 +48,68 @@ impl Report {
             .take(MAX_FINDINGS)
             .map(|f| clean(f, 1000))
             .collect();
+        self.baseline = self.baseline.filter(|h| is_sha256(h));
         Some(self)
+    }
+}
+
+/// What Palisade's check units append after a run: `Palisade baseline: <sha256> <file>`.
+const BASELINE_MARK: &str = "Palisade baseline: ";
+
+pub fn is_sha256(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The baseline hash the check unit named for this run, if it named one.
+fn baseline_line(run: &str) -> Option<String> {
+    let at = run.rfind(BASELINE_MARK)?;
+    let h = run[at + BASELINE_MARK.len()..].split_whitespace().next()?;
+    is_sha256(h).then(|| h.to_owned())
+}
+
+/// How a report's baseline hash compares with the one this server keeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinCheck {
+    /// Nothing pinned yet: this hash becomes the pin.
+    First,
+    Same,
+    /// Changed while an admin's accept was open: this hash becomes the pin.
+    Accepted {
+        by: Option<String>,
+    },
+    /// Changed with no accept from Palisade: an alert, and the pin stays.
+    Replaced {
+        was: String,
+    },
+    /// The report named no hash (an older unit, or a run outside Palisade).
+    Unnamed,
+}
+
+pub fn check_pin(pin: Option<&crate::db::integrity::Pin>, got: Option<&str>, now: i64) -> PinCheck {
+    let Some(got) = got else {
+        return PinCheck::Unnamed;
+    };
+    match pin {
+        None => PinCheck::First,
+        Some(p) if p.sha256 == got => PinCheck::Same,
+        Some(p) if p.accept_until > now => PinCheck::Accepted {
+            by: p.accept_by.clone(),
+        },
+        Some(p) => PinCheck::Replaced {
+            was: p.sha256.clone(),
+        },
+    }
+}
+
+/// How long after an accept from Palisade a new baseline hash is taken as that accept.
+pub const ACCEPT_WINDOW_MS: i64 = 48 * 3600 * 1000;
+
+/// The tool whose baseline a host-check action rebuilds.
+pub fn accept_tool(action: &str) -> Option<&'static str> {
+    match action {
+        "aide.accept" => Some(AIDE),
+        "rkhunter.propupd" => Some(RKHUNTER),
+        _ => None,
     }
 }
 
@@ -63,6 +127,7 @@ pub fn parse_aide(text: &str, ran_at: i64) -> Option<Report> {
             ok: true,
             summary: "no changes".into(),
             findings: Vec::new(),
+            baseline: baseline_line(run),
         });
     }
     if !run.contains("found differences") {
@@ -112,6 +177,7 @@ pub fn parse_aide(text: &str, ran_at: i64) -> Option<Report> {
         ok: false,
         summary: format!("{added} added, {removed} removed, {changed} changed"),
         findings,
+        baseline: baseline_line(run),
     })
 }
 
@@ -162,6 +228,7 @@ pub fn parse_rkhunter(text: &str, ran_at: i64) -> Option<Report> {
         ok: findings.is_empty() && rootkits.unwrap_or(0) == 0,
         summary,
         findings,
+        baseline: baseline_line(run),
     })
 }
 
@@ -224,7 +291,30 @@ pub fn watch<F, Fut>(
 }
 
 /// Store a run, log it and alert on findings. `agent` None is this server.
-pub async fn record(st: &AppState, agent: Option<i64>, host: &str, r: Report) {
+pub async fn record(st: &AppState, agent: Option<i64>, host: &str, mut r: Report) {
+    let key = agent.unwrap_or(0);
+    let pin = match st.db.integrity_pin(key, &r.tool).await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read the integrity baseline pin");
+            None
+        }
+    };
+    let check = check_pin(pin.as_ref(), r.baseline.as_deref(), crate::db::now_ms());
+    if let PinCheck::Replaced { was } = &check {
+        let now = r.baseline.as_deref().unwrap_or_default();
+        r.ok = false;
+        r.findings.insert(
+            0,
+            format!(
+                "baseline replaced outside Palisade: hash was {}, now {}; if you rebuilt it on purpose, accept it again here",
+                was.get(..12).unwrap_or(was),
+                now.get(..12).unwrap_or(now)
+            ),
+        );
+        r.findings.truncate(MAX_FINDINGS);
+        r.summary = format!("baseline replaced outside Palisade; {}", r.summary);
+    }
     match st.db.add_integrity_report(agent, &r).await {
         Ok(true) => {}
         Ok(false) => return, // already have this run
@@ -233,6 +323,7 @@ pub async fn record(st: &AppState, agent: Option<i64>, host: &str, r: Report) {
             return;
         }
     }
+    pin_after(st, key, host, &r, &check).await;
     if r.ok {
         tracing::info!(event = "integrity.clean", host = %host, tool = %r.tool, summary = %r.summary, "integrity check clean");
         return;
@@ -270,6 +361,50 @@ pub async fn record(st: &AppState, agent: Option<i64>, host: &str, r: Report) {
         ),
         finished_at: crate::timefmt::rfc3339(r.ran_at),
     });
+}
+
+/// Move the pin after a stored run, and leave a trail of every pin change.
+async fn pin_after(st: &AppState, key: i64, host: &str, r: &Report, check: &PinCheck) {
+    let Some(h) = r.baseline.as_deref() else {
+        return;
+    };
+    let (action, outcome, by) = match check {
+        PinCheck::First => ("INTEGRITY_BASELINE_PINNED", "SUCCESS", None),
+        PinCheck::Accepted { by } => ("INTEGRITY_BASELINE_ACCEPTED", "SUCCESS", by.clone()),
+        PinCheck::Replaced { was } => {
+            tracing::error!(event = "integrity.baseline_replaced", host = %host, tool = %r.tool, was = %was, now = %h, "baseline replaced outside Palisade");
+            st.db
+                .audit(AuditEntry {
+                    action: "INTEGRITY_BASELINE_REPLACED",
+                    outcome: "ALERT",
+                    details: Some(format!("{host}: {} baseline {was} -> {h}", r.tool)),
+                    transport: Some("INTEGRITY"),
+                    ..Default::default()
+                })
+                .await;
+            return;
+        }
+        PinCheck::Same | PinCheck::Unnamed => return,
+    };
+    if let Err(e) = st
+        .db
+        .set_integrity_pin(key, &r.tool, h, by.as_deref())
+        .await
+    {
+        tracing::warn!(error = %e, "could not pin the integrity baseline");
+        return;
+    }
+    tracing::info!(event = "integrity.baseline_pinned", host = %host, tool = %r.tool, sha256 = %h, "baseline hash pinned on the server");
+    // The audit row (and its off-box copy) records each pinned hash.
+    st.db
+        .audit(AuditEntry {
+            action,
+            outcome,
+            details: Some(format!("{host}: {} baseline {h}", r.tool)),
+            transport: Some("INTEGRITY"),
+            ..Default::default()
+        })
+        .await;
 }
 
 /// Watch this server's AIDE and rkhunter reports.
@@ -358,5 +493,74 @@ File: /usr/bin/sshd\n  SHA256    : abc | def\n";
         )
         .expect("r");
         assert!(ok.ok);
+    }
+
+    #[test]
+    fn baseline_hash_from_our_units_only() {
+        let h = "a".repeat(64);
+        let aide = format!(
+            "Start timestamp: x\nAIDE found NO differences between database and filesystem. Looks okay!!\nPalisade baseline: {h} aide.db\n"
+        );
+        assert_eq!(
+            parse_aide(&aide, 1).expect("r").baseline.as_deref(),
+            Some(h.as_str())
+        );
+        let rk = format!(
+            "[ Rootkit Hunter version 1.4.6 ]\n[03:02:00] Possible rootkits: 0\n[03:02:01] Palisade baseline: {h} rkhunter.dat\n"
+        );
+        assert_eq!(
+            parse_rkhunter(&rk, 1).expect("r").baseline.as_deref(),
+            Some(h.as_str())
+        );
+        // An earlier run's line does not count for the newest run.
+        let old = format!(
+            "[ Rootkit Hunter version 1.4.6 ]\nPalisade baseline: {h} rkhunter.dat\n[ Rootkit Hunter version 1.4.6 ]\n[03:02:00] Possible rootkits: 0\n"
+        );
+        assert_eq!(parse_rkhunter(&old, 1).expect("r").baseline, None);
+        let bad = "Start timestamp: x\nAIDE found NO differences between database and filesystem. Looks okay!!\nPalisade baseline: ABC aide.db\n";
+        assert_eq!(parse_aide(bad, 1).expect("r").baseline, None);
+        let sent = Report {
+            tool: AIDE.into(),
+            ran_at: 1,
+            ok: true,
+            summary: String::new(),
+            findings: Vec::new(),
+            baseline: Some("not-a-hash".into()),
+        };
+        assert_eq!(sent.cleaned().expect("r").baseline, None);
+    }
+
+    #[test]
+    fn only_an_accept_from_palisade_moves_the_pin() {
+        use crate::db::integrity::Pin;
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let pin = |until: i64| Pin {
+            sha256: a.clone(),
+            pinned_at: 1,
+            pinned_by: None,
+            accept_until: until,
+            accept_by: Some("admin".into()),
+        };
+        assert_eq!(check_pin(None, Some(&a), 10), PinCheck::First);
+        assert_eq!(check_pin(Some(&pin(0)), Some(&a), 10), PinCheck::Same);
+        assert_eq!(check_pin(Some(&pin(0)), None, 10), PinCheck::Unnamed);
+        assert_eq!(
+            check_pin(Some(&pin(0)), Some(&b), 10),
+            PinCheck::Replaced { was: a.clone() }
+        );
+        assert_eq!(
+            check_pin(Some(&pin(9)), Some(&b), 10),
+            PinCheck::Replaced { was: a.clone() },
+            "an expired accept does not count"
+        );
+        assert_eq!(
+            check_pin(Some(&pin(11)), Some(&b), 10),
+            PinCheck::Accepted {
+                by: Some("admin".into())
+            }
+        );
+        assert_eq!(accept_tool("aide.accept"), Some(AIDE));
+        assert_eq!(accept_tool("rkhunter.propupd"), Some(RKHUNTER));
+        assert_eq!(accept_tool("aide.check"), None);
     }
 }

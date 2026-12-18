@@ -24,7 +24,9 @@ macro_rules! ex {
     };
 }
 
-const SCRIPTS: [(&str, &str); 6] = [
+const SCRIPTS: [(&str, &str); 8] = [
+    ex!("aide-check"),
+    ex!("rkhunter-check"),
     ex!("aide-accept"),
     ex!("firewall-lib"),
     ex!("timer-set"),

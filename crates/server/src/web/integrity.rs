@@ -87,6 +87,19 @@ pub(super) async fn dispatch(
             st.agents.poke();
         }
     }
+    // The server keeps the baseline's hash; only an accept from here may move it.
+    if act.passkey
+        && let Some(tool) = crate::integrity::accept_tool(act.name)
+    {
+        let until = crate::db::now_ms() + crate::integrity::ACCEPT_WINDOW_MS;
+        if let Err(e) = st
+            .db
+            .open_integrity_accept(host.unwrap_or(0), tool, until, &me.username)
+            .await
+        {
+            tracing::warn!(error = %e, "could not open the baseline accept");
+        }
+    }
     let what = if act.passkey {
         "HOSTCHECK_BASELINE"
     } else {
@@ -234,9 +247,41 @@ pub struct Managed {
     aide_at: String,
     rkhunter_at: String,
     error: String,
+    /// The baseline hashes this server keeps for the host, as short text.
+    pins: Vec<PinRow>,
 }
 
-fn managed(st: &AppState, host: Option<i64>, name: String) -> Managed {
+pub struct PinRow {
+    tool: String,
+    short: String,
+    since: String,
+    /// An accept from Palisade is open: the next new hash becomes the pin.
+    accepting: bool,
+}
+
+fn pin_rows(
+    pins: &[(i64, String, crate::db::integrity::Pin)],
+    host: Option<i64>,
+    now: i64,
+) -> Vec<PinRow> {
+    let key = host.unwrap_or(0);
+    pins.iter()
+        .filter(|(a, _, _)| *a == key)
+        .map(|(_, tool, p)| PinRow {
+            tool: tool.clone(),
+            short: p.sha256.get(..12).unwrap_or(&p.sha256).to_owned(),
+            since: fmt_ts(p.pinned_at),
+            accepting: p.accept_until > now,
+        })
+        .collect()
+}
+
+fn managed(
+    st: &AppState,
+    pins: &[(i64, String, crate::db::integrity::Pin)],
+    host: Option<i64>,
+    name: String,
+) -> Managed {
     let now = crate::db::now_ms();
     let got = st.host_units.get(host);
     let (u, at) = got.clone().unwrap_or_default();
@@ -256,6 +301,7 @@ fn managed(st: &AppState, host: Option<i64>, name: String) -> Managed {
         aide_at: u.aide_at.filter(|t| t != "random").unwrap_or_default(),
         rkhunter_at: u.rkhunter_at.filter(|t| t != "random").unwrap_or_default(),
         error: u.error.unwrap_or_default(),
+        pins: pin_rows(pins, host, now),
     }
 }
 
@@ -353,12 +399,13 @@ async fn show(st: &AppState, nav: Nav) -> Response {
             output: s.alert.output,
         })
         .collect();
-    let mut managed_rows = vec![managed(st, None, format!("{server} (this server)"))];
+    let pins = st.db.integrity_pins().await.unwrap_or_default();
+    let mut managed_rows = vec![managed(st, &pins, None, format!("{server} (this server)"))];
     managed_rows.extend(
         agents
             .iter()
             .filter(|a| a.enabled)
-            .map(|a| managed(st, Some(a.id), a.name.clone())),
+            .map(|a| managed(st, &pins, Some(a.id), a.name.clone())),
     );
     let status = if nav.error.is_some() {
         axum::http::StatusCode::BAD_REQUEST

@@ -1347,5 +1347,9 @@
   "· updating every 5 s": "· mise à jour toutes les 5 s",
   "· window": "· fenêtre",
   "← Agents": "← Agents",
-  "← All jobs": "← Toutes les tâches"
+  "← All jobs": "← Toutes les tâches",
+  "This server keeps each baseline's hash, so one rebuilt on the host without that raises an alert.": "Ce serveur conserve le hash de chaque référence ; une référence reconstruite sur l'hôte sans cette étape déclenche une alerte.",
+  "Kept on this server, so a baseline rebuilt on the host raises an alert": "Conservé sur ce serveur ; une référence reconstruite sur l'hôte déclenche une alerte",
+  "baseline": "référence",
+  "accepting the next one": "la prochaine sera acceptée"
 }

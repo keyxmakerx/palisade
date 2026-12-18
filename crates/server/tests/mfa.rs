@@ -1278,3 +1278,59 @@ async fn agent_jobs_are_approved_with_a_passkey_or_an_offline_key() {
         .expect("res");
     assert_eq!(res.status(), StatusCode::BAD_REQUEST, "used up");
 }
+
+#[tokio::test]
+async fn a_baseline_rebuilt_on_the_host_alerts_until_accepted_here() {
+    use palisade::integrity::{Report, record};
+    let (_app, st) = app(&[]).await;
+    let run = |at: i64, hash: &str| Report {
+        tool: "aide".into(),
+        ran_at: at,
+        ok: true,
+        summary: "no changes".into(),
+        findings: Vec::new(),
+        baseline: Some(hash.repeat(64)),
+    };
+    let audits = |a: &'static str| {
+        let st = st.clone();
+        async move { st.db.audit_by_action(a, 0).await.expect("audit").len() }
+    };
+    record(&st, None, "host", run(1, "a")).await;
+    assert_eq!(audits("INTEGRITY_BASELINE_PINNED").await, 1);
+    record(&st, None, "host", run(2, "a")).await;
+    assert!(st.db.latest_integrity().await.expect("latest")[0].report.ok);
+
+    // Replaced on the host: an alert, every run, and the pin stays.
+    for at in [3, 4] {
+        record(&st, None, "host", run(at, "b")).await;
+        let last = &st.db.latest_integrity().await.expect("latest")[0].report;
+        assert!(!last.ok && last.findings[0].starts_with("baseline replaced outside Palisade"));
+    }
+    assert_eq!(audits("INTEGRITY_BASELINE_REPLACED").await, 2);
+    let pin = st
+        .db
+        .integrity_pin(0, "aide")
+        .await
+        .expect("pin")
+        .expect("pin");
+    assert_eq!(pin.sha256, "a".repeat(64));
+
+    // An accept from Palisade lets the next new hash become the pin.
+    st.db
+        .open_integrity_accept(0, "aide", palisade::db::now_ms() + 60_000, "admin")
+        .await
+        .expect("open");
+    record(&st, None, "host", run(5, "b")).await;
+    assert!(st.db.latest_integrity().await.expect("latest")[0].report.ok);
+    let pin = st
+        .db
+        .integrity_pin(0, "aide")
+        .await
+        .expect("pin")
+        .expect("pin");
+    assert_eq!(
+        (pin.sha256, pin.pinned_by.as_deref(), pin.accept_until),
+        ("b".repeat(64), Some("admin"), 0)
+    );
+    assert_eq!(audits("INTEGRITY_BASELINE_ACCEPTED").await, 1);
+}
