@@ -1,0 +1,14 @@
+#!/bin/sh
+# Run AIDE's check, then name its database's hash so Palisade can keep the baseline off this host.
+rc=0
+/usr/bin/aide --check || rc=$?
+dbs=
+for f in /var/lib/aide/aide.db.gz /var/lib/aide/aide.db; do
+  [ -f "$f" ] && [ ! -L "$f" ] && dbs="$dbs $f"
+done
+if [ -n "$dbs" ]; then
+  # shellcheck disable=SC2086 # two fixed paths, no spaces
+  sum=$(sha256sum $dbs | sha256sum | cut -c1-64)
+  echo "Palisade baseline: $sum aide.db"
+fi
+exit "$rc"

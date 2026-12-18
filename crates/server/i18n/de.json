@@ -1347,5 +1347,20 @@
   "· updating every 5 s": "· aktualisiert alle 5 s",
   "· window": "· Fenster",
   "← Agents": "← Agenten",
-  "← All jobs": "← Alle Aufträge"
+  "← All jobs": "← Alle Aufträge",
+  "This server keeps each baseline's hash, so one rebuilt on the host without that raises an alert.": "Dieser Server speichert den Hash jeder Baseline, daher löst eine auf dem Host ohne diesen Schritt neu erstellte Baseline einen Alarm aus.",
+  "Kept on this server, so a baseline rebuilt on the host raises an alert": "Auf diesem Server gespeichert, daher löst eine auf dem Host neu erstellte Baseline einen Alarm aus",
+  "baseline": "Baseline",
+  "accepting the next one": "die nächste wird übernommen",
+  "packages": "Pakete",
+  "Check packages": "Pakete prüfen",
+  "For the package check, which compares installed programs with their dpkg or rpm hashes, also mount": "Für die Paketprüfung, die installierte Programme mit ihren dpkg- oder rpm-Hashes vergleicht, binden Sie zusätzlich",
+  "read-only.": "schreibgeschützt ein.",
+  "drift": "Drift",
+  "every four hours": "alle vier Stunden",
+  "Check drift": "Drift prüfen",
+  "Accept current state": "Aktuellen Zustand übernehmen",
+  "Drift checks compare accounts, SSH keys, sudo and sshd files, units, cron, SUID programs, kernel modules, listening ports and containers with the state you accepted, which this server keeps.": "Drift-Prüfungen vergleichen Konten, SSH-Schlüssel, sudo- und sshd-Dateien, Units, Cron, SUID-Programme, Kernelmodule, offene Ports und Container mit dem Zustand, den Sie übernommen haben und den dieser Server speichert.",
+  "Compares key programs with Debian's or Ubuntu's own packages, fetched by this server": "Vergleicht wichtige Programme mit den Paketen von Debian oder Ubuntu, die dieser Server selbst lädt",
+  "Check against the distro": "Mit der Distribution abgleichen"
 }

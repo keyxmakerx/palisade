@@ -429,6 +429,7 @@ pub const GUIDES: &[Guide] = &[
             "/run/dbus/system_bus_socket:/run/dbus/system_bus_socket:ro  # lets Palisade start its fixed host units",
             "/var/lib/palisade/firewall:/var/lib/palisade/firewall  # firewall snapshots and plans",
             "/var/lib/palisade/timers:/var/lib/palisade/timers  # daily check times",
+            "/var/log/palisade:/var/log/palisade:ro  # package and drift check reports",
         ],
         steps: &[(
             "Once, on the host, install the units and the polkit rule:",

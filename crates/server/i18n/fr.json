@@ -1347,5 +1347,20 @@
   "· updating every 5 s": "· mise à jour toutes les 5 s",
   "· window": "· fenêtre",
   "← Agents": "← Agents",
-  "← All jobs": "← Toutes les tâches"
+  "← All jobs": "← Toutes les tâches",
+  "This server keeps each baseline's hash, so one rebuilt on the host without that raises an alert.": "Ce serveur conserve le hash de chaque référence ; une référence reconstruite sur l'hôte sans cette étape déclenche une alerte.",
+  "Kept on this server, so a baseline rebuilt on the host raises an alert": "Conservé sur ce serveur ; une référence reconstruite sur l'hôte déclenche une alerte",
+  "baseline": "référence",
+  "accepting the next one": "la prochaine sera acceptée",
+  "packages": "paquets",
+  "Check packages": "Vérifier les paquets",
+  "For the package check, which compares installed programs with their dpkg or rpm hashes, also mount": "Pour la vérification des paquets, qui compare les programmes installés à leurs hashs dpkg ou rpm, montez aussi",
+  "read-only.": "en lecture seule.",
+  "drift": "dérive",
+  "every four hours": "toutes les quatre heures",
+  "Check drift": "Vérifier la dérive",
+  "Accept current state": "Accepter l'état actuel",
+  "Drift checks compare accounts, SSH keys, sudo and sshd files, units, cron, SUID programs, kernel modules, listening ports and containers with the state you accepted, which this server keeps.": "Les vérifications de dérive comparent les comptes, les clés SSH, les fichiers sudo et sshd, les unités, cron, les programmes SUID, les modules du noyau, les ports en écoute et les conteneurs à l'état que vous avez accepté, conservé par ce serveur.",
+  "Compares key programs with Debian's or Ubuntu's own packages, fetched by this server": "Compare les programmes clés aux paquets officiels de Debian ou d'Ubuntu, téléchargés par ce serveur",
+  "Check against the distro": "Comparer à la distribution"
 }

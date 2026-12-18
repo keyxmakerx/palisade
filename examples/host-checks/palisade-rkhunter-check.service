@@ -2,10 +2,11 @@
 [Unit]
 Description=Palisade host check: rkhunter
 ConditionPathExists=/usr/bin/rkhunter
+ConditionPathExists=/usr/local/libexec/palisade/rkhunter-check
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/rkhunter --check --skip-keypress --nocolors --report-warnings-only
+ExecStart=/usr/local/libexec/palisade/rkhunter-check
 # 1 means warnings were found, which is a result, not a failure.
 SuccessExitStatus=1
 Nice=19

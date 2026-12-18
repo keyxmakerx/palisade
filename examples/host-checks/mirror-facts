@@ -1,0 +1,55 @@
+#!/bin/sh
+# Name the package, version and MD5 of key programs, for Palisade to compare with the distro's own packages; changes nothing.
+# Lines: "f<TAB>path<TAB>package<TAB>version<TAB>arch<TAB>source<TAB>md5 on disk<TAB>md5 in this host's dpkg database".
+export LC_ALL=C
+tab=$(printf '\t')
+echo "Palisade mirror facts $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+# shellcheck disable=SC1091 # the host's own file
+. /etc/os-release 2>/dev/null
+echo "os ${ID:-unknown} ${VERSION_CODENAME:-unknown} ${ID_LIKE:-}"
+if ! command -v dpkg-query >/dev/null 2>&1; then
+  echo "manager none"
+  echo "Palisade mirror facts done"
+  exit 0
+fi
+echo "manager dpkg"
+progs="sshd ssh sudo su login passwd bash dash sh ps ls top find ss netstat ip w who lsof pgrep pkill kill crontab cron
+systemctl systemd useradd usermod chsh chfn newgrp mount umount stat md5sum sha256sum dpkg apt tar curl wget nc
+iptables nft ufw docker containerd runc"
+seen=" "
+for p in $progs; do
+  for d in /usr/sbin /usr/bin /sbin /bin /usr/lib/systemd /lib/systemd; do
+    f=$d/$p
+    [ -f "$f" ] || continue
+    real=$(readlink -f "$f") || continue
+    case "$seen" in *" $real "*) continue ;; esac
+    seen="$seen$real "
+    printf '%s\n' "$real"
+    break
+  done
+done >/run/palisade-mirror/files
+# PAM's password module, wherever this architecture keeps it.
+find /usr/lib /lib -xdev -name pam_unix.so -type f 2>/dev/null | head -n 2 >>/run/palisade-mirror/files
+while IFS= read -r real; do
+  # dpkg knows a file by the path it was packaged at, which on merged-/usr hosts may be /bin/... for /usr/bin/...
+  owner=
+  for q in "$real" "/${real#/usr/}"; do
+    owner=$(dpkg-query -S "$q" 2>/dev/null | grep -v '^diversion' | head -n 1) && [ -n "$owner" ] && break
+  done
+  [ -n "$owner" ] || continue
+  spec=${owner%%: /*}
+  path=/${owner#*: /}
+  case "$spec$path" in *"$tab"* | *" "*) continue ;; esac
+  info=$(dpkg-query -W -f '${Package}\t${Version}\t${Architecture}\t${source:Package}' "$spec" 2>/dev/null) || continue
+  disk=$(md5sum "$real" 2>/dev/null | cut -c1-32)
+  arch=$(printf '%s' "$info" | cut -f3)
+  pkg=$(printf '%s' "$info" | cut -f1)
+  db=
+  for m in "/var/lib/dpkg/info/$pkg:$arch.md5sums" "/var/lib/dpkg/info/$pkg.md5sums"; do
+    [ -f "$m" ] || continue
+    db=$(awk -v p="${path#/}" '$2 == p {print $1; exit}' "$m")
+    break
+  done
+  printf 'f\t%s\t%s\t%s\t%s\n' "$path" "$info" "$disk" "${db:--}"
+done </run/palisade-mirror/files
+echo "Palisade mirror facts done"

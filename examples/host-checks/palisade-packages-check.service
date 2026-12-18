@@ -1,0 +1,32 @@
+# Palisade: package check; read-only system, no network, report to /var/log/palisade/packages.log.
+[Unit]
+Description=Palisade host check: package files against their package hashes
+ConditionPathExists=/usr/local/libexec/palisade/packages-check
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/palisade/packages-check
+StandardOutput=truncate:/var/log/palisade/packages.log
+StandardError=journal
+Nice=19
+IOSchedulingClass=idle
+ProtectSystem=strict
+ReadWritePaths=/var/log/palisade
+PrivateTmp=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources

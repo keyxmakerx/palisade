@@ -1,0 +1,128 @@
+#!/bin/sh
+# Write who can log in, what listens, what starts at boot and which containers run, for Palisade to compare; changes nothing.
+# Lines: "key<TAB>value" (state), "?key<TAB>value" (state worth a look on first sight), "! text" (always an alert).
+export LC_ALL=C
+tab=$(printf '\t')
+nl='
+'
+h() { sha256sum "$1" 2>/dev/null | cut -c1-64; }
+item() {
+  case "$2$3" in *"$tab"* | *"$nl"*) return ;; esac
+  printf '%s%s\t%s\n' "$1" "$2" "$3"
+}
+odd() { case "$1" in *"$tab"* | *"$nl"*) return 0 ;; esac; return 1; }
+
+echo "Palisade drift check $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+# Accounts, and who may become root.
+while IFS=: read -r name _ uid gid _ home shell; do
+  [ -n "$name" ] || continue
+  item "" "user $name" "uid=$uid gid=$gid home=$home shell=$shell"
+  if [ "$uid" = 0 ] && [ "$name" != root ]; then echo "! account with uid 0 other than root: $name"; fi
+done </etc/passwd
+for g in root sudo wheel admin adm docker lxd libvirt; do
+  line=$(grep "^$g:" /etc/group 2>/dev/null) || continue
+  item "" "group $g" "$(printf '%s\n' "$line" | cut -d: -f4 | tr ',' '\n' | sort | paste -sd, -)"
+done
+
+# SSH keys, one item per key line, so a new or edited key shows by itself.
+while IFS=: read -r name _ _ _ _ home _; do
+  for f in "$home/.ssh/authorized_keys" "$home/.ssh/authorized_keys2"; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$f" 2>/dev/null | while IFS= read -r line; do
+      fp=$(printf '%s' "$line" | sha256sum | cut -c1-16)
+      what=$(printf '%s\n' "$line" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^(ssh-|ecdsa-|sk-)/) {c = $i; for (j = i + 2; j <= NF; j++) c = c " " $j; print c; exit}}')
+      item "" "key $name $fp" "$what"
+    done
+  done
+done </etc/passwd
+
+# Files that grant access or run code: sudo, sshd, PAM, cron, preload, shell start-up.
+for f in /etc/sudoers /etc/sudoers.d/* /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* /etc/pam.d/* \
+         /etc/crontab /etc/cron.d/* /etc/cron.hourly/* /etc/cron.daily/* /etc/cron.weekly/* /etc/cron.monthly/* \
+         /var/spool/cron/crontabs/* /var/spool/cron/* /etc/rc.local /etc/profile.d/* /etc/ld.so.preload /etc/ld.so.conf.d/*; do
+  [ -f "$f" ] && ! odd "$f" && item "" "file $f" "$(h "$f")"
+done
+if [ -s /etc/ld.so.preload ]; then
+  echo "! /etc/ld.so.preload loads a library into every program (a common rootkit hook): $(head -c 200 /etc/ld.so.preload | tr '\n' ' ')"
+fi
+
+# Units and timers. Local ones by content; packaged ones by name, so upgrades stay quiet.
+find /etc/systemd/system /etc/systemd/user /usr/local/lib/systemd -xdev \( -type f -o -type l \) 2>/dev/null | sort | while IFS= read -r f; do
+  odd "$f" && continue
+  if [ -L "$f" ]; then item "" "unit $f" "-> $(readlink "$f")"; else item "" "unit $f" "$(h "$f")"; fi
+done
+find /usr/lib/systemd/system -xdev \( -type f -o -type l \) 2>/dev/null | sort | while IFS= read -r f; do
+  odd "$f" || item "" "unit $f" "packaged"
+done
+
+# SUID and SGID programs, by mode and owner (the package check covers their contents).
+# Only the system's own file systems; container layers and image stores are skipped (each container's are its own).
+find / /usr /var /home /opt /srv /tmp -xdev \( -path /var/lib/docker -o -path /var/lib/containerd -o -path /var/lib/containers \
+  -o -path /var/lib/lxd -o -path /var/lib/snapd -o -path /snap -o -path /var/cache -o -path /var/log \) -prune \
+  -o \( -perm -4000 -o -perm -2000 \) -type f -print 2>/dev/null | sort -u | while IFS= read -r f; do
+  odd "$f" || item "" "suid $f" "$(stat -c '%a %U:%G' "$f" 2>/dev/null)"
+done
+
+# Kernel modules, and any that /sys knows but /proc/modules hides.
+if [ -r /proc/modules ]; then
+  while read -r m _; do item "" "module $m" ""; done </proc/modules
+  for d in /sys/module/*/initstate; do
+    [ -f "$d" ] || continue
+    m=${d#/sys/module/}; m=${m%/initstate}
+    grep -q "^$m " /proc/modules || echo "! kernel module hidden from /proc/modules: $m"
+  done
+fi
+
+# Interfaces listening to all traffic (bridge ports are left out: the kernel sets that itself).
+for d in /sys/class/net/*; do
+  [ -e "$d/master" ] && continue
+  f=$(cat "$d/flags" 2>/dev/null) || continue
+  [ $((f & 0x100)) -ne 0 ] && item "?" "promisc ${d##*/}" "on"
+done
+
+# Listening sockets: TCP, and UDP below the ephemeral range.
+ss -H -tulnp 2>/dev/null | while read -r proto _ _ _ addr _ rest; do
+  port=${addr##*:}
+  case "$proto" in udp) [ "$port" -lt 32768 ] 2>/dev/null || continue ;; tcp) ;; *) continue ;; esac
+  who=$(printf '%s\n' "$rest" | sed -n 's/.*(("\([^"]*\)".*/\1/p')
+  case "$addr" in 0.0.0.0:* | \*:* | "[::]:"*) mark="?" ;; *) mark= ;; esac
+  item "$mark" "listen $proto $addr" "$who"
+done | sort -u
+
+# A firewall service that says active while the firewall itself is off.
+if [ -f /etc/ufw/ufw.conf ]; then
+  en=$(sed -n 's/^ENABLED=//p' /etc/ufw/ufw.conf | tr -d '"')
+  svc=$(systemctl is-active ufw 2>/dev/null)
+  item "" "firewall ufw" "enabled=$en service=$svc"
+  if [ "$svc" = active ] && [ "$en" != yes ]; then
+    echo "! ufw's service is active but ufw itself is off (ENABLED=$en in /etc/ufw/ufw.conf)"
+  fi
+fi
+if command -v firewall-cmd >/dev/null 2>&1; then item "" "firewall firewalld" "$(systemctl is-active firewalld 2>/dev/null)"; fi
+
+# Containers: image, mounts and risky settings, and whether each still matches its compose file.
+if command -v docker >/dev/null 2>&1 && [ -S /var/run/docker.sock ]; then
+  compose=; docker compose version >/dev/null 2>&1 && compose=1
+  fmt='{{.Name}}|{{.Config.Image}}|{{.Image}}|{{.HostConfig.Privileged}}|{{.HostConfig.PidMode}}|{{.HostConfig.NetworkMode}}|{{range .Mounts}}{{.Source}}:{{.Destination}}:{{.RW}} {{end}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.project.config_files"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{index .Config.Labels "com.docker.compose.config-hash"}}'
+  docker ps -q --no-trunc 2>/dev/null | head -n 500 | while read -r id; do
+    docker inspect --format "$fmt" "$id" 2>/dev/null
+  done | while IFS='|' read -r name img iid priv pid net mounts proj dir files svc chash; do
+    name=${name#/}
+    item "" "container $name" "image=$img id=$(printf '%s' "$iid" | cut -c8-19) net=$net pid=$pid"
+    item "" "mounts $name" "$(printf '%s' "$mounts" | tr ' ' '\n' | sed '/^$/d' | sort | paste -sd' ' -)"
+    [ "$priv" = true ] && item "?" "privileged $name" "on"
+    case " $mounts" in *" /var/run/docker.sock:"* | *" /run/docker.sock:"*) item "?" "docker-socket $name" "mounted" ;; esac
+    [ "$pid" = host ] && item "?" "host-pid $name" "on"
+    if [ -n "$compose" ] && [ -n "$svc" ] && [ -n "$chash" ] && [ -d "$dir" ]; then
+      set --
+      old=$IFS; IFS=,; for f in $files; do set -- "$@" -f "$f"; done; IFS=$old
+      cur=$(cd "$dir" && docker compose -p "$proj" "$@" config --hash "$svc" 2>/dev/null | awk '{print $2}')
+      if [ -n "$cur" ] && [ "$cur" != "$chash" ]; then
+        echo "! container $name no longer matches its compose file ($files): recreate it or check what changed"
+      fi
+    fi
+  done
+fi
+
+echo "Palisade drift check done"

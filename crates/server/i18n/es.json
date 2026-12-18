@@ -1347,5 +1347,20 @@
   "· updating every 5 s": "· se actualiza cada 5 s",
   "· window": "· ventana",
   "← Agents": "← Agentes",
-  "← All jobs": "← Todas las tareas"
+  "← All jobs": "← Todas las tareas",
+  "This server keeps each baseline's hash, so one rebuilt on the host without that raises an alert.": "Este servidor guarda el hash de cada línea base, así que una reconstruida en el host sin este paso genera una alerta.",
+  "Kept on this server, so a baseline rebuilt on the host raises an alert": "Guardado en este servidor, así que una línea base reconstruida en el host genera una alerta",
+  "baseline": "línea base",
+  "accepting the next one": "se aceptará la siguiente",
+  "packages": "paquetes",
+  "Check packages": "Comprobar paquetes",
+  "For the package check, which compares installed programs with their dpkg or rpm hashes, also mount": "Para la comprobación de paquetes, que compara los programas instalados con sus hashes de dpkg o rpm, monte también",
+  "read-only.": "en solo lectura.",
+  "drift": "deriva",
+  "every four hours": "cada cuatro horas",
+  "Check drift": "Comprobar deriva",
+  "Accept current state": "Aceptar el estado actual",
+  "Drift checks compare accounts, SSH keys, sudo and sshd files, units, cron, SUID programs, kernel modules, listening ports and containers with the state you accepted, which this server keeps.": "Las comprobaciones de deriva comparan cuentas, claves SSH, archivos de sudo y sshd, unidades, cron, programas SUID, módulos del kernel, puertos a la escucha y contenedores con el estado que aceptó, que guarda este servidor.",
+  "Compares key programs with Debian's or Ubuntu's own packages, fetched by this server": "Compara programas clave con los paquetes oficiales de Debian o Ubuntu, que descarga este servidor",
+  "Check against the distro": "Comparar con la distribución"
 }

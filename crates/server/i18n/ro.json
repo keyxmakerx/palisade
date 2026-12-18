@@ -1347,5 +1347,20 @@
   "· updating every 5 s": "· se actualizează la fiecare 5 s",
   "· window": "· fereastră",
   "← Agents": "← Agenți",
-  "← All jobs": "← Toate joburile"
+  "← All jobs": "← Toate joburile",
+  "This server keeps each baseline's hash, so one rebuilt on the host without that raises an alert.": "Acest server păstrează hash-ul fiecărei baseline, așa că una refăcută pe gazdă fără acest pas declanșează o alertă.",
+  "Kept on this server, so a baseline rebuilt on the host raises an alert": "Păstrat pe acest server, așa că o baseline refăcută pe gazdă declanșează o alertă",
+  "baseline": "baseline",
+  "accepting the next one": "următoarea va fi acceptată",
+  "packages": "pachete",
+  "Check packages": "Verifică pachetele",
+  "For the package check, which compares installed programs with their dpkg or rpm hashes, also mount": "Pentru verificarea pachetelor, care compară programele instalate cu hash-urile lor dpkg sau rpm, montați și",
+  "read-only.": "doar pentru citire.",
+  "drift": "abateri",
+  "every four hours": "la fiecare patru ore",
+  "Check drift": "Verifică abaterile",
+  "Accept current state": "Acceptă starea actuală",
+  "Drift checks compare accounts, SSH keys, sudo and sshd files, units, cron, SUID programs, kernel modules, listening ports and containers with the state you accepted, which this server keeps.": "Verificările de abateri compară conturile, cheile SSH, fișierele sudo și sshd, unitățile, cron, programele SUID, modulele kernel, porturile deschise și containerele cu starea acceptată de dvs., păstrată de acest server.",
+  "Compares key programs with Debian's or Ubuntu's own packages, fetched by this server": "Compară programele importante cu pachetele oficiale Debian sau Ubuntu, descărcate de acest server",
+  "Check against the distro": "Compară cu distribuția"
 }

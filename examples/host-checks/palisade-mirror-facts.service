@@ -1,0 +1,34 @@
+# Palisade: name key programs' packages and MD5s; read-only system, no network, report to /var/log/palisade/mirror.txt.
+[Unit]
+Description=Palisade host check: package facts for the mirror comparison
+ConditionPathExists=/usr/local/libexec/palisade/mirror-facts
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/palisade/mirror-facts
+StandardOutput=truncate:/var/log/palisade/mirror.txt
+StandardError=journal
+Nice=19
+IOSchedulingClass=idle
+ProtectSystem=strict
+ReadWritePaths=/var/log/palisade
+RuntimeDirectory=palisade-mirror
+RuntimeDirectoryMode=0700
+PrivateTmp=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources

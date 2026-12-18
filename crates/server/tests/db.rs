@@ -1028,6 +1028,7 @@ async fn integrity_reports_everywhere() {
             ok,
             summary: "s".into(),
             findings: vec!["changed: /etc/passwd".into()],
+            baseline: None,
         };
         let base = palisade::db::now_ms();
         assert!(
@@ -1071,6 +1072,72 @@ async fn integrity_reports_everywhere() {
             vec![("aide".to_owned(), base + 1)]
         );
         assert!(db.delete_agent(agent.id).await.expect("del"));
+    }
+}
+
+#[tokio::test]
+async fn integrity_pins_everywhere() {
+    for db in databases().await {
+        let kind = db.kind();
+        let id = 900_000 + i64::from(u16::from_str_radix(&new_id()[..4], 16).expect("hex"));
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        assert_eq!(
+            db.integrity_pin(id, "aide").await.expect("read"),
+            None,
+            "{kind:?}"
+        );
+        assert!(
+            !db.open_integrity_accept(id, "aide", 99, "admin")
+                .await
+                .expect("open"),
+            "nothing to accept before the first pin"
+        );
+        db.set_integrity_pin(id, "aide", &a, None)
+            .await
+            .expect("pin");
+        assert!(
+            db.open_integrity_accept(id, "aide", 99, "admin")
+                .await
+                .expect("open")
+        );
+        let p = db
+            .integrity_pin(id, "aide")
+            .await
+            .expect("read")
+            .expect("pin");
+        assert_eq!(
+            (p.sha256.as_str(), p.accept_until),
+            (a.as_str(), 99),
+            "{kind:?}"
+        );
+        assert_eq!(p.accept_by.as_deref(), Some("admin"));
+        db.set_integrity_pin(id, "aide", &b, Some("admin"))
+            .await
+            .expect("repin");
+        let p = db
+            .integrity_pin(id, "aide")
+            .await
+            .expect("read")
+            .expect("pin");
+        assert_eq!(
+            (p.sha256.as_str(), p.accept_until),
+            (b.as_str(), 0),
+            "{kind:?}"
+        );
+        assert_eq!(p.accept_by, None);
+        assert!(
+            db.integrity_pin(id, "rkhunter")
+                .await
+                .expect("read")
+                .is_none()
+        );
+        assert!(
+            db.integrity_pins()
+                .await
+                .expect("all")
+                .iter()
+                .any(|(h, t, p)| *h == id && t == "aide" && p.sha256 == b)
+        );
     }
 }
 

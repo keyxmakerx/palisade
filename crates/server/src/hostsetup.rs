@@ -14,6 +14,7 @@ const POLKIT: &str = "etc/polkit-1/rules.d/50-palisade-host-checks.rules";
 const SYSUSERS: &str = "etc/sysusers.d/palisade.conf";
 const FIREWALL_DIR: &str = "var/lib/palisade/firewall";
 const TIMER_DIR: &str = "var/lib/palisade/timers";
+const REPORT_DIR: &str = "var/log/palisade";
 
 macro_rules! ex {
     ($name:literal) => {
@@ -24,7 +25,12 @@ macro_rules! ex {
     };
 }
 
-const SCRIPTS: [(&str, &str); 6] = [
+const SCRIPTS: [(&str, &str); 11] = [
+    ex!("mirror-facts"),
+    ex!("drift-check"),
+    ex!("aide-check"),
+    ex!("rkhunter-check"),
+    ex!("packages-check"),
     ex!("aide-accept"),
     ex!("firewall-lib"),
     ex!("timer-set"),
@@ -33,7 +39,12 @@ const SCRIPTS: [(&str, &str); 6] = [
     ex!("firewall-remove"),
 ];
 
-const UNIT_FILES: [(&str, &str); 10] = [
+const UNIT_FILES: [(&str, &str); 15] = [
+    ex!("palisade-mirror-facts.service"),
+    ex!("palisade-drift-check.service"),
+    ex!("palisade-drift-check.timer"),
+    ex!("palisade-packages-check.service"),
+    ex!("palisade-packages-check.timer"),
     ex!("palisade-timer-set.service"),
     ex!("palisade-aide-check.service"),
     ex!("palisade-aide-check.timer"),
@@ -172,6 +183,8 @@ pub async fn run(h: &HostSetup) -> anyhow::Result<()> {
         write(&h.root, &rel, &body, mode)?;
     }
     std::fs::create_dir_all(h.root.join("var/log/aide"))?;
+    // Root's units write reports here; root-owned so Palisade cannot plant a link in it.
+    std::fs::create_dir_all(h.root.join(REPORT_DIR))?;
     for d in [FIREWALL_DIR, TIMER_DIR] {
         use std::os::unix::fs::PermissionsExt;
         let p = h.root.join(d);
@@ -274,6 +287,19 @@ fn notes(root: &Path) -> Vec<String> {
     if !has(&["usr/bin/rkhunter"]) {
         v.push(
             "/usr/bin/rkhunter is missing; install rkhunter to use the rkhunter units.".to_owned(),
+        );
+    }
+    if has(&["usr/bin/rkhunter"])
+        && !has(&[
+            "usr/bin/unhide",
+            "usr/sbin/unhide",
+            "usr/sbin/unhide-linux",
+            "sbin/unhide",
+        ])
+    {
+        v.push(
+            "unhide is missing; install it and turn on rkhunter's hidden_procs test to find processes hidden from ps."
+                .to_owned(),
         );
     }
     if !has(&["usr/sbin/nft", "usr/bin/nft", "sbin/nft"]) {
@@ -832,6 +858,8 @@ mod tests {
         for f in ["usr/bin/aide", "usr/bin/rkhunter", "usr/sbin/nft"] {
             std::fs::write(d.join(f), "").expect("tool");
         }
+        assert_eq!(notes(&d).len(), 1, "rkhunter without unhide");
+        std::fs::write(d.join("usr/sbin/unhide"), "").expect("tool");
         assert!(notes(&d).is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
