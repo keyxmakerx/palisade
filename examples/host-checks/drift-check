@@ -57,7 +57,10 @@ find /usr/lib/systemd/system -xdev \( -type f -o -type l \) 2>/dev/null | sort |
 done
 
 # SUID and SGID programs, by mode and owner (the package check covers their contents).
-find / /usr /var /home /opt /srv /tmp -xdev \( -perm -4000 -o -perm -2000 \) -type f 2>/dev/null | sort -u | while IFS= read -r f; do
+# Only the system's own file systems; container layers and image stores are skipped (each container's are its own).
+find / /usr /var /home /opt /srv /tmp -xdev \( -path /var/lib/docker -o -path /var/lib/containerd -o -path /var/lib/containers \
+  -o -path /var/lib/lxd -o -path /var/lib/snapd -o -path /snap -o -path /var/cache -o -path /var/log \) -prune \
+  -o \( -perm -4000 -o -perm -2000 \) -type f -print 2>/dev/null | sort -u | while IFS= read -r f; do
   odd "$f" || item "" "suid $f" "$(stat -c '%a %U:%G' "$f" 2>/dev/null)"
 done
 

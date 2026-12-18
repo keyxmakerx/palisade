@@ -9,7 +9,6 @@
 //! files), so a check downloads kilobytes per package, not the whole package.
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -252,9 +251,10 @@ pub fn md5sums(head: &[u8]) -> Result<HashMap<String, String>, Need> {
     if &head[..8] != b"!<arch>\n" {
         return Err(bad("not a Debian package"));
     }
-    let mut at = 8;
+    let mut at: usize = 8;
     loop {
-        let Some(h) = head.get(at..at + 60) else {
+        let hdr_end = at.checked_add(60).ok_or_else(|| bad("a damaged package"))?;
+        let Some(h) = head.get(at..hdr_end) else {
             return Err(Need::More);
         };
         if &h[58..60] != b"`\n" {
@@ -268,7 +268,10 @@ pub fn md5sums(head: &[u8]) -> Result<HashMap<String, String>, Need> {
             .ok()
             .and_then(|s| s.trim().parse().ok())
             .ok_or_else(|| bad("a damaged package size"))?;
-        let body = at + 60;
+        let body = hdr_end;
+        let end = body
+            .checked_add(size)
+            .ok_or_else(|| bad("a damaged package size"))?;
         if name.starts_with("data.tar") {
             return Err(bad("no control part before the files"));
         }
@@ -276,7 +279,7 @@ pub fn md5sums(head: &[u8]) -> Result<HashMap<String, String>, Need> {
             if size > MAX_HEAD {
                 return Err(bad("a control part too large"));
             }
-            let Some(data) = head.get(body..body + size) else {
+            let Some(data) = head.get(body..end) else {
                 return Err(Need::More);
             };
             let tar = decompress(&name, data).map_err(Need::Bad)?;
@@ -294,40 +297,63 @@ pub fn md5sums(head: &[u8]) -> Result<HashMap<String, String>, Need> {
                 })
                 .collect());
         }
-        at = body + size + size % 2;
+        at = end
+            .checked_add(size % 2)
+            .ok_or_else(|| bad("a damaged package size"))?;
     }
 }
 
 fn decompress(name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
-    let cap = MAX_HEAD as u64 * 4;
-    let mut out = Vec::new();
-    let r = match name.rsplit('.').next() {
-        Some("tar") => {
-            out.extend_from_slice(data);
-            Ok(())
+    decompress_capped(name, data, MAX_HEAD * 4)
+}
+
+/// Collects output and fails once it would pass `left` bytes, so no archive can inflate without bound.
+struct Capped {
+    out: Vec<u8>,
+    left: usize,
+}
+
+impl std::io::Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.left {
+            return Err(std::io::Error::other("it unpacks to more than allowed"));
         }
-        Some("gz") => flate2::read::GzDecoder::new(data)
-            .take(cap)
-            .read_to_end(&mut out)
-            .map(|_| ()),
+        self.left -= buf.len();
+        self.out.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn decompress_capped(name: &str, data: &[u8], cap: usize) -> Result<Vec<u8>, String> {
+    let mut w = Capped {
+        out: Vec::new(),
+        left: cap,
+    };
+    let r = match name.rsplit('.').next() {
+        Some("tar") => std::io::Write::write_all(&mut w, data),
+        Some("gz") => std::io::copy(&mut flate2::read::GzDecoder::new(data), &mut w).map(|_| ()),
         Some("zst") => ruzstd::decoding::StreamingDecoder::new(data)
             .map_err(|e| std::io::Error::other(e.to_string()))
-            .and_then(|d| d.take(cap).read_to_end(&mut out).map(|_| ())),
+            .and_then(|mut d| std::io::copy(&mut d, &mut w).map(|_| ())),
         Some("xz") => {
             let mut input = std::io::BufReader::new(data);
-            lzma_rs::xz_decompress(&mut input, &mut out)
+            lzma_rs::xz_decompress(&mut input, &mut w)
                 .map_err(|e| std::io::Error::other(e.to_string()))
         }
         _ => return Err(format!("an unknown control part {name}")),
     };
     r.map_err(|e| format!("could not unpack {name}: {e}"))?;
-    Ok(out)
+    Ok(w.out)
 }
 
 /// One regular file from a tar archive, by its name without a leading `./`.
 fn tar_file<'a>(tar: &'a [u8], want: &str) -> Option<&'a [u8]> {
-    let mut at = 0;
-    while let Some(h) = tar.get(at..at + 512) {
+    let mut at: usize = 0;
+    while let Some(h) = tar.get(at..at.checked_add(512)?) {
         if h.iter().all(|b| *b == 0) {
             return None;
         }
@@ -344,11 +370,11 @@ fn tar_file<'a>(tar: &'a [u8], want: &str) -> Option<&'a [u8]> {
             }
         }
         let size = usize::from_str_radix(field(124..136).trim(), 8).ok()?;
-        let body = at + 512;
+        let body = at + 512; // `tar.get` above proved this fits
         if matches!(h[156], b'0' | 0) && name.trim_start_matches("./") == want {
-            return tar.get(body..body + size);
+            return tar.get(body..body.checked_add(size)?);
         }
-        at = body + size.div_ceil(512) * 512;
+        at = body.checked_add(size.div_ceil(512).checked_mul(512)?)?;
     }
     None
 }
@@ -769,5 +795,45 @@ Palisade mirror facts done\n";
         let r = compare(d, &f, &got, 1);
         eprintln!("{}\n{:#?}", r.summary, r.findings);
         assert!(r.ok);
+    }
+
+    #[test]
+    fn unpacking_stops_at_the_cap() {
+        let big = vec![0u8; 64 * 1024];
+        let mut xz = Vec::new();
+        lzma_rs::xz_compress(&mut std::io::Cursor::new(&big), &mut xz).expect("xz");
+        assert_eq!(
+            decompress_capped("control.tar.xz", &xz, big.len())
+                .expect("fits")
+                .len(),
+            big.len()
+        );
+        assert!(decompress_capped("control.tar.xz", &xz, 1024).is_err());
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        std::io::Write::write_all(&mut gz, &big).expect("gz");
+        let gz = gz.finish().expect("gz");
+        assert!(gz.len() < 1024, "a real bomb: small in, large out");
+        assert!(decompress_capped("control.tar.gz", &gz, 1024).is_err());
+        assert!(decompress_capped("control.tar", &big, 1024).is_err());
+    }
+
+    #[test]
+    fn huge_sizes_do_not_wrap() {
+        // An ar member claiming usize::MAX bytes, as a 32-bit build would read it.
+        let mut deb = b"!<arch>\n".to_vec();
+        deb.extend_from_slice(
+            format!(
+                "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                "debian-binary", 0, 0, 0, 100644, 9_999_999_999u64
+            )
+            .as_bytes(),
+        );
+        let r = md5sums(&deb);
+        assert!(r == Err(Need::More) || matches!(r, Err(Need::Bad(_))));
+        let mut h = vec![0u8; 512];
+        h[..9].copy_from_slice(b"./control");
+        h[124..136].copy_from_slice(b"77777777777\0");
+        h[156] = b'0';
+        assert_eq!(tar_file(&h, "md5sums"), None);
     }
 }
