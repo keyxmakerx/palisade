@@ -14,6 +14,7 @@ use crate::webhook::Event;
 
 pub const AIDE: &str = "aide";
 pub const RKHUNTER: &str = "rkhunter";
+pub const PACKAGES: &str = "packages";
 const MAX_FINDINGS: usize = 200;
 const TAIL_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -35,7 +36,7 @@ pub struct Report {
 impl Report {
     /// Cap sizes and strip control characters from what a host sent.
     pub fn cleaned(mut self) -> Option<Self> {
-        if self.tool != AIDE && self.tool != RKHUNTER {
+        if ![AIDE, RKHUNTER, PACKAGES].contains(&self.tool.as_str()) {
             return None;
         }
         let clean = |s: &str, n: usize| -> String {
@@ -232,6 +233,85 @@ pub fn parse_rkhunter(text: &str, ran_at: i64) -> Option<Report> {
     })
 }
 
+/// What the package check unit wrote: `dpkg --verify` or `rpm -Va` lines between a
+/// start and a done line. A program whose bytes differ from its package's hash is
+/// a finding; changed config files are left to AIDE, which knows what you edited.
+pub fn parse_packages(text: &str, ran_at: i64) -> Option<Report> {
+    const START: &str = "Palisade package check ";
+    let at = text
+        .match_indices(START)
+        .map(|(i, _)| i)
+        .filter(|&i| !text[i + START.len()..].starts_with("done"))
+        .last()?;
+    let run = &text[at..];
+    // A run still writing (or cut short) is read again once it is done.
+    if !run.contains("Palisade package check done") {
+        return None;
+    }
+    let manager = run
+        .lines()
+        .find_map(|l| l.strip_prefix("manager: "))
+        .unwrap_or("none")
+        .trim()
+        .to_owned();
+    let mut findings = Vec::new();
+    let mut changed = 0usize;
+    let mut missing = 0usize;
+    for l in run.lines() {
+        let Some(slash) = l.find(" /") else {
+            continue;
+        };
+        let path = &l[slash + 1..];
+        let mut head = l[..slash].split_whitespace();
+        let (Some(attrs), kind) = (head.next(), head.next()) else {
+            continue;
+        };
+        if kind == Some("c") {
+            continue;
+        }
+        let entry = if attrs == "missing" {
+            let bin = [
+                "/bin/",
+                "/sbin/",
+                "/usr/bin/",
+                "/usr/sbin/",
+                "/usr/local/bin/",
+            ]
+            .iter()
+            .any(|d| path.starts_with(d));
+            if !bin {
+                continue;
+            }
+            missing += 1;
+            format!("missing: {path}")
+        } else if attrs.len() == 9 && attrs.as_bytes()[2] == b'5' {
+            changed += 1;
+            format!("changed: {path}")
+        } else {
+            continue;
+        };
+        if findings.len() < MAX_FINDINGS {
+            findings.push(entry);
+        }
+    }
+    let summary = match (manager.as_str(), changed, missing) {
+        ("none", _, _) => "no dpkg or rpm on this host".to_owned(),
+        (m, 0, 0) => format!("every packaged program matches its {m} hash"),
+        (m, c, 0) => format!("{c} packaged file(s) differ from their {m} hash"),
+        (m, c, n) => {
+            format!("{c} packaged file(s) differ from their {m} hash, {n} program(s) missing")
+        }
+    };
+    Some(Report {
+        tool: PACKAGES.into(),
+        ran_at,
+        ok: findings.is_empty(),
+        summary,
+        findings,
+        baseline: None,
+    })
+}
+
 /// Read the tail of a report file and parse it, with the file's mtime.
 pub fn read(tool: &str, path: &Path) -> Option<Report> {
     use std::io::{Read, Seek, SeekFrom};
@@ -250,6 +330,7 @@ pub fn read(tool: &str, path: &Path) -> Option<Report> {
     let text = String::from_utf8_lossy(&buf);
     match tool {
         AIDE => parse_aide(&text, ran_at),
+        PACKAGES => parse_packages(&text, ran_at),
         _ => parse_rkhunter(&text, ran_at),
     }
 }
@@ -425,6 +506,7 @@ pub fn sources(cfg: &crate::config::Config) -> Vec<(&'static str, PathBuf)> {
     vec![
         (AIDE, cfg.aide_log.clone()),
         (RKHUNTER, cfg.rkhunter_log.clone()),
+        (PACKAGES, cfg.packages_log.clone()),
     ]
 }
 
@@ -562,5 +644,45 @@ File: /usr/bin/sshd\n  SHA256    : abc | def\n";
         assert_eq!(accept_tool("aide.accept"), Some(AIDE));
         assert_eq!(accept_tool("rkhunter.propupd"), Some(RKHUNTER));
         assert_eq!(accept_tool("aide.check"), None);
+    }
+
+    #[test]
+    fn package_files_that_differ_from_their_hash() {
+        let dpkg = "Palisade package check 2026-12-18T03:00:00Z\nmanager: dpkg\n\
+??5??????   /usr/sbin/sshd\n??5?????? c /etc/ssh/sshd_config\n\
+missing     /usr/share/doc/x/README\nmissing     /usr/bin/sudo\n\
+??5??????   /usr/lib/x86_64-linux-gnu/libpam.so.0 with space\nPalisade package check done\n";
+        let r = parse_packages(dpkg, 7).expect("report");
+        assert!(!r.ok);
+        assert_eq!(
+            r.findings,
+            vec![
+                "changed: /usr/sbin/sshd",
+                "missing: /usr/bin/sudo",
+                "changed: /usr/lib/x86_64-linux-gnu/libpam.so.0 with space"
+            ]
+        );
+        assert_eq!(
+            r.summary,
+            "2 packaged file(s) differ from their dpkg hash, 1 program(s) missing"
+        );
+        let rpm = "Palisade package check x\nmanager: rpm\nS.5....T.  c /etc/sudoers\n\
+.M.......    /usr/bin/ping\nS.5....T.    /usr/bin/sudo\nPalisade package check done\n";
+        let r = parse_packages(rpm, 7).expect("report");
+        assert_eq!(r.findings, vec!["changed: /usr/bin/sudo"]);
+        let clean = parse_packages(
+            "Palisade package check x\nmanager: dpkg\nPalisade package check done\n",
+            1,
+        )
+        .expect("r");
+        assert!(clean.ok && clean.summary.contains("matches its dpkg hash"));
+        assert!(
+            parse_packages(
+                "Palisade package check x\nmanager: dpkg\n??5??????   /usr/bin/a\n",
+                1
+            )
+            .is_none()
+        );
+        assert!(parse_packages("unrelated", 1).is_none());
     }
 }

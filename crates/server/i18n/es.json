@@ -1351,5 +1351,9 @@
   "This server keeps each baseline's hash, so one rebuilt on the host without that raises an alert.": "Este servidor guarda el hash de cada línea base, así que una reconstruida en el host sin este paso genera una alerta.",
   "Kept on this server, so a baseline rebuilt on the host raises an alert": "Guardado en este servidor, así que una línea base reconstruida en el host genera una alerta",
   "baseline": "línea base",
-  "accepting the next one": "se aceptará la siguiente"
+  "accepting the next one": "se aceptará la siguiente",
+  "packages": "paquetes",
+  "Check packages": "Comprobar paquetes",
+  "For the package check, which compares installed programs with their dpkg or rpm hashes, also mount": "Para la comprobación de paquetes, que compara los programas instalados con sus hashes de dpkg o rpm, monte también",
+  "read-only.": "en solo lectura."
 }

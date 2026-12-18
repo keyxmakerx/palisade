@@ -14,6 +14,7 @@ const POLKIT: &str = "etc/polkit-1/rules.d/50-palisade-host-checks.rules";
 const SYSUSERS: &str = "etc/sysusers.d/palisade.conf";
 const FIREWALL_DIR: &str = "var/lib/palisade/firewall";
 const TIMER_DIR: &str = "var/lib/palisade/timers";
+const REPORT_DIR: &str = "var/log/palisade";
 
 macro_rules! ex {
     ($name:literal) => {
@@ -24,9 +25,10 @@ macro_rules! ex {
     };
 }
 
-const SCRIPTS: [(&str, &str); 8] = [
+const SCRIPTS: [(&str, &str); 9] = [
     ex!("aide-check"),
     ex!("rkhunter-check"),
+    ex!("packages-check"),
     ex!("aide-accept"),
     ex!("firewall-lib"),
     ex!("timer-set"),
@@ -35,7 +37,9 @@ const SCRIPTS: [(&str, &str); 8] = [
     ex!("firewall-remove"),
 ];
 
-const UNIT_FILES: [(&str, &str); 10] = [
+const UNIT_FILES: [(&str, &str); 12] = [
+    ex!("palisade-packages-check.service"),
+    ex!("palisade-packages-check.timer"),
     ex!("palisade-timer-set.service"),
     ex!("palisade-aide-check.service"),
     ex!("palisade-aide-check.timer"),
@@ -174,6 +178,8 @@ pub async fn run(h: &HostSetup) -> anyhow::Result<()> {
         write(&h.root, &rel, &body, mode)?;
     }
     std::fs::create_dir_all(h.root.join("var/log/aide"))?;
+    // Root's units write reports here; root-owned so Palisade cannot plant a link in it.
+    std::fs::create_dir_all(h.root.join(REPORT_DIR))?;
     for d in [FIREWALL_DIR, TIMER_DIR] {
         use std::os::unix::fs::PermissionsExt;
         let p = h.root.join(d);

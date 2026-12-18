@@ -1,0 +1,11 @@
+# Palisade: daily package check; Palisade turns it on or off.
+[Unit]
+Description=Palisade host check: packages, daily
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=2h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

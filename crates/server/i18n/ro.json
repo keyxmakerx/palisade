@@ -1351,5 +1351,9 @@
   "This server keeps each baseline's hash, so one rebuilt on the host without that raises an alert.": "Acest server păstrează hash-ul fiecărei baseline, așa că una refăcută pe gazdă fără acest pas declanșează o alertă.",
   "Kept on this server, so a baseline rebuilt on the host raises an alert": "Păstrat pe acest server, așa că o baseline refăcută pe gazdă declanșează o alertă",
   "baseline": "baseline",
-  "accepting the next one": "următoarea va fi acceptată"
+  "accepting the next one": "următoarea va fi acceptată",
+  "packages": "pachete",
+  "Check packages": "Verifică pachetele",
+  "For the package check, which compares installed programs with their dpkg or rpm hashes, also mount": "Pentru verificarea pachetelor, care compară programele instalate cu hash-urile lor dpkg sau rpm, montați și",
+  "read-only.": "doar pentru citire."
 }

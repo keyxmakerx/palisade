@@ -95,10 +95,14 @@ pub const ALLOW_CHOICES: [(&str, &str, bool); 7] = [
     ),
     (
         "checks",
-        "Read-only checks: run AIDE or rkhunter, read the firewall",
+        "Read-only checks: run AIDE, rkhunter or the package check, read the firewall",
         true,
     ),
-    ("timers", "Switch the daily AIDE and rkhunter timers", false),
+    (
+        "timers",
+        "Switch the daily AIDE, rkhunter and package timers",
+        false,
+    ),
     (
         "baseline",
         "Accept a new AIDE baseline or rkhunter properties",
@@ -515,6 +519,10 @@ fn compose(c: &Choices, cred: Cred, fingerprint: Option<&str>, plaintext: bool) 
         );
         vols.push(
             "      # - /var/log/rkhunter.log:/var/log/rkhunter.log:ro  # if rkhunter runs on this host"
+                .to_owned(),
+        );
+        vols.push(
+            "      # - /var/log/palisade:/var/log/palisade:ro  # package check, after host-setup"
                 .to_owned(),
         );
     }

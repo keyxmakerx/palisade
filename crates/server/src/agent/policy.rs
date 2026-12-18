@@ -14,7 +14,7 @@ pub const RATE_LIMITED: &str = "AGENT_RATE_LIMITED";
 pub enum Perm {
     Scan,
     Canaries,
-    /// Read-only checks: run AIDE or rkhunter, read the firewall.
+    /// Read-only checks: run AIDE, rkhunter or the package check, read the firewall.
     Checks,
     /// Switch or reschedule the daily timers.
     Timers,

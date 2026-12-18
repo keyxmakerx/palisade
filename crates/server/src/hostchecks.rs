@@ -28,7 +28,7 @@ pub struct Action {
     pub label: &'static str,
 }
 
-pub const ACTIONS: [Action; 12] = [
+pub const ACTIONS: [Action; 15] = [
     Action {
         name: "aide.check",
         unit: "palisade-aide-check.service",
@@ -84,6 +84,27 @@ pub const ACTIONS: [Action; 12] = [
         stop: true,
         passkey: false,
         label: "Daily rkhunter off",
+    },
+    Action {
+        name: "packages.check",
+        unit: "palisade-packages-check.service",
+        stop: false,
+        passkey: false,
+        label: "Check package files now",
+    },
+    Action {
+        name: "packages.timer.on",
+        unit: "palisade-packages-check.timer",
+        stop: false,
+        passkey: false,
+        label: "Daily package check on",
+    },
+    Action {
+        name: "packages.timer.off",
+        unit: "palisade-packages-check.timer",
+        stop: true,
+        passkey: false,
+        label: "Daily package check off",
     },
     // Started only through `set_time`, which writes the time first.
     Action {
@@ -200,11 +221,15 @@ pub struct UnitStates {
     pub aide: bool,
     #[serde(default)]
     pub rkhunter: bool,
+    #[serde(default)]
+    pub packages: bool,
     /// None when the timer is not installed.
     #[serde(default)]
     pub aide_timer: Option<bool>,
     #[serde(default)]
     pub rkhunter_timer: Option<bool>,
+    #[serde(default)]
+    pub packages_timer: Option<bool>,
     /// The daily time Palisade set (`HH:MM` or `random`); None when it never set one.
     #[serde(default)]
     pub aide_at: Option<String>,
@@ -216,7 +241,7 @@ pub struct UnitStates {
 
 impl UnitStates {
     pub fn installed(&self) -> bool {
-        self.aide || self.rkhunter
+        self.aide || self.rkhunter || self.packages
     }
 
     /// Bounded, since an agent sends it.
@@ -350,6 +375,7 @@ mod imp {
         UnitStates {
             aide: loaded(prop(&c, "palisade-aide-check.service", "LoadState").await),
             rkhunter: loaded(prop(&c, "palisade-rkhunter-check.service", "LoadState").await),
+            packages: loaded(prop(&c, "palisade-packages-check.service", "LoadState").await),
             aide_timer: timer(
                 prop(&c, "palisade-aide-check.timer", "LoadState").await,
                 prop(&c, "palisade-aide-check.timer", "ActiveState").await,
@@ -357,6 +383,10 @@ mod imp {
             rkhunter_timer: timer(
                 prop(&c, "palisade-rkhunter-check.timer", "LoadState").await,
                 prop(&c, "palisade-rkhunter-check.timer", "ActiveState").await,
+            ),
+            packages_timer: timer(
+                prop(&c, "palisade-packages-check.timer", "LoadState").await,
+                prop(&c, "palisade-packages-check.timer", "ActiveState").await,
             ),
             aide_at: None,
             rkhunter_at: None,

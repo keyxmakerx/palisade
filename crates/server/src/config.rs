@@ -435,6 +435,15 @@ pub struct Config {
     )]
     pub rkhunter_log: std::path::PathBuf,
 
+    /// Palisade's own package check on this host (`host-setup` installs it; mount /var/log/palisade read-only).
+    #[arg(
+        long,
+        env = "PACKAGES_LOG",
+        default_value = "/var/log/palisade/packages.log",
+        global = true
+    )]
+    pub packages_log: std::path::PathBuf,
+
     /// Falco JSON alerts on this host (json_output with file_output, mounted read-only).
     #[arg(
         long,

@@ -57,6 +57,7 @@ services:
       # - clamav-db:/clamav-db  # extra signatures: clamd's database folder, shared so Palisade can add sets
       # - /var/log/aide:/var/log/aide:ro  # host: AIDE reports (install aide, run aide --check daily into /var/log/aide/aide.log)
       # - /var/log/rkhunter.log:/var/log/rkhunter.log:ro  # host: rkhunter report (install rkhunter)
+      # - /var/log/palisade:/var/log/palisade:ro  # package check report (host: after host-setup)
       # - /var/log/falco:/var/log/falco:ro  # host: Falco JSON alerts (json_output and file_output to events.json)
       # - /var/log/audit:/var/log/audit:ro  # host: auditd log, so canary alerts name who touched the file
       # - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket:ro  # host: managed AIDE/rkhunter and firewall, after host-setup (docs/CONFIGURATION.md)

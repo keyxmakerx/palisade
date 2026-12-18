@@ -1,0 +1,13 @@
+#!/bin/sh
+# Check installed packages' files against the package manager's own hashes; changes nothing.
+echo "Palisade package check $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+if command -v dpkg >/dev/null 2>&1; then
+  echo "manager: dpkg"
+  dpkg --verify 2>/dev/null | head -n 5000
+elif command -v rpm >/dev/null 2>&1; then
+  echo "manager: rpm"
+  rpm -Va 2>/dev/null | head -n 5000
+else
+  echo "manager: none"
+fi
+echo "Palisade package check done"

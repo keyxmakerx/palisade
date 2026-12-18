@@ -8,8 +8,10 @@ polkit.addRule(function (action, subject) {
   var run = ["palisade-aide-check.service", "palisade-aide-accept.service",
              "palisade-rkhunter-check.service", "palisade-rkhunter-propupd.service",
              "palisade-firewall-snapshot.service", "palisade-firewall-apply.service",
-             "palisade-firewall-remove.service", "palisade-timer-set.service"];
-  var timers = ["palisade-aide-check.timer", "palisade-rkhunter-check.timer"];
+             "palisade-firewall-remove.service", "palisade-timer-set.service",
+             "palisade-packages-check.service"];
+  var timers = ["palisade-aide-check.timer", "palisade-rkhunter-check.timer",
+                "palisade-packages-check.timer"];
   if (run.indexOf(unit) >= 0 && verb === "start") {
     return polkit.Result.YES;
   }

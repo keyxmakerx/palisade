@@ -1351,5 +1351,9 @@
   "This server keeps each baseline's hash, so one rebuilt on the host without that raises an alert.": "This server keeps each baseline's hash, so one rebuilt on the host without that raises an alert.",
   "Kept on this server, so a baseline rebuilt on the host raises an alert": "Kept on this server, so a baseline rebuilt on the host raises an alert",
   "baseline": "baseline",
-  "accepting the next one": "accepting the next one"
+  "accepting the next one": "accepting the next one",
+  "packages": "packages",
+  "Check packages": "Check packages",
+  "For the package check, which compares installed programs with their dpkg or rpm hashes, also mount": "For the package check, which compares installed programs with their dpkg or rpm hashes, also mount",
+  "read-only.": "read-only."
 }

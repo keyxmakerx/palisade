@@ -327,6 +327,9 @@ impl Plan {
                 "      - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket:ro  # starts Palisade's host units",
             );
         }
+        if self.managed() {
+            l("      - /var/log/palisade:/var/log/palisade:ro  # Palisade's package check");
+        }
         if self.aide || self.rkhunter {
             l(
                 "      - /var/lib/palisade/timers:/var/lib/palisade/timers  # AIDE/rkhunter timer times",
