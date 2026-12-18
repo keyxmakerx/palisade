@@ -287,6 +287,35 @@ fn check_key(k: &[u8; 32], values: &[SealedValue]) -> Result<(), usize> {
     Ok(())
 }
 
+/// For `palisade backup` and `restore`: Ok(count) when the key file at `path`
+/// opens the sealed values in `db` (or there are none), else why not. Never
+/// makes a key and never shows its bytes.
+pub async fn check_key_file(db: &Db, path: &Path) -> Result<usize, String> {
+    let values = sealed_values(db)
+        .await
+        .map_err(|e| format!("cannot read sealed values: {e}"))?;
+    match read_key(path)? {
+        Some(k) => check_key(&k, &values).map(|()| values.len()).map_err(|n| {
+            format!(
+                "{} does not open the {n} sealed value(s) in the database ({})",
+                path.display(),
+                summary(&values)
+            )
+        }),
+        None if values.is_empty() => Ok(0),
+        None => Err(format!(
+            "{} is missing, but the database holds {}",
+            path.display(),
+            summary(&values)
+        )),
+    }
+}
+
+/// Whether two key files hold the same key; both must be readable.
+pub fn same_key(a: &Path, b: &Path) -> Result<bool, String> {
+    Ok(read_key(a)? == read_key(b)?)
+}
+
 /// Delete every sealed value (the escape hatch after a lost key).
 async fn wipe(db: &Db, values: &[SealedValue]) -> anyhow::Result<()> {
     let mut users: Vec<&str> = values

@@ -19,7 +19,25 @@ Problems that do not stop Palisade are logged once at start as `config.warning`,
 
 ## Data volume and backups
 
-`DATA_DIR` (`/app/data`, the `palisade-data` volume in the compose files) holds the SQLite database, `secret.key`, the self-signed certificate in `tls/`, the quarantine folder if you use the suggested path, and a one-time `bootstrap-admin-password` until `admin` sets its own password. A fresh named volume starts owned by UID 10001, so it needs no `chown`. Before the rename to Palisade the database was `clamv-webui.db`; on start, if `palisade.db` is missing and the old file is there, Palisade renames it (with its `-wal` and `-shm` files) and logs `db.adopted` once. A `palisade.db-wal` or `-shm` left there without a `palisade.db` is renamed to `<name>.stale-<time>` first and logged as `db.stale_sidecar`, so SQLite cannot replay it into the old database. It never touches an existing `palisade.db`. To back it up, stop Palisade and run `docker compose cp palisade:/app/data ./palisade-backup`. Keep the copy private: `secret.key` decrypts stored 2FA secrets and alert destination URLs. An external database needs its own backup, and `secret.key` must be backed up with it: Palisade refuses to start with a database whose sealed values its key cannot open.
+`DATA_DIR` (`/app/data`, the `palisade-data` volume in the compose files) holds the SQLite database, `secret.key`, the self-signed certificate in `tls/`, the quarantine folder if you use the suggested path, and a one-time `bootstrap-admin-password` until `admin` sets its own password. A fresh named volume starts owned by UID 10001, so it needs no `chown`. Before the rename to Palisade the database was `clamv-webui.db`; on start, if `palisade.db` is missing and the old file is there, Palisade renames it (with its `-wal` and `-shm` files) and logs `db.adopted` once. A `palisade.db-wal` or `-shm` left there without a `palisade.db` is renamed to `<name>.stale-<time>` first and logged as `db.stale_sidecar`, so SQLite cannot replay it into the old database. It never touches an existing `palisade.db`. To back it up, use [`palisade backup`](#backup-and-restore), or stop Palisade and run `docker compose cp palisade:/app/data ./palisade-backup`. Keep the copy private: `secret.key` decrypts stored 2FA secrets and alert destination URLs. An external database needs its own backup, and `secret.key` must be backed up with it: Palisade refuses to start with a database whose sealed values its key cannot open.
+
+
+### Backup and restore
+
+`palisade backup [--out DIR] [--without-keys]` makes a new folder (mode 0700, default `DATA_DIR/backups/palisade-<UTC time>`) with:
+
+- `palisade.db`: a consistent snapshot taken with SQLite's `VACUUM INTO`, so the server can keep running.
+- `secret.key`: the key that opens 2FA seeds and alert destinations. The backup checks first that it opens them.
+- `tls/cert.pem`, `tls/key.pem`, `tls/names`: the self-signed certificate agents pin, when there is one.
+- `manifest.json`: version, schema version and the SHA-256 of every file.
+
+Files are mode 0600 and nothing secret is printed. `--without-keys` leaves out `secret.key` and the TLS files, for a copy kept somewhere less trusted; restoring it then needs the current `secret.key`. The quarantine folder, signature files and `bootstrap-admin-password` are not included.
+
+`palisade restore DIR [--yes]` runs with Palisade stopped (it refuses when a server answers on `LISTEN_ADDR`). It first checks every file against the manifest, runs `integrity_check`, refuses a schema newer than this release, and checks that the backup's key (or, for `--without-keys`, the current one) opens the sealed values. Without `--yes` it stops there and changes nothing. With `--yes` it copies the files next to their targets, renames the current database (with its `-wal` and `-shm`), key and TLS files to `<name>.pre-restore-<time>` (never deletes them), moves the copies in place, runs migrations and the key check as a start would, ends every sign-in session and audits `BACKUP_RESTORED`. A restored file takes the owner of the file it replaced (else of its folder), so run it as root with `--user 0` in Docker when the copied-in files belong to root.
+
+After a restore, API tokens, agent tokens and users removed after the backup was made exist again: revoke or remove them again (Admin > Agents, and the users and API tokens pages).
+
+Both commands work with SQLite only. For PostgreSQL, MySQL or MariaDB use `pg_dump` or `mysqldump`, and back up `secret.key` (or `SECRET_KEY_FILE`) with the dump.
 
 ## Core
 

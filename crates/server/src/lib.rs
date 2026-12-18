@@ -12,6 +12,7 @@ pub mod app;
 pub mod appscan;
 pub mod auditlog;
 pub mod auth;
+pub mod backup;
 pub mod canary;
 pub mod cancel;
 pub mod clamdconf;
