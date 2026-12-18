@@ -480,8 +480,8 @@ impl Target {
         self.post(url, &body, attempts).await
     }
 
-    /// POST `body` to `url` (pinned to checked addresses), with retries as above.
-    async fn post(&self, url: Url, body: &serde_json::Value, attempts: u32) -> Result<u16, String> {
+    /// A client pinned to the checked addresses: no proxy, no redirects.
+    async fn client(&self) -> Result<reqwest::Client, String> {
         let addrs = self.addrs().await?;
         let mut b = reqwest::Client::builder()
             .no_proxy()
@@ -493,7 +493,29 @@ impl Target {
         if let Some(d) = self.url.domain() {
             b = b.resolve_to_addrs(d, &addrs);
         }
-        let client = b.build().map_err(|e| format!("client: {e}"))?;
+        b.build().map_err(|e| format!("client: {e}"))
+    }
+
+    /// GET the URL as it is, as push monitors (Healthchecks.io, Uptime Kuma) expect; one retry.
+    pub async fn ping(&self) -> Result<u16, String> {
+        let client = self.client().await?;
+        let mut last = String::new();
+        for attempt in 1..=2 {
+            if attempt > 1 {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            match client.get(self.url.clone()).send().await {
+                Ok(r) if r.status().is_success() => return Ok(r.status().as_u16()),
+                Ok(r) => last = format!("HTTP {}", r.status().as_u16()),
+                Err(err) => last = err.without_url().to_string(),
+            }
+        }
+        Err(last)
+    }
+
+    /// POST `body` to `url` (pinned to checked addresses), with retries as above.
+    async fn post(&self, url: Url, body: &serde_json::Value, attempts: u32) -> Result<u16, String> {
+        let client = self.client().await?;
         let mut last = String::new();
         for attempt in 1..=attempts.max(1) {
             if attempt > 1 {

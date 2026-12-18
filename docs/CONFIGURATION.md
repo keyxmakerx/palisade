@@ -136,6 +136,18 @@ It holds counts, host, schedule and signature names and check reasons. It holds 
 
 The dashboard shows **Since your last visit** after you were away for 30 minutes or more: new detections, failed jobs, agents that went offline or came back, and health changes. Each user sees only what the dashboard already shows them. **Dismiss** hides it until the next visit. The time you were last seen is saved at most every 5 minutes, and background refreshes do not count.
 
+### Heartbeat (dead-man switch)
+
+Health alerts only fire while Palisade runs. To hear when it stops, give it a push monitor: while protection works, Palisade calls `HEARTBEAT_URL` with a plain GET every `HEARTBEAT_INTERVAL_MINUTES`, and the monitor alerts when the calls stop.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `HEARTBEAT_URL` | unset | Push URL, e.g. `https://hc-ping.com/<uuid>` (Healthchecks.io) or `https://kuma.lan/api/push/<token>` (Uptime Kuma push monitor). Holds the monitor's secret: never logged or shown, only its host |
+| `HEARTBEAT_URL_FILE` | unset | File holding it (Docker secret); wins over `HEARTBEAT_URL` |
+| `HEARTBEAT_INTERVAL_MINUTES` | `5` | Minutes between calls (1-1440). Set the monitor's period to match, with a few minutes' grace |
+
+"Works" means the dashboard headline is Protected or Warnings: something is scheduled or watched and no check fails (clamd reachable, signatures not past the stale limit, schedules running). While a check fails, no call is made, so the monitor alerts for that too. The first call goes out a minute after start. A monitor on your LAN needs `WEBHOOK_ALLOW_PRIVATE=true` or its address in `WEBHOOK_ALLOWED_CIDRS`, as webhooks do. Admin > Integrations shows the last call.
+
 ## CrowdSec
 
 | Variable | Default | Purpose |

@@ -339,6 +339,23 @@ pub struct Config {
     #[arg(long, env = "WEBHOOK_URL", hide_env_values = true, global = true)]
     pub webhook_url: Option<String>,
 
+    /// Push-monitor URL called while healthy (Healthchecks.io, Uptime Kuma push); holds a secret, never logged.
+    #[arg(long, env = "HEARTBEAT_URL", hide_env_values = true, global = true)]
+    pub heartbeat_url: Option<String>,
+
+    /// File holding HEARTBEAT_URL (Docker secret). Wins over HEARTBEAT_URL.
+    #[arg(long, env = "HEARTBEAT_URL_FILE", global = true)]
+    pub heartbeat_url_file: Option<std::path::PathBuf>,
+
+    /// Minutes between heartbeats (1-1440); set the monitor's period to match, with some grace.
+    #[arg(
+        long,
+        env = "HEARTBEAT_INTERVAL_MINUTES",
+        default_value_t = 5,
+        global = true
+    )]
+    pub heartbeat_interval_minutes: u32,
+
     /// File holding the webhook URL (Docker secret). Wins over WEBHOOK_URL.
     #[arg(long, env = "WEBHOOK_URL_FILE", global = true)]
     pub webhook_url_file: Option<std::path::PathBuf>,

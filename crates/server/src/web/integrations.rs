@@ -78,6 +78,9 @@ struct Page {
     metrics: bool,
     confirm: super::mfa::ConfirmView,
     digest: DigestView,
+    heartbeat: crate::heartbeat::Status,
+    /// The last good heartbeat, formatted, or empty.
+    heartbeat_ok: String,
 }
 
 impl Page {
@@ -194,6 +197,7 @@ async fn show(st: &AppState, s: &Session, u: &crate::db::users::User, nav: Nav) 
     } else {
         StatusCode::OK
     };
+    let hb = st.heartbeat.status();
     render(
         status,
         &Page {
@@ -209,6 +213,8 @@ async fn show(st: &AppState, s: &Session, u: &crate::db::users::User, nav: Nav) 
             ignored: n.ignored().join(", "),
             metrics: st.cfg.metrics_token().is_some(),
             digest: digest_view(st).await,
+            heartbeat_ok: hb.last_ok.map(fmt_ts).unwrap_or_default(),
+            heartbeat: hb,
         },
     )
 }

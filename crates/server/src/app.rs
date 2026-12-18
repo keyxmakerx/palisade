@@ -62,6 +62,8 @@ pub struct AppState {
     pub advanced: std::sync::atomic::AtomicBool,
     /// Protection-status "since" times and the health alert debouncer.
     pub health: crate::health::State,
+    /// HEARTBEAT_URL's last result, for the Integrations page.
+    pub heartbeat: crate::heartbeat::State,
     /// Shared clamd for apps: the app list, caps and counters of the listener.
     pub apps: crate::appscan::Apps,
     /// HIDE_VIRUSTOTAL_LINKS; changes live from Settings.
@@ -163,6 +165,7 @@ impl AppState {
             host_units: crate::hostchecks::States::default(),
             firewalls: crate::firewall::Snapshots::default(),
             stepups: std::sync::Mutex::default(),
+            heartbeat: crate::heartbeat::State::default(),
             installs: crate::install::Pending::default(),
             apps: crate::appscan::Apps::default(),
             audit: crate::auditlog::State::default(),
@@ -350,6 +353,7 @@ pub fn preflight(cfg: &Config) -> anyhow::Result<()> {
     crate::webhook::Target::from_config(cfg)?;
     crate::auditlog::Destinations::from_config(cfg)?;
     cfg.check_quarantine_never()?;
+    crate::heartbeat::target(cfg)?;
     if cfg.metrics_token().is_some_and(|t| t.len() < 16) {
         anyhow::bail!(
             "METRICS_TOKEN must be at least 16 characters; make one with: openssl rand -hex 32 > metrics_token"
@@ -458,6 +462,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     spawn_clamd_wait(state.clone());
     crate::web::setup::spawn_fs_refresh(state.clone());
     crate::health::spawn(state.clone());
+    crate::heartbeat::spawn(state.clone());
     if let Some(l) = app_listener {
         crate::appscan::spawn_on(state.clone(), l);
     }
