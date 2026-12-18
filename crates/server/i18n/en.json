@@ -1360,5 +1360,7 @@
   "every four hours": "every four hours",
   "Check drift": "Check drift",
   "Accept current state": "Accept current state",
-  "Drift checks compare accounts, SSH keys, sudo and sshd files, units, cron, SUID programs, kernel modules, listening ports and containers with the state you accepted, which this server keeps.": "Drift checks compare accounts, SSH keys, sudo and sshd files, units, cron, SUID programs, kernel modules, listening ports and containers with the state you accepted, which this server keeps."
+  "Drift checks compare accounts, SSH keys, sudo and sshd files, units, cron, SUID programs, kernel modules, listening ports and containers with the state you accepted, which this server keeps.": "Drift checks compare accounts, SSH keys, sudo and sshd files, units, cron, SUID programs, kernel modules, listening ports and containers with the state you accepted, which this server keeps.",
+  "Compares key programs with Debian's or Ubuntu's own packages, fetched by this server": "Compares key programs with Debian's or Ubuntu's own packages, fetched by this server",
+  "Check against the distro": "Check against the distro"
 }

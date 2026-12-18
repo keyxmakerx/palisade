@@ -774,6 +774,15 @@ async fn events(
                 crate::drift::record(&st, Some(c.agent.id), &c.agent.name, &snapshot, ran_at).await;
             }
         }
+        AgentEvent::Mirror { snapshot, ran_at } => {
+            if snapshot.len() <= crate::drift::MAX_REPORT && ran_at > 0 {
+                // Fetching packages takes a while; the agent does not wait for it.
+                let (st, id, name) = (st.clone(), c.agent.id, c.agent.name.clone());
+                tokio::spawn(async move {
+                    crate::mirror::record(&st, Some(id), &name, &snapshot, ran_at).await;
+                });
+            }
+        }
         AgentEvent::Integrity { report } => {
             if let Some(r) = report.cleaned() {
                 crate::integrity::record(&st, Some(c.agent.id), &c.agent.name, r).await;

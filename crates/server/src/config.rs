@@ -453,6 +453,19 @@ pub struct Config {
     )]
     pub drift_report: std::path::PathBuf,
 
+    /// Palisade's mirror facts on this host (key programs' packages and MD5s).
+    #[arg(
+        long,
+        env = "MIRROR_FACTS",
+        default_value = "/var/log/palisade/mirror.txt",
+        global = true
+    )]
+    pub mirror_facts: std::path::PathBuf,
+
+    /// Compare hosts' key programs with Debian's and Ubuntu's own packages, fetched over HTTPS (on demand and after AIDE or rkhunter alerts).
+    #[arg(long, env = "MIRROR_CHECK", default_value_t = true, action = clap::ArgAction::Set, global = true)]
+    pub mirror_check: bool,
+
     /// Falco JSON alerts on this host (json_output with file_output, mounted read-only).
     #[arg(
         long,

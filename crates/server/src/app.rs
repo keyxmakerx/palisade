@@ -455,6 +455,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     crate::update::spawn(state.clone());
     crate::integrity::spawn(state.clone());
     crate::drift::spawn(state.clone());
+    crate::mirror::spawn(state.clone());
     crate::falco::spawn(state.clone());
     crate::timeline::spawn(state.clone());
     crate::crowdsec::check_notice(&state).await;

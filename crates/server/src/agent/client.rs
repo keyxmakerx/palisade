@@ -1944,13 +1944,23 @@ fn spawn_falco(a: Arc<Agent>) {
     });
 }
 
-/// Send each new drift report to the server, which keeps the baseline and compares.
+/// Send each new drift report and mirror facts file to the server, which keeps the baseline and compares.
 fn spawn_drift(a: Arc<Agent>) {
     let path = a.cfg.drift_report.clone();
-    crate::drift::watch(path, move |snapshot, ran_at| {
-        let a = a.clone();
+    let a2 = a.clone();
+    crate::drift::watch(path, crate::drift::DONE, move |snapshot, ran_at| {
+        let a = a2.clone();
         async move { send_event(&a, AgentEvent::Drift { snapshot, ran_at }) }
     });
+    // The server fetches the packages and compares; the agent only passes the facts on.
+    crate::drift::watch(
+        a.cfg.mirror_facts.clone(),
+        crate::mirror::DONE,
+        move |snapshot, ran_at| {
+            let a = a.clone();
+            async move { send_event(&a, AgentEvent::Mirror { snapshot, ran_at }) }
+        },
+    );
 }
 
 /// Send each new AIDE or rkhunter run to the server.

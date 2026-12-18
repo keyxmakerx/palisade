@@ -34,6 +34,7 @@ pub mod install;
 pub mod integrity;
 pub mod logging;
 pub mod metrics;
+pub mod mirror;
 pub mod outage;
 pub mod quarantine;
 pub mod scan;

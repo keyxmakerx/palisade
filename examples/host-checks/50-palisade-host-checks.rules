@@ -9,7 +9,8 @@ polkit.addRule(function (action, subject) {
              "palisade-rkhunter-check.service", "palisade-rkhunter-propupd.service",
              "palisade-firewall-snapshot.service", "palisade-firewall-apply.service",
              "palisade-firewall-remove.service", "palisade-timer-set.service",
-             "palisade-packages-check.service", "palisade-drift-check.service"];
+             "palisade-packages-check.service", "palisade-drift-check.service",
+             "palisade-mirror-facts.service"];
   var timers = ["palisade-aide-check.timer", "palisade-rkhunter-check.timer",
                 "palisade-packages-check.timer", "palisade-drift-check.timer"];
   if (run.indexOf(unit) >= 0 && verb === "start") {

@@ -22,7 +22,7 @@ const MAX_ITEMS: usize = 20_000;
 const MAX_ALERTS: usize = 100;
 const MAX_FINDINGS: usize = 200;
 const START: &str = "Palisade drift check ";
-const DONE: &str = "Palisade drift check done";
+pub const DONE: &str = "Palisade drift check done";
 
 /// One parsed report.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -276,8 +276,8 @@ pub async fn record(st: &AppState, agent: Option<i64>, host: &str, raw: &str, ra
     crate::integrity::record_as(st, agent, host, r, notify).await;
 }
 
-/// Read the drift report, capped, with its mtime (unix ms).
-pub fn read(path: &Path) -> Option<(String, i64)> {
+/// Read a finished report (one that holds `done`), capped, with its mtime (unix ms).
+pub fn read(path: &Path, done: &str) -> Option<(String, i64)> {
     use std::io::Read;
     let meta = std::fs::metadata(path).ok()?;
     let at = meta
@@ -290,11 +290,11 @@ pub fn read(path: &Path) -> Option<(String, i64)> {
     let mut buf = Vec::new();
     f.take(MAX_REPORT as u64).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf).into_owned();
-    text.contains(DONE).then_some((text, at))
+    text.contains(done).then_some((text, at))
 }
 
-/// Check the report file every few minutes and hand over each new run.
-pub fn watch<F, Fut>(path: std::path::PathBuf, mut sink: F)
+/// Check a report file every minute and hand over each new finished run.
+pub fn watch<F, Fut>(path: std::path::PathBuf, done: &'static str, mut sink: F)
 where
     F: FnMut(String, i64) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send,
@@ -304,11 +304,12 @@ where
     }
     tokio::spawn(async move {
         let mut seen = 0;
-        let mut tick = tokio::time::interval(Duration::from_secs(300));
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
         loop {
             tick.tick().await;
             let p = path.clone();
-            let Ok(Some((raw, at))) = tokio::task::spawn_blocking(move || read(&p)).await else {
+            let Ok(Some((raw, at))) = tokio::task::spawn_blocking(move || read(&p, done)).await
+            else {
                 continue;
             };
             if at == seen {
@@ -323,7 +324,7 @@ where
 /// Watch this server's drift report.
 pub fn spawn(st: Arc<AppState>) {
     let host = crate::canary::hostname();
-    watch(st.cfg.drift_report.clone(), move |raw, at| {
+    watch(st.cfg.drift_report.clone(), DONE, move |raw, at| {
         let (st, host) = (st.clone(), host.clone());
         async move { record(&st, None, &host, &raw, at).await }
     });

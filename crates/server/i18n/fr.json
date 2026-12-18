@@ -1360,5 +1360,7 @@
   "every four hours": "toutes les quatre heures",
   "Check drift": "Vérifier la dérive",
   "Accept current state": "Accepter l'état actuel",
-  "Drift checks compare accounts, SSH keys, sudo and sshd files, units, cron, SUID programs, kernel modules, listening ports and containers with the state you accepted, which this server keeps.": "Les vérifications de dérive comparent les comptes, les clés SSH, les fichiers sudo et sshd, les unités, cron, les programmes SUID, les modules du noyau, les ports en écoute et les conteneurs à l'état que vous avez accepté, conservé par ce serveur."
+  "Drift checks compare accounts, SSH keys, sudo and sshd files, units, cron, SUID programs, kernel modules, listening ports and containers with the state you accepted, which this server keeps.": "Les vérifications de dérive comparent les comptes, les clés SSH, les fichiers sudo et sshd, les unités, cron, les programmes SUID, les modules du noyau, les ports en écoute et les conteneurs à l'état que vous avez accepté, conservé par ce serveur.",
+  "Compares key programs with Debian's or Ubuntu's own packages, fetched by this server": "Compare les programmes clés aux paquets officiels de Debian ou d'Ubuntu, téléchargés par ce serveur",
+  "Check against the distro": "Comparer à la distribution"
 }

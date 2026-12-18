@@ -28,7 +28,7 @@ pub struct Action {
     pub label: &'static str,
 }
 
-pub const ACTIONS: [Action; 19] = [
+pub const ACTIONS: [Action; 20] = [
     Action {
         name: "aide.check",
         unit: "palisade-aide-check.service",
@@ -134,6 +134,13 @@ pub const ACTIONS: [Action; 19] = [
         stop: true,
         passkey: false,
         label: "Drift checks off",
+    },
+    Action {
+        name: "mirror.facts",
+        unit: "palisade-mirror-facts.service",
+        stop: false,
+        passkey: false,
+        label: "Check against the distro's packages",
     },
     // Started only through `set_time`, which writes the time first.
     Action {
@@ -254,6 +261,8 @@ pub struct UnitStates {
     pub packages: bool,
     #[serde(default)]
     pub drift: bool,
+    #[serde(default)]
+    pub mirror: bool,
     /// None when the timer is not installed.
     #[serde(default)]
     pub aide_timer: Option<bool>,
@@ -410,6 +419,7 @@ mod imp {
             rkhunter: loaded(prop(&c, "palisade-rkhunter-check.service", "LoadState").await),
             packages: loaded(prop(&c, "palisade-packages-check.service", "LoadState").await),
             drift: loaded(prop(&c, "palisade-drift-check.service", "LoadState").await),
+            mirror: loaded(prop(&c, "palisade-mirror-facts.service", "LoadState").await),
             aide_timer: timer(
                 prop(&c, "palisade-aide-check.timer", "LoadState").await,
                 prop(&c, "palisade-aide-check.timer", "ActiveState").await,

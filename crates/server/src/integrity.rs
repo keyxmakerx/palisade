@@ -419,6 +419,10 @@ pub async fn record_as(st: &AppState, agent: Option<i64>, host: &str, mut r: Rep
     if !notify {
         return;
     }
+    // A changed system file: check the host's key programs against the distro's own packages too.
+    if r.tool == AIDE || r.tool == RKHUNTER {
+        crate::mirror::after_alert(st, agent).await;
+    }
     st.db
         .audit(AuditEntry {
             action: "INTEGRITY_FINDINGS",

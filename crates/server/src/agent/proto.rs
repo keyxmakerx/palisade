@@ -291,6 +291,11 @@ pub enum AgentEvent {
         snapshot: String,
         ran_at: i64,
     },
+    /// What the host's mirror facts unit wrote, with the file's mtime (unix ms).
+    Mirror {
+        snapshot: String,
+        ran_at: i64,
+    },
     /// What the host's firewall snapshot unit wrote.
     Firewall {
         snapshot: String,
