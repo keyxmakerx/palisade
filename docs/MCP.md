@@ -16,6 +16,14 @@ Install the executable for your platform from `cli/dist`, then configure its
 server and credentials as described in `cli/README.md`. A scoped API token is
 recommended for agents; Basic authentication is also supported.
 
+**Connecting an AI assistant:** issue a token with **Issue read-only / assistant
+token** under Admin > API tokens. It has only `jobs:read`, `health:read`,
+`endpoints:read` and `audit:read`, so the assistant can read job results,
+health, endpoints and the audit log, while `clamav_scan_*`, `clamav_cancel_job`
+and every write are refused: no scan, upload, quarantine or ban. Give it an
+expiry and, if you like, limit it to some endpoints. Add scopes only when you
+want the assistant to act, and then prefer a separate token.
+
 ```bash
 clamctl config set-server https://clamav.example.com
 clamctl login --token-stdin < /secure/web-ui-api-token

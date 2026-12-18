@@ -17,7 +17,7 @@ use crate::auth::Role;
 use crate::db::endpoints::Endpoint;
 use crate::db::now_ms;
 use crate::db::sessions::Session;
-use crate::db::tokens::{NewToken, SCOPES};
+use crate::db::tokens::{ASSISTANT_SCOPES, NewToken, SCOPES};
 use crate::db::users::User;
 
 const CONFIRM_FIRST: &str = "Confirm it's you first, then issue the token.";
@@ -182,12 +182,20 @@ async fn create(
     if !super::mfa::is_confirmed(&st, &s) {
         return result(&st, &s, &me, Some(CONFIRM_FIRST.into()), None, None).await;
     }
-    let label = get1("label").unwrap_or_default();
-    let scopes: Vec<String> = f
-        .iter()
-        .filter(|(k, _)| k == "scope")
-        .map(|(_, v)| v.clone())
-        .collect();
+    // The assistant preset ignores the ticked scopes and path roots: read-only, nothing else.
+    let assistant = get1("preset").as_deref() == Some("assistant");
+    let mut label = get1("label").unwrap_or_default();
+    if assistant && label.trim().is_empty() {
+        label = "assistant".into();
+    }
+    let scopes: Vec<String> = if assistant {
+        ASSISTANT_SCOPES.iter().map(|s| (*s).to_owned()).collect()
+    } else {
+        f.iter()
+            .filter(|(k, _)| k == "scope")
+            .map(|(_, v)| v.clone())
+            .collect()
+    };
     let mut endpoint_ids = Vec::new();
     for (_, v) in f.iter().filter(|(k, _)| k == "endpoint") {
         match v.parse::<i64>() {
@@ -198,6 +206,7 @@ async fn create(
         }
     }
     let roots: Vec<String> = get1("roots")
+        .filter(|_| !assistant)
         .unwrap_or_default()
         .split([',', '\n'])
         .map(|r| r.trim().to_owned())

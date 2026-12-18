@@ -634,6 +634,31 @@ async fn admin_issues_and_revokes_tokens() {
         .await
         .expect("res");
     assert!(!body(res).await.contains("New token secret"), "shown once");
+    // The assistant preset is read-only whatever is ticked, and takes no path roots.
+    let res = send(
+        app.clone(),
+        form(
+            "/admin/api-tokens",
+            &format!("_csrf={t}&label=&scope=scan%3Aupload&scope=scan%3Apath&roots=%2Fscan&preset=assistant"),
+            Some(&c),
+        ),
+    )
+    .await
+    .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let list = st.db.list_tokens().await.expect("list");
+    let a = list
+        .iter()
+        .find(|t| t.label == "assistant")
+        .expect("preset");
+    assert_eq!(
+        a.scopes,
+        palisade::db::tokens::ASSISTANT_SCOPES
+            .map(str::to_owned)
+            .to_vec()
+    );
+    assert!(a.path_roots.is_none());
+    let list: Vec<_> = list.into_iter().filter(|t| t.label == "ci").collect();
     let res = send(
         app.clone(),
         form(
