@@ -818,6 +818,20 @@ if command -v rkhunter >/dev/null; then
   if ls /var/lib/rkhunter/db/rkhunter.dat >/dev/null 2>&1; then ok "file properties already recorded; accept changes from the Integrity page"
   else rkhunter --propupd --nocolors >/dev/null 2>&1 || warn "rkhunter --propupd failed"; ok "file properties recorded"
   fi
+  # unhide finds processes hidden from ps; rkhunter runs it once it is installed and the test is on.
+  if command -v unhide >/dev/null || command -v unhide-linux >/dev/null || pkg unhide; then
+    loc=/etc/rkhunter.conf.local
+    if ! grep -qs '^# Palisade: hidden-process check on' "$loc"; then
+      printf '%s\n' '# Palisade: hidden-process check on (unhide); the default exclusions of other tests kept.' \
+        'DISABLE_TESTS=suspscan deleted_files packet_cap_apps apps' >>"$loc"
+    fi
+    ok "unhide installed; rkhunter now looks for hidden processes"
+  else warn "could not install unhide; rkhunter skips its hidden-process check"
+  fi
+  # Package hooks that rebuild rkhunter's properties would look like tampering; Palisade accepts them instead.
+  if [ -f /etc/default/rkhunter ] && grep -qE '^APT_AUTOGEN="?(true|yes)' /etc/default/rkhunter; then
+    sed -i 's/^APT_AUTOGEN=.*/APT_AUTOGEN="false"/' /etc/default/rkhunter && ok "APT_AUTOGEN off: accept new properties from Host checks"
+  fi
 fi
 "#;
 
@@ -1111,8 +1125,29 @@ mod tests {
             "priority: warning",
             "copytruncate",
             "NEEDS_PACKAGES=1",
+            "pkg unhide",
+            "APT_AUTOGEN=\"false\"",
         ] {
             assert!(s.contains(want), "{want}");
+        }
+        assert!(c.contains("/var/log/palisade:/var/log/palisade:ro"));
+        // The whole script parses (bash is on every CI runner).
+        if let Ok(mut child) = std::process::Command::new("bash")
+            .arg("-n")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .expect("stdin")
+                .write_all(s.as_bytes())
+                .expect("write");
+            assert!(
+                child.wait().expect("bash").success(),
+                "bash -n refused the script"
+            );
         }
     }
 

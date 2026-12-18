@@ -284,6 +284,19 @@ fn notes(root: &Path) -> Vec<String> {
             "/usr/bin/rkhunter is missing; install rkhunter to use the rkhunter units.".to_owned(),
         );
     }
+    if has(&["usr/bin/rkhunter"])
+        && !has(&[
+            "usr/bin/unhide",
+            "usr/sbin/unhide",
+            "usr/sbin/unhide-linux",
+            "sbin/unhide",
+        ])
+    {
+        v.push(
+            "unhide is missing; install it and turn on rkhunter's hidden_procs test to find processes hidden from ps."
+                .to_owned(),
+        );
+    }
     if !has(&["usr/sbin/nft", "usr/bin/nft", "sbin/nft"]) {
         v.push(
             "nft is missing; install nftables for the Firewall page to read and apply rules."
@@ -839,6 +852,8 @@ mod tests {
         for f in ["usr/bin/aide", "usr/bin/rkhunter", "usr/sbin/nft"] {
             std::fs::write(d.join(f), "").expect("tool");
         }
+        assert_eq!(notes(&d).len(), 1, "rkhunter without unhide");
+        std::fs::write(d.join("usr/sbin/unhide"), "").expect("tool");
         assert!(notes(&d).is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
