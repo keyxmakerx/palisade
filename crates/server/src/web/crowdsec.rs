@@ -30,6 +30,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/crowdsec/decisions/{id}/delete", post(needs_passkey))
         .route("/crowdsec/decisions/remove", post(needs_passkey))
         .route("/crowdsec/refresh", post(refresh))
+        .route("/crowdsec/notice/dismiss", post(dismiss_notice))
 }
 
 const PAGE: usize = 100;
@@ -867,6 +868,28 @@ pub(super) async fn confirm(
     };
     crate::crowdsec::tick(st, false).await;
     Ok(msg)
+}
+
+/// Dismiss the one-time read-only notice for every admin.
+async fn dismiss_notice(
+    State(st): State<Arc<AppState>>,
+    auth: Auth,
+    Form(f): Form<PlainForm>,
+) -> Response {
+    let (s, me) = match admin_post(auth, f.csrf.as_deref()) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if st
+        .db
+        .set_setting(crate::crowdsec::NOTICE_DISMISSED, "1", Some(&me.username))
+        .await
+        .is_err()
+    {
+        return result(&st, &s, &me, Some("Service unavailable.".into()), None);
+    }
+    st.crowdsec.set_notice(false);
+    super::ux::back(&s, "/crowdsec", None, None)
 }
 
 async fn refresh(

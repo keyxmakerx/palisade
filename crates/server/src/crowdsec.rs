@@ -75,6 +75,8 @@ pub struct Status {
     pub error: Option<String>,
     pub read_only: bool,
     pub url: String,
+    /// Show admins the one-time "bans are read-only now" notice.
+    pub notice: bool,
 }
 
 #[derive(Default)]
@@ -105,6 +107,37 @@ pub struct Console {
     token: Mutex<Option<(String, i64)>>,
     /// Serialises refreshes so a ban and the timer don't race.
     busy: tokio::sync::Mutex<u32>,
+    notice: std::sync::atomic::AtomicBool,
+}
+
+/// Settings key that records the read-only notice was dismissed.
+pub const NOTICE_DISMISSED: &str = "notice.crowdsec_read_only";
+/// Bans from Palisade this recent make the notice worth showing.
+const NOTICE_LOOKBACK_MS: i64 = 90 * 86_400_000;
+
+/// At start: an install that banned from Palisade in the last 90 days, now read-only
+/// (the new default), gets a one-time notice until an admin dismisses it.
+pub async fn check_notice(st: &AppState) {
+    if !st.crowdsec.configured() || !st.cfg.crowdsec_read_only {
+        return;
+    }
+    if st
+        .db
+        .setting(NOTICE_DISMISSED)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return;
+    }
+    let since = crate::db::now_ms() - NOTICE_LOOKBACK_MS;
+    let banned = st
+        .db
+        .audit_by_action("CROWDSEC_BAN", since)
+        .await
+        .is_ok_and(|v| !v.is_empty());
+    st.crowdsec.set_notice(banned);
 }
 
 /// Go duration (`3h59m12.5s`, `-1m`, `150ms`) to milliseconds.
@@ -408,10 +441,17 @@ impl Console {
     }
 
     pub fn status(&self) -> Status {
-        self.snap
+        let mut s = self
+            .snap
             .read()
             .map(|s| s.status.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        s.notice = self.notice.load(std::sync::atomic::Ordering::Relaxed);
+        s
+    }
+
+    pub fn set_notice(&self, on: bool) {
+        self.notice.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn lookback_ms(&self) -> i64 {

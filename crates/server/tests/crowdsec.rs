@@ -588,6 +588,37 @@ async fn read_only_wrong_password_and_unset() {
     .await;
     assert!(page.contains("LAPI down") && !page.contains("Add a decision"));
     assert!(page.contains("Bans are read-only"));
+    // An install that banned recently gets a one-time notice, until an admin dismisses it.
+    assert!(!page.contains("this install banned in the last 90 days"));
+    st.db
+        .audit(palisade::db::audit::AuditEntry {
+            username: Some("admin".into()),
+            action: "CROWDSEC_BAN",
+            outcome: "SUCCESS",
+            ..Default::default()
+        })
+        .await;
+    palisade::crowdsec::check_notice(&st).await;
+    let page = body(
+        app.clone()
+            .oneshot(get_req("/crowdsec/decisions", &c))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(page.contains("this install banned in the last 90 days"));
+    let res = app
+        .clone()
+        .oneshot(post_req("/crowdsec/notice/dismiss", "", &c))
+        .await
+        .expect("res");
+    assert!(
+        !follow(&app, res, &c)
+            .await
+            .contains("this install banned in the last 90 days")
+    );
+    palisade::crowdsec::check_notice(&st).await;
+    assert!(!st.crowdsec.status().notice, "dismissed for good");
     let res = app
         .clone()
         .oneshot(post_req(
