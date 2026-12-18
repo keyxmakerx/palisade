@@ -2,10 +2,17 @@
 //! put it back or delete it later. Off until QUARANTINE_DIR is set. A file moves only
 //! when clamd still finds it infected at that moment, only from inside SCAN_ROOTS,
 //! and only after a full, verified copy; restoring or deleting needs a passkey.
+//!
+//! Every file step goes through directory handles opened with `openat2` and
+//! RESOLVE_NO_SYMLINKS, so a link swapped in after the QUARANTINE_NEVER and
+//! SCAN_ROOTS checks cannot redirect a copy, a create or a delete.
 
+use std::ffi::OsStr;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -167,23 +174,150 @@ fn valid_id(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
 }
 
-fn stored(dir: &Path, id: &str) -> Option<PathBuf> {
-    valid_id(id).then(|| dir.join(format!("{id}.quarantined")))
+/// The stored copy's name inside QUARANTINE_DIR.
+fn stored(id: &str) -> Option<String> {
+    valid_id(id).then(|| format!("{id}.quarantined"))
 }
 
-/// Copy `from` to a new file `to` with `mode`, returning its sha256 and size; at most `max` bytes.
-/// A copy that fails part way is removed, so no partial file is left behind.
-async fn copy_new(from: &Path, to: &Path, mode: u32, max: u64) -> std::io::Result<Held> {
-    let mut src = tokio::fs::File::open(from).await?;
-    let dst = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(to)
-        .await?;
-    let r = copy_into(&mut src, dst, max).await;
+// ---- symlink-safe file steps ----
+
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, ResolveFlags, Stat};
+
+/// Set once openat2 proves missing (kernel before 5.6, or a seccomp filter without it).
+static NO_OPENAT2: AtomicBool = AtomicBool::new(false);
+
+/// Open `path` under `dirfd` (absolute paths ignore it), refusing a symlink anywhere
+/// on the way. Without openat2 the same rule holds by walking one name at a time.
+fn open_strict(
+    dirfd: impl AsFd,
+    path: &Path,
+    flags: OFlags,
+    mode: Mode,
+) -> std::io::Result<OwnedFd> {
+    let flags = flags | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    if !NO_OPENAT2.load(Ordering::Relaxed) {
+        let how = ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
+        match rustix::fs::openat2(dirfd.as_fd(), path, flags, mode, how) {
+            Err(rustix::io::Errno::NOSYS | rustix::io::Errno::PERM) => {
+                NO_OPENAT2.store(true, Ordering::Relaxed);
+            }
+            r => return r.map_err(Into::into),
+        }
+    }
+    open_walk(dirfd, path, flags, mode)
+}
+
+/// [`open_strict`] without openat2: each folder is opened with O_NOFOLLOW, so a link fails.
+fn open_walk(dirfd: impl AsFd, path: &Path, flags: OFlags, mode: Mode) -> std::io::Result<OwnedFd> {
+    use std::path::Component;
+    let loops = || std::io::Error::from(rustix::io::Errno::LOOP);
+    let mut names = Vec::new();
+    let mut absolute = false;
+    for c in path.components() {
+        match c {
+            Component::RootDir => absolute = true,
+            Component::Normal(n) => names.push(n),
+            // Paths here are resolved already; `.` or `..` means something is off.
+            _ => return Err(loops()),
+        }
+    }
+    let last = names.pop().ok_or_else(loops)?;
+    let dir_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut cur: Option<OwnedFd> = None;
+    if absolute {
+        cur = Some(rustix::fs::openat(
+            rustix::fs::CWD,
+            "/",
+            dir_flags,
+            Mode::empty(),
+        )?);
+    }
+    for n in names {
+        let next = match &cur {
+            Some(fd) => rustix::fs::openat(fd, n, dir_flags, Mode::empty()),
+            None => rustix::fs::openat(dirfd.as_fd(), n, dir_flags, Mode::empty()),
+        }?;
+        cur = Some(next);
+    }
+    let r = match &cur {
+        Some(fd) => rustix::fs::openat(fd, last, flags, mode),
+        None => rustix::fs::openat(dirfd.as_fd(), last, flags, mode),
+    };
+    r.map_err(Into::into)
+}
+
+/// A handle on the folder `p` itself, with no symlink anywhere in `p`.
+fn open_dir(p: &Path) -> std::io::Result<OwnedFd> {
+    if !p.is_absolute() {
+        return Err(rustix::io::Errno::INVAL.into());
+    }
+    open_strict(
+        rustix::fs::CWD,
+        p,
+        OFlags::PATH | OFlags::DIRECTORY,
+        Mode::empty(),
+    )
+}
+
+/// Where an open handle really is now, if /proc can say.
+fn fd_path(fd: &OwnedFd) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).ok()
+}
+
+/// Open the single name `name` in `dir` for reading: a regular file only, never a link.
+fn open_held(dir: &OwnedFd, name: &OsStr) -> std::io::Result<(tokio::fs::File, Stat)> {
+    let fd = open_strict(
+        dir,
+        Path::new(name),
+        OFlags::RDONLY | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?;
+    let st = rustix::fs::fstat(&fd)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(rustix::io::Errno::INVAL.into());
+    }
+    Ok((tokio::fs::File::from_std(std::fs::File::from(fd)), st))
+}
+
+fn same_file(a: &Stat, b: &Stat) -> bool {
+    a.st_dev == b.st_dev && a.st_ino == b.st_ino
+}
+
+fn unchanged(a: &Stat, b: &Stat) -> bool {
+    same_file(a, b)
+        && a.st_size == b.st_size
+        && a.st_mtime == b.st_mtime
+        && a.st_mtime_nsec == b.st_mtime_nsec
+}
+
+/// Whether `name` in `dir` is still the very file `held` (not a link, not a swap).
+fn still_there(dir: &OwnedFd, name: &OsStr, held: &Stat) -> bool {
+    rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|s| same_file(&s, held))
+}
+
+fn unlink(dir: &OwnedFd, name: &OsStr) -> std::io::Result<()> {
+    rustix::fs::unlinkat(dir, name, AtFlags::empty()).map_err(Into::into)
+}
+
+/// Copy `src` to a new file `name` in `dir` with `mode`, returning its sha256 and size;
+/// at most `max` bytes. A copy that fails part way is removed, so no partial file is left.
+async fn copy_new(
+    src: &mut tokio::fs::File,
+    dir: &OwnedFd,
+    name: &OsStr,
+    mode: u32,
+    max: u64,
+) -> std::io::Result<Held> {
+    let fd = open_strict(
+        dir,
+        Path::new(name),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+        Mode::from_bits_truncate(mode),
+    )?;
+    let dst = tokio::fs::File::from_std(std::fs::File::from(fd));
+    let r = copy_into(src, dst, max).await;
     if r.is_err() {
-        let _ = tokio::fs::remove_file(to).await;
+        let _ = unlink(dir, name);
     }
     r
 }
@@ -216,9 +350,8 @@ async fn copy_into(
     })
 }
 
-/// sha256 and size of a file already in quarantine.
-async fn hash_file(path: &Path) -> std::io::Result<Held> {
-    let mut f = tokio::fs::File::open(path).await?;
+/// sha256 and size of an open file.
+async fn hash_file(mut f: tokio::fs::File) -> std::io::Result<Held> {
     let mut h = Sha256::new();
     let mut size: i64 = 0;
     let mut buf = vec![0u8; 256 * 1024];
@@ -234,6 +367,10 @@ async fn hash_file(path: &Path) -> std::io::Result<Held> {
         sha256: h.finalize().iter().map(|b| format!("{b:02x}")).collect(),
         size,
     })
+}
+
+fn denied(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(30) | Some(13) | Some(1))
 }
 
 /// Move one infected file into `dir`. clamd must still find it infected.
@@ -274,7 +411,8 @@ where
         return Err(PROTECTED);
     }
     let dir = dir.filter(|d| d.is_dir()).ok_or(OFF)?;
-    let dest = stored(dir, id).ok_or(REJECTED)?;
+    let dest = stored(id).ok_or(REJECTED)?;
+    let dest = OsStr::new(&dest);
     let real = crate::scan::resolve_path(roots, path)
         .await
         .map_err(|_| REJECTED)?;
@@ -282,44 +420,55 @@ where
     if protected(never, &real) {
         return Err(PROTECTED);
     }
-    let meta = tokio::fs::symlink_metadata(&real)
-        .await
-        .map_err(|_| REJECTED)?;
-    if !meta.is_file() {
+    let (Some(parent), Some(name)) = (real.parent(), real.file_name()) else {
         return Err(REJECTED);
+    };
+    // From here on the folder is pinned: a link swapped in now makes the open fail.
+    let pdir = open_dir(parent).map_err(|_| REJECTED)?;
+    if fd_path(&pdir).is_some_and(|now| protected(never, &now.join(name))) {
+        return Err(PROTECTED);
     }
+    let (mut src, before) = open_held(&pdir, name).map_err(|_| REJECTED)?;
+    let size = u64::try_from(before.st_size).unwrap_or(u64::MAX);
     // Size and space first, so neither clamd nor the copy spends time on a file that cannot move.
-    if meta.len() > guard.max_file {
+    if size > guard.max_file {
         return Err(TOO_BIG);
     }
-    if free_bytes(dir).is_none_or(|f| f < meta.len().saturating_add(guard.min_free)) {
+    if free_bytes(dir).is_none_or(|f| f < size.saturating_add(guard.min_free)) {
         return Err(NO_SPACE);
     }
-    tokio::fs::File::open(&real).await.map_err(|_| REJECTED)?;
     match still_infected(real.clone()).await {
         Ok(true) => {}
         Ok(false) => return Err(NOT_INFECTED),
         Err(()) => return Err(FAILED),
     }
+    // clamd read the file by name; it must still be the one held open.
+    if !still_there(&pdir, name, &before) {
+        return Err(FAILED);
+    }
     // Refuse early when the file cannot be removed, before copying a large file for nothing.
-    let parent = real.parent().ok_or(REJECTED)?;
-    if tokio::fs::metadata(parent)
-        .await
-        .map(|m| m.permissions().readonly())
-        .unwrap_or(true)
-    {
+    if rustix::fs::fstat(&pdir).map_or(true, |m| m.st_mode & 0o222 == 0) {
         return Err(READ_ONLY);
     }
-    let held = copy_new(&real, &dest, 0o400, guard.max_file).await.map_err(|e| {
-        tracing::warn!(event = "quarantine.copy_failed", error = %e, "copy into quarantine failed");
+    let qdir = open_dir(dir).map_err(|e| {
+        tracing::warn!(event = "quarantine.copy_failed", error = %e, "quarantine folder could not be opened");
         FAILED
     })?;
-    if let Err(e) = tokio::fs::remove_file(&real).await {
-        let _ = tokio::fs::remove_file(&dest).await;
-        return Err(match e.raw_os_error() {
-            Some(30) | Some(13) | Some(1) => READ_ONLY,
-            _ => FAILED,
-        });
+    let held = copy_new(&mut src, &qdir, dest, 0o400, guard.max_file)
+        .await
+        .map_err(|e| {
+            tracing::warn!(event = "quarantine.copy_failed", error = %e, "copy into quarantine failed");
+            FAILED
+        })?;
+    // The file changed while it was copied, or its name now points elsewhere: keep the original.
+    let after = rustix::fs::fstat(src.as_fd()).ok();
+    if !after.is_some_and(|a| unchanged(&before, &a)) || !still_there(&pdir, name, &before) {
+        let _ = unlink(&qdir, dest);
+        return Err(FAILED);
+    }
+    if let Err(e) = unlink(&pdir, name) {
+        let _ = unlink(&qdir, dest);
+        return Err(if denied(&e) { READ_ONLY } else { FAILED });
     }
     Ok(held)
 }
@@ -332,7 +481,8 @@ pub async fn restore(
     path: &str,
 ) -> Result<(), &'static str> {
     let dir = dir.filter(|d| d.is_dir()).ok_or(OFF)?;
-    let from = stored(dir, id).ok_or(REJECTED)?;
+    let from = stored(id).ok_or(REJECTED)?;
+    let from = OsStr::new(&from);
     let p = Path::new(path);
     let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else {
         return Err(REJECTED);
@@ -340,26 +490,31 @@ pub async fn restore(
     let parent = crate::scan::resolve_os_path(roots, parent)
         .await
         .map_err(|_| REJECTED)?;
-    let to = parent.join(name);
-    if tokio::fs::symlink_metadata(&to).await.is_ok() {
+    // Pinned with no links on the way, so the file lands in the folder that was checked.
+    let pdir = open_dir(&parent).map_err(|_| REJECTED)?;
+    let qdir = open_dir(dir).map_err(|_| FAILED)?;
+    if rustix::fs::statat(&pdir, name, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
         return Err(EXISTS);
     }
-    copy_new(&from, &to, 0o640, u64::MAX)
+    let (mut src, _) = open_held(&qdir, from).map_err(|_| FAILED)?;
+    copy_new(&mut src, &pdir, name, 0o640, u64::MAX)
         .await
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::AlreadyExists => EXISTS,
-            _ if matches!(e.raw_os_error(), Some(30) | Some(13) | Some(1)) => READ_ONLY,
+            _ if denied(&e) => READ_ONLY,
             _ => FAILED,
         })?;
-    let _ = tokio::fs::remove_file(&from).await;
+    let _ = unlink(&qdir, from);
     Ok(())
 }
 
 /// Delete a held copy for good. Already gone counts as done.
 pub async fn delete(dir: Option<&Path>, id: &str) -> Result<(), &'static str> {
     let dir = dir.filter(|d| d.is_dir()).ok_or(OFF)?;
-    let f = stored(dir, id).ok_or(REJECTED)?;
-    match tokio::fs::remove_file(&f).await {
+    let f = stored(id).ok_or(REJECTED)?;
+    let f = OsStr::new(&f);
+    let qdir = open_dir(dir).map_err(|_| FAILED)?;
+    match unlink(&qdir, f) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(FAILED),
@@ -688,25 +843,21 @@ pub async fn settle(st: &AppState, at_startup: bool) {
 /// After a restart: a local move either finished (copy there, original gone)
 /// or did not (any copy is removed and the original stays).
 async fn local_leftover(st: &AppState, item: &q::Item) -> Result<Held, &'static str> {
-    let Some(dest) = st
-        .cfg
-        .quarantine_dir
-        .as_deref()
-        .and_then(|d| stored(d, &item.id))
-    else {
+    let (Some(dir), Some(dest)) = (st.cfg.quarantine_dir.as_deref(), stored(&item.id)) else {
         return Err(FAILED);
     };
-    if tokio::fs::symlink_metadata(&dest).await.is_err() {
+    let qdir = open_dir(dir).map_err(|_| FAILED)?;
+    let Ok((f, _)) = open_held(&qdir, OsStr::new(&dest)) else {
         return Err(FAILED);
-    }
+    };
     if tokio::fs::symlink_metadata(&item.original_path)
         .await
         .is_ok()
     {
-        let _ = tokio::fs::remove_file(&dest).await;
+        let _ = unlink(&qdir, OsStr::new(&dest));
         return Err(FAILED);
     }
-    hash_file(&dest).await.map_err(|_| FAILED)
+    hash_file(f).await.map_err(|_| FAILED)
 }
 
 /// Settle leftovers at start, then check agent entries every minute.
@@ -753,7 +904,7 @@ mod tests {
         assert!(valid_id("0190a1b2-c3d4"));
         assert!(!valid_id("../../etc/passwd"));
         assert!(!valid_id(""));
-        assert!(stored(Path::new("/q"), "a/b").is_none());
+        assert!(stored("a/b").is_none());
     }
 
     #[test]
@@ -835,8 +986,10 @@ mod tests {
         std::fs::create_dir_all(base.join("src")).expect("dir");
         // Reading a directory fails after the destination was created.
         let to = base.join("x.quarantined");
+        let dir = open_dir(&base).expect("dir");
+        let mut src = tokio::fs::File::open(base.join("src")).await.expect("src");
         assert!(
-            copy_new(&base.join("src"), &to, 0o400, u64::MAX)
+            copy_new(&mut src, &dir, OsStr::new("x.quarantined"), 0o400, u64::MAX)
                 .await
                 .is_err()
         );
@@ -876,8 +1029,12 @@ mod tests {
         );
         // A file that grows past the limit during the copy is not kept half copied.
         let to = qdir.join("grown.quarantined");
+        let q = open_dir(&qdir).expect("q");
+        let mut src = tokio::fs::File::open(root.join("big.exe"))
+            .await
+            .expect("src");
         assert!(
-            copy_new(&root.join("big.exe"), &to, 0o400, 1024)
+            copy_new(&mut src, &q, OsStr::new("grown.quarantined"), 0o400, 1024)
                 .await
                 .is_err()
         );
@@ -913,6 +1070,203 @@ mod tests {
         assert!(!qdir.join("abc.quarantined").exists());
         assert_eq!(delete(Some(&qdir), "abc").await, Ok(()));
         assert_eq!(delete(None, "abc").await, Err(OFF));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
+        let base = std::env::temp_dir().join(format!("palisade-{tag}-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&base).expect("base");
+        // The temp folder itself may sit behind a link (macOS-style /tmp); pin its real path.
+        std::fs::canonicalize(&base).expect("real")
+    }
+
+    #[test]
+    fn strict_opens_refuse_any_link_on_the_way() {
+        let base = scratch("ql");
+        std::fs::create_dir_all(base.join("real/sub")).expect("dirs");
+        std::fs::write(base.join("real/sub/f"), b"x").expect("file");
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).expect("link");
+        std::os::unix::fs::symlink(base.join("real/sub/f"), base.join("real/sub/flink"))
+            .expect("file link");
+        assert!(open_dir(&base.join("real/sub")).is_ok());
+        let d = open_dir(&base.join("real/sub")).expect("dir");
+        assert!(open_held(&d, OsStr::new("f")).is_ok());
+        assert!(open_held(&d, OsStr::new("flink")).is_err(), "leaf link");
+        assert!(
+            open_held(&d, OsStr::new("..")).is_err(),
+            "not a regular file"
+        );
+        // openat2 and the name-by-name walk agree.
+        let dir_flags = OFlags::PATH | OFlags::DIRECTORY;
+        for p in [base.join("link/sub"), base.join("link")] {
+            assert!(open_dir(&p).is_err(), "{}", p.display());
+            assert!(
+                open_walk(
+                    rustix::fs::CWD,
+                    &p,
+                    dir_flags | OFlags::NOFOLLOW,
+                    Mode::empty()
+                )
+                .is_err(),
+                "walk {}",
+                p.display()
+            );
+        }
+        assert!(
+            open_walk(
+                rustix::fs::CWD,
+                &base.join("real/sub"),
+                dir_flags,
+                Mode::empty()
+            )
+            .is_ok()
+        );
+        assert!(
+            open_walk(
+                rustix::fs::CWD,
+                &base.join("real/../real"),
+                dir_flags,
+                Mode::empty()
+            )
+            .is_err()
+        );
+        assert!(open_dir(Path::new("relative")).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn a_move_copies_verifies_and_removes() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = scratch("qm");
+        let (root, qdir) = (base.join("root"), base.join("q"));
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(&qdir).expect("q");
+        std::fs::write(root.join("x.exe"), b"X5O").expect("file");
+        let guard = Guard {
+            max_file: u64::MAX,
+            ..Guard::default()
+        };
+        let path = root.join("x.exe").display().to_string();
+        let infected = |_real: PathBuf| async { Ok(true) };
+        let held = move_in_checked(
+            infected,
+            std::slice::from_ref(&root),
+            &guard,
+            Some(&qdir),
+            "ab",
+            &path,
+        )
+        .await
+        .expect("moved");
+        assert_eq!(held.size, 3);
+        assert_eq!(held.sha256, format!("{:x}", Sha256::digest(b"X5O")));
+        assert!(!root.join("x.exe").exists());
+        let kept = qdir.join("ab.quarantined");
+        assert_eq!(std::fs::read(&kept).expect("kept"), b"X5O");
+        assert_eq!(
+            std::fs::metadata(&kept).expect("m").permissions().mode() & 0o777,
+            0o400
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn a_folder_swapped_for_a_link_mid_move_never_reaches_a_protected_file() {
+        let base = scratch("qt");
+        let (root, qdir, photos) = (base.join("root"), base.join("q"), base.join("photos"));
+        std::fs::create_dir_all(root.join("sub")).expect("sub");
+        std::fs::create_dir_all(&qdir).expect("q");
+        std::fs::create_dir_all(&photos).expect("photos");
+        std::fs::write(root.join("sub/a.exe"), b"bad").expect("file");
+        std::fs::write(photos.join("a.exe"), b"precious").expect("protected");
+        let guard = Guard {
+            never: vec![photos.clone()],
+            max_file: u64::MAX,
+            min_free: 0,
+        };
+        // While clamd looks, the folder is renamed away and a link to the protected one takes its name.
+        let (r2, p2) = (root.clone(), photos.clone());
+        let swap = move |_real: PathBuf| async move {
+            std::fs::rename(r2.join("sub"), r2.join("sub.old")).expect("rename");
+            std::os::unix::fs::symlink(&p2, r2.join("sub")).expect("link");
+            Ok(true)
+        };
+        let path = root.join("sub/a.exe").display().to_string();
+        let _ = move_in_checked(
+            swap,
+            std::slice::from_ref(&root),
+            &guard,
+            Some(&qdir),
+            "cd",
+            &path,
+        )
+        .await;
+        assert_eq!(
+            std::fs::read(photos.join("a.exe")).expect("still there"),
+            b"precious"
+        );
+        if let Ok(kept) = std::fs::read(qdir.join("cd.quarantined")) {
+            assert_eq!(kept, b"bad", "only the checked file can be held");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn a_file_swapped_mid_move_is_left_alone() {
+        let base = scratch("qw");
+        let (root, qdir) = (base.join("root"), base.join("q"));
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(&qdir).expect("q");
+        std::fs::write(root.join("a.exe"), b"bad").expect("file");
+        let guard = Guard {
+            max_file: u64::MAX,
+            ..Guard::default()
+        };
+        let r2 = root.clone();
+        let swap = move |_real: PathBuf| async move {
+            std::fs::rename(r2.join("a.exe"), r2.join("a.old")).expect("rename");
+            std::fs::write(r2.join("a.exe"), b"someone else's").expect("new");
+            Ok(true)
+        };
+        let path = root.join("a.exe").display().to_string();
+        let r = move_in_checked(
+            swap,
+            std::slice::from_ref(&root),
+            &guard,
+            Some(&qdir),
+            "ef",
+            &path,
+        )
+        .await;
+        assert_eq!(r, Err(FAILED));
+        assert_eq!(
+            std::fs::read(root.join("a.exe")).expect("kept"),
+            b"someone else's"
+        );
+        assert!(
+            std::fs::read_dir(&qdir).expect("q").next().is_none(),
+            "no copy left"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_a_link_in_place_of_its_folder() {
+        let base = scratch("qr");
+        let (root, qdir, out) = (base.join("root"), base.join("q"), base.join("outside"));
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(&qdir).expect("q");
+        std::fs::create_dir_all(&out).expect("out");
+        std::fs::write(qdir.join("abc.quarantined"), b"X5O").expect("held");
+        std::os::unix::fs::symlink(&out, root.join("sub")).expect("link");
+        let target = root.join("sub/x.exe").display().to_string();
+        assert_eq!(
+            restore(std::slice::from_ref(&root), Some(&qdir), "abc", &target).await,
+            Err(REJECTED)
+        );
+        assert!(!out.join("x.exe").exists());
+        assert!(qdir.join("abc.quarantined").exists(), "still held");
         let _ = std::fs::remove_dir_all(&base);
     }
 }
