@@ -239,6 +239,7 @@ fn build(cfg: Config) -> anyhow::Result<Agent> {
 }
 
 pub async fn run(mut cfg: Config) -> anyhow::Result<()> {
+    cfg.check_quarantine_never()?;
     if cfg.agent_token().is_none() && cfg.agent_enroll_code_file.is_some() {
         self_enroll(&mut cfg).await?;
     }
@@ -1578,13 +1579,24 @@ async fn quarantine_job(a: &Agent, j: &Assignment) -> ResultRequest {
                                 .ok_or(())
                         },
                         &a.cfg.scan_roots,
+                        &a.cfg.quarantine_never,
                         dir,
                         &id,
                         &path,
                     )
                     .await
                 }
-                None => q::move_in(&a.clamd, &a.cfg.scan_roots, dir, &id, &path).await,
+                None => {
+                    q::move_in(
+                        &a.clamd,
+                        &a.cfg.scan_roots,
+                        &a.cfg.quarantine_never,
+                        dir,
+                        &id,
+                        &path,
+                    )
+                    .await
+                }
             };
             match moved {
                 Ok(held) => {

@@ -52,12 +52,15 @@ pub struct PortRow {
     process: String,
     exposed: bool,
     plan: String,
+    /// Docker's proxy for a published port: None when not Docker, else whether the plan covers it.
+    docker: Option<bool>,
 }
 
 pub struct RuleRow {
     port: u16,
     proto: &'static str,
     allow: String,
+    docker: bool,
 }
 
 #[derive(Template)]
@@ -220,6 +223,11 @@ async fn show(st: &AppState, mut nav: Nav, host: Option<i64>) -> Response {
                 "local only".into()
             },
             exposed: crate::firewall::exposed(l),
+            docker: crate::firewall::is_docker(l).then(|| {
+                plan.rules
+                    .iter()
+                    .any(|r| r.docker && r.port == l.port && r.proto.as_str() == l.proto)
+            }),
             proto: l.proto.clone(),
             addr: l.addr.clone(),
             port: l.port,
@@ -290,6 +298,7 @@ async fn show(st: &AppState, mut nav: Nav, host: Option<i64>) -> Response {
                     } else {
                         r.allow.join(", ")
                     },
+                    docker: r.docker,
                 })
                 .collect(),
             preview: format!(
@@ -334,6 +343,9 @@ struct RuleForm {
     proto: String,
     #[serde(default)]
     allow: String,
+    /// "1" to also cover Docker-published traffic to the port.
+    #[serde(default)]
+    docker: String,
 }
 
 fn proto(s: &str) -> Proto {
@@ -372,6 +384,7 @@ async fn add_rule(
             .filter(|x| !x.trim().is_empty())
             .map(str::to_owned)
             .collect(),
+        docker: f.docker == "1",
     });
     let rules = match crate::firewall::check(rules) {
         Ok(r) => r,
@@ -391,7 +404,12 @@ async fn add_rule(
         &me,
         &info,
         "FIREWALL_PLAN",
-        format!("{name}: {port}/{} only {}", p.as_str(), f.allow.trim()),
+        format!(
+            "{name}: {port}/{} only {}{}",
+            p.as_str(),
+            f.allow.trim(),
+            if f.docker == "1" { " (and Docker)" } else { "" }
+        ),
     )
     .await;
     result(
@@ -575,6 +593,15 @@ pub(super) async fn apply_plan(
         .rules;
     let rules = crate::firewall::check(rules)?;
     lockout(st, host, &rules, info.ip)?;
+    if crate::firewall::covers_docker(&rules)
+        && let Some((snap, _)) = st.firewalls.get(host)
+        && snap.backend() != "nftables"
+    {
+        return Err(format!(
+            "Docker-published ports can only be covered through plain nftables, and this host uses {}. Untick Docker on those rules, or restrict the ports in the compose file.",
+            snap.backend()
+        ));
+    }
     let name = host_name(st, host).await;
     let hash = crate::firewall::hash(&crate::firewall::body(&rules));
     let n = rules.len();

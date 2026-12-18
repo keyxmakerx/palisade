@@ -18,6 +18,11 @@ pub const SCOPES: [&str; 9] = [
     "agents:enroll",
 ];
 
+/// The "read-only / assistant" preset: reads jobs, health, endpoints and the audit log;
+/// it can't scan, upload, quarantine, ban or change anything.
+pub const ASSISTANT_SCOPES: [&str; 4] =
+    ["jobs:read", "health:read", "endpoints:read", "audit:read"];
+
 /// Every secret starts with this, so leaked tokens are easy to spot and grep.
 pub const SECRET_PREFIX: &str = "pal_";
 

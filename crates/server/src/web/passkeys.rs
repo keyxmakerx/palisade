@@ -502,13 +502,31 @@ struct StepupOptionsBody {
     action: String,
     #[serde(default)]
     item: String,
+    /// The CrowdSec ban form, for `crowdsec.ban`.
+    #[serde(default)]
+    ban: Option<BanBody>,
+}
+
+#[derive(Deserialize, Default)]
+struct BanBody {
+    #[serde(default)]
+    value: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    duration: String,
+    #[serde(default)]
+    custom: String,
+    #[serde(default)]
+    reason: String,
 }
 
 async fn stepup_options(
     State(st): State<Arc<AppState>>,
     auth: Auth,
+    info: RequestInfo,
     headers: HeaderMap,
-    Json(b): Json<StepupOptionsBody>,
+    Json(mut b): Json<StepupOptionsBody>,
 ) -> Response {
     let Ok((s, u)) = auth.require(Role::Admin) else {
         return jerr(StatusCode::FORBIDDEN, "Admins only.");
@@ -519,15 +537,51 @@ async fn stepup_options(
     let quarantine = [crate::quarantine::RESTORE, crate::quarantine::DELETE]
         .into_iter()
         .find(|a| *a == b.action);
+    use crate::crowdsec::{BAN, UNBAN, UNBAN_ALL};
+    let crowdsec = [BAN, UNBAN, UNBAN_ALL].into_iter().find(|a| *a == b.action);
     let Some(act_name) = crate::hostchecks::action(&b.action)
         .filter(|a| a.passkey)
         .map(|a| a.name)
         .or(quarantine)
+        .or(crowdsec)
     else {
         return jerr(StatusCode::BAD_REQUEST, "Unknown action.");
     };
     if quarantine.is_some() && (b.item.is_empty() || b.item.len() > 64) {
         return jerr(StatusCode::BAD_REQUEST, "Unknown item.");
+    }
+    let mut ban = None;
+    if let Some(a) = crowdsec {
+        if let Err(m) = super::crowdsec::editable(&st) {
+            return jerr(StatusCode::FORBIDDEN, &m);
+        }
+        match a {
+            BAN => {
+                let f = b.ban.take().unwrap_or_default();
+                let duration = if f.custom.trim().is_empty() {
+                    &f.duration
+                } else {
+                    &f.custom
+                };
+                match crate::crowdsec::check_ban(
+                    &f.value,
+                    &f.kind,
+                    duration,
+                    &f.reason,
+                    Some(info.ip),
+                ) {
+                    Ok(x) => ban = Some(x),
+                    Err(m) => return jerr(StatusCode::BAD_REQUEST, &m),
+                }
+            }
+            UNBAN if b.item.parse::<i64>().is_err() => {
+                return jerr(StatusCode::BAD_REQUEST, "Unknown item.");
+            }
+            UNBAN_ALL if b.item.trim().is_empty() || b.item.len() > 64 => {
+                return jerr(StatusCode::BAD_REQUEST, "Unknown item.");
+            }
+            _ => {}
+        }
     }
     if act_name.starts_with("firewall.") && !st.advanced() {
         return jerr(StatusCode::FORBIDDEN, super::settings::ADVANCED_OFF);
@@ -562,6 +616,7 @@ async fn stepup_options(
                 host,
                 action: act_name,
                 item: b.item.clone(),
+                ban,
                 expires: now + 120_000,
             },
         );
@@ -676,6 +731,12 @@ async fn stepup(
             super::admin::audit(&st, &u, &info, what, p.item.clone()).await;
         }
         return match r {
+            Ok(msg) => jok(json!({ "ok": true, "message": msg, "reload": true })),
+            Err(m) => jerr(StatusCode::BAD_REQUEST, &m),
+        };
+    }
+    if p.action.starts_with("crowdsec.") {
+        return match super::crowdsec::confirm(&st, &u, &info, p.action, &p.item, p.ban).await {
             Ok(msg) => jok(json!({ "ok": true, "message": msg, "reload": true })),
             Err(m) => jerr(StatusCode::BAD_REQUEST, &m),
         };

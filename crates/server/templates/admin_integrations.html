@@ -105,6 +105,14 @@
 </div>
 <div class="card-foot"><form method="post" action="/admin/integrations/digest/send"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-outline-secondary" type="submit"{% if digest.dests == 0 %} disabled{% endif %} title="{{ nav.t("Sends the digest of the last 7 days now, to see how it looks. The weekly schedule is not changed.") }}"><i class="fas fa-paper-plane" aria-hidden="true"></i> {{ nav.t("Send a digest now") }}</button></form></div>
 </section>
+<section class="card mt-3" id="heartbeat">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-heartbeat" aria-hidden="true"></i> {{ nav.t("Heartbeat") }}</h2>{% if !heartbeat.host.is_empty() %}<span class="badge badge-ok">{{ nav.t("on") }}</span>{% else %}<span class="badge badge-muted">{{ nav.t("off") }}</span>{% endif %}</div>
+<div class="card-body">
+{% if !heartbeat.host.is_empty() %}<p>{{ nav.t("While protection works, Palisade calls the monitor at") }} <code>{{ heartbeat.host }}</code> {{ nav.t("every") }} {{ heartbeat.interval_min }} {{ nav.t("min. When the calls stop (Palisade down, or protection broken) the monitor alerts.") }}</p>
+<p class="small mb-0">{% if !heartbeat_ok.is_empty() %}{{ nav.t("Last sent:") }} {{ heartbeat_ok }}. {% endif %}{% if let Some(p) = heartbeat.last_problem %}<span class="text-danger">{{ nav.t("Last beat not sent:") }} {{ p }}</span>{% else if heartbeat_ok.is_empty() %}<span class="text-muted">{{ nav.t("The first beat goes out a minute after start.") }}</span>{% endif %}</p>
+{% else %}<p class="text-muted mb-0">{{ nav.t("Off. Health alerts only fire while Palisade runs; to hear when it stops, set") }} <code>HEARTBEAT_URL</code> {{ nav.t("to a push monitor (Healthchecks.io, Uptime Kuma push).") }}</p>{% endif %}
+</div>
+</section>
 <section class="card mt-3">
 <div class="card-head"><h2 class="card-title"><i class="fas fa-chart-line" aria-hidden="true"></i> {{ nav.t("Prometheus and Grafana") }}</h2>{% if metrics %}<span class="badge badge-ok">{{ nav.t("on") }}</span>{% else %}<span class="badge badge-muted">{{ nav.t("off") }}</span>{% endif %}</div>
 <div class="card-body">

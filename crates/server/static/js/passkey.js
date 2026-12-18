@@ -1,4 +1,4 @@
-// Passkeys: add one (account page), sign in with one, use one as the second step, confirm a host check, or approve an agent's jobs.
+// Passkeys: add one (account page), sign in with one, use one as the second step, confirm a host check or CrowdSec ban, or approve an agent's jobs.
 (function () {
   "use strict";
   function toBytes(s) {
@@ -74,9 +74,16 @@
   }
   async function stepUp(btn) {
     var csrf = btn.getAttribute("data-csrf");
-    var opt = await post("/integrity/confirm/options", {
-      csrf: csrf, host: btn.getAttribute("data-host") || "", action: btn.getAttribute("data-stepup"), item: btn.getAttribute("data-item") || ""
-    });
+    var ask = { csrf: csrf, host: btn.getAttribute("data-host") || "", action: btn.getAttribute("data-stepup"), item: btn.getAttribute("data-item") || "" };
+    // A form's fields (e.g. the CrowdSec ban form) go with the request and are checked before the passkey prompt.
+    var form = btn.getAttribute("data-form") && document.getElementById(btn.getAttribute("data-form"));
+    if (form) {
+      if (!form.reportValidity()) return;
+      var f = {};
+      new FormData(form).forEach(function (v, k) { if (k !== "_csrf") f[k] = String(v); });
+      ask.ban = f;
+    }
+    var opt = await post("/integrity/confirm/options", ask);
     var pk = opt.publicKey;
     pk.challenge = toBytes(pk.challenge);
     pk.allowCredentials = (pk.allowCredentials || []).map(function (c) { return { type: c.type, id: toBytes(c.id) }; });

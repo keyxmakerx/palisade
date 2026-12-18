@@ -47,6 +47,11 @@ pub struct Rule {
     pub proto: Proto,
     #[serde(default)]
     pub allow: Vec<String>,
+    /// Also filter traffic Docker forwards to a container published on `port`
+    /// (opt-in; nftables hosts only). Docker's DNAT sends it through the forward hook,
+    /// where the input chain never sees it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub docker: bool,
 }
 
 /// Check rules and put them in a stable order.
@@ -87,6 +92,31 @@ pub fn check(mut rules: Vec<Rule>) -> Result<Vec<Rule>, String> {
     Ok(rules)
 }
 
+/// Whether any rule covers Docker-published traffic, which only the nftables backend can load.
+pub fn covers_docker(rules: &[Rule]) -> bool {
+    rules.iter().any(|r| r.docker)
+}
+
+/// A listener that is Docker's proxy for a published container port.
+pub fn is_docker(l: &Listen) -> bool {
+    l.process == "docker-proxy"
+}
+
+fn saddr_lines(s: &mut String, prefix: &str, allow: &[String]) {
+    let (v4, v6): (Vec<&String>, Vec<&String>) = allow.iter().partition(|a| !a.contains(':'));
+    for (fam, list) in [("ip", v4), ("ip6", v6)] {
+        if !list.is_empty() {
+            s.push_str(&format!(
+                "    {prefix} {fam} saddr {{ {} }} accept\n",
+                list.iter()
+                    .map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+}
+
 /// The inside of `table inet palisade`, exactly as written to plan.nft.
 pub fn body(rules: &[Rule]) -> String {
     let mut s = String::from(
@@ -94,24 +124,28 @@ pub fn body(rules: &[Rule]) -> String {
     );
     for r in rules {
         let p = r.proto.as_str();
-        let (v4, v6): (Vec<&String>, Vec<&String>) = r.allow.iter().partition(|a| !a.contains(':'));
-        if !v4.is_empty() {
-            s.push_str(&format!(
-                "    {p} dport {} ip saddr {{ {} }} accept\n",
-                r.port,
-                v4.iter().map(|x| x.as_str()).collect::<Vec<_>>().join(", ")
-            ));
-        }
-        if !v6.is_empty() {
-            s.push_str(&format!(
-                "    {p} dport {} ip6 saddr {{ {} }} accept\n",
-                r.port,
-                v6.iter().map(|x| x.as_str()).collect::<Vec<_>>().join(", ")
-            ));
-        }
-        s.push_str(&format!("    {p} dport {} drop\n", r.port));
+        let prefix = format!("{p} dport {}", r.port);
+        saddr_lines(&mut s, &prefix, &r.allow);
+        s.push_str(&format!("    {prefix} drop\n"));
     }
     s.push_str("  }\n");
+    if covers_docker(rules) {
+        // Only connections Docker DNATed, matched on the port they were sent to (the
+        // published one); a container's own outgoing connections are never touched.
+        s.push_str(
+            "  chain forward {\n    type filter hook forward priority -5; policy accept;\n    ct state established,related accept\n",
+        );
+        for r in rules.iter().filter(|r| r.docker) {
+            let prefix = format!(
+                "ct status dnat meta l4proto {} ct original proto-dst {}",
+                r.proto.as_str(),
+                r.port
+            );
+            saddr_lines(&mut s, &prefix, &r.allow);
+            s.push_str(&format!("    {prefix} drop\n"));
+        }
+        s.push_str("  }\n");
+    }
     s
 }
 
@@ -294,7 +328,7 @@ pub fn parse(raw: &str) -> Snapshot {
         if f.len() >= 3 {
             snap.status = Some(ApplyStatus {
                 state: crate::agent::proto::clean(f[0], 16),
-                at: f[1].parse::<i64>().unwrap_or(0) * 1000,
+                at: f[1].parse::<i64>().unwrap_or(0).saturating_mul(1000),
                 hash: crate::agent::proto::clean(f[2], 64),
                 via: f
                     .get(3)
@@ -774,6 +808,7 @@ mod tests {
             port,
             proto,
             allow: allow.iter().map(|s| (*s).to_owned()).collect(),
+            docker: false,
         };
         // Closing the real SSH port to everyone is refused; narrowing it is the admin's call.
         assert!(agent_guard(&[rule(2222, Proto::Tcp, &[])], &ssh, &[]).is_err());
@@ -929,6 +964,79 @@ rolled_back 1763100000 abc123
     }
 
     #[test]
+    fn a_huge_status_time_does_not_overflow() {
+        // Found by the firewall_snapshot fuzz target.
+        let s = parse("### status\napplied 99999999999999999 abc nft\n");
+        assert_eq!(s.status.expect("status").at, i64::MAX);
+    }
+
+    #[test]
+    fn docker_rules_filter_only_dnat_traffic_to_the_published_port() {
+        let plain = check(vec![Rule {
+            port: 22,
+            proto: Proto::Tcp,
+            allow: vec!["10.0.0.0/8".into()],
+            docker: false,
+        }])
+        .expect("ok");
+        assert!(
+            !body(&plain).contains("forward"),
+            "no forward chain unless asked"
+        );
+        let rules = check(vec![
+            Rule {
+                port: 8080,
+                proto: Proto::Tcp,
+                allow: vec!["192.168.1.0/24".into(), "fd00::/8".into()],
+                docker: true,
+            },
+            Rule {
+                port: 53,
+                proto: Proto::Udp,
+                allow: vec![],
+                docker: true,
+            },
+        ])
+        .expect("ok");
+        assert!(covers_docker(&rules));
+        let b = body(&rules);
+        assert!(b.contains("type filter hook forward priority -5; policy accept;"));
+        assert!(b.contains(
+            "ct status dnat meta l4proto tcp ct original proto-dst 8080 ip saddr { 192.168.1.0/24 } accept"
+        ));
+        assert!(b.contains("ct status dnat meta l4proto tcp ct original proto-dst 8080 ip6 saddr { fd00::/8 } accept"));
+        assert!(b.contains("ct status dnat meta l4proto udp ct original proto-dst 53 drop"));
+        // The input chain still has the same rules.
+        assert!(b.contains("tcp dport 8080 drop") && b.contains("udp dport 53 drop"));
+        let script = include_str!("../../../examples/host-checks/firewall-apply");
+        let allowed = script
+            .lines()
+            .find_map(|l| l.strip_prefix("allowed='"))
+            .and_then(|l| l.strip_suffix('\''))
+            .expect("allowed pattern");
+        let re = regex::Regex::new(allowed).expect("regex");
+        for l in b.lines() {
+            assert!(re.is_match(l), "the apply script would refuse {l:?}");
+        }
+        for w in ["table", "ruleset", "include", "flush", "delete", "add "] {
+            assert!(!b.contains(w), "{w}");
+        }
+        assert!(!re.is_match(
+            "    ct status dnat meta l4proto tcp ct original proto-dst 80 dnat to 10.0.0.1"
+        ));
+        assert!(!re.is_match("    type nat hook forward priority -5; policy accept;"));
+        // Old plans without the field still read, and new ones without Docker serialise as before.
+        let old: Vec<Rule> =
+            serde_json::from_str(r#"[{"port":22,"proto":"tcp","allow":[]}]"#).expect("old");
+        assert!(!old[0].docker);
+        assert!(
+            !serde_json::to_string(&old)
+                .expect("json")
+                .contains("docker")
+        );
+    }
+
+    #[test]
     fn plans_are_checked_and_written_only_as_our_table() {
         let rules = check(vec![
             Rule {
@@ -939,11 +1047,13 @@ rolled_back 1763100000 abc123
                     " fd00::/8 ".into(),
                     "100.82.0.0/16".into(),
                 ],
+                docker: false,
             },
             Rule {
                 port: 22,
                 proto: Proto::Tcp,
                 allow: vec![],
+                docker: false,
             },
         ])
         .expect("ok");
@@ -975,6 +1085,7 @@ rolled_back 1763100000 abc123
                 "2001:db8::/32".into(),
                 "10.0.0.1".into(),
             ],
+            docker: false,
         }])
         .expect("ok");
         for l in b
@@ -990,7 +1101,8 @@ rolled_back 1763100000 abc123
             check(vec![Rule {
                 port: 0,
                 proto: Proto::Tcp,
-                allow: vec![]
+                allow: vec![],
+                docker: false
             }])
             .is_err()
         );
@@ -998,7 +1110,8 @@ rolled_back 1763100000 abc123
             check(vec![Rule {
                 port: 1,
                 proto: Proto::Udp,
-                allow: vec!["10.0.0.0/33".into()]
+                allow: vec!["10.0.0.0/33".into()],
+                docker: false
             }])
             .is_err()
         );
@@ -1006,7 +1119,8 @@ rolled_back 1763100000 abc123
             check(vec![Rule {
                 port: 1,
                 proto: Proto::Udp,
-                allow: vec!["x; flush ruleset".into()]
+                allow: vec!["x; flush ruleset".into()],
+                docker: false
             }])
             .is_err()
         );
@@ -1019,6 +1133,7 @@ rolled_back 1763100000 abc123
                 port: 80,
                 proto: Proto::Tcp,
                 allow: vec![],
+                docker: false,
             }],
         };
         let s = serde_json::to_string(&op).expect("json");

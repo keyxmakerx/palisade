@@ -634,6 +634,31 @@ async fn admin_issues_and_revokes_tokens() {
         .await
         .expect("res");
     assert!(!body(res).await.contains("New token secret"), "shown once");
+    // The assistant preset is read-only whatever is ticked, and takes no path roots.
+    let res = send(
+        app.clone(),
+        form(
+            "/admin/api-tokens",
+            &format!("_csrf={t}&label=&scope=scan%3Aupload&scope=scan%3Apath&roots=%2Fscan&preset=assistant"),
+            Some(&c),
+        ),
+    )
+    .await
+    .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let list = st.db.list_tokens().await.expect("list");
+    let a = list
+        .iter()
+        .find(|t| t.label == "assistant")
+        .expect("preset");
+    assert_eq!(
+        a.scopes,
+        palisade::db::tokens::ASSISTANT_SCOPES
+            .map(str::to_owned)
+            .to_vec()
+    );
+    assert!(a.path_roots.is_none());
+    let list: Vec<_> = list.into_iter().filter(|t| t.label == "ci").collect();
     let res = send(
         app.clone(),
         form(
@@ -1213,6 +1238,74 @@ async fn this_servers_aide_report_is_read_and_shown() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Docker's published ports are marked per port until a rule covers Docker traffic.
+#[tokio::test]
+async fn docker_published_ports_say_whether_the_plan_covers_them() {
+    let (app, st) = app().await;
+    let (c, t) = admin_cookie(&st).await;
+    st.advanced
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    st.firewalls.set(
+        None,
+        "### nft\ntable inet filter {\n}\n### listening\n\
+         tcp LISTEN 0 4096 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=1,fd=3))\n\
+         tcp LISTEN 0 4096 0.0.0.0:8080 0.0.0.0:* users:((\"docker-proxy\",pid=2,fd=4))\n"
+            .into(),
+    );
+    let page = |app: Router| {
+        let c = c.clone();
+        async move {
+            body(
+                app.oneshot(get("/admin/firewall", Some(&c)))
+                    .await
+                    .expect("res"),
+            )
+            .await
+        }
+    };
+    let html = page(app.clone()).await;
+    assert_eq!(
+        html.matches("not covered (Docker)</span>").count(),
+        1,
+        "{html}"
+    );
+    // A rule without Docker ticked still leaves it uncovered.
+    let res = send(
+        app.clone(),
+        form(
+            "/admin/firewall/rules",
+            &format!("_csrf={t}&host=&port=8080&proto=tcp&allow=192.168.1.0%2F24"),
+            Some(&c),
+        ),
+    )
+    .await
+    .expect("res");
+    assert!(body(res).await.contains("Added 8080/tcp"));
+    assert!(
+        page(app.clone())
+            .await
+            .contains("not covered (Docker)</span>")
+    );
+    let res = send(
+        app.clone(),
+        form(
+            "/admin/firewall/rules",
+            &format!("_csrf={t}&host=&port=8080&proto=tcp&allow=192.168.1.0%2F24&docker=1"),
+            Some(&c),
+        ),
+    )
+    .await
+    .expect("res");
+    assert!(body(res).await.contains("Added 8080/tcp"));
+    let html = page(app.clone()).await;
+    assert!(
+        !html.contains("not covered (Docker)</span>") && html.contains("covered (Docker)</span>")
+    );
+    assert!(html.contains("ct status dnat meta l4proto tcp ct original proto-dst 8080"));
+    let plan = st.db.firewall_plan(None).await.expect("plan");
+    assert!(plan.rules[0].docker);
+}
+
 #[tokio::test]
 async fn firewall_plan_is_checked_and_previewed() {
     let (app, st) = app().await;
@@ -1391,6 +1484,94 @@ async fn quarantine_is_off_until_configured_and_needs_a_real_detection() {
         html.contains("<strong>2</strong> file(s) in quarantine, <strong>3.0 KiB</strong>"),
         "{html}"
     );
+}
+
+/// QUARANTINE_NEVER folders show "protected" instead of a quarantine button, and a
+/// hand-made post for one is refused before anything is recorded.
+#[tokio::test]
+async fn never_folders_are_report_only() {
+    use palisade::db::jobs::{NewJob, Outcome};
+    let qdir = std::env::temp_dir().join(format!("palisade-uiq-{}", palisade::db::new_id()));
+    std::fs::create_dir_all(&qdir).expect("q");
+    let (app, st) = app_with(&[
+        "--quarantine-dir",
+        &qdir.display().to_string(),
+        "--quarantine-never",
+        "/scan/photos,/scan/drive",
+    ])
+    .await;
+    let (c, t) = admin_cookie(&st).await;
+    let job = st
+        .db
+        .create_job(NewJob {
+            kind: "PATH",
+            target: "/scan",
+            endpoint_id: None,
+            schedule_id: None,
+            agent_id: None,
+            submitted_by: Some("admin"),
+            transport: "UI",
+            running: true,
+        })
+        .await
+        .expect("job");
+    let mut o = Outcome {
+        verdict: "VIRUS_FOUND",
+        files_scanned: 2,
+        ..Outcome::default()
+    };
+    o.detections
+        .insert("/scan/photos/2019/a.jpg".into(), vec!["Heur.Photo".into()]);
+    o.detections
+        .insert("/scan/other/b.exe".into(), vec!["Eicar".into()]);
+    st.db.finish_job(&job.id, &o).await.expect("finish");
+    let html = body(
+        app.clone()
+            .oneshot(get("/detections", Some(&c)))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert_eq!(html.matches("> protected</span>").count(), 1, "{html}");
+    assert_eq!(html.matches("action=\"/admin/quarantine\"").count(), 1);
+    let html = body(
+        app.clone()
+            .oneshot(get(&format!("/jobs/{}", job.id), Some(&c)))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert_eq!(html.matches("> protected</span>").count(), 1, "{html}");
+    let html = body(
+        app.clone()
+            .oneshot(get("/admin/quarantine", Some(&c)))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(html.contains("<code>/scan/photos</code>, <code>/scan/drive</code>"));
+    let d = st
+        .db
+        .detections_for_job(&job.id)
+        .await
+        .expect("d")
+        .into_iter()
+        .find(|d| d.path.starts_with("/scan/photos"))
+        .expect("photo");
+    let res = send(
+        app.clone(),
+        form(
+            "/admin/quarantine",
+            &format!("_csrf={t}&detection={}", d.id),
+            Some(&c),
+        ),
+    )
+    .await
+    .expect("res");
+    let html = body(res).await;
+    assert!(html.contains("QUARANTINE_NEVER"), "{html}");
+    assert!(st.db.list_quarantine(10).await.expect("q").is_empty());
+    let _ = std::fs::remove_dir_all(&qdir);
 }
 
 #[tokio::test]

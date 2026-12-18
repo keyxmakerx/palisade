@@ -643,3 +643,55 @@ async fn the_monitor_reads_agents_and_their_clamd() {
     palisade::health::tick_at(&st, palisade::db::now_ms()).await;
     assert_eq!(events(&st).len(), 4);
 }
+
+/// HEARTBEAT_URL: a plain GET to the monitor while healthy; nothing while not; the
+/// webhook address policy applies, so a monitor on loopback must be allowed.
+#[tokio::test]
+async fn heartbeat_calls_the_monitor_only_while_healthy() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let monitor = axum::Router::new().route(
+        "/api/push/tok",
+        axum::routing::get(move || {
+            let h = h.clone();
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                "ok"
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}/api/push/tok", l.local_addr().expect("addr"));
+    tokio::spawn(async move { axum::serve(l, monitor).await });
+
+    let (_, st) = app_with(&["--heartbeat-url", &url]).await;
+    let t = palisade::heartbeat::target(&st.cfg)
+        .expect("ok")
+        .expect("set");
+    assert!(
+        t.ping()
+            .await
+            .expect_err("loopback")
+            .contains("not allowed")
+    );
+
+    let (_, st) = app_with(&[
+        "--heartbeat-url",
+        &url,
+        "--webhook-allowed-cidrs",
+        "127.0.0.1/32",
+    ])
+    .await;
+    let t = palisade::heartbeat::target(&st.cfg)
+        .expect("ok")
+        .expect("set");
+    // A fresh install protects nothing, so it stays quiet and the monitor alerts.
+    let e = palisade::heartbeat::beat(&st, &t).await.expect_err("quiet");
+    assert!(e.starts_with("not healthy"), "{e}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_eq!(t.ping().await, Ok(200));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}

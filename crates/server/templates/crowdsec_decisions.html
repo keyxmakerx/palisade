@@ -3,20 +3,22 @@
 {% block content %}<div class="ops-page">
 {% let tab = "decisions" %}{% include "crowdsec_head.html" %}
 {% if status.configured %}
+<div id="passkey-error" class="alert alert-danger d-none" role="alert"></div>
+<div id="stepup-ok" class="alert alert-success d-none" role="status"></div>
 {% if writable %}<section class="card">
 <div class="card-head"><h2 class="card-title">{{ nav.t("Add a decision") }}</h2>
 <p class="card-sub">{{ nav.t("Every bouncer on this LAPI applies it within its next pull. Your own address and anything wider than /8 (IPv4) or /32 (IPv6) is refused.") }}</p></div>
 <div class="card-body">
-<form method="post" action="/crowdsec/decisions" class="cs-add-form">
+<form method="post" action="/crowdsec/decisions" class="cs-add-form" id="cs-add-form">
 <input type="hidden" name="_csrf" value="{{ nav.csrf }}">
 <div class="cs-add-value"><label class="form-label" for="dv">{{ nav.t("IP or range") }}</label><input class="form-control mono" id="dv" name="value" required maxlength="64" placeholder="{{ nav.t("203.0.113.7 or 203.0.113.0/24") }}" autocomplete="off"></div>
 <div><label class="form-label" for="dk">{{ nav.t("Type") }}</label><select class="form-select" id="dk" name="kind"><option value="ban">{{ nav.t("ban") }}</option><option value="captcha">{{ nav.t("captcha") }}</option></select></div>
 <div><label class="form-label" for="dd">{{ nav.t("For") }}</label><select class="form-select" id="dd" name="duration">{% for (v, l) in durations %}<option value="{{ v }}"{% if *v == "4h" %} selected{% endif %}>{{ l }}</option>{% endfor %}</select></div>
 <div class="cs-add-custom"><label class="form-label" for="dc">{{ nav.t("or") }}</label><input class="form-control" id="dc" name="custom" maxlength="8" placeholder="90m" autocomplete="off"></div>
 <div class="cs-add-reason"><label class="form-label" for="dr">{{ nav.t("Reason") }}</label><input class="form-control" id="dr" name="reason" required maxlength="120" placeholder="{{ nav.t("probing /wp-login") }}" autocomplete="off"></div>
-<div class="cs-add-submit"><button class="btn btn-danger" type="submit"><i class="fas fa-ban" aria-hidden="true"></i> {{ nav.t("Add") }}</button></div>
+<div class="cs-add-submit"><button class="btn btn-danger" type="button" data-stepup="crowdsec.ban" data-item="" data-form="cs-add-form" data-csrf="{{ nav.csrf }}" title="{{ nav.t("Needs your passkey") }}"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Add with passkey") }}</button></div>
 </form>
-</div></section>{% else if editing_off %}<div class="callout callout-info" role="status"><i class="fas fa-lock callout-icon" aria-hidden="true"></i><div class="callout-body">{{ nav.t("Adding and removing decisions is an Advanced feature and is off; this list is read-only. Turn on Advanced features under") }} <a href="/admin/settings">{{ nav.t("Settings") }}</a>.</div></div>{% endif %}
+</div></section>{% else if read_only %}<div class="callout callout-info" role="status"><i class="fas fa-lock callout-icon" aria-hidden="true"></i><div class="callout-body">{{ nav.t("Bans are read-only (CROWDSEC_READ_ONLY is on, the default). To add and remove decisions here, set CROWDSEC_READ_ONLY=false and turn on Advanced features; each change then needs your passkey.") }}</div></div>{% else if editing_off %}<div class="callout callout-info" role="status"><i class="fas fa-lock callout-icon" aria-hidden="true"></i><div class="callout-body">{{ nav.t("Adding and removing decisions is an Advanced feature and is off; this list is read-only. Turn on Advanced features under") }} <a href="/admin/settings">{{ nav.t("Settings") }}</a>.</div></div>{% endif %}
 <form method="get" action="/crowdsec/decisions" class="filter-bar">
 <div class="filter-search"><i class="fas fa-search" aria-hidden="true"></i>
 <input class="form-control" type="search" name="q" value="{{ q }}" maxlength="512" placeholder="{{ nav.t("Search: ip:203.0.113  origin=cscli  type=captcha  country=CN") }}" aria-label="{{ nav.t("Search decisions") }}"></div>
@@ -37,10 +39,11 @@
 <td><span class="kind">{{ d.origin }}</span></td>
 <td class="small text-break">{{ d.scenario }}{% if !d.machine.is_empty() %}<div class="muted">{{ nav.t("seen by") }} {{ d.machine }}</div>{% endif %}</td>
 <td class="small text-nowrap num">{{ d.left }}</td>
-<td class="text-nowrap text-end"><div class="row-actions">{% if d.active && writable %}<form class="d-inline" method="post" action="/crowdsec/decisions/{{ d.id }}/delete"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-outline-danger" type="submit">{{ nav.t("Remove") }}</button></form>
-{% if d.dupes > 0 %}<details class="confirm"><summary class="btn btn-sm btn-outline-danger">{{ nav.t("Remove all") }}</summary><div class="confirm-box"><p>{{ nav.t("Remove every decision on") }} {{ d.value }}{{ nav.t(", from every origin? Bouncers let it through on their next pull.") }}</p><form method="post" action="/crowdsec/decisions/remove"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><input type="hidden" name="value" value="{{ d.value }}"><button class="btn btn-sm btn-danger" type="submit">{{ nav.t("Remove all") }}</button></form></div></details>{% endif %}{% endif %}</div></td>
+<td class="text-nowrap text-end"><div class="row-actions">{% if d.active && writable %}<button class="btn btn-sm btn-outline-danger" type="button" data-stepup="crowdsec.unban" data-item="{{ d.id }}" data-csrf="{{ nav.csrf }}" title="{{ nav.t("Needs your passkey") }}"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Remove") }}</button>
+{% if d.dupes > 0 %}<details class="confirm"><summary class="btn btn-sm btn-outline-danger">{{ nav.t("Remove all") }}</summary><div class="confirm-box"><p>{{ nav.t("Remove every decision on") }} {{ d.value }}{{ nav.t(", from every origin? Bouncers let it through on their next pull.") }}</p><button class="btn btn-sm btn-danger" type="button" data-stepup="crowdsec.unban_all" data-item="{{ d.value }}" data-csrf="{{ nav.csrf }}"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Remove all with passkey") }}</button></div></details>{% endif %}{% endif %}</div></td>
 </tr>{% else %}<tr><td colspan="6"><div class="empty-state empty-state-sm"><i class="fas fa-check-circle empty-state-icon" aria-hidden="true"></i><p class="empty-state-text">{% if expired %}{{ nav.t("No decisions ended in the look-back window.") }}{% else %}{{ nav.t("No active decisions.") }}{% endif %}</p></div></td></tr>{% endfor %}
 </tbody></table>
 </div></section>
 {% endif %}
-</div>{% endblock %}
+</div>
+<script defer src="/js/passkey.js?v={{ crate::web::asset_v() }}"></script>{% endblock %}

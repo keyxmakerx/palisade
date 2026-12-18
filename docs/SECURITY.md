@@ -14,7 +14,9 @@ A read-only audit of `main` at `5715cd5` covered every file under `auth/` and th
 - Passkey and OIDC checks: single-use challenges, origin, RP hash, user verification, counter, PKCE, state bound to the browser, nonce, issuer, audience, algorithm list.
 - API tokens act only within the scopes they were given when created, and are stored as SHA-256 only.
 
-Not covered by that audit: a real browser with a hardware key, a running container, and `cargo deny` (CI runs it). Every review so far was done by Claude threads.
+Not covered by that audit: a real browser with a hardware key, a running container, and `cargo deny` (CI runs it). Every review so far was done by Claude threads; **no person has reviewed the code yet.**
+
+The outside check, until a person does: [Semgrep](../.github/workflows/semgrep.yml) (community Rust, secrets, Actions and Dockerfile rules, results in Security > Code scanning) and [fuzz targets](../fuzz/README.md) for the clamd reply parser and the firewall plan and snapshot code, run in CI on every pull request and longer weekly. The first fuzz run found an integer overflow in the snapshot's apply-status time (fixed). Before firewall writes, quarantine or bans run on a real machine, read the Semgrep results and let the fuzzers run clean.
 
 The fixes below came out of that audit.
 
@@ -66,7 +68,7 @@ What counts as confirmation: a current authenticator code (if you have one), els
 
 ## Firewall and CrowdSec bans
 
-- Changing the firewall plan, applying it, removing Palisade's table and adding or removing CrowdSec decisions are Advanced features, off by default (`ADVANCED_FEATURES` or Admin > Settings). With them off, those actions are hidden and refused with HTTP 403; the read-only views stay.
+- Changing the firewall plan, applying it, removing Palisade's table and adding or removing CrowdSec decisions are Advanced features, off by default (`ADVANCED_FEATURES` or Admin > Settings). With them off, those actions are hidden and refused with HTTP 403; the read-only views stay. CrowdSec decisions also stay read-only until `CROWDSEC_READ_ONLY=false`, and every ban and unban needs a fresh passkey, like a firewall apply.
 - The 90 s rollback protects only this server, where the confirmation comes from your browser. On an agent's host it does not: the agent confirms over its own outgoing connection, which inbound rules never block. Instead the agent refuses any plan that closes its real SSH port (read from its `sshd_config`) to everyone, or touches a port in `AGENT_FIREWALL_PROTECT`. If it cannot read `sshd_config` and `AGENT_FIREWALL_PROTECT` is not set, it refuses every plan.
 - "Protect this server" and "Protect this host" are admin-only form posts with the form token, and each press is audited (`PROTECT_SERVER`, `PROTECT_HOST`). They only add schedules and a watched folder inside `SCAN_ROOTS`. The watched folder is only the one the page offered; any other posted path is ignored.
 

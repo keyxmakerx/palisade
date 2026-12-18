@@ -56,6 +56,8 @@ pub struct Row {
     host: String,
     job_id: String,
     false_positive: bool,
+    /// Under QUARANTINE_NEVER: report only.
+    protected: bool,
 }
 
 #[derive(Template)]
@@ -329,7 +331,7 @@ async fn page(
             nav: Nav::new("detections", &s, &u),
             rows: list
                 .into_iter()
-                .map(|d| view(d, &names, st.vt_links()))
+                .map(|d| view(d, &names, st.vt_links(), &st.cfg.quarantine_never))
                 .collect(),
             total,
             page,
@@ -347,8 +349,9 @@ async fn page(
     )
 }
 
-fn view(d: DetectionRow, names: &Names, links: bool) -> Row {
+fn view(d: DetectionRow, names: &Names, links: bool, never: &[std::path::PathBuf]) -> Row {
     Row {
+        protected: crate::quarantine::listed(never, &d.path),
         id: d.id,
         at: fmt_ts(d.found_at),
         host: names.label(d.endpoint_id, d.agent_id),

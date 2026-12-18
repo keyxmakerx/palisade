@@ -30,7 +30,9 @@
 <div class="field"><label class="form-label" for="tr">{{ nav.t("Limit path scans to (comma-separated, empty: all roots)") }}</label>
 <input class="form-control" id="tr" name="roots" maxlength="4096" placeholder="{{ roots }}" autocomplete="off"></div>
 </div></fieldset>
-<div class="form-actions"><button class="btn btn-primary" type="submit"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Issue token") }}</button></div>
+<div class="form-actions"><button class="btn btn-primary" type="submit"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Issue token") }}</button>
+<button class="btn btn-outline-secondary" type="submit" name="preset" value="assistant" formnovalidate title="{{ nav.t("Only jobs:read, health:read, endpoints:read and audit:read: it can't scan, upload, quarantine or ban. The ticked scopes are ignored.") }}"><i class="fas fa-robot" aria-hidden="true"></i> {{ nav.t("Issue read-only / assistant token") }}</button></div>
+<p class="small text-muted mb-0">{{ nav.t("Connecting an AI assistant? Use the read-only / assistant token: see") }} <code>docs/MCP.md</code>.</p>
 </form>
 </div></details>
 <section class="card mt-3">

@@ -339,6 +339,23 @@ pub struct Config {
     #[arg(long, env = "WEBHOOK_URL", hide_env_values = true, global = true)]
     pub webhook_url: Option<String>,
 
+    /// Push-monitor URL called while healthy (Healthchecks.io, Uptime Kuma push); holds a secret, never logged.
+    #[arg(long, env = "HEARTBEAT_URL", hide_env_values = true, global = true)]
+    pub heartbeat_url: Option<String>,
+
+    /// File holding HEARTBEAT_URL (Docker secret). Wins over HEARTBEAT_URL.
+    #[arg(long, env = "HEARTBEAT_URL_FILE", global = true)]
+    pub heartbeat_url_file: Option<std::path::PathBuf>,
+
+    /// Minutes between heartbeats (1-1440); set the monitor's period to match, with some grace.
+    #[arg(
+        long,
+        env = "HEARTBEAT_INTERVAL_MINUTES",
+        default_value_t = 5,
+        global = true
+    )]
+    pub heartbeat_interval_minutes: u32,
+
     /// File holding the webhook URL (Docker secret). Wins over WEBHOOK_URL.
     #[arg(long, env = "WEBHOOK_URL_FILE", global = true)]
     pub webhook_url_file: Option<std::path::PathBuf>,
@@ -435,6 +452,10 @@ pub struct Config {
     #[arg(long, env = "QUARANTINE_DIR", global = true)]
     pub quarantine_dir: Option<std::path::PathBuf>,
 
+    /// Comma-separated folders quarantine never moves files out of, whatever the verdict; detections there can only be reported.
+    #[arg(long, env = "QUARANTINE_NEVER", value_delimiter = ',', global = true)]
+    pub quarantine_never: Vec<std::path::PathBuf>,
+
     /// Quarantine every new detection on its own, on this server and on agents that allow it.
     #[arg(long, env = "QUARANTINE_AUTO", default_value_t = false, global = true)]
     pub quarantine_auto: bool,
@@ -477,8 +498,8 @@ pub struct Config {
     #[arg(long, env = "CROWDSEC_INCLUDE_CAPI", default_value_t = false, action = clap::ArgAction::Set, global = true)]
     pub crowdsec_include_capi: bool,
 
-    /// Show CrowdSec without the ban and unban buttons.
-    #[arg(long, env = "CROWDSEC_READ_ONLY", default_value_t = false, action = clap::ArgAction::Set, global = true)]
+    /// Show CrowdSec without the ban and unban buttons; on until an operator opts in.
+    #[arg(long, env = "CROWDSEC_READ_ONLY", default_value_t = true, action = clap::ArgAction::Set, global = true)]
     pub crowdsec_read_only: bool,
 
     /// Hours of CrowdSec alerts kept in memory (1 to 720).
@@ -1229,6 +1250,21 @@ impl Config {
 
     /// SCAN_ROOTS entries that will not work, each with how to fix it. Missing roots are not
     /// fatal: path scans inside them fail until the folder is mounted.
+    /// A relative QUARANTINE_NEVER entry would protect nothing, so it stops the start.
+    pub fn check_quarantine_never(&self) -> anyhow::Result<()> {
+        if let Some(p) = self
+            .quarantine_never
+            .iter()
+            .find(|p| !p.as_os_str().is_empty() && !p.is_absolute())
+        {
+            anyhow::bail!(
+                "QUARANTINE_NEVER entry {} is not an absolute path; write it as it appears inside the container, e.g. /scan/photos",
+                p.display()
+            );
+        }
+        Ok(())
+    }
+
     pub fn scan_root_problems(&self) -> Vec<String> {
         self.scan_roots
             .iter()

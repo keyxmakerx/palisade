@@ -25,6 +25,7 @@ pub mod firewall;
 pub mod fsevents;
 pub mod health;
 pub mod healthcheck;
+pub mod heartbeat;
 pub mod hostchecks;
 pub mod hostsetup;
 pub mod i18n;

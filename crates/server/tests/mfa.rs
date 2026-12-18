@@ -900,6 +900,7 @@ async fn host_check_baselines_need_a_fresh_passkey() {
                 port: 22,
                 proto: Proto::Tcp,
                 allow: vec![],
+                docker: false,
             }],
             "admin",
         )
@@ -931,6 +932,7 @@ async fn host_check_baselines_need_a_fresh_passkey() {
                 port: 2049,
                 proto: Proto::Tcp,
                 allow: vec!["100.82.0.0/16".into()],
+                docker: false,
             }],
             "admin",
         )

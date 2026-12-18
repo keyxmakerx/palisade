@@ -21,6 +21,7 @@ pub const READ_ONLY: &str = "QUARANTINE_READ_ONLY";
 pub const EXISTS: &str = "QUARANTINE_EXISTS";
 pub const REJECTED: &str = "QUARANTINE_REJECTED";
 pub const FAILED: &str = "QUARANTINE_FAILED";
+pub const PROTECTED: &str = "QUARANTINE_PROTECTED";
 
 /// Create QUARANTINE_DIR (mode 0700) if it is set but missing, so a fresh volume works
 /// without a manual step. Returns a warning to log when it cannot be used.
@@ -59,6 +60,9 @@ pub fn message(code: &str) -> &'static str {
         }
         EXISTS => "Something already exists at the original path, so nothing was restored.",
         REJECTED => "That path is not a regular file inside the host's scan roots.",
+        PROTECTED => {
+            "That file is in a folder listed in QUARANTINE_NEVER, so it is never moved; mark it as a false positive or recover it from a backup instead."
+        }
         crate::agent::policy::REFUSED => {
             "That agent's host does not allow quarantine; add it to AGENT_ALLOW on the agent."
         }
@@ -83,6 +87,45 @@ pub enum Op {
 pub struct Held {
     pub sha256: String,
     pub size: i64,
+}
+
+/// `p` with `.` and `..` resolved by name only, so `/a/b/../c` is `/a/c`.
+fn lexical(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// [`protected`] by name only, without touching the disk: for pages that list many paths.
+pub fn listed(never: &[PathBuf], path: &str) -> bool {
+    let p = lexical(Path::new(path));
+    never
+        .iter()
+        .filter(|n| n.is_absolute())
+        .any(|n| p.starts_with(lexical(n)))
+}
+
+/// Whether `path` is inside a QUARANTINE_NEVER folder. Compares whole path components,
+/// by name and, where the folder exists, by its real path, so a symlink can't slip past.
+pub fn protected(never: &[PathBuf], path: &Path) -> bool {
+    let p = lexical(path);
+    let real = std::fs::canonicalize(path).ok();
+    never.iter().filter(|n| n.is_absolute()).any(|n| {
+        let n = lexical(n);
+        let n_real = std::fs::canonicalize(&n).ok();
+        let under =
+            |x: &Path| x.starts_with(&n) || n_real.as_ref().is_some_and(|r| x.starts_with(r));
+        under(&p) || real.as_deref().is_some_and(under)
+    })
 }
 
 /// Ids name the stored copies, so they must be plain ids.
@@ -155,6 +198,7 @@ async fn hash_file(path: &Path) -> std::io::Result<Held> {
 pub async fn move_in(
     clamd: &clamd::Client,
     roots: &[PathBuf],
+    never: &[PathBuf],
     dir: Option<&Path>,
     id: &str,
     path: &str,
@@ -166,7 +210,7 @@ pub async fn move_in(
             Err(_) => Err(()),
         }
     };
-    move_in_checked(check, roots, dir, id, path).await
+    move_in_checked(check, roots, never, dir, id, path).await
 }
 
 /// [`move_in`] with the infection check given: `Ok(true)` still infected, `Err` could not tell.
@@ -174,6 +218,7 @@ pub async fn move_in(
 pub async fn move_in_checked<F, Fut>(
     still_infected: F,
     roots: &[PathBuf],
+    never: &[PathBuf],
     dir: Option<&Path>,
     id: &str,
     path: &str,
@@ -182,11 +227,18 @@ where
     F: FnOnce(PathBuf) -> Fut,
     Fut: std::future::Future<Output = Result<bool, ()>>,
 {
+    if protected(never, Path::new(path)) {
+        return Err(PROTECTED);
+    }
     let dir = dir.filter(|d| d.is_dir()).ok_or(OFF)?;
     let dest = stored(dir, id).ok_or(REJECTED)?;
     let real = crate::scan::resolve_path(roots, path)
         .await
         .map_err(|_| REJECTED)?;
+    // Checked again on the resolved path: a link inside a scan root may lead into a protected folder.
+    if protected(never, &real) {
+        return Err(PROTECTED);
+    }
     let meta = tokio::fs::symlink_metadata(&real)
         .await
         .map_err(|_| REJECTED)?;
@@ -311,6 +363,10 @@ pub async fn start(st: &AppState, detection: i64, by: &str) -> Result<String, St
                 .into(),
         );
     }
+    // The server's list covers every host by path; an agent's own QUARANTINE_NEVER is checked there too.
+    if protected(&st.cfg.quarantine_never, Path::new(&d.path)) {
+        return Err(message(PROTECTED).into());
+    }
     if d.agent_id.is_none() && st.cfg.quarantine_dir.is_none() {
         return Err(message(OFF).into());
     }
@@ -341,11 +397,12 @@ pub async fn start(st: &AppState, detection: i64, by: &str) -> Result<String, St
             let r = match central_clamd(st).await {
                 Some(c) => {
                     let roots = st.cfg.scan_roots.clone();
+                    let never = st.cfg.quarantine_never.clone();
                     let dir = st.cfg.quarantine_dir.clone();
                     let (id, path) = (item.id.clone(), item.original_path.clone());
-                    tokio::spawn(
-                        async move { move_in(&c, &roots, dir.as_deref(), &id, &path).await },
-                    )
+                    tokio::spawn(async move {
+                        move_in(&c, &roots, &never, dir.as_deref(), &id, &path).await
+                    })
                     .await
                     .unwrap_or(Err(FAILED))
                 }
@@ -643,6 +700,57 @@ mod tests {
         assert!(!valid_id("../../etc/passwd"));
         assert!(!valid_id(""));
         assert!(stored(Path::new("/q"), "a/b").is_none());
+    }
+
+    #[test]
+    fn never_list_matches_whole_folders() {
+        let never = vec![
+            PathBuf::from("/mnt/storage/Media/photos"),
+            PathBuf::from("relative"),
+        ];
+        for (p, want) in [
+            ("/mnt/storage/Media/photos/2019/a.jpg", true),
+            ("/mnt/storage/Media/photos", true),
+            ("/mnt/storage/Media/x/../photos/a.jpg", true),
+            ("/mnt/storage/Media/./photos/a.jpg", true),
+            ("/mnt/storage/Media/photos2/a.jpg", false),
+            ("/mnt/storage/Media/photos/../other/a.exe", false),
+            ("/relative/a", false),
+        ] {
+            assert_eq!(listed(&never, p), want, "{p}");
+            assert_eq!(protected(&never, Path::new(p)), want, "{p}");
+        }
+        assert!(!listed(&[], "/a"));
+    }
+
+    #[tokio::test]
+    async fn protected_folders_are_never_moved_even_through_a_link() {
+        let base = std::env::temp_dir().join(format!("palisade-qn-{}", crate::db::new_id()));
+        let root = base.join("root");
+        let photos = root.join("photos");
+        let qdir = base.join("q");
+        std::fs::create_dir_all(&photos).expect("photos");
+        std::fs::create_dir_all(&qdir).expect("q");
+        std::fs::write(photos.join("a.jpg"), b"X5O").expect("file");
+        std::os::unix::fs::symlink(&photos, root.join("link")).expect("link");
+        let roots = vec![root.clone()];
+        let never = vec![photos.clone()];
+        let infected = |_real: PathBuf| async { Ok(true) };
+        for p in [photos.join("a.jpg"), root.join("link/a.jpg")] {
+            let r = move_in_checked(
+                infected,
+                &roots,
+                &never,
+                Some(&qdir),
+                "abc",
+                &p.display().to_string(),
+            )
+            .await;
+            assert_eq!(r, Err(PROTECTED), "{}", p.display());
+        }
+        assert!(photos.join("a.jpg").exists());
+        assert!(!qdir.join("abc.quarantined").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

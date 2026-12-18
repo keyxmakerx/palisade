@@ -1125,6 +1125,7 @@ async fn firewall_plans_are_per_host() {
             port: 2049,
             proto: Proto::Udp,
             allow: vec!["100.82.0.0/16".into(), "fd00::/8".into()],
+            docker: false,
         }];
         db.set_firewall_plan(Some(a.id), &r, "admin")
             .await

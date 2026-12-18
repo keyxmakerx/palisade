@@ -62,6 +62,8 @@ pub struct AppState {
     pub advanced: std::sync::atomic::AtomicBool,
     /// Protection-status "since" times and the health alert debouncer.
     pub health: crate::health::State,
+    /// HEARTBEAT_URL's last result, for the Integrations page.
+    pub heartbeat: crate::heartbeat::State,
     /// Shared clamd for apps: the app list, caps and counters of the listener.
     pub apps: crate::appscan::Apps,
     /// HIDE_VIRUSTOTAL_LINKS; changes live from Settings.
@@ -87,6 +89,8 @@ pub struct Stepup {
     pub action: &'static str,
     /// The thing acted on when it is not a host, e.g. a quarantine entry id.
     pub item: String,
+    /// A CrowdSec ban checked when the confirmation was asked for.
+    pub ban: Option<crate::crowdsec::Ban>,
     pub expires: i64,
 }
 
@@ -161,6 +165,7 @@ impl AppState {
             host_units: crate::hostchecks::States::default(),
             firewalls: crate::firewall::Snapshots::default(),
             stepups: std::sync::Mutex::default(),
+            heartbeat: crate::heartbeat::State::default(),
             installs: crate::install::Pending::default(),
             apps: crate::appscan::Apps::default(),
             audit: crate::auditlog::State::default(),
@@ -347,6 +352,8 @@ pub fn preflight(cfg: &Config) -> anyhow::Result<()> {
     }
     crate::webhook::Target::from_config(cfg)?;
     crate::auditlog::Destinations::from_config(cfg)?;
+    cfg.check_quarantine_never()?;
+    crate::heartbeat::target(cfg)?;
     if cfg.metrics_token().is_some_and(|t| t.len() < 16) {
         anyhow::bail!(
             "METRICS_TOKEN must be at least 16 characters; make one with: openssl rand -hex 32 > metrics_token"
@@ -449,12 +456,14 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     crate::integrity::spawn(state.clone());
     crate::falco::spawn(state.clone());
     crate::timeline::spawn(state.clone());
+    crate::crowdsec::check_notice(&state).await;
     crate::crowdsec::spawn(state.clone());
     crate::hostchecks::spawn(state.clone());
     crate::firewall::spawn(state.clone());
     spawn_clamd_wait(state.clone());
     crate::web::setup::spawn_fs_refresh(state.clone());
     crate::health::spawn(state.clone());
+    crate::heartbeat::spawn(state.clone());
     if let Some(l) = app_listener {
         crate::appscan::spawn_on(state.clone(), l);
     }
@@ -853,6 +862,10 @@ mod tests {
             e.contains("METRICS_TOKEN_FILE") && e.contains("mount the file"),
             "{e}"
         );
+        let e =
+            preflight(&cfg(&["--quarantine-never", "/scan/photos,photos"])).expect_err("relative");
+        assert!(e.to_string().contains("QUARANTINE_NEVER entry photos"));
+        assert!(preflight(&cfg(&["--quarantine-never", "/scan/photos"])).is_ok());
         let e = preflight(&cfg(&["--metrics-token", "short"]))
             .expect_err("short")
             .to_string();

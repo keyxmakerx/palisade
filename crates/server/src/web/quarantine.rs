@@ -46,6 +46,8 @@ struct QuarantinePage {
     /// Files in quarantine now, and their total size.
     held: usize,
     held_size: String,
+    /// QUARANTINE_NEVER folders.
+    never: Vec<String>,
 }
 
 async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
@@ -121,6 +123,12 @@ async fn show(st: &AppState, nav: Nav) -> Response {
                 .as_ref()
                 .map(|d| d.display().to_string())
                 .unwrap_or_default(),
+            never: st
+                .cfg
+                .quarantine_never
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect(),
             held: held_n,
             held_size: super::scan::fmt_size(Some(held_bytes)),
         },

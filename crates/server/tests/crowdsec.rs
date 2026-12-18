@@ -226,6 +226,7 @@ async fn app_with(extra: &[&str]) -> (Router, Arc<AppState>, String) {
 
 fn get_req(uri: &str, cookie: &str) -> Request<Body> {
     Request::get(uri)
+        .header(header::HOST, "nas.example.com")
         .header(header::COOKIE, cookie.split('|').next().expect("c"))
         .body(Body::empty())
         .expect("req")
@@ -235,7 +236,7 @@ fn post_req(uri: &str, body: &str, cookie: &str) -> Request<Body> {
     let (c, t) = cookie.split_once('|').expect("c|t");
     Request::post(uri)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .header(header::HOST, "nas:8080")
+        .header(header::HOST, "nas.example.com")
         .header(header::COOKIE, c)
         .body(Body::from(format!("_csrf={t}&{body}")))
         .expect("req")
@@ -257,6 +258,81 @@ async fn follow(app: &axum::Router, res: axum::response::Response, cookie: &str)
     .await
 }
 
+const ORIGIN: &str = "https://nas.example.com";
+
+/// Give the admin a software passkey.
+async fn passkey(st: &AppState) -> palisade::auth::webauthn::testkit::SoftKey {
+    let k = palisade::auth::webauthn::testkit::SoftKey::new();
+    let admin = st
+        .db
+        .user_by_username("admin")
+        .await
+        .expect("q")
+        .expect("admin");
+    st.db
+        .add_passkey(
+            &admin.id,
+            &palisade::auth::webauthn::b64u(&k.cred_id),
+            "Key",
+            &k.public_key(),
+            0,
+        )
+        .await
+        .expect("passkey");
+    k
+}
+
+async fn json_post(app: &Router, uri: &str, v: &Value, cookie: &str) -> (StatusCode, Value) {
+    let c = cookie.split('|').next().expect("c");
+    let res = app
+        .clone()
+        .oneshot(
+            Request::post(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::HOST, "nas.example.com")
+                .header("sec-fetch-site", "same-origin")
+                .header(header::COOKIE, c)
+                .body(Body::from(v.to_string()))
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    let code = res.status();
+    (
+        code,
+        serde_json::from_str(&body(res).await).unwrap_or_default(),
+    )
+}
+
+/// Ask for a step-up and answer it with the passkey: what `/integrity/confirm` says.
+async fn confirm(
+    app: &Router,
+    k: &mut palisade::auth::webauthn::testkit::SoftKey,
+    mut ask: Value,
+    cookie: &str,
+) -> (StatusCode, Value) {
+    let csrf = cookie.split_once('|').expect("c|t").1;
+    ask["csrf"] = json!(csrf);
+    let (code, opt) = json_post(app, "/integrity/confirm/options", &ask, cookie).await;
+    if code != StatusCode::OK {
+        return (code, opt);
+    }
+    let (cd, ad, sig) = k.sign(
+        opt["publicKey"]["challenge"].as_str().expect("c"),
+        ORIGIN,
+        "nas.example.com",
+    );
+    let b64u = palisade::auth::webauthn::b64u;
+    json_post(
+        app,
+        "/integrity/confirm",
+        &json!({"csrf": csrf, "handle": opt["handle"], "id": b64u(&k.cred_id),
+            "clientDataJson": b64u(&cd), "authenticatorData": b64u(&ad), "signature": b64u(&sig)}),
+        cookie,
+    )
+    .await
+}
+
 async fn body(res: axum::response::Response) -> String {
     let b = http_body_util::BodyExt::collect(res.into_body())
         .await
@@ -269,7 +345,17 @@ async fn body(res: axum::response::Response) -> String {
 async fn console_reads_alerts_and_manages_decisions() {
     let (url, fake) = fake_lapi().await;
     let pw = fake.lock().expect("lock").password.clone();
-    let (app, st, c) = app_with(&["--crowdsec-lapi-url", &url, "--crowdsec-password", &pw]).await;
+    let (app, st, c) = app_with(&[
+        "--crowdsec-lapi-url",
+        &url,
+        "--crowdsec-password",
+        &pw,
+        "--crowdsec-read-only",
+        "false",
+        "--public-url",
+        ORIGIN,
+    ])
+    .await;
     palisade::crowdsec::tick(&st, true).await;
     let s = st.crowdsec.status();
     assert!(s.up, "{:?}", s.error);
@@ -343,19 +429,48 @@ async fn console_reads_alerts_and_manages_decisions() {
     .await;
     assert!(page.contains("<code>192.0.2.9</code>") && page.contains("ended"));
 
-    // A ban goes to the LAPI as a manual alert, then shows up.
-    let res = app
-        .clone()
-        .oneshot(post_req(
+    // A plain form post can't ban or unban: each needs a fresh passkey.
+    for (uri, b) in [
+        (
             "/crowdsec/decisions",
-            "value=203.0.113.7&kind=ban&duration=4h&custom=&reason=probing+wp-login",
-            &c,
-        ))
-        .await
-        .expect("res");
-    let page = follow(&app, res, &c).await;
-    assert!(page.contains("ban on 203.0.113.7 for 4h"), "{page}");
+            "value=203.0.113.7&kind=ban&duration=4h&reason=x",
+        ),
+        ("/crowdsec/decisions/11/delete", ""),
+        ("/crowdsec/decisions/remove", "value=198.51.100.4"),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(post_req(uri, b, &c))
+            .await
+            .expect("res");
+        assert!(
+            follow(&app, res, &c).await.contains("need your passkey"),
+            "{uri}"
+        );
+    }
+    assert!(fake.lock().expect("lock").posted.is_empty());
+    let mut k = passkey(&st).await;
+
+    // A ban goes to the LAPI as a manual alert, then shows up.
+    let ban = |value: &str| json!({"action": "crowdsec.ban", "ban": {"value": value, "kind": "ban", "duration": "4h", "custom": "", "reason": "probing wp-login"}});
+    let (code, v) = confirm(&app, &mut k, ban("203.0.113.7"), &c).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ban on 203.0.113.7 for 4h"),
+        "{v}"
+    );
+    let page = body(
+        app.clone()
+            .oneshot(get_req("/crowdsec/decisions", &c))
+            .await
+            .expect("res"),
+    )
+    .await;
     assert!(page.contains("<code>203.0.113.7</code>"));
+    assert!(page.contains("data-stepup=\"crowdsec.unban\""));
     {
         let f = fake.lock().expect("lock");
         let d = &f.posted[0]["decisions"][0];
@@ -374,41 +489,57 @@ async fn console_reads_alerts_and_manages_decisions() {
                 .contains("admin")
         );
     }
-    let res = app
-        .clone()
-        .oneshot(post_req(
-            "/crowdsec/decisions",
-            "value=127.0.0.1&kind=ban&duration=4h&reason=x",
-            &c,
-        ))
-        .await
-        .expect("res");
-    assert!(follow(&app, res, &c).await.contains("callout-danger"));
+    // The guards run before the passkey prompt.
+    let (code, v) = confirm(&app, &mut k, ban("127.0.0.1"), &c).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cannot be banned"),
+        "{v}"
+    );
+    let (code, _) = confirm(&app, &mut k, ban("10.0.0.0/7"), &c).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let (code, _) = confirm(
+        &app,
+        &mut k,
+        json!({"action": "crowdsec.unban", "item": "x"}),
+        &c,
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(fake.lock().expect("lock").posted.len(), 1);
 
     // Removing one decision, then all on an IP.
-    let res = app
-        .clone()
-        .oneshot(post_req("/crowdsec/decisions/11/delete", "", &c))
-        .await
-        .expect("res");
+    let (code, v) = confirm(
+        &app,
+        &mut k,
+        json!({"action": "crowdsec.unban", "item": "11"}),
+        &c,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
     assert!(
-        follow(&app, res, &c)
-            .await
-            .contains("Removed ban 198.51.100.4")
+        v["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Removed ban 198.51.100.4"),
+        "{v}"
     );
     assert!(fake.lock().expect("lock").deleted.contains(&11));
-    let res = app
-        .clone()
-        .oneshot(post_req(
-            "/crowdsec/decisions/remove",
-            "value=203.0.113.7",
-            &c,
-        ))
-        .await
-        .expect("res");
+    let (code, v) = confirm(
+        &app,
+        &mut k,
+        json!({"action": "crowdsec.unban_all", "item": "203.0.113.7"}),
+        &c,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
     assert!(
-        follow(&app, res, &c)
-            .await
+        v["message"]
+            .as_str()
+            .unwrap_or("")
             .contains("Removed 1 decision(s) on 203.0.113.7")
     );
     assert!(st.crowdsec.active().is_empty());
@@ -437,11 +568,11 @@ async fn read_only_wrong_password_and_unset() {
         &url,
         "--crowdsec-password",
         "wrong",
-        "--crowdsec-read-only",
-        "true",
+        "--public-url",
+        ORIGIN,
     ])
     .await;
-    // Even with Advanced features on, CROWDSEC_READ_ONLY keeps bans read-only.
+    // Even with Advanced features on, CROWDSEC_READ_ONLY (on by default) keeps bans read-only.
     st.advanced
         .store(true, std::sync::atomic::Ordering::Relaxed);
     palisade::crowdsec::tick(&st, true).await;
@@ -456,6 +587,38 @@ async fn read_only_wrong_password_and_unset() {
     )
     .await;
     assert!(page.contains("LAPI down") && !page.contains("Add a decision"));
+    assert!(page.contains("Bans are read-only"));
+    // An install that banned recently gets a one-time notice, until an admin dismisses it.
+    assert!(!page.contains("this install banned in the last 90 days"));
+    st.db
+        .audit(palisade::db::audit::AuditEntry {
+            username: Some("admin".into()),
+            action: "CROWDSEC_BAN",
+            outcome: "SUCCESS",
+            ..Default::default()
+        })
+        .await;
+    palisade::crowdsec::check_notice(&st).await;
+    let page = body(
+        app.clone()
+            .oneshot(get_req("/crowdsec/decisions", &c))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(page.contains("this install banned in the last 90 days"));
+    let res = app
+        .clone()
+        .oneshot(post_req("/crowdsec/notice/dismiss", "", &c))
+        .await
+        .expect("res");
+    assert!(
+        !follow(&app, res, &c)
+            .await
+            .contains("this install banned in the last 90 days")
+    );
+    palisade::crowdsec::check_notice(&st).await;
+    assert!(!st.crowdsec.status().notice, "dismissed for good");
     let res = app
         .clone()
         .oneshot(post_req(
@@ -466,6 +629,22 @@ async fn read_only_wrong_password_and_unset() {
         .await
         .expect("res");
     assert!(follow(&app, res, &c).await.contains("CROWDSEC_READ_ONLY"));
+    let mut k = passkey(&st).await;
+    let (code, v) = confirm(
+        &app,
+        &mut k,
+        json!({"action": "crowdsec.unban", "item": "11"}),
+        &c,
+    )
+    .await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("CROWDSEC_READ_ONLY")
+    );
+    assert!(_fake.lock().expect("lock").deleted.is_empty());
 
     let (app, _st, c) = app_with(&[]).await;
     let page = body(app.oneshot(get_req("/crowdsec", &c)).await.expect("res")).await;

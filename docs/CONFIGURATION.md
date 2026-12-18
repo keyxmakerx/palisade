@@ -136,6 +136,18 @@ It holds counts, host, schedule and signature names and check reasons. It holds 
 
 The dashboard shows **Since your last visit** after you were away for 30 minutes or more: new detections, failed jobs, agents that went offline or came back, and health changes. Each user sees only what the dashboard already shows them. **Dismiss** hides it until the next visit. The time you were last seen is saved at most every 5 minutes, and background refreshes do not count.
 
+### Heartbeat (dead-man switch)
+
+Health alerts only fire while Palisade runs. To hear when it stops, give it a push monitor: while protection works, Palisade calls `HEARTBEAT_URL` with a plain GET every `HEARTBEAT_INTERVAL_MINUTES`, and the monitor alerts when the calls stop.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `HEARTBEAT_URL` | unset | Push URL, e.g. `https://hc-ping.com/<uuid>` (Healthchecks.io) or `https://kuma.lan/api/push/<token>` (Uptime Kuma push monitor). Holds the monitor's secret: never logged or shown, only its host |
+| `HEARTBEAT_URL_FILE` | unset | File holding it (Docker secret); wins over `HEARTBEAT_URL` |
+| `HEARTBEAT_INTERVAL_MINUTES` | `5` | Minutes between calls (1-1440). Set the monitor's period to match, with a few minutes' grace |
+
+"Works" means the dashboard headline is Protected or Warnings: something is scheduled or watched and no check fails (clamd reachable, signatures not past the stale limit, schedules running). While a check fails, no call is made, so the monitor alerts for that too. The first call goes out a minute after start. A monitor on your LAN needs `WEBHOOK_ALLOW_PRIVATE=true` or its address in `WEBHOOK_ALLOWED_CIDRS`, as webhooks do. Admin > Integrations shows the last call.
+
 ## CrowdSec
 
 | Variable | Default | Purpose |
@@ -145,7 +157,7 @@ The dashboard shows **Since your last visit** after you were away for 30 minutes
 | `CROWDSEC_PASSWORD(_FILE)` | unset | That watcher's password |
 | `CROWDSEC_CA_FILE` | unset | Extra CA for an https LAPI |
 | `CROWDSEC_INCLUDE_CAPI` | `false` | Also show the community blocklist (large) |
-| `CROWDSEC_READ_ONLY` | `false` | Hide the ban and unban buttons, even with Advanced features on |
+| `CROWDSEC_READ_ONLY` | `true` | Hide the ban and unban buttons, even with Advanced features on. Set `false` to opt in; each ban and unban then needs a fresh passkey |
 | `CROWDSEC_LOOKBACK_HOURS` | `168` | Hours of alerts kept in memory (nothing is stored in the database) |
 
 `docker-compose.full.yml` sets this up for you: a one-shot `secrets-init` service writes a random password into a volume, and the CrowdSec container registers the watcher `palisade` with it on every start (its `AGENT_USERNAME` and `AGENT_PASSWORD` variables). For a CrowdSec you already run, make a password file with `openssl rand -hex 24 > crowdsec_password`, mount it into your CrowdSec container and set `AGENT_USERNAME=palisade` and `AGENT_PASSWORD` from it there (see the `crowdsec` service in `docker-compose.full.yml`), or on a host install run `sudo cscli machines add palisade --password "$(cat crowdsec_password)" -f /dev/null` once (`-f /dev/null` keeps cscli from printing or overwriting credentials), then `sudo chown 10001 crowdsec_password` and point `CROWDSEC_PASSWORD_FILE` at it.
@@ -168,6 +180,8 @@ The firewall plan only narrows: each rule lets the listed networks reach a port 
 
 On this server, an apply rolls back after 90 s unless your browser can still reach Palisade over a new connection. On an agent's host that rollback does not protect you: the agent confirms over its own outgoing connection, which inbound rules never block, so a plan that locks you out of SSH stays until you remove it. The agent therefore checks each plan itself. It refuses a plan that closes, to everyone, a port its sshd listens on, and any plan that touches a port in `AGENT_FIREWALL_PROTECT`. It reads `/etc/ssh/sshd_config` the way sshd does: every `Port` (22 if none), the port of each `ListenAddress host:port`, keywords in any case, `Port=2222`, quoted values and `Include` files; `Match` blocks are skipped. If it cannot read `sshd_config` and `AGENT_FIREWALL_PROTECT` is not set, it refuses every plan (`FIREWALL_NO_SSHD`) rather than guess. An agent in a container sees only its own `/etc/ssh`: mount the host's `sshd_config` and `sshd_config.d` read-only (the compose from Admin > Agents does this when firewall is allowed; not the whole folder, which holds host keys), or set `AGENT_FIREWALL_PROTECT` (22 stays guarded too).
 
+**Docker-published ports.** Docker forwards traffic for a published port (`ports: - 8080:80`) to the container before the input rules see it, so on a Docker host most ports are out of the plan's reach. The Listening ports list marks each such port **not covered (Docker)**. Tick *Also filter traffic Docker forwards* on a rule to cover it: Palisade then adds a `forward` chain to its own `inet palisade` table that lets the listed networks reach the published port and drops the rest, matching only connections Docker DNATed (`ct status dnat`) by the port they were sent to, so containers' own outgoing connections are never touched. Docker's chains, `DOCKER-USER` included, are left alone. This needs plain nftables on the host: with ufw or firewalld the apply is refused. It has the same safety net as any plan: checked in an empty network namespace, rolled back after 90 s unless confirmed, and applied with a passkey. Hosts set up before this change refuse such a plan until `host-setup` is run again.
+
 ### Advanced features
 
 Changing the firewall plan, applying it and removing Palisade's table, on this server and on agents, need **Advanced features** (`ADVANCED_FEATURES`, or Admin > Settings). It is off by default. With it off, the Firewall page still shows each host's rules and the saved plan, read-only, and those actions are refused (HTTP 403 naming the switch). Rules already loaded on a host stay as they are; a plan waiting to be confirmed still gets its confirmation. If you already use the firewall, turn the switch on after upgrading.
@@ -175,6 +189,8 @@ Changing the firewall plan, applying it and removing Palisade's table, on this s
 ## Quarantine
 
 Off until `QUARANTINE_DIR` is set (on the server, or on an agent that also allows `quarantine`). An admin then moves a detection there from **Detections**: clamd must still find the file infected, and the scan root must be mounted read-write. The copy is kept read-only with its SHA-256. Restore (to the original path, never over a file) and delete each need a passkey. `QUARANTINE_AUTO=true` moves every new detection automatically. Each step is logged and audited.
+
+`QUARANTINE_NEVER` lists folders quarantine never moves files out of, whatever the verdict, e.g. `QUARANTINE_NEVER=/scan/photos,/scan/drive` (paths as the container sees them; a relative entry stops the start). Detections there show **protected** instead of a quarantine button and can only be marked as false positives; recover such files from a backup rather than removing them. `QUARANTINE_AUTO` skips them too. The server's list is checked for every host's detections by path; an agent checks its own `QUARANTINE_NEVER` again, on the resolved path, so a link inside a scan root can't lead into a protected folder.
 
 ## Agents
 
@@ -218,7 +234,7 @@ Relay mode limits, set on the server:
 
 The agent writes its own JSON line for every job it runs (`agent.action`) or refuses (`agent.action_refused`), and limits each kind per hour (scans 600, canaries and checks 60, timers 20, firewall 6, baseline 4, quarantine 120); a refused or limited job fails with `AGENT_REFUSED` or `AGENT_RATE_LIMITED`. Firewall applies and baseline accepts stay off until that host enables them.
 
-`CLAMD_ENDPOINT`, `SCAN_ROOTS`, `SCAN_CONCURRENCY`, `CLAMD_MAX_STREAM_MB`, `CLAMD_SCAN_TIMEOUT_MINUTES`, `CLAMD_RETRY_MAX_MINUTES` (the agent waits for its own clamd inside the job), `CLAMD_CONF_FILE` (its `ExcludePath` rules), `CANARY_FILES`, `QUARANTINE_DIR`, `WATCH_REALTIME` and `LOG_*` apply to the agent as they do to the server. Changing `TLS_SELF_SIGNED_NAMES` makes a new certificate; the server logs `tls.cert_replaced` and Admin > Agents shows the new fingerprint every agent needs. Prometheus gets `clamav_agent_up`, `clamav_agent_last_seen_timestamp`, `clamav_agent_jobs_queued` and friends, one series per agent.
+`CLAMD_ENDPOINT`, `SCAN_ROOTS`, `SCAN_CONCURRENCY`, `CLAMD_MAX_STREAM_MB`, `CLAMD_SCAN_TIMEOUT_MINUTES`, `CLAMD_RETRY_MAX_MINUTES` (the agent waits for its own clamd inside the job), `CLAMD_CONF_FILE` (its `ExcludePath` rules), `CANARY_FILES`, `QUARANTINE_DIR`, `QUARANTINE_NEVER`, `WATCH_REALTIME` and `LOG_*` apply to the agent as they do to the server. Changing `TLS_SELF_SIGNED_NAMES` makes a new certificate; the server logs `tls.cert_replaced` and Admin > Agents shows the new fingerprint every agent needs. Prometheus gets `clamav_agent_up`, `clamav_agent_last_seen_timestamp`, `clamav_agent_jobs_queued` and friends, one series per agent.
 
 ## Shared clamd for apps
 
@@ -307,7 +323,7 @@ Each user picks a language under **Account**; otherwise the browser's language i
 - File names in notifications have bidirectional-override characters replaced, so `cv\u202Efdp.exe` cannot pose as a PDF; Slack text is escaped so names cannot carry mentions or links.
 - Webhook delivery pins the resolved address, refuses private and metadata ranges unless allowed, follows no redirects, and never logs the URL.
 - OIDC uses PKCE, state and nonce, and only asymmetric signatures. LDAP requires TLS.
-- The CrowdSec watcher password is never logged. Admins add bans; their own address, loopback and anything wider than /8 (IPv4) or /32 (IPv6) is refused, and `CROWDSEC_READ_ONLY` removes writes.
+- The CrowdSec watcher password is never logged. Bans are read-only until `CROWDSEC_READ_ONLY=false`. Then admins add and remove decisions, each with a fresh passkey; their own address, loopback and anything wider than /8 (IPv4) or /32 (IPv6) is refused, checked both before the passkey prompt and again after it.
 - Managed host checks never run as root inside Palisade: systemd starts fixed units on a polkit allow-list, the agent refuses any action outside it too, and a baseline change needs a fresh passkey assertion bound to that action and host.
 - The firewall units accept only the inside of Palisade's own table: the apply script reads the plan only if Palisade's own user owns the file, accepts only the line shapes Palisade generates (one input chain: listed networks reach a port, everyone else is dropped; no NAT, marks or other hooks), refuses table, ruleset, flush, delete and similar keywords, checks the plan in an empty network namespace where it must create exactly `inet palisade`, keeps the previous table, and restores it after 90 s unless the hash is confirmed. Palisade confirms only once a new connection gets through, and every apply or removal is logged (`firewall.apply`, `firewall.removed`), audited and needs a passkey.
 - Agents act only on what their own host allows (`AGENT_ALLOW`), which the server cannot change, and rate-limit each kind of job.

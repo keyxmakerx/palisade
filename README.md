@@ -4,6 +4,8 @@
 [![License: LGPL-2.1-or-later](https://img.shields.io/badge/license-LGPL--2.1--or--later-blue)](LICENSE)
 [![Image](https://img.shields.io/badge/image-ghcr.io%2Fkeyxmakerx%2Fpalisade-2496ED?logo=docker&logoColor=white)](https://github.com/keyxmakerx/palisade/pkgs/container/palisade)
 
+_Not the game-server panel of the same name._
+
 A small, self-hosted web console and API for [ClamAV](https://www.clamav.net/). Scan uploads and folders, schedule and watch them, and see every host's results in one place. Written in Rust, shipped as one static binary in a distroless image.
 
 <picture>
