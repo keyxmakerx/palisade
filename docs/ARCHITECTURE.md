@@ -48,6 +48,7 @@ flowchart LR
 | `reset-admin` | Writes a new admin password to a file and prints only its path |
 | `host-setup` | Run once as root with the host's `/` mounted; installs the fixed systemd units and polkit rule for managed checks and the firewall |
 | `audit verify`, `audit reanchor` | Checks the audit log's hash chain in the database (read-only), or accepts a reported break |
+| `backup`, `restore` | Copies the SQLite database, `secret.key` and TLS files to a private folder with a hash manifest, or checks and puts one back ([backup and restore](CONFIGURATION.md#backup-and-restore)) |
 | `sign-job` | Signs an agent job approval with an offline Ed25519 key, on the approver's own machine ([signed jobs](AGENTS.md#signed-jobs)) |
 
 Every option is a flag or an environment variable (`crates/server/src/config.rs`, clap with `env`). Secrets also take a `*_FILE` form.

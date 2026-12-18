@@ -92,11 +92,15 @@ impl Db {
             })
             .acquire_timeout(Duration::from_secs(10));
         if kind == Kind::Sqlite {
-            opts = opts.after_connect(|conn, _| {
+            // A read-only file cannot switch journal mode (backup copies are not in WAL mode).
+            let read_only = url.contains("mode=ro");
+            opts = opts.after_connect(move |conn, _| {
                 Box::pin(async move {
                     conn.execute("PRAGMA foreign_keys = ON").await?;
                     conn.execute("PRAGMA busy_timeout = 5000").await?;
-                    conn.execute("PRAGMA journal_mode = WAL").await?;
+                    if !read_only {
+                        conn.execute("PRAGMA journal_mode = WAL").await?;
+                    }
                     Ok(())
                 })
             });
@@ -123,6 +127,25 @@ impl Db {
             m.run(&self.pool).await?;
         }
         Ok(())
+    }
+
+    /// The newest migration this build knows for this backend.
+    pub fn latest_migration(&self) -> i64 {
+        let m = match self.kind {
+            Kind::Sqlite => &MIGRATE_SQLITE,
+            Kind::Postgres => &MIGRATE_POSTGRES,
+            Kind::MySql => &MIGRATE_MYSQL,
+        };
+        m.iter().map(|x| x.version).max().unwrap_or(0)
+    }
+
+    /// The newest migration applied to this database (0 when none are).
+    pub async fn applied_migration(&self) -> Result<i64, DbError> {
+        let v: Option<i64> =
+            sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations WHERE success = TRUE")
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(v.unwrap_or(0))
     }
 
     pub fn pool(&self) -> &AnyPool {
