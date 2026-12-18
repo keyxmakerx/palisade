@@ -97,6 +97,20 @@ pub fn covers_docker(rules: &[Rule]) -> bool {
     rules.iter().any(|r| r.docker)
 }
 
+/// TCP ports where SSH may listen, from a snapshot: sshd's own, and systemd's, which
+/// holds the socket for a socket-activated ssh.socket (Ubuntu 22.10 and later).
+pub fn ssh_listeners(s: &Snapshot) -> Vec<u16> {
+    let mut v: Vec<u16> = s
+        .listening
+        .iter()
+        .filter(|l| l.proto == "tcp" && matches!(l.process.as_str(), "sshd" | "systemd"))
+        .map(|l| l.port)
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 /// A listener that is Docker's proxy for a published container port.
 pub fn is_docker(l: &Listen) -> bool {
     l.process == "docker-proxy"
@@ -788,6 +802,7 @@ mod tests {
     #[test]
     fn agents_refuse_plans_that_close_ssh_or_touch_protected_ports() {
         use super::{Proto, Rule, agent_guard, sshd_ports};
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
         let d = std::env::temp_dir().join(format!("palisade-sshd-{}", crate::db::new_id()));
         std::fs::create_dir_all(d.join("sshd_config.d")).expect("dir");
         assert!(sshd_ports(&d).is_err(), "nothing readable: no guess");
@@ -834,6 +849,7 @@ mod tests {
     use super::*;
 
     fn sshd(main: &str, extra: &[(&str, &str)]) -> Result<Vec<u16>, String> {
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
         let d = std::env::temp_dir().join(format!("palisade-sshd-{}", crate::db::new_id()));
         std::fs::create_dir_all(d.join("sshd_config.d")).expect("dir");
         std::fs::write(d.join("sshd_config"), main).expect("main");
@@ -961,6 +977,19 @@ rolled_back 1763100000 abc123
             (st.state.as_str(), st.at),
             ("rolled_back", 1_763_100_000_000)
         );
+    }
+
+    #[test]
+    fn ssh_ports_come_from_sshd_and_systemd_listeners() {
+        let s = parse(
+            "### listening\n\
+tcp LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:((\"sshd\",pid=812,fd=3))\n\
+tcp LISTEN 0 128 [::]:2222 [::]:* users:((\"sshd\",pid=812,fd=4))\n\
+tcp LISTEN 0 4096 0.0.0.0:2200 0.0.0.0:* users:((\"systemd\",pid=1,fd=50))\n\
+tcp LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:* users:((\"systemd-resolve\",pid=5,fd=13))\n\
+udp UNCONN 0 0 0.0.0.0:68 0.0.0.0:* users:((\"systemd\",pid=1,fd=9))\n",
+        );
+        assert_eq!(ssh_listeners(&s), vec![2200, 2222]);
     }
 
     #[test]

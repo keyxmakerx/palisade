@@ -465,6 +465,7 @@ impl Plan {
         let bin = match &a.bin {
             Some(b) => b.clone(),
             None => {
+                // nosemgrep: rust.lang.security.current-exe, rust.lang.security.current-exe.current-exe -- the binary must be absolute and root-owned; links are resolved below
                 std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/palisade"))
             }
         };
@@ -1068,6 +1069,7 @@ mod tests {
     use clap::Parser;
 
     fn temp_root() -> PathBuf {
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
         let d = std::env::temp_dir().join(format!("palisade-install-{}", crate::db::new_id()));
         std::fs::create_dir_all(&d).expect("mkdir");
         d

@@ -266,6 +266,7 @@ mod tests {
 
     #[tokio::test]
     async fn follows_new_lines_only_and_survives_rotation() {
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
         let d = std::env::temp_dir().join(format!("palisade-falco-{}", crate::db::new_id()));
         std::fs::create_dir_all(&d).expect("mkdir");
         let f = d.join("events.json");

@@ -958,6 +958,46 @@ async fn host_check_baselines_need_a_fresh_passkey() {
             .unwrap_or("")
             .contains("Sent to fw-host")
     );
+    // sshd on another port, as the host's last snapshot shows it: closing it to everyone is refused too.
+    st.firewalls.set(
+        Some(agent.id),
+        "### listening\ntcp LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:((\"sshd\",pid=812,fd=3))\n"
+            .into(),
+    );
+    st.db
+        .set_firewall_plan(
+            Some(agent.id),
+            &[Rule {
+                port: 2222,
+                proto: Proto::Tcp,
+                allow: vec![],
+                docker: false,
+            }],
+            "admin",
+        )
+        .await
+        .expect("plan");
+    let opt = stepup(agent.id.to_string()).await;
+    let (cd, ad, sig) = k.sign(
+        opt["publicKey"]["challenge"].as_str().expect("c"),
+        origin,
+        rp,
+    );
+    let (code, v) = json_of(
+        &app,
+        "/integrity/confirm",
+        answer(&opt, &cd, &ad, &sig),
+        &session,
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("closes SSH (2222/tcp)"),
+        "{v}"
+    );
     let f = palisade::db::jobs::JobFilter {
         kind: Some("FIREWALL".into()),
         ..Default::default()

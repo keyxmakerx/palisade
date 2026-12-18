@@ -542,36 +542,59 @@ pub(super) async fn remove_table(
     ))
 }
 
-/// Refuse plans that would plainly lock the admin out.
+/// The port the admin's browser used, from the Host header, when it names one.
+pub(super) fn request_port(headers: &axum::http::HeaderMap) -> Option<u16> {
+    let h = headers.get(axum::http::header::HOST)?.to_str().ok()?;
+    h.parse::<axum::http::uri::Authority>().ok()?.port_u16()
+}
+
+/// Refuse plans that would plainly lock the admin out. `ui_port` is the port the
+/// admin's browser used, which differs from LISTEN when Docker publishes Palisade
+/// on another host port (8443:8080) or a proxy sits in front.
 fn lockout(
     st: &AppState,
     host: Option<i64>,
     rules: &[Rule],
     me: std::net::IpAddr,
+    ui_port: Option<u16>,
 ) -> Result<(), String> {
     let allows_me = |r: &Rule| {
         r.allow
             .iter()
             .any(|a| crate::webhook::Cidr::parse(a).is_ok_and(|c| c.contains(me)))
     };
+    // SSH: 22, plus every port the host's last snapshot shows sshd, or systemd for a
+    // socket-activated ssh.socket, listening on; agents check their sshd_config again.
+    let mut ssh = vec![22];
+    if let Some((snap, _)) = st.firewalls.get(host) {
+        ssh.extend(crate::firewall::ssh_listeners(&snap));
+    }
     if let Some(r) = rules
         .iter()
-        .find(|r| r.port == 22 && r.proto == Proto::Tcp && r.allow.is_empty())
+        .find(|r| r.proto == Proto::Tcp && r.allow.is_empty() && ssh.contains(&r.port))
     {
-        let _ = r;
-        return Err(
-            "That plan closes SSH (22/tcp) to everyone. Allow your admin network instead.".into(),
-        );
+        return Err(format!(
+            "That plan closes SSH ({}/tcp) on this host to everyone. Allow your admin network instead.",
+            r.port
+        ));
     }
     if host.is_none() {
-        let port = st.cfg.listen.port();
+        let mut ports = vec![st.cfg.listen.port()];
+        ports.extend(ui_port);
+        ports.extend(
+            st.cfg
+                .public_url
+                .as_ref()
+                .and_then(|u| u.port_or_known_default()),
+        );
         if let Some(r) = rules
             .iter()
-            .find(|r| r.port == port && r.proto == Proto::Tcp)
+            .find(|r| r.proto == Proto::Tcp && ports.contains(&r.port))
             && !allows_me(r)
         {
             return Err(format!(
-                "That plan blocks Palisade's own port {port} for your address {me}; you would lose this page."
+                "That plan blocks {}/tcp, which this page is reached through, for your address {me}; you would lose this page.",
+                r.port
             ));
         }
     }
@@ -584,6 +607,7 @@ pub(super) async fn apply_plan(
     me: &User,
     info: &RequestInfo,
     host: Option<i64>,
+    ui_port: Option<u16>,
 ) -> Result<String, String> {
     let rules = st
         .db
@@ -592,7 +616,7 @@ pub(super) async fn apply_plan(
         .map_err(|_| "Service unavailable.".to_owned())?
         .rules;
     let rules = crate::firewall::check(rules)?;
-    lockout(st, host, &rules, info.ip)?;
+    lockout(st, host, &rules, info.ip, ui_port)?;
     if crate::firewall::covers_docker(&rules)
         && let Some((snap, _)) = st.firewalls.get(host)
         && snap.backend() != "nftables"
@@ -632,4 +656,23 @@ pub(super) async fn apply_plan(
     )
     .await;
     Ok(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_browsers_port_is_read_from_host() {
+        use axum::http::{HeaderMap, HeaderValue, header::HOST};
+        let mut h = HeaderMap::new();
+        assert_eq!(super::request_port(&h), None);
+        for (v, want) in [
+            ("nas.lan:8443", Some(8443)),
+            ("[fd00::5]:9443", Some(9443)),
+            ("nas.lan", None),
+            ("nas.lan:x", None),
+        ] {
+            h.insert(HOST, HeaderValue::from_static(v));
+            assert_eq!(super::request_port(&h), want, "{v}");
+        }
+    }
 }

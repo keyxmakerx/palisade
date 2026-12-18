@@ -487,6 +487,24 @@ pub struct Config {
     #[arg(long, env = "QUARANTINE_NEVER", value_delimiter = ',', global = true)]
     pub quarantine_never: Vec<std::path::PathBuf>,
 
+    /// Largest file quarantine moves, in MB; a bigger one is reported and left in place.
+    #[arg(
+        long,
+        env = "QUARANTINE_MAX_FILE_MB",
+        default_value_t = 1024,
+        global = true
+    )]
+    pub quarantine_max_file_mb: u64,
+
+    /// MB that must stay free where QUARANTINE_DIR is after a move, so quarantine cannot fill the disk.
+    #[arg(
+        long,
+        env = "QUARANTINE_MIN_FREE_MB",
+        default_value_t = 1024,
+        global = true
+    )]
+    pub quarantine_min_free_mb: u64,
+
     /// Quarantine every new detection on its own, on this server and on agents that allow it.
     #[arg(long, env = "QUARANTINE_AUTO", default_value_t = false, global = true)]
     pub quarantine_auto: bool,
@@ -1383,6 +1401,7 @@ mod tests {
     }
 
     fn temp(name: &str) -> std::path::PathBuf {
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
         std::env::temp_dir().join(format!("palisade-cfg-{name}-{}", crate::db::new_id()))
     }
 

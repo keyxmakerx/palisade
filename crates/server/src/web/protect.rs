@@ -535,6 +535,7 @@ mod tests {
 
     #[test]
     fn downloads_folders_are_found_without_following_links() {
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
         let base = std::env::temp_dir().join(format!("palisade-dl-{}", crate::db::new_id()));
         std::fs::create_dir_all(base.join("media/tv")).expect("mkdir");
         assert_eq!(find_downloads(std::slice::from_ref(&base)), None);
