@@ -749,7 +749,15 @@ async fn stepup(
         return jerr(StatusCode::FORBIDDEN, super::settings::ADVANCED_OFF);
     }
     if act.name == "firewall.apply" {
-        return match super::firewall::apply_plan(&st, &u, &info, p.host).await {
+        return match super::firewall::apply_plan(
+            &st,
+            &u,
+            &info,
+            p.host,
+            super::firewall::request_port(&headers),
+        )
+        .await
+        {
             Ok(msg) => {
                 let mut r = jok(json!({ "ok": true, "message": msg, "reload": p.host.is_none() }));
                 // The browser's next request must open a new connection to prove it still gets through.

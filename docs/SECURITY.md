@@ -16,7 +16,7 @@ A read-only audit of `main` at `5715cd5` covered every file under `auth/` and th
 
 Not covered by that audit: a real browser with a hardware key, a running container, and `cargo deny` (CI runs it). Every review so far was done by Claude threads; **no person has reviewed the code yet.**
 
-The outside check, until a person does: [Semgrep](../.github/workflows/semgrep.yml) (community Rust, secrets, Actions and Dockerfile rules, results in Security > Code scanning) and [fuzz targets](../fuzz/README.md) for the clamd reply parser and the firewall plan and snapshot code, run in CI on every pull request and longer weekly. The first fuzz run found an integer overflow in the snapshot's apply-status time (fixed). Before firewall writes, quarantine or bans run on a real machine, read the Semgrep results and let the fuzzers run clean.
+The outside check, until a person does: [Semgrep](../.github/workflows/semgrep.yml) (community Rust, secrets, Actions and Dockerfile rules, results in Security > Code scanning) and [fuzz targets](../fuzz/README.md) for the clamd reply parser and the firewall plan and snapshot code, run in CI on every pull request and longer weekly. The first fuzz run found an integer overflow in the snapshot's apply-status time (fixed). Semgrep's first baseline (42 hits) was triaged on 2026-12-18 and none was a real issue: 33 were scratch folders in tests, and the other 9 were a PEM header literal, a checked `current_exe`, argv labels and the Dockerfile's floating tags. Each one carries a `nosemgrep: <rule> -- why` comment, and any new finding now fails CI.
 
 The fixes below came out of that audit.
 

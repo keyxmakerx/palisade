@@ -10,6 +10,8 @@ pub const HELD: &str = "QUARANTINED";
 pub const RESTORED: &str = "RESTORED";
 pub const DELETED: &str = "DELETED";
 pub const FAILED: &str = "FAILED";
+/// Most detections of one job that QUARANTINE_AUTO moves.
+pub const JOB_DETECTIONS: usize = 100;
 
 #[derive(Debug, Clone)]
 pub struct Item {
@@ -78,12 +80,13 @@ impl Db {
         .transpose()
     }
 
-    /// A finished job's detections, at most 100.
+    /// A finished job's detections, at most [`JOB_DETECTIONS`].
     pub async fn detections_for_job(&self, job: &str) -> Result<Vec<DetectionRow>, DbError> {
         let rows = sqlx::query(self.sql(
-            "SELECT id, job_id, found_at, path, signature, kind, endpoint_id, agent_id, sha256, triage FROM detections WHERE job_id = ? ORDER BY id LIMIT 100",
+            "SELECT id, job_id, found_at, path, signature, kind, endpoint_id, agent_id, sha256, triage FROM detections WHERE job_id = ? ORDER BY id LIMIT ?",
         ))
         .bind(job)
+        .bind(i64::try_from(JOB_DETECTIONS).unwrap_or(100))
         .fetch_all(self.pool())
         .await?;
         rows.iter()

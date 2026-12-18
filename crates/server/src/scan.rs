@@ -1107,6 +1107,7 @@ mod tests {
 
     #[tokio::test]
     async fn paths_stay_inside_roots() {
+        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
         let base = std::env::temp_dir().join(format!("palisade-roots-{}", crate::db::new_id()));
         let root = base.join("root");
         let outside = base.join("outside");

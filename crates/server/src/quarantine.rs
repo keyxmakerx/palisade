@@ -22,6 +22,34 @@ pub const EXISTS: &str = "QUARANTINE_EXISTS";
 pub const REJECTED: &str = "QUARANTINE_REJECTED";
 pub const FAILED: &str = "QUARANTINE_FAILED";
 pub const PROTECTED: &str = "QUARANTINE_PROTECTED";
+pub const TOO_BIG: &str = "QUARANTINE_TOO_BIG";
+pub const NO_SPACE: &str = "QUARANTINE_NO_SPACE";
+
+/// What a host may move: folders never touched, the largest file, and the space left after a copy.
+#[derive(Debug, Clone, Default)]
+pub struct Guard {
+    pub never: Vec<PathBuf>,
+    /// Bytes; a larger file is reported, not moved.
+    pub max_file: u64,
+    /// Bytes QUARANTINE_DIR's file system must still have free after the copy.
+    pub min_free: u64,
+}
+
+impl Guard {
+    pub fn from_config(cfg: &crate::config::Config) -> Self {
+        Self {
+            never: cfg.quarantine_never.clone(),
+            max_file: cfg.quarantine_max_file_mb.saturating_mul(1024 * 1024),
+            min_free: cfg.quarantine_min_free_mb.saturating_mul(1024 * 1024),
+        }
+    }
+}
+
+/// Free bytes for an unprivileged writer on the file system holding `dir`.
+fn free_bytes(dir: &Path) -> Option<u64> {
+    let s = rustix::fs::statvfs(dir).ok()?;
+    Some(s.f_bavail.saturating_mul(s.f_frsize))
+}
 
 /// Create QUARANTINE_DIR (mode 0700) if it is set but missing, so a fresh volume works
 /// without a manual step. Returns a warning to log when it cannot be used.
@@ -62,6 +90,12 @@ pub fn message(code: &str) -> &'static str {
         REJECTED => "That path is not a regular file inside the host's scan roots.",
         PROTECTED => {
             "That file is in a folder listed in QUARANTINE_NEVER, so it is never moved; mark it as a false positive or recover it from a backup instead."
+        }
+        TOO_BIG => {
+            "That file is larger than QUARANTINE_MAX_FILE_MB, so it was left where it is; raise the limit or deal with it by hand."
+        }
+        NO_SPACE => {
+            "Moving that file would leave less than QUARANTINE_MIN_FREE_MB free where QUARANTINE_DIR is, so it was left where it is."
         }
         crate::agent::policy::REFUSED => {
             "That agent's host does not allow quarantine; add it to AGENT_ALLOW on the agent."
@@ -137,9 +171,9 @@ fn stored(dir: &Path, id: &str) -> Option<PathBuf> {
     valid_id(id).then(|| dir.join(format!("{id}.quarantined")))
 }
 
-/// Copy `from` to a new file `to` with `mode`, returning its sha256 and size.
+/// Copy `from` to a new file `to` with `mode`, returning its sha256 and size; at most `max` bytes.
 /// A copy that fails part way is removed, so no partial file is left behind.
-async fn copy_new(from: &Path, to: &Path, mode: u32) -> std::io::Result<Held> {
+async fn copy_new(from: &Path, to: &Path, mode: u32, max: u64) -> std::io::Result<Held> {
     let mut src = tokio::fs::File::open(from).await?;
     let dst = tokio::fs::OpenOptions::new()
         .write(true)
@@ -147,14 +181,18 @@ async fn copy_new(from: &Path, to: &Path, mode: u32) -> std::io::Result<Held> {
         .mode(mode)
         .open(to)
         .await?;
-    let r = copy_into(&mut src, dst).await;
+    let r = copy_into(&mut src, dst, max).await;
     if r.is_err() {
         let _ = tokio::fs::remove_file(to).await;
     }
     r
 }
 
-async fn copy_into(src: &mut tokio::fs::File, mut dst: tokio::fs::File) -> std::io::Result<Held> {
+async fn copy_into(
+    src: &mut tokio::fs::File,
+    mut dst: tokio::fs::File,
+    max: u64,
+) -> std::io::Result<Held> {
     let mut h = Sha256::new();
     let mut size: i64 = 0;
     let mut buf = vec![0u8; 256 * 1024];
@@ -163,9 +201,13 @@ async fn copy_into(src: &mut tokio::fs::File, mut dst: tokio::fs::File) -> std::
         if n == 0 {
             break;
         }
+        size += i64::try_from(n).unwrap_or(0);
+        // The file may have grown since it was measured.
+        if u64::try_from(size).unwrap_or(u64::MAX) > max {
+            return Err(std::io::Error::other("the file grew past the limit"));
+        }
         h.update(&buf[..n]);
         dst.write_all(&buf[..n]).await?;
-        size += i64::try_from(n).unwrap_or(0);
     }
     dst.sync_all().await?;
     Ok(Held {
@@ -198,7 +240,7 @@ async fn hash_file(path: &Path) -> std::io::Result<Held> {
 pub async fn move_in(
     clamd: &clamd::Client,
     roots: &[PathBuf],
-    never: &[PathBuf],
+    guard: &Guard,
     dir: Option<&Path>,
     id: &str,
     path: &str,
@@ -210,7 +252,7 @@ pub async fn move_in(
             Err(_) => Err(()),
         }
     };
-    move_in_checked(check, roots, never, dir, id, path).await
+    move_in_checked(check, roots, guard, dir, id, path).await
 }
 
 /// [`move_in`] with the infection check given: `Ok(true)` still infected, `Err` could not tell.
@@ -218,7 +260,7 @@ pub async fn move_in(
 pub async fn move_in_checked<F, Fut>(
     still_infected: F,
     roots: &[PathBuf],
-    never: &[PathBuf],
+    guard: &Guard,
     dir: Option<&Path>,
     id: &str,
     path: &str,
@@ -227,6 +269,7 @@ where
     F: FnOnce(PathBuf) -> Fut,
     Fut: std::future::Future<Output = Result<bool, ()>>,
 {
+    let never = &guard.never;
     if protected(never, Path::new(path)) {
         return Err(PROTECTED);
     }
@@ -245,6 +288,13 @@ where
     if !meta.is_file() {
         return Err(REJECTED);
     }
+    // Size and space first, so neither clamd nor the copy spends time on a file that cannot move.
+    if meta.len() > guard.max_file {
+        return Err(TOO_BIG);
+    }
+    if free_bytes(dir).is_none_or(|f| f < meta.len().saturating_add(guard.min_free)) {
+        return Err(NO_SPACE);
+    }
     tokio::fs::File::open(&real).await.map_err(|_| REJECTED)?;
     match still_infected(real.clone()).await {
         Ok(true) => {}
@@ -260,7 +310,7 @@ where
     {
         return Err(READ_ONLY);
     }
-    let held = copy_new(&real, &dest, 0o400).await.map_err(|e| {
+    let held = copy_new(&real, &dest, 0o400, guard.max_file).await.map_err(|e| {
         tracing::warn!(event = "quarantine.copy_failed", error = %e, "copy into quarantine failed");
         FAILED
     })?;
@@ -294,7 +344,7 @@ pub async fn restore(
     if tokio::fs::symlink_metadata(&to).await.is_ok() {
         return Err(EXISTS);
     }
-    copy_new(&from, &to, 0o640)
+    copy_new(&from, &to, 0o640, u64::MAX)
         .await
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::AlreadyExists => EXISTS,
@@ -397,11 +447,11 @@ pub async fn start(st: &AppState, detection: i64, by: &str) -> Result<String, St
             let r = match central_clamd(st).await {
                 Some(c) => {
                     let roots = st.cfg.scan_roots.clone();
-                    let never = st.cfg.quarantine_never.clone();
+                    let guard = Guard::from_config(&st.cfg);
                     let dir = st.cfg.quarantine_dir.clone();
                     let (id, path) = (item.id.clone(), item.original_path.clone());
                     tokio::spawn(async move {
-                        move_in(&c, &roots, &never, dir.as_deref(), &id, &path).await
+                        move_in(&c, &roots, &guard, dir.as_deref(), &id, &path).await
                     })
                     .await
                     .unwrap_or(Err(FAILED))
@@ -677,7 +727,11 @@ pub async fn auto(st: &AppState, job_id: &str) {
     if !st.cfg.quarantine_auto {
         return;
     }
-    for d in st.db.detections_for_job(job_id).await.unwrap_or_default() {
+    let list = st.db.detections_for_job(job_id).await.unwrap_or_default();
+    if list.len() >= crate::db::quarantine::JOB_DETECTIONS {
+        tracing::warn!(event = "quarantine.auto_capped", job = %job_id, limit = list.len(), "automatic quarantine stops at this many detections per job; quarantine the rest from the job's page");
+    }
+    for d in list {
         if let Err(e) = start(st, d.id, "auto").await {
             tracing::warn!(event = "quarantine.auto_skipped", path = %d.path, reason = %e, "automatic quarantine skipped");
         }
@@ -725,6 +779,7 @@ mod tests {
 
     #[tokio::test]
     async fn protected_folders_are_never_moved_even_through_a_link() {
+        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
         let base = std::env::temp_dir().join(format!("palisade-qn-{}", crate::db::new_id()));
         let root = base.join("root");
         let photos = root.join("photos");
@@ -734,13 +789,17 @@ mod tests {
         std::fs::write(photos.join("a.jpg"), b"X5O").expect("file");
         std::os::unix::fs::symlink(&photos, root.join("link")).expect("link");
         let roots = vec![root.clone()];
-        let never = vec![photos.clone()];
+        let guard = Guard {
+            never: vec![photos.clone()],
+            max_file: u64::MAX,
+            min_free: 0,
+        };
         let infected = |_real: PathBuf| async { Ok(true) };
         for p in [photos.join("a.jpg"), root.join("link/a.jpg")] {
             let r = move_in_checked(
                 infected,
                 &roots,
-                &never,
+                &guard,
                 Some(&qdir),
                 "abc",
                 &p.display().to_string(),
@@ -756,6 +815,7 @@ mod tests {
     #[test]
     fn missing_quarantine_dir_is_created_private() {
         use std::os::unix::fs::PermissionsExt;
+        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
         let base = std::env::temp_dir().join(format!("palisade-qd-{}", crate::db::new_id()));
         let dir = base.join("data/quarantine");
         assert!(prepare_dir(None).is_none());
@@ -770,17 +830,64 @@ mod tests {
 
     #[tokio::test]
     async fn failed_copy_leaves_no_partial_file() {
+        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
         let base = std::env::temp_dir().join(format!("palisade-qp-{}", crate::db::new_id()));
         std::fs::create_dir_all(base.join("src")).expect("dir");
         // Reading a directory fails after the destination was created.
         let to = base.join("x.quarantined");
-        assert!(copy_new(&base.join("src"), &to, 0o400).await.is_err());
+        assert!(
+            copy_new(&base.join("src"), &to, 0o400, u64::MAX)
+                .await
+                .is_err()
+        );
         assert!(!to.exists(), "partial copy removed");
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
+    async fn large_files_and_full_disks_are_refused_before_any_copy() {
+        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
+        let base = std::env::temp_dir().join(format!("palisade-qs-{}", crate::db::new_id()));
+        let root = base.join("root");
+        let qdir = base.join("q");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(&qdir).expect("q");
+        std::fs::write(root.join("big.exe"), vec![b'X'; 4096]).expect("file");
+        let roots = vec![root.clone()];
+        let path = root.join("big.exe").display().to_string();
+        let infected = |_real: PathBuf| async { Ok(true) };
+        let small = Guard {
+            max_file: 1024,
+            ..Guard::default()
+        };
+        let r = move_in_checked(infected, &roots, &small, Some(&qdir), "a1", &path).await;
+        assert_eq!(r, Err(TOO_BIG));
+        let full = Guard {
+            max_file: u64::MAX,
+            min_free: u64::MAX / 2,
+            ..Guard::default()
+        };
+        let r = move_in_checked(infected, &roots, &full, Some(&qdir), "a2", &path).await;
+        assert_eq!(r, Err(NO_SPACE));
+        assert!(root.join("big.exe").exists(), "left where it was");
+        assert!(
+            std::fs::read_dir(&qdir).expect("q").next().is_none(),
+            "nothing copied"
+        );
+        // A file that grows past the limit during the copy is not kept half copied.
+        let to = qdir.join("grown.quarantined");
+        assert!(
+            copy_new(&root.join("big.exe"), &to, 0o400, 1024)
+                .await
+                .is_err()
+        );
+        assert!(!to.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn restore_and_delete_stay_in_bounds() {
+        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
         let base = std::env::temp_dir().join(format!("palisade-q-{}", crate::db::new_id()));
         let root = base.join("root");
         let qdir = base.join("q");

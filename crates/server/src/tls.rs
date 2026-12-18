@@ -282,6 +282,7 @@ mod tests {
 
     #[test]
     fn self_signed_is_reused_until_names_change() {
+        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
         let dir = std::env::temp_dir().join(format!("palisade-tls-{}", crate::db::new_id()));
         let (c, k) = self_signed(&dir, &["nas".into()]).expect("gen");
         let fp = fingerprint(&c).expect("fp");
@@ -310,6 +311,7 @@ mod tests {
 
     #[test]
     fn spki_pin_is_the_key_curl_sees() {
+        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
         let dir = std::env::temp_dir().join(format!("palisade-pin-{}", crate::db::new_id()));
         let (c, k) = self_signed(&dir, &["nas".into()]).expect("gen");
         let kp = rcgen::KeyPair::from_pem(&std::fs::read_to_string(&k).expect("key")).expect("kp");
@@ -348,6 +350,7 @@ mod tests {
         .to_string();
         assert!(e.contains("TLS_CERT_FILE and TLS_KEY_FILE"), "{e}");
         // DATA_DIR is a file, so the certificate folder cannot be made.
+        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
         let file = std::env::temp_dir().join(format!("palisade-tls-file-{}", crate::db::new_id()));
         std::fs::write(&file, b"").expect("write");
         let e = config(&cfg(&[

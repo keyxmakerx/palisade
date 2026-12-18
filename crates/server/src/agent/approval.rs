@@ -592,6 +592,7 @@ pub fn parse_sig_token(s: &str) -> Option<Proof> {
 fn pem(der: &[u8]) -> String {
     use base64::Engine;
     let b = base64::engine::general_purpose::STANDARD.encode(der);
+    // nosemgrep: secrets.gitleaks.private-key -- the PEM header literal, not a key
     let mut out = String::from("-----BEGIN PRIVATE KEY-----\n");
     for chunk in b.as_bytes().chunks(64) {
         out.push_str(&String::from_utf8_lossy(chunk));
@@ -913,6 +914,7 @@ mod tests {
 
     #[test]
     fn approvals_work_once_even_across_restarts() {
+        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
         let dir = std::env::temp_dir().join(format!("palisade-approval-{}", crate::db::new_id()));
         std::fs::create_dir_all(&dir).expect("dir");
         let file = dir.join(USED_FILE);
@@ -1017,6 +1019,7 @@ mod tests {
 
     #[test]
     fn the_signing_tool_round_trips() {
+        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
         let dir = std::env::temp_dir().join(format!("palisade-signjob-{}", crate::db::new_id()));
         std::fs::create_dir_all(&dir).expect("dir");
         let path = dir.join("key.pem");

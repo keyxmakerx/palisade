@@ -824,6 +824,7 @@ mod tests {
 
     #[test]
     fn notes_name_what_the_host_lacks() {
+        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
         let d = std::env::temp_dir().join(format!("palisade-notes-{}", std::process::id()));
         std::fs::create_dir_all(d.join("usr/bin")).expect("usr/bin");
         assert_eq!(notes(&d).len(), 3);
@@ -846,6 +847,7 @@ mod tests {
         ] {
             assert_eq!(polkit_version_ok(v), ok, "{v}");
         }
+        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
         let d = std::env::temp_dir().join(format!("palisade-polkit-{}", std::process::id()));
         std::fs::create_dir_all(d.join("var/lib/dpkg")).expect("dpkg");
         assert!(polkit_ok(&d).is_err());
@@ -865,6 +867,7 @@ mod tests {
     }
 
     fn tmp_root(tag: &str) -> PathBuf {
+        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
         let d = std::env::temp_dir().join(format!("palisade-{tag}-{}", crate::db::new_id()));
         std::fs::create_dir_all(d.join("etc/systemd/system/timers.target.wants")).expect("dirs");
         d
@@ -1121,6 +1124,7 @@ mod tests {
 
     #[test]
     fn reads_passwd_holders() {
+        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
         let d = std::env::temp_dir().join(format!("palisade-passwd-{}", std::process::id()));
         std::fs::create_dir_all(d.join("etc")).expect("etc");
         std::fs::write(

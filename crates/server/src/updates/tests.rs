@@ -220,6 +220,7 @@ fn debian_version_order() {
 }
 
 fn tmp(tag: &str) -> PathBuf {
+    // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
     let d = std::env::temp_dir().join(format!("palisade-upd-{tag}-{}", crate::db::new_id()));
     std::fs::create_dir_all(&d).expect("mkdir");
     d

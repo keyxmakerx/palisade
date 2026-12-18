@@ -362,6 +362,7 @@ mod tests {
             .build()
             .expect("client");
         let data =
+            // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
             std::env::temp_dir().join(format!("palisade-agent-sigs-{}", crate::db::new_id()));
         let s = Sync::new(
             Link {

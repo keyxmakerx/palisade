@@ -4,6 +4,7 @@ ARG PALISADE_BINARY=build
 
 # ---- build ----
 # Static musl binary: the runtime image then needs no libc, libgcc or OpenSSL.
+# nosemgrep: dockerfile.audit.dockerfile-source-not-pinned -- floating tags (:latest, major tags) by policy
 FROM rust:1-alpine AS build
 RUN apk add --no-cache musl-dev
 WORKDIR /src
@@ -19,6 +20,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # ---- prebuilt: the static binary CI built for this platform, checked against its sum ----
 # Runs on the build machine; nothing is emulated.
+# nosemgrep: dockerfile.audit.dockerfile-source-not-pinned, dockerfile.best-practice.avoid-platform-with-from -- floating tags by policy; cross-build stage on purpose
 FROM --platform=$BUILDPLATFORM alpine:3 AS prebuilt
 ARG TARGETARCH
 WORKDIR /dist
@@ -29,9 +31,11 @@ RUN case "$TARGETARCH" in amd64) a=x86_64 ;; arm64) a=aarch64 ;; \
     install -D -m 0555 "palisade-$a" /out/palisade && \
     install -d -m 0700 /out/data
 
+# nosemgrep: dockerfile.best-practice.missing-image-version -- a build stage alias, not an image
 FROM ${PALISADE_BINARY} AS bin
 
 # ---- runtime: no shell, no package manager, no shared libraries ----
+# nosemgrep: dockerfile.audit.dockerfile-source-not-pinned -- floating tags (:latest, major tags) by policy
 FROM gcr.io/distroless/static-debian12:nonroot
 WORKDIR /app
 COPY --from=bin --chown=0:0 /out/palisade /app/palisade

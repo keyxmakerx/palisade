@@ -401,6 +401,7 @@ mod tests {
     use super::*;
 
     fn temp_key() -> PathBuf {
+        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
         std::env::temp_dir().join(format!("palisade-key-{}", crate::db::new_id()))
     }
 

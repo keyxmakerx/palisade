@@ -1579,7 +1579,7 @@ async fn quarantine_job(a: &Agent, j: &Assignment) -> ResultRequest {
                                 .ok_or(())
                         },
                         &a.cfg.scan_roots,
-                        &a.cfg.quarantine_never,
+                        &q::Guard::from_config(&a.cfg),
                         dir,
                         &id,
                         &path,
@@ -1590,7 +1590,7 @@ async fn quarantine_job(a: &Agent, j: &Assignment) -> ResultRequest {
                     q::move_in(
                         &a.clamd,
                         &a.cfg.scan_roots,
-                        &a.cfg.quarantine_never,
+                        &q::Guard::from_config(&a.cfg),
                         dir,
                         &id,
                         &path,
@@ -2183,6 +2183,7 @@ mod tests {
 
     #[test]
     fn a_used_code_file_is_deleted_or_reported() {
+        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
         let dir = std::env::temp_dir().join(format!("palisade-forget-{}", crate::db::new_id()));
         std::fs::create_dir_all(&dir).expect("dir");
         let f = dir.join("enroll-code");

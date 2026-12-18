@@ -21,8 +21,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Scan  # findings are reported, not fatal, until the first baseline is triaged
-        run: semgrep scan --config p/rust --config p/secrets --config p/github-actions --config p/dockerfile --metrics off --sarif --output semgrep.sarif .
+      - name: Scan  # any finding fails; mark a reviewed false positive with `nosemgrep: <rule> -- why`
+        run: semgrep scan --error --config p/rust --config p/secrets --config p/github-actions --config p/dockerfile --metrics off --sarif --output semgrep.sarif .
       - uses: github/codeql-action/upload-sarif@9418214df1f2c4b8128c770156c409013b07d6b9 # v3
         if: always()
         with:

@@ -400,6 +400,7 @@ type=PATH msg=audit(1700000001.200:42): item=0 name=\"/srv/share/passwords.xlsx\
 
     #[tokio::test]
     async fn runner_follows_list_changes_and_creates_decoys() {
+        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
         let d = std::env::temp_dir().join(format!("palisade-canary-run-{}", crate::db::new_id()));
         std::fs::create_dir_all(&d).expect("mkdir");
         let f = d.join("keys.txt");
