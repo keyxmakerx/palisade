@@ -321,6 +321,9 @@ impl FromRequestParts<Arc<AppState>> for Principal {
                         }
                     },
                     Ok(None) => {
+                        // A honeytoken gets the same answer; the worker records and alerts.
+                        st.decoys
+                            .token(a[7..].trim(), ip, user_agent.as_deref(), "API_TOKEN");
                         tracing::warn!(event = "auth.failed", ip = %ip, transport = "API_TOKEN", "invalid, expired or revoked API token");
                         return Err(err(
                             StatusCode::UNAUTHORIZED,

@@ -324,6 +324,14 @@ impl FromRequestParts<Arc<AppState>> for Caller {
             }
             Ok(None) => {
                 tracing::warn!(event = "agent.auth_failed", ip = %ip, "unknown agent token");
+                let ua = parts
+                    .headers
+                    .get(header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok());
+                // A honeytoken gets the same answer, but no "replace the token" hint for the admin.
+                if st.decoys.token(secret, ip, ua, "AGENT_TOKEN") {
+                    return Err(reply(StatusCode::UNAUTHORIZED, "invalid agent token"));
+                }
                 st.agents.note_rejection(
                     ip.to_string(),
                     format!(

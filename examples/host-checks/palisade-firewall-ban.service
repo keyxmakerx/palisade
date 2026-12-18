@@ -1,0 +1,23 @@
+# Palisade: drop one address for a while through its own timed nftables set; one fixed script, no traffic.
+[Unit]
+Description=Palisade firewall: ban one address for a while
+ConditionPathExists=/usr/local/libexec/palisade/firewall-ban
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/palisade/firewall-ban
+ProtectSystem=strict
+RuntimeDirectory=palisade-firewall
+RuntimeDirectoryMode=0700
+ReadWritePaths=/var/lib/palisade/firewall -/run
+PrivateTmp=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native

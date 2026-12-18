@@ -31,6 +31,8 @@ pub async fn authenticate(
     user_agent: Option<&str>,
     transport: &'static str,
 ) -> Result<User, Failure> {
+    // A decoy sign-in fails like any other; the worker records and alerts.
+    st.decoys.login(username, ip, user_agent, transport);
     // Count the failure before hashing, so a burst cannot all get through (sa3).
     let reservation = match st.lockout.reserve(username, ip) {
         Ok(r) => r,
@@ -152,6 +154,7 @@ pub async fn authenticate_ldap(
     let id = match dir.authenticate(username, password).await {
         Ok(id) => id,
         Err(LdapError::Bad) => {
+            st.decoys.login(username, ip, user_agent, "LDAP");
             tracing::warn!(event = "auth.failed", user = %username, ip = %ip, transport = "LDAP", "sign-in failed");
             audit("FAILED", None).await;
             return Err(DirectoryFailure::Bad);

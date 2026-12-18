@@ -28,7 +28,7 @@ pub struct Action {
     pub label: &'static str,
 }
 
-pub const ACTIONS: [Action; 20] = [
+pub const ACTIONS: [Action; 21] = [
     Action {
         name: "aide.check",
         unit: "palisade-aide-check.service",
@@ -171,6 +171,14 @@ pub const ACTIONS: [Action; 20] = [
         stop: false,
         passkey: true,
         label: "Remove Palisade's firewall table",
+    },
+    // Only after a passkey on a honeytoken trip (web/decoys.rs); never a host-check job.
+    Action {
+        name: "firewall.ban",
+        unit: "palisade-firewall-ban.service",
+        stop: false,
+        passkey: false,
+        label: "Ban one address for a while",
     },
 ];
 

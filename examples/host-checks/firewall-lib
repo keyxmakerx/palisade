@@ -75,9 +75,10 @@ nft_clear() {
   nft delete table inet palisade 2>/dev/null || :
 }
 
-# Take away everything Palisade wrote, through every tool it may have used.
+# Take away everything Palisade wrote, through every tool it may have used, and its ban set.
 clear_all() {
   nft_clear
+  nft delete table inet palisade_ban 2>/dev/null || :
   if command -v ufw >/dev/null 2>&1; then ufw_clear; fi
   if [ -s "$state/fwd.rules" ] && command -v firewall-cmd >/dev/null 2>&1; then
     fwd_each remove "$state/fwd.rules" ""
