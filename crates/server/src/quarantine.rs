@@ -259,6 +259,20 @@ fn open_dir(p: &Path) -> std::io::Result<OwnedFd> {
     )
 }
 
+/// Set once the warning that QUARANTINE_DIR cannot be resolved has been logged.
+static QDIR_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// A handle on QUARANTINE_DIR. It is admin-set and may sit behind a link (a NAS mount, say),
+/// so it is resolved first; only the resolved path is then opened strictly.
+fn open_qdir(dir: &Path) -> std::io::Result<OwnedFd> {
+    let real = std::fs::canonicalize(dir).inspect_err(|e| {
+        if !QDIR_WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(event = "quarantine.dir_unresolved", dir = %dir.display(), error = %e, "QUARANTINE_DIR could not be resolved");
+        }
+    })?;
+    open_dir(&real)
+}
+
 /// Where an open handle really is now, if /proc can say.
 fn fd_path(fd: &OwnedFd) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).ok()
@@ -450,7 +464,7 @@ where
     if rustix::fs::fstat(&pdir).map_or(true, |m| m.st_mode & 0o222 == 0) {
         return Err(READ_ONLY);
     }
-    let qdir = open_dir(dir).map_err(|e| {
+    let qdir = open_qdir(dir).map_err(|e| {
         tracing::warn!(event = "quarantine.copy_failed", error = %e, "quarantine folder could not be opened");
         FAILED
     })?;
@@ -492,7 +506,7 @@ pub async fn restore(
         .map_err(|_| REJECTED)?;
     // Pinned with no links on the way, so the file lands in the folder that was checked.
     let pdir = open_dir(&parent).map_err(|_| REJECTED)?;
-    let qdir = open_dir(dir).map_err(|_| FAILED)?;
+    let qdir = open_qdir(dir).map_err(|_| FAILED)?;
     if rustix::fs::statat(&pdir, name, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
         return Err(EXISTS);
     }
@@ -513,7 +527,7 @@ pub async fn delete(dir: Option<&Path>, id: &str) -> Result<(), &'static str> {
     let dir = dir.filter(|d| d.is_dir()).ok_or(OFF)?;
     let f = stored(id).ok_or(REJECTED)?;
     let f = OsStr::new(&f);
-    let qdir = open_dir(dir).map_err(|_| FAILED)?;
+    let qdir = open_qdir(dir).map_err(|_| FAILED)?;
     match unlink(&qdir, f) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -846,7 +860,7 @@ async fn local_leftover(st: &AppState, item: &q::Item) -> Result<Held, &'static 
     let (Some(dir), Some(dest)) = (st.cfg.quarantine_dir.as_deref(), stored(&item.id)) else {
         return Err(FAILED);
     };
-    let qdir = open_dir(dir).map_err(|_| FAILED)?;
+    let qdir = open_qdir(dir).map_err(|_| FAILED)?;
     let Ok((f, _)) = open_held(&qdir, OsStr::new(&dest)) else {
         return Err(FAILED);
     };
@@ -1267,6 +1281,35 @@ mod tests {
         );
         assert!(!out.join("x.exe").exists());
         assert!(qdir.join("abc.quarantined").exists(), "still held");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn a_quarantine_dir_behind_a_link_still_works() {
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
+        let base = std::env::temp_dir().join(format!("palisade-qk-{}", crate::db::new_id()));
+        // Not canonicalized on purpose: the scratch path itself may hold links.
+        let (root, real_q, qlink) = (base.join("root"), base.join("pool/q"), base.join("q"));
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(&real_q).expect("q");
+        std::os::unix::fs::symlink(&real_q, &qlink).expect("link");
+        std::fs::write(root.join("x.exe"), b"X5O").expect("file");
+        let guard = Guard {
+            max_file: u64::MAX,
+            ..Guard::default()
+        };
+        let path = base.join("./root/x.exe").display().to_string();
+        let infected = |_real: PathBuf| async { Ok(true) };
+        let roots = std::slice::from_ref(&root);
+        let r = move_in_checked(infected, roots, &guard, Some(&qlink), "aa", &path).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(real_q.join("aa.quarantined").exists());
+        let target = root.join("x.exe").display().to_string();
+        assert_eq!(restore(roots, Some(&qlink), "aa", &target).await, Ok(()));
+        assert_eq!(std::fs::read(root.join("x.exe")).expect("back"), b"X5O");
+        std::fs::write(real_q.join("bb.quarantined"), b"y").expect("held");
+        assert_eq!(delete(Some(&qlink), "bb").await, Ok(()));
+        assert!(!real_q.join("bb.quarantined").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 }
