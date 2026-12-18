@@ -802,7 +802,7 @@ mod tests {
     #[test]
     fn agents_refuse_plans_that_close_ssh_or_touch_protected_ports() {
         use super::{Proto, Rule, agent_guard, sshd_ports};
-        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
         let d = std::env::temp_dir().join(format!("palisade-sshd-{}", crate::db::new_id()));
         std::fs::create_dir_all(d.join("sshd_config.d")).expect("dir");
         assert!(sshd_ports(&d).is_err(), "nothing readable: no guess");
@@ -849,7 +849,7 @@ mod tests {
     use super::*;
 
     fn sshd(main: &str, extra: &[(&str, &str)]) -> Result<Vec<u16>, String> {
-        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
         let d = std::env::temp_dir().join(format!("palisade-sshd-{}", crate::db::new_id()));
         std::fs::create_dir_all(d.join("sshd_config.d")).expect("dir");
         std::fs::write(d.join("sshd_config"), main).expect("main");

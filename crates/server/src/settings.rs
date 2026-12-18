@@ -208,7 +208,7 @@ fn flag(env: &str) -> String {
 /// The env value or flag that pins this field, if any.
 pub fn locked(f: &Field) -> Option<String> {
     let fl = flag(f.env);
-    // nosemgrep: rust.lang.security.args -- only labels a field and rebuilds argv[0]; no security decision
+    // nosemgrep: rust.lang.security.args, rust.lang.security.args.args -- only labels a field and rebuilds argv[0]; no security decision
     if std::env::args().any(|a| a == fl || a.starts_with(&format!("{fl}="))) {
         return Some("command line".into());
     }
@@ -303,7 +303,7 @@ fn args(stored: &[(String, String)]) -> Vec<String> {
 
 /// Check that a set of stored values still yields a valid configuration.
 pub fn check(stored: &[(String, String)]) -> Result<Config, String> {
-    // nosemgrep: rust.lang.security.args -- only labels a field and rebuilds argv[0]; no security decision
+    // nosemgrep: rust.lang.security.args, rust.lang.security.args.args -- only labels a field and rebuilds argv[0]; no security decision
     let mut argv: Vec<String> = std::env::args().take(1).collect();
     if argv.is_empty() {
         argv.push("palisade".into());

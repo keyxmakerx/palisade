@@ -218,7 +218,7 @@ mod tests {
 
     #[test]
     fn items_survive_a_restart_in_order() {
-        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
         let dir = std::env::temp_dir().join(format!("palisade-q-{}", crate::db::new_id()));
         let q = Outbox::open(Some(dir.clone())).expect("open");
         q.push(&ev(1));

@@ -460,7 +460,7 @@ mod tests {
     #[test]
     fn non_utf8_names_are_walked_and_round_trip() {
         use std::os::unix::ffi::OsStrExt;
-        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
         let dir = std::env::temp_dir().join(format!("palisade-raw-{}", crate::db::new_id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let bad = dir.join(std::ffi::OsStr::from_bytes(b"bad\xff.exe"));

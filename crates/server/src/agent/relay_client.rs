@@ -1044,7 +1044,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn opened_files_must_really_be_inside_the_roots() {
-        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
         let base = std::env::temp_dir().join(format!("palisade-rc-{}", crate::db::new_id()));
         let (root, out) = (base.join("root"), base.join("out"));
         std::fs::create_dir_all(root.join("d")).expect("mkdir");

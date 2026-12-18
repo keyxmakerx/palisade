@@ -779,7 +779,7 @@ mod tests {
 
     #[tokio::test]
     async fn protected_folders_are_never_moved_even_through_a_link() {
-        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
         let base = std::env::temp_dir().join(format!("palisade-qn-{}", crate::db::new_id()));
         let root = base.join("root");
         let photos = root.join("photos");
@@ -815,7 +815,7 @@ mod tests {
     #[test]
     fn missing_quarantine_dir_is_created_private() {
         use std::os::unix::fs::PermissionsExt;
-        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
         let base = std::env::temp_dir().join(format!("palisade-qd-{}", crate::db::new_id()));
         let dir = base.join("data/quarantine");
         assert!(prepare_dir(None).is_none());
@@ -830,7 +830,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_copy_leaves_no_partial_file() {
-        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
         let base = std::env::temp_dir().join(format!("palisade-qp-{}", crate::db::new_id()));
         std::fs::create_dir_all(base.join("src")).expect("dir");
         // Reading a directory fails after the destination was created.
@@ -846,7 +846,7 @@ mod tests {
 
     #[tokio::test]
     async fn large_files_and_full_disks_are_refused_before_any_copy() {
-        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
         let base = std::env::temp_dir().join(format!("palisade-qs-{}", crate::db::new_id()));
         let root = base.join("root");
         let qdir = base.join("q");
@@ -887,7 +887,7 @@ mod tests {
 
     #[tokio::test]
     async fn restore_and_delete_stay_in_bounds() {
-        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
         let base = std::env::temp_dir().join(format!("palisade-q-{}", crate::db::new_id()));
         let root = base.join("root");
         let qdir = base.join("q");

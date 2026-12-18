@@ -1401,7 +1401,7 @@ mod tests {
     }
 
     fn temp(name: &str) -> std::path::PathBuf {
-        // nosemgrep: rust.lang.security.temp-dir -- test-only scratch folder with a random name
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
         std::env::temp_dir().join(format!("palisade-cfg-{name}-{}", crate::db::new_id()))
     }
 
