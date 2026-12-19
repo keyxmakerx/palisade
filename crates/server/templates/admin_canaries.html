@@ -2,7 +2,7 @@
 {% block title %}{{ nav.t("Canaries · Palisade") }}{% endblock %}
 {% block content %}
 <div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Canary files") }}</h1>
-<p class="page-sub">{{ nav.t("Decoys nobody should touch. Opening, changing or deleting one raises an alert at once. Put them next to what they guard (a share, a home folder, a backup target) but outside scanned folders, because scans open every file.") }}</p></div></div>
+<p class="page-sub">{{ nav.t("Decoys nobody should touch. Opening, changing or deleting one raises an alert at once. Put them next to what they guard (a share, a home folder, a backup target) but outside scanned folders, because scans open every file.") }} <a href="/admin/bait-kits">{{ nav.t("Plant a bait kit") }}</a></p></div></div>
 <details class="card add-panel mt-3" id="add-canary"{% if rows.is_empty() || nav.error.is_some() %} open{% endif %}>
 <summary class="card-head"><h2 class="card-title"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Add a canary") }}</h2>{% if rows.is_empty() %}<span class="card-sub">{{ server }} {{ nav.t("and every agent can have up to 50.") }}</span>{% endif %}<i class="fas fa-chevron-down add-panel-chevron" aria-hidden="true"></i></summary>
 <div class="card-body">

@@ -463,16 +463,28 @@ async fn poll(
         .iter()
         .take(crate::db::canaries::MAX_PER_HOST * 2)
     {
+        let path = clip(&cs.path, 1024);
         let _ = st
             .db
-            .set_canary_armed(Some(c.agent.id), &clip(&cs.path, 1024), cs.armed)
+            .set_canary_armed(Some(c.agent.id), &path, cs.armed)
             .await;
+        if cs.armed {
+            // A kit file in place: its contents need not be kept any longer.
+            let _ = st.db.clear_bait(Some(c.agent.id), &path).await;
+        }
     }
+    let bait = req.bait;
     let specs = |l: Vec<crate::db::canaries::Canary>| {
         l.into_iter()
-            .map(|c| crate::canary::Spec {
-                path: c.path,
-                create: c.create_file,
+            .map(|c| {
+                let kit = c.kit_id.is_some();
+                let mut s = crate::canary::spec(c, |b, ctx| st.sealer.open(b, ctx).ok());
+                if kit && !bait {
+                    // An older agent would write its stock decoy instead; it only watches.
+                    s.create = false;
+                    s.body = None;
+                }
+                s
             })
             .collect::<Vec<_>>()
     };

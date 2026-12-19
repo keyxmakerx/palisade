@@ -143,6 +143,7 @@ pub async fn plant(st: &AppState, svc: &DecoyService, by: &str) -> Result<usize,
                     lookup: &lookup,
                     hint: &hint,
                     by,
+                    kit_id: None,
                 },
                 &svc.id,
             )

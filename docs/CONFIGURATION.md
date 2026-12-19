@@ -93,6 +93,8 @@ Real-time watching sees writes made on the same machine (bind mounts included, N
 
 Canary files: add them per host on the **Canaries** page (this server and each agent, up to 50 each), or list them in `CANARY_FILES`. Put a tempting decoy (say `/srv/share/finance/passwords.csv`) somewhere nothing legitimate reads; the page can write the decoy for you if the folder is writable from the container, and it never overwrites or deletes a file. Keep canaries outside scanned folders (the page refuses those), since a scan opening one would trip it. Each row shows whether the host could arm it and when it was last touched. Alerts repeat at most once a minute per file, and a deleted canary is watched again once it is back.
 
+Bait kits (**Traps > Bait kits**) plant a whole folder of canaries at once: an app's `.env` with an API token, a compose override with an agent token, security review notes and a database dump with a sign-in and an export link. Every secret in them is a fresh honeytoken for that host (see the **Decoys** page), so reading a file trips its canary and using what it holds trips the honeytoken. Pick an empty or new folder outside scanned folders and backup or indexing jobs; the kit never overwrites a file. On an agent the folder must be inside `CANARY_DIRS`.
+
 To have alerts name who touched a canary, add the auditd rule the page shows (`-w <file> -p rwxa -k palisade_canary`) on the host and mount `/var/log/audit` read-only into the container; the alert then reads, for example, "opened by /usr/bin/cat (uid 1000, login uid 1000, pid 4242)".
 
 ## Web, sessions and TLS

@@ -7,6 +7,7 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 ### Added
 
 - Honeytokens (Traps > Decoys): fake API tokens, agent tokens, sign-ins and links minted per host and checked in Palisade's own auth path. A use is answered like any wrong credential, then alerted (severity 5, Timeline, audit `HONEYTOKEN_TRIPPED`). Each use has a passkey "Ban 4h" that bans through CrowdSec when writable, otherwise through the new `palisade-firewall-ban` unit and its own `inet palisade_ban` nftables set (run `host-setup` again). Migration 0016. See docs/decisions/0001-honeytokens.md.
+- Bait kits (Traps > Bait kits): plant a folder of ordinary-looking files on a host (an app's `.env`, a compose override, security review notes, a database dump) whose secrets are fresh honeytokens. Each file is a canary, so reading it alerts, and using what it holds raises a honeytoken alert naming the host. Names and contents differ on every kit; files are dated back weeks or months and never overwrite an existing file. Contents are sealed with `secret.key` until the host reports the file in place, then dropped. Agents write kit files only inside `CANARY_DIRS`; agents older than this release only watch the paths. Retiring a kit stops the watch and revokes its tokens. Migration 0017.
 - Pin pages to the top of the menu with the pin button in the top bar (up to 6 per user). Migration 0018.
 
 ### Changed

@@ -4,6 +4,7 @@ pub mod admin;
 pub mod agents;
 pub mod approvals;
 pub mod apps;
+pub mod baitkits;
 pub mod canaries;
 pub mod charts;
 pub mod clamdconf;
@@ -92,6 +93,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(detections::routes())
         .merge(canaries::routes())
         .merge(decoys::routes())
+        .merge(baitkits::routes())
         .merge(decoyd::routes())
         .merge(coverage::routes())
         .merge(integrity::routes())

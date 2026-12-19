@@ -170,3 +170,39 @@ async fn token_creators_are_backfilled_by_id() {
     db.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 0018 reached main (and :edge images) before 0017, so a database that already
+/// ran 0018 must still pick up 0017 when it arrives.
+#[tokio::test]
+async fn a_later_migration_already_applied_does_not_block_0017() {
+    let dir = std::env::temp_dir().join(format!("palisade-0017-{}", new_id()));
+    let before = dir.join("m");
+    std::fs::create_dir_all(&before).expect("dir");
+    for e in std::fs::read_dir(root().join("migrations/sqlite")).expect("dir") {
+        let name = e.expect("entry").file_name().to_string_lossy().into_owned();
+        if !name.starts_with("0017_") {
+            std::fs::copy(
+                root().join("migrations/sqlite").join(&name),
+                before.join(&name),
+            )
+            .expect("copy");
+        }
+    }
+    let url = format!("sqlite://{}?mode=rwc", dir.join("edge.db").display());
+    let old = Db::connect(&url, 1).await.expect("connect");
+    sqlx::migrate::Migrator::new(before.as_path())
+        .await
+        .expect("migrator")
+        .run(old.pool())
+        .await
+        .expect("all but 0017");
+    old.close().await;
+    let db = Db::open(&url, 1).await.expect("upgrade");
+    let kit = db
+        .add_bait_kit(None, "/srv/app", "admin")
+        .await
+        .expect("0017 applied");
+    assert!(db.bait_kit(&kit).await.expect("q").is_some());
+    db.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
