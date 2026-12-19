@@ -1216,7 +1216,7 @@ fn fresh_proof(st: &AppState, p: &Principal) -> Result<(), Response> {
         _ => Err(err(
             StatusCode::FORBIDDEN,
             "confirmation_required",
-            "Confirm it's you first (Admin > API tokens), then try again within a few minutes.",
+            "Confirm it's you first (Users > API tokens), then try again within a few minutes.",
         )),
     }
 }

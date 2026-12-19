@@ -17,7 +17,7 @@ server and credentials as described in `cli/README.md`. A scoped API token is
 recommended for agents; Basic authentication is also supported.
 
 **Connecting an AI assistant:** issue a token with **Issue read-only / assistant
-token** under Admin > API tokens. It has only `jobs:read`, `health:read`,
+token** under Users > API tokens. It has only `jobs:read`, `health:read`,
 `endpoints:read` and `audit:read`, so the assistant can read job results,
 health, endpoints and the audit log, while `clamav_scan_*`, `clamav_cancel_job`
 and every write are refused: no scan, upload, quarantine or ban. Give it an

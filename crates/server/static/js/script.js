@@ -656,7 +656,7 @@
     window.addEventListener("pageshow", function (ev) { if (ev.persisted) close(false); });
   }
 
-  // ---- command palette: Ctrl/⌘+K or [data-palette-open]; pages come from the sidebar ----
+  // ---- command palette: Ctrl/⌘+K or [data-palette-open]; pages come from [data-palette-pages] ----
   var isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || "");
   function fold(s) {
     s = (s || "").toLowerCase();
@@ -684,18 +684,21 @@
   function paletteEntries() {
     var out = [];
     var seen = {};
-    $$("#app-sidebar a.nav-item[href], .user-menu a.menu-item[href]").forEach(function (a) {
+    // Every page the user may open (the sidebar shows only one per section), then the user menu.
+    $$("[data-palette-pages] a[href], .user-menu a.menu-item[href]").forEach(function (a) {
       var href = a.getAttribute("href");
       if (!href || seen[href]) return;
       seen[href] = true;
-      var label = a.querySelector(".nav-label");
-      var nav = a.closest("nav[aria-label]");
-      var icon = a.querySelector("i.fas, i.far, i.fab");
+      var icon = a.getAttribute("data-icon");
+      if (!icon) {
+        var i = a.querySelector("i.fas, i.far, i.fab");
+        icon = i ? Array.prototype.filter.call(i.classList, function (c) { return /^fa[srb]?$|^fa-/.test(c); }).join(" ") : "";
+      }
       out.push({
-        label: (label ? label.textContent : a.textContent).trim(),
-        group: nav ? nav.getAttribute("aria-label") : "",
+        label: a.textContent.trim(),
+        group: a.getAttribute("data-group") || "",
         href: href,
-        icon: icon ? Array.prototype.filter.call(icon.classList, function (c) { return /^fa[srb]?$|^fa-/.test(c) && c !== "nav-icon"; }).join(" ") : "",
+        icon: icon,
         current: a.getAttribute("aria-current") === "page"
       });
     });
@@ -840,6 +843,9 @@
       }
     });
   }
+
+  // ---- pin button: come back to this exact page (with its query) after pinning ----
+  $$("[data-pin-back]").forEach(function (inp) { inp.value = location.pathname + location.search; });
 
   // ---- keyboard: "/" focuses the page's search field, Esc closes popovers ----
   function typing(t) {

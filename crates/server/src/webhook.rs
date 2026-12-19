@@ -869,7 +869,7 @@ impl Filter {
 pub enum Source {
     /// WEBHOOK_URL or WEBHOOK_URL_FILE: read-only in the UI.
     Env,
-    /// Added in Admin > Integrations, stored sealed.
+    /// Added in Settings > Integrations, stored sealed.
     Ui,
 }
 

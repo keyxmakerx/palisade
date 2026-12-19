@@ -226,7 +226,7 @@ fn relay_blocked_text(code: &str) -> &'static str {
     if code == crate::scan::RELAY_PLAINTEXT {
         "This host has no clamd of its own and its link to this server is not HTTPS, so its files are not sent and its scans are refused: serve HTTPS (TLS_SELF_SIGNED=true) or have the proxy report it (TRUSTED_PROXIES)."
     } else {
-        "This host has no clamd of its own and relay is off for it, so its scans are refused: allow relay for it in Admin > Agents."
+        "This host has no clamd of its own and relay is off for it, so its scans are refused: allow relay for it in Hosts > Agents."
     }
 }
 
@@ -958,7 +958,7 @@ fn app_checks(i: &Inputs, now: i64, out: &mut Vec<Check>) {
                     "app",
                     &a.name,
                     Level::Warn,
-                    "Never sent a request since it was added: check its clamd host and port, and its address in Admin > Apps.",
+                    "Never sent a request since it was added: check its clamd host and port, and its address in Scanners > Apps.",
                 )
                 .since(Some(a.created_at))
                 .fix(format!("/admin/apps/{}", a.id)),

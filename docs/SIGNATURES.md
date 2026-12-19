@@ -1,6 +1,6 @@
 # Extra signatures
 
-clamd can load more signatures than the official ones: free sets such as Sanesecurity and URLhaus, or your own `.ndb` and YARA rules. Palisade manages these sets for you in **Admin > Extra signatures**:
+clamd can load more signatures than the official ones: free sets such as Sanesecurity and URLhaus, or your own `.ndb` and YARA rules. Palisade manages these sets for you in **Scanners > Extra signatures**:
 
 - It downloads or takes an uploaded file, checks it, and installs it into clamd's database folder.
 - It makes clamd reload, proves that clamd loaded it, and puts the last good set back if clamd did not.
@@ -32,7 +32,7 @@ clamd reads one folder, `/var/lib/clamav` in the official image. Palisade needs 
          - clamav-db:/clamav-db  # the same volume clamd reads
    ```
 
-3. `docker compose up -d`. Then open **Admin > Extra signatures**. The **Hosts** table says when this server's clamd has loaded the sets.
+3. `docker compose up -d`. Then open **Scanners > Extra signatures**. The **Hosts** table says when this server's clamd has loaded the sets.
 
 Palisade only ever writes, replaces or removes files named `palisade-*` in that folder. It never touches the official `.cvd`/`.cld` files or anything freshclam writes.
 
@@ -83,7 +83,7 @@ If clamd's `OfficialDatabaseOnly` is `yes`, it loads no extra set, so every chan
 
 Operators and admins can mark a detection as a **False positive** in **Detections**. Nothing happens to the file; the mark only counts. **Not a false positive** takes the mark back. Each change is audited.
 
-**Admin > Extra signatures** shows, for each set and each rule from an extra set: hits, false positives, the false-positive rate and the last hit. Extra-set detections are the ones clamd names `<rule>.UNOFFICIAL` or `YARA.<rule>`.
+**Scanners > Extra signatures** shows, for each set and each rule from an extra set: hits, false positives, the false-positive rate and the last hit. Extra-set detections are the ones clamd names `<rule>.UNOFFICIAL` or `YARA.<rule>`.
 
 **Disable this rule** switches one rule off without editing the set. Palisade leaves that rule out of the copy it writes into clamd's folder; the kept set stays as downloaded, so the next update keeps the rule off. **Switch on again** puts it back. Only rules that are in one of your extra sets can be switched off here, and only in those sets: an official signature with the same name keeps working. A YARA rule that other rules use cannot be switched off alone. A set with every rule off is left out. Palisade writes no `.ign2` (older versions did; it is removed on start).
 

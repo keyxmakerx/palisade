@@ -83,18 +83,18 @@ fn build(cfg: Config) -> anyhow::Result<Agent> {
         && let Err(e) = std::fs::read_to_string(f)
     {
         anyhow::bail!(
-            "cannot read AGENT_TOKEN_FILE {}: {e}; create it as Admin > Agents shows and run chown 10001:10001 on it",
+            "cannot read AGENT_TOKEN_FILE {}: {e}; create it as Hosts > Agents shows and run chown 10001:10001 on it",
             f.display()
         );
     }
     let Some(token) = cfg.agent_token() else {
         anyhow::bail!(
-            "set AGENT_TOKEN_FILE to a file holding the token shown when the agent was added (Admin > Agents); the file is empty or unset"
+            "set AGENT_TOKEN_FILE to a file holding the token shown when the agent was added (Hosts > Agents); the file is empty or unset"
         );
     };
     if !token.starts_with(crate::db::agents::SECRET_PREFIX) {
         anyhow::bail!(
-            "the agent token does not start with {}: copy the whole token from Admin > Agents (New token makes another)",
+            "the agent token does not start with {}: copy the whole token from Hosts > Agents (New token makes another)",
             crate::db::agents::SECRET_PREFIX
         );
     }
@@ -133,7 +133,7 @@ fn build(cfg: Config) -> anyhow::Result<Agent> {
         if !cfg.agent_allow_plaintext {
             anyhow::bail!(
                 "AGENT_SERVER_URL is plain http://, which would send the token and results unencrypted, so the agent refuses it. \
-                 Best: set TLS_SELF_SIGNED=true on the server, then use https:// with AGENT_SERVER_FINGERPRINT from Admin > Agents. \
+                 Best: set TLS_SELF_SIGNED=true on the server, then use https:// with AGENT_SERVER_FINGERPRINT from Hosts > Agents. \
                  Only if the link is already a private VPN or mesh (WireGuard, Tailscale): set AGENT_ALLOW_PLAINTEXT=true on this host"
             );
         }
@@ -531,14 +531,14 @@ fn explain(detail: &str, timeout: bool, base: &Url) -> String {
     };
     let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
     if has(&["agent_server_fingerprint"]) {
-        "server certificate changed or wrong AGENT_SERVER_FINGERPRINT; copy it from Admin > Agents"
+        "server certificate changed or wrong AGENT_SERVER_FINGERPRINT; copy it from Hosts > Agents"
             .into()
     } else if has(&["notvalidforname"]) {
         format!(
             "the server's certificate is not for {host}: use the name on the certificate in AGENT_SERVER_URL, or pin it with AGENT_SERVER_FINGERPRINT"
         )
     } else if has(&["certificate", "unknownissuer"]) {
-        "the server's certificate is not trusted: set AGENT_SERVER_FINGERPRINT from Admin > Agents (self-signed), or AGENT_CA_FILE (private CA)".into()
+        "the server's certificate is not trusted: set AGENT_SERVER_FINGERPRINT from Hosts > Agents (self-signed), or AGENT_CA_FILE (private CA)".into()
     } else if has(&[
         "invalidcontenttype",
         "corrupt message",
@@ -590,11 +590,11 @@ fn explain(detail: &str, timeout: bool, base: &Url) -> String {
 fn refused_hint(s: reqwest::StatusCode) -> &'static str {
     match s.as_u16() {
         401 => {
-            "token revoked or wrong file: the server does not know this token (it was replaced with New token, or the agent was removed). Check AGENT_TOKEN_FILE, or copy a new token from Admin > Agents"
+            "token revoked or wrong file: the server does not know this token (it was replaced with New token, or the agent was removed). Check AGENT_TOKEN_FILE, or copy a new token from Hosts > Agents"
         }
-        403 => "this agent is disabled in Admin > Agents; enable it there",
+        403 => "this agent is disabled in Hosts > Agents; enable it there",
         426 => {
-            "agent and server speak different protocol versions; update the older one (Admin > Agents says which)"
+            "agent and server speak different protocol versions; update the older one (Hosts > Agents says which)"
         }
         _ => "refused",
     }
@@ -606,7 +606,7 @@ fn status_hint(s: reqwest::StatusCode, base: &Url) -> String {
         404 | 405 => format!(
             "no Palisade agent API at {base}: check AGENT_SERVER_URL; a reverse proxy must pass /agent/ through"
         ),
-        421 => "the server refused the host name; use the address from Admin > Agents".into(),
+        421 => "the server refused the host name; use the address from Hosts > Agents".into(),
         502..=504 => format!(
             "a proxy in front of the server answered HTTP {}: the server may be down",
             s.as_u16()
@@ -714,7 +714,7 @@ pub fn parse_code(raw: &str) -> Result<(String, Option<String>), EnrollError> {
     let raw = raw.trim();
     let bad = || {
         EnrollError::Refused(format!(
-            "that is not a whole enrollment code: it starts with {CODE_PREFIX}; copy it again from Admin > Agents"
+            "that is not a whole enrollment code: it starts with {CODE_PREFIX}; copy it again from Hosts > Agents"
         ))
     };
     let (secret, fp) = match raw.split_once('.') {
@@ -858,7 +858,7 @@ pub async fn enroll(plan: &EnrollPlan) -> Result<Enrolled, EnrollError> {
             })
         }
         401 => Err(EnrollError::Refused(
-            "the server refused the enrollment code: it is wrong, expired, used up or revoked. Make a new one in Admin > Agents".into(),
+            "the server refused the enrollment code: it is wrong, expired, used up or revoked. Make a new one in Hosts > Agents".into(),
         )),
         409 => {
             let body: serde_json::Value = r.json().await.unwrap_or_default();
@@ -2175,7 +2175,7 @@ mod tests {
         let e = |d: &str| explain(d, false, &base);
         assert!(
             e("error sending request: client error (Connect): unexpected error: server certificate does not match AGENT_SERVER_FINGERPRINT")
-                .contains("copy it from Admin > Agents")
+                .contains("copy it from Hosts > Agents")
         );
         assert!(e("invalid peer certificate: UnknownIssuer").contains("AGENT_CA_FILE"));
         assert!(

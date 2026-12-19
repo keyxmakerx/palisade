@@ -28,7 +28,7 @@ A small, self-hosted web console and API for [ClamAV](https://www.clamav.net/). 
 |---|---|
 | ![A finished path scan with two detections and quarantine buttons](docs/images/job.png) | ![The Detections page, filtered across hosts](docs/images/detections.png) |
 | **Job detail**: every detection with its signature, plus scan again or quarantine | **Detections**: every infected file on every host, searchable and exportable |
-| ![Admin > Agents listing online and offline agents](docs/images/agents.png) | ![The Timeline merging detections from the server and an agent](docs/images/timeline.png) |
+| ![Hosts > Agents listing online and offline agents](docs/images/agents.png) | ![The Timeline merging detections from the server and an agent](docs/images/timeline.png) |
 | **Agents**: status, versions and setup for each remote host | **Timeline**: detections, canary hits and sensor alerts from every host in one list |
 
 ## Quick start
@@ -43,7 +43,7 @@ That is all the setup [docker-compose.yml](docker-compose.yml) needs. It runs Pa
 2. Copy the first `admin` password to a file you own. It is never printed:
    `docker compose cp palisade:/app/data/bootstrap-admin-password ./admin-password`
 3. Sign in as `admin` and choose a new password. Palisade removes its copy shortly after; delete `./admin-password` too.
-4. Open **Admin > Setup**. It shows what works, what is missing, and how to turn it on.
+4. Open **Settings > Setup**. It shows what works, what is missing, and how to turn it on.
 
 To choose the first password yourself, put it in a file and set `BOOTSTRAP_ADMIN_PASSWORD_FILE` to it (for example as a Docker secret) before the first start.
 
@@ -68,7 +68,7 @@ For the full set, run `docker compose -f docker-compose.full.yml up -d`, or save
 
 ### Turning on more features
 
-These match the items on **Admin > Setup**. Each one is an environment variable on the `palisade` service; restart with `docker compose up -d` after a change.
+These match the items on **Settings > Setup**. Each one is an environment variable on the `palisade` service; restart with `docker compose up -d` after a change.
 
 - **Folders to scan**: mount them read-only and list them in `SCAN_ROOTS`, e.g. `- /srv/media:/srv/media:ro` and `SCAN_ROOTS: /scan,/srv/media`. Mount them into the clamav container at the same path too.
 - **HTTPS**: `TLS_SELF_SIGNED: "true"`, plus `TLS_SELF_SIGNED_NAMES` with the names you browse to. Or use a [reverse proxy](docs/REVERSE_PROXY.md) and set `PUBLIC_URL`.
@@ -104,11 +104,11 @@ Quarantined files are not in the backup; copy the volume while stopped to keep t
 
 ## Agents
 
-The quickest way: **Admin > Agents > Set up a host**. Tick what the host should run (ClamAV, AIDE, rkhunter, auditd, Falco, CrowdSec, the firewall page, canary folders) and Palisade makes one script that installs it, enrolls the host with a one-use code and starts the agent. Run it with the one-time `curl … | sudo bash` command the page shows, which pins this server's key, or download it. The script prints no secret. Hosts need Docker on x86_64 or aarch64, and apt, dnf or yum for the extras.
+The quickest way: **Hosts > Agents > Set up a host**. Tick what the host should run (ClamAV, AIDE, rkhunter, auditd, Falco, CrowdSec, the firewall page, canary folders) and Palisade makes one script that installs it, enrolls the host with a one-use code and starts the agent. Run it with the one-time `curl … | sudo bash` command the page shows, which pins this server's key, or download it. The script prints no secret. Hosts need Docker on x86_64 or aarch64, and apt, dnf or yum for the extras.
 
 By hand:
 
-1. Turn on HTTPS on the server (`TLS_SELF_SIGNED=true` is enough), then make an enrollment code under **Admin > Agents** (or add an agent there and copy its token). The page shows it once, with ready commands.
+1. Turn on HTTPS on the server (`TLS_SELF_SIGNED=true` is enough), then make an enrollment code under **Hosts > Agents** (or add an agent there and copy its token). The page shows it once, with ready commands.
 2. On the other host, save the code in a file and either start the compose file the page gives (it brings its own clamd), or run `sudo palisade agent install --server https://SERVER:8080 --code-file enroll-code --roots /data` on a host without Docker (systemd, OpenRC or any supervisor), with the static `palisade-$(uname -m)` binary from the [latest release](https://github.com/keyxmakerx/palisade/releases/latest) (`get-palisade.sh` from the release downloads and checks it; see [Verifying releases](docs/VERIFY.md)). The agent swaps the code for its own token and logs `agent.connected` once it reaches the server.
 3. Choose the agent under **Run on** when you scan a path or add a schedule.
 

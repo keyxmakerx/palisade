@@ -440,7 +440,7 @@ async fn retention_prunes_old_rows() {
     assert_eq!(e.st.db.app_scans(a.id, 10).await.expect("rows").len(), 1);
 }
 
-// ---- Admin > Apps ----
+// ---- Scanners > Apps ----
 
 async fn admin(st: &AppState) -> (String, String) {
     let h = palisade::auth::password::hash(PW).expect("hash");

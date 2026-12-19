@@ -2,7 +2,7 @@
 //! file over its authenticated HTTPS link, and the server streams it straight
 //! into its clamd INSTREAM. Contents stay in memory, in small chunks: never on
 //! disk, never in a log. Both sides opt in: the host with `AGENT_RELAY=true`, an
-//! admin per agent in Admin > Agents. clamd's port is never exposed for this.
+//! admin per agent in Hosts > Agents. clamd's port is never exposed for this.
 
 use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;

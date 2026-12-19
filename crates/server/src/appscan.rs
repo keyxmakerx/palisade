@@ -7,7 +7,7 @@
 //! signature and duration.
 //!
 //! The clamd protocol has no authentication, so apps are told apart by the
-//! address they connect from: each app lists its networks in Admin > Apps.
+//! address they connect from: each app lists its networks in Scanners > Apps.
 //! A connection from anywhere else is closed without a word (fail closed).
 //! Path scans (SCAN, CONTSCAN, MULTISCAN, ...) are refused: they would let an
 //! app read any file clamd can see. The listener is off unless
@@ -523,7 +523,7 @@ pub async fn bind(cfg: &crate::config::Config) -> anyhow::Result<Option<TcpListe
 pub fn spawn_on(st: Arc<AppState>, listener: TcpListener) {
     if let Ok(a) = listener.local_addr() {
         let _ = st.apps.bound.set(a);
-        tracing::info!(event = "appscan.listening", listen = %a, "shared clamd for apps is listening; only apps listed in Admin > Apps are served");
+        tracing::info!(event = "appscan.listening", listen = %a, "shared clamd for apps is listening; only apps listed in Scanners > Apps are served");
     }
     let refresher = st.clone();
     tokio::spawn(async move {
@@ -640,7 +640,7 @@ async fn handle(st: Arc<AppState>, sock: TcpStream, peer: SocketAddr) {
         Source::Unknown => {
             st.apps.refuse("unknown_source");
             if st.apps.note(ip) {
-                tracing::warn!(event = "appscan.refused", ip = %ip, reason = "unknown_source", "connection from an address no app lists; closed (add the app in Admin > Apps)");
+                tracing::warn!(event = "appscan.refused", ip = %ip, reason = "unknown_source", "connection from an address no app lists; closed (add the app in Scanners > Apps)");
             }
             return;
         }

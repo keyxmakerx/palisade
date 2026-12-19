@@ -709,7 +709,7 @@ impl Pending {
 }
 
 const HEAD: &str = r#"#!/usr/bin/env bash
-# Palisade host installer: sets up what was ticked in Admin > Agents > Set up a host, then starts the agent.
+# Palisade host installer: sets up what was ticked in Hosts > Agents > Set up a host, then starts the agent.
 # Safe to run again; it rewrites the agent's files and leaves other settings alone.
 "#;
 
@@ -756,7 +756,7 @@ trap 'rm -rf "$TMP"' EXIT
 "#;
 
 /// Without a code, the host must already hold its agent state.
-const KEEP_CHECK: &str = r#"[ -s "$DIR/state/agent_token" ] || die "$AGENT has no agent state in $DIR/state on this host. Use Re-enroll code on its row in Admin > Agents, or remove it there and set the host up again. Nothing was changed"
+const KEEP_CHECK: &str = r#"[ -s "$DIR/state/agent_token" ] || die "$AGENT has no agent state in $DIR/state on this host. Use Re-enroll code on its row in Hosts > Agents, or remove it there and set the host up again. Nothing was changed"
 "#;
 
 /// A new enrollment would be ignored by an agent that still holds an old token.
@@ -939,8 +939,8 @@ fi
 /// Closing lines, shared by every script.
 const FINISH: &str = r#"finish() {
   printf '\n'
-  if [ "$WARNINGS" -eq 0 ]; then echo "Done. $AGENT shows under Admin > Agents."
-  else echo "Done with $WARNINGS warning(s) above. $AGENT shows under Admin > Agents."
+  if [ "$WARNINGS" -eq 0 ]; then echo "Done. $AGENT shows under Hosts > Agents."
+  else echo "Done with $WARNINGS warning(s) above. $AGENT shows under Hosts > Agents."
   fi
   if [ -n "$SELF" ] && [ -f "$SELF" ]; then echo "Delete this script now: $SELF held a one-use enrollment code."; fi
 }

@@ -344,7 +344,7 @@ pub const GUIDES: &[Guide] = &[
         ],
         steps: &[
             (
-                "Or skip the file: add the destination in Admin > Integrations (stored encrypted, applies at once).",
+                "Or skip the file: add the destination in Settings > Integrations (stored encrypted, applies at once).",
                 "",
             ),
             (
@@ -1804,7 +1804,10 @@ async fn dismiss(
         &s,
         to,
         None,
-        Some("Hidden until something new needs attention. Setup under Administration still lists everything.".into()),
+        Some(
+            "Hidden until something new needs attention. Settings > Setup still lists everything."
+                .into(),
+        ),
     )
 }
 

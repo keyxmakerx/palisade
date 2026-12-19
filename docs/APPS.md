@@ -5,7 +5,7 @@ Many self-hosted apps can ask a clamd to check files: Nextcloud on upload, mailc
 - The app talks to Palisade on port 3310, exactly as it would talk to clamd.
 - Palisade passes each file on to its clamd in small pieces and gives the app clamd's answer, in clamd's own format.
 - Palisade keeps one row per scan: which app, when, size, verdict, signature and how long it took. It never keeps the file.
-- **Admin > Apps** shows each app with when it was last seen, its scans in the last 24 hours and 7 days, its detections and its last verdict. An app silent for more than `APP_CLAMD_SILENT_DAYS` (default 7) is flagged there and on the dashboard.
+- **Scanners > Apps** shows each app with when it was last seen, its scans in the last 24 hours and 7 days, its detections and its last verdict. An app silent for more than `APP_CLAMD_SILENT_DAYS` (default 7) is flagged there and on the dashboard.
 - A detection from an app shows under **Detections** as `app:<name>` (type `APP`), goes to your alert destinations, and counts in Prometheus.
 
 It works with the clamd in Palisade's compose files, with a clamd you already run (`APP_CLAMD_ENDPOINT` names the endpoint), and on every CPU Palisade runs on.
@@ -49,7 +49,7 @@ More in [Security](SECURITY.md#shared-clamd-for-apps).
        networks:
          default:
          palisade-apps:
-           ipv4_address: 172.30.10.11  # list this in Admin > Apps
+           ipv4_address: 172.30.10.11  # list this in Scanners > Apps
    networks:
      palisade-apps:
        external: true
@@ -57,7 +57,7 @@ More in [Security](SECURITY.md#shared-clamd-for-apps).
 
    An app already running elsewhere: `docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' <container>` shows its addresses.
 
-4. In **Admin > Apps**, confirm it's you, then add the app with its address (`172.30.10.11`). A whole network (`172.30.10.0/24`) works too, but then every container on it counts as that app. Networks wider than an IPv4 /8 or IPv6 /32 are refused, and two apps cannot list the same network.
+4. In **Scanners > Apps**, confirm it's you, then add the app with its address (`172.30.10.11`). A whole network (`172.30.10.0/24`) works too, but then every container on it counts as that app. Networks wider than an IPv4 /8 or IPv6 /32 are refused, and two apps cannot list the same network.
 
 5. Point the app at host `palisade`, port `3310` (below), then run the **EICAR test** from its row.
 
@@ -92,7 +92,7 @@ Test: upload the EICAR file in the Files app. Nextcloud refuses it, and the app'
 mailcow runs its own clamd (`clamd-mailcow`), which rspamd asks for every mail. To use Palisade instead:
 
 1. Connect Palisade to mailcow's network: `docker network connect mailcowdockerized_mailcow-network palisade` (or add it as an external network in Palisade's compose). The network's range is `IPV4_NETWORK` in `mailcow.conf` (default `172.22.1.0/24`).
-2. In Admin > Apps, add `mailcow` with the rspamd container's address (`docker inspect` as above), or mailcow's whole range.
+2. In Scanners > Apps, add `mailcow` with the rspamd container's address (`docker inspect` as above), or mailcow's whole range.
 3. Point rspamd's antivirus check at Palisade in `data/conf/rspamd/override.d/antivirus.conf`, copying the `clamav { ... }` block from `data/conf/rspamd/local.d/antivirus.conf` and changing one line:
 
    ```
@@ -128,7 +128,7 @@ print(answer)
 sys.exit(0 if answer == "stream: OK" else 1)
 ```
 
-Mount it into the Paperless container and set `PAPERLESS_PRE_CONSUME_SCRIPT=/usr/src/paperless/scripts/scan-document.py`. Add Paperless's address in Admin > Apps. Test: drop the EICAR file into the consume folder; Paperless refuses it.
+Mount it into the Paperless container and set `PAPERLESS_PRE_CONSUME_SCRIPT=/usr/src/paperless/scripts/scan-document.py`. Add Paperless's address in Scanners > Apps. Test: drop the EICAR file into the consume folder; Paperless refuses it.
 
 ## Other apps
 

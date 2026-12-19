@@ -199,7 +199,7 @@ async fn both_sides_must_opt_in_and_the_link_must_be_https() {
     assert_eq!(j.error_code.as_deref(), Some("RELAY_NOT_ALLOWED"));
     // The scan form refuses up front, with what to do.
     let a = st.db.agent(agent.id).await.expect("q").expect("a");
-    assert!(palisade::agent::refuse(&a, "/data/x").is_some_and(|m| m.contains("Admin > Agents")));
+    assert!(palisade::agent::refuse(&a, "/data/x").is_some_and(|m| m.contains("Hosts > Agents")));
     assert_eq!(
         st.agents
             .relay

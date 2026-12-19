@@ -129,7 +129,7 @@ mod tests {
     }
 
     /// Every catalog is valid JSON, `en.json` lists every string the templates
-    /// translate, and every other catalog has exactly the English keys.
+    /// and the menu translate, and every other catalog has exactly the English keys.
     #[test]
     fn catalogs_cover_the_templates() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/templates");
@@ -141,6 +141,25 @@ mod tests {
                     used.insert(part.split("\")").next().expect("close").to_owned());
                 }
             }
+        }
+        // Menu labels live in web/menu.rs and are translated the same way.
+        let menu = include_str!("web/menu.rs");
+        for part in menu.split("label: \"").skip(1) {
+            used.insert(part.split('"').next().expect("close").to_owned());
+        }
+        let table = menu
+            .split("#[cfg(test)]")
+            .next()
+            .expect("menu")
+            .replace("[p(", "[ p(");
+        for part in table
+            .split(" p(")
+            .skip(1)
+            .filter(|p| p.trim_start().starts_with('"'))
+        {
+            // p("key", "/href", "Label", "icon", Role): the label is the third string.
+            let label = part.split('"').nth(5).expect("menu label");
+            used.insert(label.to_owned());
         }
         let keys = |raw: &str| -> std::collections::BTreeSet<String> {
             let m: HashMap<String, String> = serde_json::from_str(raw).expect("valid catalog");

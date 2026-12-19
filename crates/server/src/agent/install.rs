@@ -86,7 +86,7 @@ fn enrolled_lines(
 
 async fn enroll_cmd(cfg: &Config, a: &EnrollArgs) -> anyhow::Result<Vec<String>> {
     let Some(server) = a.server.clone().or_else(|| cfg.agent_server_url.clone()) else {
-        anyhow::bail!("give --server https://SERVER:8080 (the address from Admin > Agents)");
+        anyhow::bail!("give --server https://SERVER:8080 (the address from Hosts > Agents)");
     };
     let Some(code_file) = a
         .code_file
@@ -943,7 +943,7 @@ pub fn next_steps(plan: &Plan, prefix: &Path, enrolled: bool) -> Vec<String> {
     let mut out = Vec::new();
     if !enrolled {
         out.push(format!(
-            "Enroll first (code from Admin > Agents, saved in a file): sudo {} agent enroll --server {} --code-file ./enroll-code --token-file {ETC}/agent_token --fingerprint-file {ETC}/server_fingerprint",
+            "Enroll first (code from Hosts > Agents, saved in a file): sudo {} agent enroll --server {} --code-file ./enroll-code --token-file {ETC}/agent_token --fingerprint-file {ETC}/server_fingerprint",
             plan.bin, plan.server
         ));
     }
@@ -993,7 +993,7 @@ pub fn next_steps(plan: &Plan, prefix: &Path, enrolled: bool) -> Vec<String> {
     }
     if plan.relay {
         out.push(
-            "Relay mode: allow relay for this agent in Admin > Agents on the server; until then its scans are refused.".to_owned(),
+            "Relay mode: allow relay for this agent in Hosts > Agents on the server; until then its scans are refused.".to_owned(),
         );
         if !plan.read_all || plan.init == InitSystem::None {
             out.push(format!(

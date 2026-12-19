@@ -1,4 +1,4 @@
-//! Admin > Apps: the apps that use Palisade as their clamd (shared clamd for
+//! Scanners > Apps: the apps that use Palisade as their clamd (shared clamd for
 //! apps), who they are by source address, their caps, and what they sent.
 //! Adding, changing or removing an app needs a fresh "Confirm it's you":
 //! listing a network is what lets it use the scanner.

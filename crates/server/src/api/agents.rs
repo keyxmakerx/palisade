@@ -588,7 +588,7 @@ fn may_enroll(st: &AppState, p: &Principal) -> Result<(), Response> {
         return Err(err(
             StatusCode::FORBIDDEN,
             "confirmation_required",
-            "Confirm it's you under Admin > Agents first; it lasts a few minutes.",
+            "Confirm it's you under Hosts > Agents first; it lasts a few minutes.",
         ));
     }
     Ok(())

@@ -761,7 +761,7 @@ pub fn health_observation(st: &AppState) -> crate::health::Observation {
         bad: v.map(|v| !v.ok),
         subject: "audit log".to_owned(),
         problem: format!(
-            "The audit log hash chain is broken{row}: {reason}. Rows were changed, removed or reordered outside Palisade; see Admin > Audit log."
+            "The audit log hash chain is broken{row}: {reason}. Rows were changed, removed or reordered outside Palisade; see Activity > Audit log."
         ),
         recovery: "The audit log hash chain verifies again.".to_owned(),
     }

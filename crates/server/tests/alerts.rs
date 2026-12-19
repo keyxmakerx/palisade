@@ -1,4 +1,4 @@
-//! Alert destinations managed in Admin > Integrations: sealed storage, step-up,
+//! Alert destinations managed in Settings > Integrations: sealed storage, step-up,
 //! environment precedence, live reload, address checks and "Send test".
 
 use std::sync::Arc;

@@ -6,7 +6,7 @@ An agent is the same `palisade` binary run with `agent` on another host, next to
 
 | Host | How |
 |---|---|
-| Any host with Docker | Make an enrollment code in **Admin > Agents** and use the compose file the page gives. It brings its own clamd. |
+| Any host with Docker | Make an enrollment code in **Hosts > Agents** and use the compose file the page gives. It brings its own clamd. |
 | A host without Docker (systemd, OpenRC, or none) | `sudo palisade agent install --server https://SERVER:8080 --code-file enroll-code --roots /data` |
 | Anything else | `palisade agent enroll` to get a token, then run `palisade agent` under any supervisor |
 
@@ -21,7 +21,7 @@ An agent is the same `palisade` binary run with `agent` on another host, next to
 
 32-bit ARM: the `armv7l` binary is built and started in CI, but the test suite runs on 64-bit only, so prefer a 64-bit OS where the board allows it. There is no 32-bit image (the official clamav image has none either). ARMv6 (`armv6l`: Raspberry Pi Zero and 1) is not supported. A Raspberry Pi with a 32-bit OS but a 64-bit kernel shows `aarch64` in `uname -m` and runs the `aarch64` binary. A clamd with the full signature set needs about 1.5 GB of memory, so on small boards point `--clamd` at a clamd on another host.
 
-You can still add an agent by hand in **Admin > Agents** and copy its token. Enrollment codes save that step and the hand-copied fingerprint.
+You can still add an agent by hand in **Hosts > Agents** and copy its token. Enrollment codes save that step and the hand-copied fingerprint.
 
 Turn on HTTPS on the server first: `TLS_SELF_SIGNED=true` is enough. Over plain HTTP the code and the token would travel unencrypted, so agents refuse it unless `AGENT_ALLOW_PLAINTEXT=true` is set on the agent host (only for a private VPN or mesh).
 
@@ -36,7 +36,7 @@ The agent checks the server's certificate against the fingerprint during the TLS
 
 Make a code in one of three ways:
 
-- **Admin > Agents > Enrollment codes.** Confirm it's you first (password, authenticator code or SSO sign-in). Pick how many hosts may use it (default 1, at most 100), how long it lasts (default 60 minutes, at most 24 hours), and optionally the agent name and `AGENT_ALLOW`. The page shows the code once, with the commands below.
+- **Hosts > Agents > Enrollment codes.** Confirm it's you first (password, authenticator code or SSO sign-in). Pick how many hosts may use it (default 1, at most 100), how long it lasts (default 60 minutes, at most 24 hours), and optionally the agent name and `AGENT_ALLOW`. The page shows the code once, with the commands below.
 - **The API.** `POST /api/v1/agent-enrollments` with `{"uses": 1, "ttl_minutes": 60, "name": "nas"}` answers `{"id", "code", "expires_at", "server_url"}`. It needs a token with the `agents:enroll` scope. `GET` lists codes by prefix, `DELETE /api/v1/agent-enrollments/{id}` revokes one.
 - **clamctl.** `clamctl agents enroll-code --out enroll-code` writes the code to a new file at mode 0600 and never prints it.
 
@@ -189,7 +189,7 @@ An agent with its own clamd can load the extra signature sets enabled on the ser
 A clamd needs 1 to 2 GiB of memory, too much for a Raspberry Pi or a 1 GB VM. Such a host can run the agent alone and send its files to the server's clamd instead.
 
 1. On the agent host, set `AGENT_RELAY=true` and leave out clamd: with Docker, uncomment `AGENT_RELAY` in the agent compose file and remove its `clamav` service and the agent's `depends_on: clamav`; without Docker, add `--relay` to `palisade agent install`. `AGENT_SERVER_URL` must be `https://`; the agent refuses relay over plain HTTP even with `AGENT_ALLOW_PLAINTEXT`.
-2. The host shows up in **Admin > Agents** with a **relay** label. Its scans are refused (`RELAY_NOT_ALLOWED`) until an admin confirms it is them and clicks **Allow relay** on that row. The server never turns relay on for a host by itself, and turns it off again when the host gets a new token, enrolls again, or stops saying it relays.
+2. The host shows up in **Hosts > Agents** with a **relay** label. Its scans are refused (`RELAY_NOT_ALLOWED`) until an admin confirms it is them and clicks **Allow relay** on that row. The server never turns relay on for a host by itself, and turns it off again when the host gets a new token, enrolls again, or stops saying it relays.
 
 How it works:
 
@@ -214,9 +214,9 @@ A host can refuse risky jobs unless a person approved them with a key the host i
 
 **When the server itself is the threat, use offline keys only.** A passkey signs an opaque hash in the browser, on a page the server serves: someone who runs code on the server can show you one set of jobs and have your passkey sign another. `palisade sign-job` reads the jobs on your own machine before it signs. It is off by default and set only on the agent host; the server cannot turn it on, off or widen it.
 
-1. Collect the approvers' public keys in one file. **Admin > Agents > Approver keys** shows a line for each admin's passkey. For an offline key, run `palisade sign-job --new-key --key approver.pem` on your own machine: it writes the private key (mode 0600) and prints its line. A key file from `openssl genpkey -algorithm ed25519` works too (`palisade sign-job --public --key FILE` prints its line).
+1. Collect the approvers' public keys in one file. **Hosts > Agents > Approver keys** shows a line for each admin's passkey. For an offline key, run `palisade sign-job --new-key --key approver.pem` on your own machine: it writes the private key (mode 0600) and prints its line. A key file from `openssl genpkey -algorithm ed25519` works too (`palisade sign-job --public --key FILE` prints its line).
 2. On the agent host, point `AGENT_TRUSTED_KEYS_FILE` at that file. With passkeys in it, also set `AGENT_APPROVAL_ORIGIN` to the address users open Palisade at. `AGENT_REQUIRE_SIGNED` picks the actions (default `timers,baseline,firewall,quarantine`; plain scans stay unsigned unless you add `scan`). Without Docker: `sudo palisade agent install ... --require-signed-jobs approvers --approval-origin https://palisade.example.com`.
-3. The agent logs `agent.signing` with its binding at start. Jobs of those kinds now wait on the server, queued, and **Admin > Agents** links to the agent's **Approvals** page.
+3. The agent logs `agent.signing` with its binding at start. Jobs of those kinds now wait on the server, queued, and **Hosts > Agents** links to the agent's **Approvals** page.
 
 On that page an admin approves every waiting job at once:
 
@@ -244,7 +244,7 @@ Any other distribution works with `--clamd tcp://127.0.0.1:3310` or the right `u
 
 ## Step by step on bare metal
 
-Each recipe assumes the binary is in `/usr/local/bin/palisade` ([Get the binary](#get-the-binary)), the code is saved in `enroll-code`, and `/data` is the folder to scan. Replace `SERVER` with the address from **Admin > Agents**.
+Each recipe assumes the binary is in `/usr/local/bin/palisade` ([Get the binary](#get-the-binary)), the code is saved in `enroll-code`, and `/data` is the folder to scan. Replace `SERVER` with the address from **Hosts > Agents**.
 
 **Debian, Ubuntu, Raspberry Pi OS (64-bit)** (systemd):
 
@@ -295,7 +295,7 @@ Each agent remembers a host id: a hash of `/etc/machine-id` on a normal host, or
 
 - Without `--force` the server answers that the host is already enrolled, and no use of the code is spent. Keep the token you have.
 - With `--force` the agent gets a new token and the old one stops working, but only if it sends the same host secret. The host id alone is not proof: local users can read `/etc/machine-id` and cloned machines share it. The server also refuses while the old agent is still connected (stop it first and wait two minutes) and for a disabled agent.
-- If the host lost its `host_secret`, or the agent enrolled with a version before host secrets, use **Re-enroll code** on the agent's row in **Admin > Agents** (it needs a fresh confirmation). That code works once, only for that agent, and records the host's new secret.
+- If the host lost its `host_secret`, or the agent enrolled with a version before host secrets, use **Re-enroll code** on the agent's row in **Hosts > Agents** (it needs a fresh confirmation). That code works once, only for that agent, and records the host's new secret.
 - If the answer to an enrollment was lost (a dropped connection), the agent may simply try again with the same code: while the new agent has not connected yet, the same host id and host secret get a fresh token and no other use is spent.
 
 ### Enrollment request
@@ -305,5 +305,5 @@ Each agent remembers a host id: a hash of `/etc/machine-id` on a normal host, or
 ## When an agent does not show up
 
 - The agent's own log says what is wrong and what to do (`docker compose logs palisade-agent`, `journalctl -u palisade-agent`).
-- **Admin > Agents** shows the last problem on the agent's row, and a **Refused connections** list for attempts no row can show: an unknown or replaced token, a certificate the agent refused (a stale `AGENT_SERVER_FINGERPRINT`), and wrong or used-up enrollment codes. The list lives in memory until the server restarts. Repeats of the same reason from one source are counted on one line, and one source (an address, or an IPv6 /64) keeps at most 3 lines.
+- **Hosts > Agents** shows the last problem on the agent's row, and a **Refused connections** list for attempts no row can show: an unknown or replaced token, a certificate the agent refused (a stale `AGENT_SERVER_FINGERPRINT`), and wrong or used-up enrollment codes. The list lives in memory until the server restarts. Repeats of the same reason from one source are counted on one line, and one source (an address, or an IPv6 /64) keeps at most 3 lines.
 - Enrollment attempts are limited to 10 a minute per address (an IPv6 /64 counts as one) and 60 overall; a host over the limit waits a minute.
