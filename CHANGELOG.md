@@ -16,6 +16,7 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 - Release builds: the CycloneDX SBOMs keep a serial number (derived from the commit, so still reproducible); without one the SBOM attestation step refused them and the v0.1.0 release stopped before publishing its files.
 - Opening a SQLite database read-only (`mode=ro`, as `audit verify` does) no longer fails on a file that is not in WAL mode, such as a backup copy.
+- Firewall plans: a source prefix such as `10.0.0.0/+8` or `fd00::/08` is written as `/8`, so the apply script no longer refuses the plan.
 
 ## [0.1.0] - 2026-12-19
 
