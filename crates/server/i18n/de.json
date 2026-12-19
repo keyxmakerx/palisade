@@ -1393,5 +1393,20 @@
   "Uses": "Verwendungen",
   "banned": "gesperrt",
   "retired": "stillgelegt",
-  "where you will put it, e.g. backup.env in /root": "wo du ihn ablegst, z. B. backup.env in /root"
+  "where you will put it, e.g. backup.env in /root": "wo du ihn ablegst, z. B. backup.env in /root",
+  "Bait kits · Palisade": "Köderpakete · Palisade",
+  "Bait kits": "Köderpakete",
+  "Ordinary-looking files planted in one folder on a host. Opening one raises a canary alert; using the sign-in or tokens inside raises a honeytoken alert that names the host.": "Unauffällige Dateien, die in einem Ordner auf einem Host abgelegt werden. Wer eine öffnet, löst einen Canary-Alarm aus; wer die Anmeldung oder Tokens darin benutzt, löst einen Honeytoken-Alarm aus, der den Host nennt.",
+  "Files in this kit": "Dateien in diesem Paket",
+  "Plant a bait kit": "Köderpaket auslegen",
+  "an app's .env with an API token": "die .env einer App mit einem API-Token",
+  "a compose override with an agent token": "ein Compose-Override mit einem Agent-Token",
+  "security review notes with a sign-in and an export link": "Notizen aus einer Sicherheitsprüfung mit einer Anmeldung und einem Export-Link",
+  "a database dump with the same sign-in": "ein Datenbank-Dump mit derselben Anmeldung",
+  "Names and contents differ on every kit. Pick a folder where these names don't exist yet: an existing file is never overwritten, but it would be watched. Keep it outside scanned folders and away from backup or indexing jobs, which open every file. On an agent, files are written only inside its CANARY_DIRS.": "Namen und Inhalte sind bei jedem Paket anders. Wählen Sie einen Ordner, in dem diese Namen noch nicht existieren: Eine vorhandene Datei wird nie überschrieben, aber sie würde überwacht. Halten Sie ihn außerhalb gescannter Ordner und fern von Backup- oder Indexierungsjobs, die jede Datei öffnen. Auf einem Agenten werden Dateien nur innerhalb seiner CANARY_DIRS geschrieben.",
+  "Plant": "Auslegen",
+  "Planted kits": "Ausgelegte Pakete",
+  "Honeytoken uses": "Honeytoken-Nutzungen",
+  "Stop watching this kit and revoke its tokens? Delete its files from the host too.": "Dieses Paket nicht mehr überwachen und seine Tokens widerrufen? Löschen Sie auch seine Dateien vom Host.",
+  "Retire kit": "Paket stilllegen"
 }

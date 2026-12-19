@@ -1393,5 +1393,20 @@
   "Uses": "Використання",
   "banned": "заблоковано",
   "retired": "виведено",
-  "where you will put it, e.g. backup.env in /root": "де ви її покладете, напр. backup.env у /root"
+  "where you will put it, e.g. backup.env in /root": "де ви її покладете, напр. backup.env у /root",
+  "Bait kits · Palisade": "Набори приманок · Palisade",
+  "Bait kits": "Набори приманок",
+  "Ordinary-looking files planted in one folder on a host. Opening one raises a canary alert; using the sign-in or tokens inside raises a honeytoken alert that names the host.": "Звичайні на вигляд файли, розміщені в одній папці на хості. Відкриття будь-якого піднімає тривогу canary; використання облікових даних або токенів з нього піднімає тривогу honeytoken із назвою хоста.",
+  "Files in this kit": "Файли цього набору",
+  "Plant a bait kit": "Розмістити набір приманок",
+  "an app's .env with an API token": ".env застосунку з API-токеном",
+  "a compose override with an agent token": "compose override з токеном агента",
+  "security review notes with a sign-in and an export link": "нотатки аудиту безпеки з обліковими даними та посиланням на експорт",
+  "a database dump with the same sign-in": "дамп бази даних з тими самими обліковими даними",
+  "Names and contents differ on every kit. Pick a folder where these names don't exist yet: an existing file is never overwritten, but it would be watched. Keep it outside scanned folders and away from backup or indexing jobs, which open every file. On an agent, files are written only inside its CANARY_DIRS.": "Назви та вміст відрізняються в кожному наборі. Виберіть папку, де цих назв ще немає: наявний файл ніколи не перезаписується, але його буде відстежено. Тримайте її поза папками сканування та подалі від резервного копіювання чи індексування, які відкривають кожен файл. На агенті файли записуються лише всередині його CANARY_DIRS.",
+  "Plant": "Розмістити",
+  "Planted kits": "Розміщені набори",
+  "Honeytoken uses": "Використання honeytoken",
+  "Stop watching this kit and revoke its tokens? Delete its files from the host too.": "Припинити стеження за цим набором і відкликати його токени? Видаліть також його файли з хоста.",
+  "Retire kit": "Вивести набір"
 }

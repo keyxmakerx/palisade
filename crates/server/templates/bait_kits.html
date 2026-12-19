@@ -1,0 +1,48 @@
+{% extends "shell.html" %}
+{% block title %}{{ nav.t("Bait kits · Palisade") }}{% endblock %}
+{% block content %}
+<div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Bait kits") }}</h1>
+<p class="page-sub">{{ nav.t("Ordinary-looking files planted in one folder on a host. Opening one raises a canary alert; using the sign-in or tokens inside raises a honeytoken alert that names the host.") }}</p></div></div>
+{% if !planted.is_empty() %}<section class="card secret-reveal mt-3" role="alert">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-box-open" aria-hidden="true"></i> {{ nav.t("Files in this kit") }}</h2><span class="badge badge-warn">{{ nav.t("shown once") }}</span></div>
+<div class="card-body">
+{% for p in planted %}<details class="disclosure small mt-2"><summary><code>{{ p.path }}</code></summary><div class="code-block"><pre><code>{{ p.body }}</code></pre></div></details>{% endfor %}
+{% if !public_url %}<p class="small mb-0 mt-2">{{ nav.t("Set PUBLIC_URL so the links and addresses point at this server.") }}</p>{% endif %}
+</div></section>{% endif %}
+<details class="card add-panel mt-3" id="add-kit"{% if kits.is_empty() || nav.error.is_some() %} open{% endif %}>
+<summary class="card-head"><h2 class="card-title"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Plant a bait kit") }}</h2><i class="fas fa-chevron-down add-panel-chevron" aria-hidden="true"></i></summary>
+<div class="card-body">
+<form method="post" action="/admin/bait-kits" class="form-stack">
+<input type="hidden" name="_csrf" value="{{ nav.csrf }}">
+<div class="form-grid">
+<div class="field"><label class="form-label" for="bh">{{ nav.t("Host") }}</label><select class="form-select" id="bh" name="host">
+{% for (v, l) in hosts %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select></div>
+<div class="field field-wide"><label class="form-label" for="bd">{{ nav.t("Folder") }}</label><input class="form-control" id="bd" name="dir" required maxlength="512" placeholder="/srv/app" autocomplete="off" aria-describedby="bd-help"></div>
+</div>
+<fieldset class="form-section"><legend class="form-section-title">{{ nav.t("Files") }}</legend>
+<div class="check-grid">
+<div class="form-check"><input class="form-check-input" type="checkbox" id="bf-env" name="env" value="1" checked><label class="form-check-label" for="bf-env">{{ nav.t("an app's .env with an API token") }}</label></div>
+<div class="form-check"><input class="form-check-input" type="checkbox" id="bf-compose" name="compose" value="1" checked><label class="form-check-label" for="bf-compose">{{ nav.t("a compose override with an agent token") }}</label></div>
+<div class="form-check"><input class="form-check-input" type="checkbox" id="bf-notes" name="notes" value="1" checked><label class="form-check-label" for="bf-notes">{{ nav.t("security review notes with a sign-in and an export link") }}</label></div>
+<div class="form-check"><input class="form-check-input" type="checkbox" id="bf-dump" name="dump" value="1" checked><label class="form-check-label" for="bf-dump">{{ nav.t("a database dump with the same sign-in") }}</label></div>
+</div></fieldset>
+<div class="form-text" id="bd-help">{{ nav.t("Names and contents differ on every kit. Pick a folder where these names don't exist yet: an existing file is never overwritten, but it would be watched. Keep it outside scanned folders and away from backup or indexing jobs, which open every file. On an agent, files are written only inside its CANARY_DIRS.") }}</div>
+<div class="form-actions"><button class="btn btn-primary" type="submit"><i class="fas fa-box-open" aria-hidden="true"></i> {{ nav.t("Plant") }}</button></div>
+</form>
+</div></details>
+{% if !kits.is_empty() %}<section class="card mt-3">
+<div class="card-head"><h2 class="card-title">{{ nav.t("Planted kits") }}</h2></div>
+<div class="table-responsive">
+<table class="table table-sm align-middle">
+<thead><tr><th>{{ nav.t("Host") }}</th><th>{{ nav.t("Files") }}</th><th>{{ nav.t("Honeytoken uses") }}</th><th><span class="visually-hidden">{{ nav.t("Actions") }}</span></th></tr></thead>
+<tbody>
+{% for k in kits %}<tr>
+<td class="small">{{ k.host }}<div class="text-muted">{{ k.created }} · {{ k.by }}</div></td>
+<td class="path"><strong>{{ crate::web::wbr(k.dir)|safe }}</strong>
+<ul class="list-unstyled small mb-0 mt-1">{% for f in k.files %}<li>{% if f.state == "armed" %}<span class="badge badge-ok">{{ nav.t("armed") }}</span>{% else if f.state == "missing" %}<span class="badge badge-danger">{{ nav.t("missing") }}</span>{% else %}<span class="badge badge-muted">{{ nav.t("waiting for host") }}</span>{% endif %} {{ crate::web::wbr(f.path)|safe }}{% if !f.tripped.is_empty() %} <span class="text-danger"><i class="fas fa-exclamation-triangle" aria-hidden="true"></i> {{ f.tripped }}</span>{% endif %}</li>{% endfor %}</ul></td>
+<td class="small text-nowrap tabular">{% if k.uses == 0 %}<span class="text-muted">{{ nav.t("never") }}</span>{% else %}<a class="text-danger" href="/admin/decoys"><i class="fas fa-exclamation-triangle" aria-hidden="true"></i> {{ k.uses }}</a>{% endif %} <span class="text-muted">/ {{ k.tokens }}</span></td>
+<td><details class="confirm"><summary class="btn btn-sm btn-outline-danger">{{ nav.t("Retire") }}</summary><div class="confirm-box"><p>{{ nav.t("Stop watching this kit and revoke its tokens? Delete its files from the host too.") }}</p><form method="post" action="/admin/bait-kits/{{ k.id }}/retire"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-danger" type="submit">{{ nav.t("Retire kit") }}</button></form></div></details></td>
+</tr>{% endfor %}
+</tbody></table>
+</div></section>{% endif %}
+{% endblock %}

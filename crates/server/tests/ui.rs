@@ -342,6 +342,7 @@ async fn route_table_by_role() {
         ("/admin/schedules", Role::Admin),
         ("/admin/watch", Role::Admin),
         ("/admin/canaries", Role::Admin),
+        ("/admin/bait-kits", Role::Admin),
         ("/admin/integrations", Role::Admin),
         ("/admin/settings", Role::Admin),
         ("/admin/agents", Role::Admin),
@@ -381,6 +382,8 @@ async fn route_table_by_role() {
         ("/admin/watch", Role::Admin),
         ("/admin/canaries", Role::Admin),
         ("/admin/canaries/x/delete", Role::Admin),
+        ("/admin/bait-kits", Role::Admin),
+        ("/admin/bait-kits/x/retire", Role::Admin),
         ("/admin/watch/x/enabled", Role::Admin),
         ("/admin/watch/x/delete", Role::Admin),
         ("/admin/watch/x/scan", Role::Admin),
@@ -1117,6 +1120,104 @@ async fn static_assets_are_versioned_compressed_and_revalidated() {
     )
     .expect("utf8");
     assert!(html.contains(&format!("/css/app.css?v={v}")));
+}
+
+#[tokio::test]
+async fn admin_plants_and_retires_a_bait_kit() {
+    let base = std::env::temp_dir().join(format!("palisade-ui-kit-{}", palisade::db::new_id()));
+    std::fs::create_dir_all(base.join("media")).expect("mkdir");
+    let roots = base.join("media").to_str().expect("utf8").to_owned();
+    let (app, st) = app_with(&["--scan-roots", &roots]).await;
+    let (c, t) = admin_cookie(&st).await;
+    let post = |body: String| {
+        let app = app.clone();
+        let c = c.clone();
+        async move {
+            send(app, form("/admin/bait-kits", &body, Some(&c)))
+                .await
+                .expect("res")
+        }
+    };
+    let all = "env=1&compose=1&notes=1&dump=1";
+    // System folders, scanned folders and an empty pick are refused.
+    let res = post(format!("_csrf={t}&host=&dir=/etc/app&{all}")).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let res = post(format!("_csrf={t}&host=&dir={}&{all}", urlencode(&roots))).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(body(res).await.contains("inside the scanned folder"));
+    let dir = base.join("app").to_str().expect("utf8").to_owned();
+    let res = post(format!("_csrf={t}&host=&dir={}", urlencode(&dir))).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let res = post(format!("_csrf={t}&host=&dir={}/&{all}", urlencode(&dir))).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let html = body(res).await;
+    assert!(html.contains("PALISADE_API_TOKEN=pal_") && html.contains("AGENT_TOKEN: pal_agent_"));
+    let kits = st.db.list_bait_kits().await.expect("kits");
+    assert_eq!(kits.len(), 1);
+    assert_eq!(kits[0].dir, dir);
+    let files = st.db.host_canaries(None).await.expect("q");
+    assert_eq!(files.len(), 4);
+    for f in &files {
+        assert_eq!(f.kit_id.as_deref(), Some(kits[0].id.as_str()));
+        assert!(f.path.starts_with(&format!("{dir}/")) && f.create_file);
+        // Sealed at rest: the token text is not in the database.
+        let sealed = f.bait.as_deref().expect("bait");
+        assert!(!sealed.contains("pal_"));
+        let open = st
+            .sealer
+            .open(sealed, &palisade::canary::bait_context(&f.id))
+            .expect("open");
+        assert!(
+            String::from_utf8(open).expect("utf8").contains("pal_")
+                || f.path.ends_with(".md")
+                || f.path.ends_with(".sql")
+        );
+    }
+    let tokens = st.db.list_honeytokens().await.expect("q");
+    assert_eq!(tokens.len(), 4);
+    assert!(
+        tokens
+            .iter()
+            .all(|h| h.kit_id.as_deref() == Some(kits[0].id.as_str()))
+    );
+    // The same folder twice on one host is refused.
+    let res = post(format!("_csrf={t}&host=&dir={}&{all}", urlencode(&dir))).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    // A kit of only notes keeps only the sign-in and the link.
+    let res = post(format!(
+        "_csrf={t}&host=&dir={}&notes=1",
+        urlencode(base.join("ops").to_str().expect("utf8"))
+    ))
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(st.db.list_honeytokens().await.expect("q").len(), 6);
+    let res = app
+        .clone()
+        .oneshot(get("/admin/bait-kits", Some(&c)))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let res = send(
+        app.clone(),
+        form(
+            &format!("/admin/bait-kits/{}/retire", kits[0].id),
+            &format!("_csrf={t}"),
+            Some(&c),
+        ),
+    )
+    .await
+    .expect("res");
+    assert!(body(res).await.contains("Retired the bait kit"));
+    assert_eq!(st.db.host_canaries(None).await.expect("q").len(), 1);
+    let tokens = st.db.list_honeytokens().await.expect("q");
+    assert_eq!(
+        tokens
+            .iter()
+            .filter(|h| h.kit_id.as_deref() == Some(kits[0].id.as_str()) && h.revoked_at.is_some())
+            .count(),
+        4
+    );
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[tokio::test]

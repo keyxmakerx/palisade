@@ -49,6 +49,9 @@ pub struct PollRequest {
     /// Whether each canary could be watched, by path.
     #[serde(default)]
     pub canaries: Vec<CanaryState>,
+    /// This agent writes bait kit files from their contents; older agents omit it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bait: bool,
     /// Which Palisade host-check units this host has, read every few minutes.
     #[serde(default)]
     pub host_checks: Option<crate::hostchecks::UnitStates>,

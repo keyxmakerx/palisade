@@ -78,6 +78,9 @@ pub struct Spec {
     /// Write a decoy when the file does not exist (never overwrites).
     #[serde(default)]
     pub create: bool,
+    /// A bait kit file's contents, written instead of the stock decoy (only with `create`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
 }
 
 /// The audit rule key the alert enrichment looks for.
@@ -103,24 +106,51 @@ pub fn valid_path(p: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Write a plausible decoy if nothing is there yet. Never overwrites.
-fn ensure_decoy(path: &Path) {
+const STOCK: &[u8] =
+    b"# Accounts\nservice,user,password\nbackup-nas,admin,Winter2024!\nvpn,ops,changeme-7731\n";
+
+/// Write a plausible decoy (or a bait kit file's `body`) if nothing is there yet. Never
+/// overwrites and never follows a link: the file is made under the deepest of `dirs`
+/// that holds it (an admin-set CANARY_DIRS folder, resolved once), else under `/`,
+/// and every name below that is opened with O_NOFOLLOW, so a link planted in the
+/// folder can't send the write elsewhere.
+fn ensure_decoy(path: &Path, body: Option<&str>, dirs: &[PathBuf]) {
     if path.symlink_metadata().is_ok() {
         return;
     }
-    let body =
-        b"# Accounts\nservice,user,password\nbackup-nas,admin,Winter2024!\nvpn,ops,changeme-7731\n";
-    let r = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, body));
+    let r = (|| {
+        let anchor = dirs
+            .iter()
+            .filter(|d| d.is_absolute() && path.starts_with(d))
+            .max_by_key(|d| d.components().count());
+        let (real, rel) = match anchor {
+            Some(d) => (
+                std::fs::canonicalize(d)?,
+                path.strip_prefix(d).unwrap_or(path),
+            ),
+            None => (PathBuf::from("/"), path.strip_prefix("/").unwrap_or(path)),
+        };
+        // Kit files may sit in a subfolder (backup/...); stock decoys only go into existing folders.
+        let mut f = crate::safefs::create_new_under(&real, rel, body.is_some())?;
+        std::io::Write::write_all(&mut f, body.map_or(STOCK, str::as_bytes))?;
+        if body.is_some() {
+            // A file made today next to old ones stands out; date it back a few weeks or months.
+            use rand::Rng;
+            let ago = Duration::from_secs(
+                rand::rng().random_range(20..240) * 86_400 + rand::rng().random_range(0..86_400),
+            );
+            if let Some(t) = std::time::SystemTime::now().checked_sub(ago) {
+                let _ = f.set_times(std::fs::FileTimes::new().set_accessed(t).set_modified(t));
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    })();
     match r {
         Ok(()) => {
             tracing::info!(event = "canary.created", path = %path.display(), "decoy file written")
         }
         Err(e) => {
-            tracing::warn!(event = "canary.create_failed", path = %path.display(), error = %e, "decoy file could not be written")
+            tracing::warn!(event = "canary.create_failed", path = %path.display(), error = %e, "decoy file could not be written (a link on the way is refused)")
         }
     }
 }
@@ -149,12 +179,17 @@ pub struct Runner {
 type Hits = mpsc::Receiver<(PathBuf, &'static str)>;
 
 /// Write requested decoys, record states and start watching the files.
-fn arm(fixed: &[PathBuf], list: &[Spec], states: &States) -> (Vec<PathBuf>, Option<Hits>) {
+fn arm(
+    fixed: &[PathBuf],
+    list: &[Spec],
+    states: &States,
+    dirs: &[PathBuf],
+) -> (Vec<PathBuf>, Option<Hits>) {
     let mut files = fixed.to_vec();
     for s in list {
         let p = PathBuf::from(&s.path);
         if s.create {
-            ensure_decoy(&p);
+            ensure_decoy(&p, s.body.as_deref(), dirs);
         }
         if !files.contains(&p) {
             files.push(p);
@@ -176,12 +211,17 @@ fn arm(fixed: &[PathBuf], list: &[Spec], states: &States) -> (Vec<PathBuf>, Opti
 }
 
 /// Must be called inside a Tokio runtime. The first list is armed before this returns.
-pub fn run(fixed: Vec<PathBuf>, mut specs: watch::Receiver<Vec<Spec>>) -> Runner {
+/// `dirs` are the folders decoys may be written under (an agent's CANARY_DIRS).
+pub fn run(
+    fixed: Vec<PathBuf>,
+    mut specs: watch::Receiver<Vec<Spec>>,
+    dirs: Vec<PathBuf>,
+) -> Runner {
     let (tx, hits) = mpsc::channel(64);
     let states: States = Arc::new(Mutex::new(BTreeMap::new()));
     let st = states.clone();
     let first = specs.borrow_and_update().clone();
-    let (mut files, mut rx) = arm(&fixed, &first, &st);
+    let (mut files, mut rx) = arm(&fixed, &first, &st, &dirs);
     tokio::spawn(async move {
         loop {
             let mut tick = tokio::time::interval(Duration::from_secs(60));
@@ -212,8 +252,9 @@ pub fn run(fixed: Vec<PathBuf>, mut specs: watch::Receiver<Vec<Spec>>) -> Runner
             }
             let list = specs.borrow_and_update().clone();
             drop(rx.take());
-            let (fixed, st2) = (fixed.clone(), st.clone());
-            let Ok((f, r)) = tokio::task::spawn_blocking(move || arm(&fixed, &list, &st2)).await
+            let (fixed, st2, dirs2) = (fixed.clone(), st.clone(), dirs.clone());
+            let Ok((f, r)) =
+                tokio::task::spawn_blocking(move || arm(&fixed, &list, &st2, &dirs2)).await
             else {
                 return;
             };
@@ -316,16 +357,34 @@ impl Central {
     }
 }
 
+/// The sealing context of a kit file's contents.
+pub fn bait_context(canary_id: &str) -> String {
+    format!("bait:{canary_id}")
+}
+
+/// How a host receives a managed canary. A kit file is written only while its
+/// contents are on hand (`open` unseals them); never as the stock decoy.
+pub fn spec(c: crate::db::canaries::Canary, open: impl Fn(&str, &str) -> Option<Vec<u8>>) -> Spec {
+    let body = c
+        .bait
+        .as_deref()
+        .and_then(|b| open(b, &bait_context(&c.id)))
+        .and_then(|b| String::from_utf8(b).ok());
+    let create = c.create_file && (c.kit_id.is_none() || body.is_some());
+    Spec {
+        path: c.path,
+        create,
+        body: body.filter(|_| create),
+    }
+}
+
 /// Reload this server's canaries from the database into the runner.
 pub async fn reload(st: &AppState) {
     match st.db.host_canaries(None).await {
         Ok(list) => {
             let specs: Vec<Spec> = list
                 .into_iter()
-                .map(|c| Spec {
-                    path: c.path,
-                    create: c.create_file,
-                })
+                .map(|c| spec(c, |b, ctx| st.sealer.open(b, ctx).ok()))
                 .collect();
             st.canaries.specs.send_if_modified(|cur| {
                 let changed = *cur != specs;
@@ -348,11 +407,33 @@ pub fn spawn(st: Arc<AppState>) {
         .ok()
         .flatten();
     check_placement(&files, &st.cfg.scan_roots, conf.as_deref());
-    let mut r = run(files, st.canaries.specs.subscribe());
+    let mut r = run(files, st.canaries.specs.subscribe(), Vec::new());
     if let Ok(mut g) = st.canaries.states.lock() {
         *g = Some(r.states.clone());
     }
     let host = hostname();
+    let st2 = st.clone();
+    tokio::spawn(async move {
+        // Once a kit file is in place its contents need not be kept.
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            let Ok(list) = st2.db.host_canaries(None).await else {
+                continue;
+            };
+            let mut done = false;
+            for c in list.iter().filter(|c| c.bait.is_some()) {
+                if st2.canaries.armed(&c.path) == Some(true)
+                    && st2.db.clear_bait(None, &c.path).await.is_ok()
+                {
+                    done = true;
+                }
+            }
+            if done {
+                reload(&st2).await;
+            }
+        }
+    });
     tokio::spawn(async move {
         reload(&st).await;
         while let Some((p, what)) = r.hits.recv().await {
@@ -405,10 +486,11 @@ type=PATH msg=audit(1700000001.200:42): item=0 name=\"/srv/share/passwords.xlsx\
         std::fs::create_dir_all(&d).expect("mkdir");
         let f = d.join("keys.txt");
         let (tx, rx) = watch::channel(Vec::new());
-        let mut r = run(Vec::new(), rx);
+        let mut r = run(Vec::new(), rx, Vec::new());
         tx.send_replace(vec![Spec {
             path: f.to_string_lossy().into_owned(),
             create: true,
+            body: None,
         }]);
         for _ in 0..50 {
             if r.states
