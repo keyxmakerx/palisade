@@ -4,16 +4,20 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-19
+
 ### Added
 
+- A `release` workflow: run it from the Actions tab with a version and it checks Cargo.toml and the CHANGELOG, tags `main` and starts the signed release build, so a release needs no git command.
 - `palisade backup`: a consistent copy of the SQLite database (`VACUUM INTO`, safe while running), `secret.key` and the TLS files agents pin, in a new mode-0700 folder with a SHA-256 manifest. `--without-keys` leaves the keys out.
 - `palisade restore DIR`: checks hashes, `integrity_check`, schema version and that the key opens the sealed values, and changes nothing without `--yes`. With it, the current files are renamed to `*.pre-restore-<time>`, never deleted, every sign-in session ends and the restore is audited (`BACKUP_RESTORED`). Refuses while a server answers on `LISTEN_ADDR`.
 
 ### Fixed
 
+- Release builds: the CycloneDX SBOMs keep a serial number (derived from the commit, so still reproducible); without one the SBOM attestation step refused them and the v0.1.0 release stopped before publishing its files.
 - Opening a SQLite database read-only (`mode=ro`, as `audit verify` does) no longer fails on a file that is not in WAL mode, such as a backup copy.
 
-## [0.1.0] - unreleased
+## [0.1.0] - 2026-12-19
 
 The first release of the Rust rewrite of clamv-webui, renamed Palisade.
 
