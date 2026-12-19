@@ -72,6 +72,9 @@ pub struct Db {
     kind: Kind,
     /// Where chained audit rows go once stored (the forwarders), when set.
     audit_sink: audit::SinkSlot,
+    /// For an in-memory database: one connection outside the pool, so the data
+    /// outlives any pool connection that is closed and replaced.
+    _keeper: Option<std::sync::Arc<tokio::sync::Mutex<sqlx::AnyConnection>>>,
 }
 
 impl Db {
@@ -85,6 +88,14 @@ impl Db {
     pub async fn connect(url: &str, max_connections: u32) -> Result<Self, DbError> {
         install_default_drivers();
         let (kind, url) = normalise_url(url)?;
+        // Each connection to `sqlite::memory:` would get its own empty database; a named
+        // memdb file is one database shared by every connection in this process.
+        let memory = kind == Kind::Sqlite && is_memory(&url);
+        let url = if memory {
+            format!("sqlite:/palisade-{}?vfs=memdb", new_id())
+        } else {
+            url
+        };
         let mut opts = AnyPoolOptions::new()
             .max_connections(if kind == Kind::Sqlite {
                 1.max(max_connections.min(4))
@@ -107,10 +118,17 @@ impl Db {
             });
         }
         let pool = opts.connect(&url).await?;
+        let keeper = if memory {
+            let c = pool.acquire().await?.detach();
+            Some(std::sync::Arc::new(tokio::sync::Mutex::new(c)))
+        } else {
+            None
+        };
         Ok(Self {
             pool,
             kind,
             audit_sink: audit::SinkSlot::default(),
+            _keeper: keeper,
         })
     }
 
@@ -198,6 +216,11 @@ fn dollar_placeholders(query: &str) -> String {
     out
 }
 
+/// `sqlite::memory:` or a `mode=memory` URL.
+fn is_memory(url: &str) -> bool {
+    url.contains(":memory:") || url.contains("mode=memory")
+}
+
 fn normalise_url(url: &str) -> Result<(Kind, String), DbError> {
     let scheme = url
         .split(':')
@@ -256,6 +279,30 @@ mod tests {
         assert_eq!(
             dollar_placeholders("SELECT a FROM t WHERE x = ? AND y = '?' AND z = ?"),
             "SELECT a FROM t WHERE x = $1 AND y = '?' AND z = $2"
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_databases_survive_a_closed_connection() {
+        use sqlx::Row;
+        let db = Db::open("sqlite::memory:", 1).await.expect("db");
+        // A connection closed mid-use (a cancelled request) is replaced by a new one.
+        let c = db.pool().acquire().await.expect("conn").detach();
+        sqlx::Connection::close(c).await.expect("close");
+        let n: i64 = sqlx::query("SELECT COUNT(*) AS n FROM users")
+            .fetch_one(db.pool())
+            .await
+            .expect("table still there")
+            .try_get("n")
+            .expect("n");
+        assert_eq!(n, 0);
+        // Two databases never share data.
+        let other = Db::connect("sqlite::memory:", 1).await.expect("db");
+        assert!(
+            sqlx::query("SELECT 1 FROM users")
+                .fetch_optional(other.pool())
+                .await
+                .is_err()
         );
     }
 
