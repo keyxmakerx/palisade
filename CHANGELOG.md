@@ -18,6 +18,10 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 - Opening a SQLite database read-only (`mode=ro`, as `audit verify` does) no longer fails on a file that is not in WAL mode, such as a backup copy.
 - Firewall plans: a source prefix such as `10.0.0.0/+8` or `fd00::/08` is written as `/8`, so the apply script no longer refuses the plan.
 
+### Security
+
+- Quarantine moves, restores and deletes open every folder without following links (`openat2`, or a no-follow walk on older kernels) and hold the file open through the clamd check, so a link or file swapped in after the checks can no longer redirect a move into `QUARANTINE_NEVER` paths. `QUARANTINE_DIR` itself may still be a link.
+
 ## [0.1.0] - 2026-12-19
 
 The first release of the Rust rewrite of clamv-webui, renamed Palisade.
