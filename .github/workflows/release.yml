@@ -1,0 +1,55 @@
+name: release
+# Actions -> release -> Run workflow (from main) -> enter the version. Tags main as vX.Y.Z and starts rust.yml on the tag,
+# which builds, signs and publishes exactly as a pushed tag does. A tag made with GITHUB_TOKEN starts no push workflows,
+# so this starts rust.yml itself. Pushing the tag by hand still works too.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version, X.Y.Z with no leading v; must equal the version in Cargo.toml on main'
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write  # create the tag
+      actions: write  # start rust.yml on it
+    env:
+      VERSION: ${{ inputs.version }}  # read from env, never interpolated into a script
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Only from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::run this from main, not $GITHUB_REF"
+          exit 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Version is X.Y.Z, matches Cargo.toml and CHANGELOG, and is not tagged yet
+        run: |
+          set -eu
+          printf '%s\n' "$VERSION" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' \
+            || { echo "::error::version must be X.Y.Z with no leading v (got '$VERSION')"; exit 1; }
+          want="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          test "$VERSION" = "$want" || { echo "::error::Cargo.toml on main says $want, not $VERSION"; exit 1; }
+          grep -Fq "## [$VERSION]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no '## [$VERSION]' section"; exit 1; }
+          if gh api "repos/$GH_REPO/git/ref/tags/v$VERSION" >/dev/null 2>&1; then
+            echo "::error::tag v$VERSION already exists; released tags never move"; exit 1
+          fi
+      - name: Tag this commit of main
+        run: gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/v$VERSION" -f sha="$GITHUB_SHA" --silent
+      - name: Start rust.yml on the tag
+        run: |
+          set -eu
+          gh workflow run rust.yml --ref "v$VERSION"
+          echo "Tagged v$VERSION at $GITHUB_SHA; rust.yml started: https://github.com/$GH_REPO/actions/workflows/rust.yml?query=branch%3Av$VERSION" >> "$GITHUB_STEP_SUMMARY"
