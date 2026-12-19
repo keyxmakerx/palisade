@@ -540,12 +540,14 @@ async fn stepup_options(
     use crate::crowdsec::{BAN, UNBAN, UNBAN_ALL};
     let crowdsec = [BAN, UNBAN, UNBAN_ALL].into_iter().find(|a| *a == b.action);
     let decoy = (b.action == super::decoys::BAN).then_some(super::decoys::BAN);
+    let decoyd = super::decoyd::STEPUPS.into_iter().find(|a| *a == b.action);
     let Some(act_name) = crate::hostchecks::action(&b.action)
         .filter(|a| a.passkey)
         .map(|a| a.name)
         .or(quarantine)
         .or(crowdsec)
         .or(decoy)
+        .or(decoyd)
     else {
         return jerr(StatusCode::BAD_REQUEST, "Unknown action.");
     };
@@ -587,6 +589,11 @@ async fn stepup_options(
     }
     if decoy.is_some()
         && let Err(m) = super::decoys::check_trip_ban(&st, &b.item, info.ip).await
+    {
+        return jerr(StatusCode::BAD_REQUEST, &m);
+    }
+    if let Some(a) = decoyd
+        && let Err(m) = super::decoyd::check_stepup(&st, a, &b.item).await
     {
         return jerr(StatusCode::BAD_REQUEST, &m);
     }
@@ -738,6 +745,12 @@ async fn stepup(
             super::admin::audit(&st, &u, &info, what, p.item.clone()).await;
         }
         return match r {
+            Ok(msg) => jok(json!({ "ok": true, "message": msg, "reload": true })),
+            Err(m) => jerr(StatusCode::BAD_REQUEST, &m),
+        };
+    }
+    if super::decoyd::STEPUPS.contains(&p.action) {
+        return match super::decoyd::confirm(&st, &u, &info, p.action, &p.item).await {
             Ok(msg) => jok(json!({ "ok": true, "message": msg, "reload": true })),
             Err(m) => jerr(StatusCode::BAD_REQUEST, &m),
         };

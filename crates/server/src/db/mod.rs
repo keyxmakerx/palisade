@@ -10,6 +10,7 @@ pub mod apps;
 pub mod audit;
 pub mod baitkits;
 pub mod canaries;
+pub mod decoyd;
 pub mod digest;
 pub mod endpoints;
 pub mod enrollments;

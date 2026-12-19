@@ -1,0 +1,38 @@
+[package]
+name = "palisade-decoy"
+description = "decoyd: Palisade's sandboxed decoy service (bait files and a fake admin login)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "decoyd"
+path = "src/main.rs"
+required-features = ["daemon"]
+
+[features]
+default = ["daemon"]
+# The service itself; Palisade's server uses only the persona and protocol (no feature).
+daemon = ["dep:tokio", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:bytes", "dep:reqwest", "dep:rustls", "dep:webpki-roots", "dep:flate2", "dep:form_urlencoded"]
+
+[dependencies]
+ring = "0.17"
+base64 = "0.22"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1"
+tokio = { workspace = true, optional = true }
+hyper = { version = "1", default-features = false, features = ["server", "http1"], optional = true }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"], optional = true }
+http-body-util = { version = "0.1", optional = true }
+bytes = { version = "1", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
+flate2 = { version = "1", optional = true }
+form_urlencoded = { version = "1", optional = true }
+
+[lints]
+workspace = true

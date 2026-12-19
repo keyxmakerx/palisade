@@ -159,15 +159,18 @@ jobs:
           echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
       - name: Build
         run: |
-          cargo zigbuild --locked --release --target "$TARGET" -p palisade
+          cargo zigbuild --locked --release --target "$TARGET" -p palisade -p palisade-decoy
           install -D -m 0755 "target/$TARGET/release/palisade" "dist/palisade-$ARCH"
+          install -D -m 0755 "target/$TARGET/release/decoyd" "dist/decoyd-$ARCH"
           cd dist && sha256sum "palisade-$ARCH" > "palisade-$ARCH.sha256" && cat "palisade-$ARCH.sha256"
+          sha256sum "decoyd-$ARCH" > "decoyd-$ARCH.sha256" && cat "decoyd-$ARCH.sha256"
       - name: Static, and for the right CPU
         run: |
-          bin="dist/palisade-$ARCH"
-          readelf -h "$bin" | grep -qE "Machine:.*[[:space:]]$MACHINE\$" || { echo "$bin is not $MACHINE" >&2; exit 1; }
-          if readelf -lW "$bin" | grep -q 'program interpreter'; then echo "$bin is not static" >&2; exit 1; fi
-          if readelf -dW "$bin" | grep -q NEEDED; then echo "$bin needs shared libraries" >&2; exit 1; fi
+          for bin in "dist/palisade-$ARCH" "dist/decoyd-$ARCH"; do
+            readelf -h "$bin" | grep -qE "Machine:.*[[:space:]]$MACHINE\$" || { echo "$bin is not $MACHINE" >&2; exit 1; }
+            if readelf -lW "$bin" | grep -q 'program interpreter'; then echo "$bin is not static" >&2; exit 1; fi
+            if readelf -dW "$bin" | grep -q NEEDED; then echo "$bin needs shared libraries" >&2; exit 1; fi
+          done
       - name: Starts and answers /healthz over HTTPS (ARM under qemu-user)
         run: |
           run="env"
@@ -176,6 +179,8 @@ jobs:
             run="$QEMU"
           fi
           "$run" "dist/palisade-$ARCH" agent --help >/dev/null
+          "$run" "dist/decoyd-$ARCH" --version
+          "$run" "dist/decoyd-$ARCH" preflight-script | sh -n
           data="$(mktemp -d)"
           # HTTPS, so the TLS code for this CPU runs too; -k: the certificate is the one just made.
           DATA_DIR="$data" TLS_SELF_SIGNED=true LISTEN_ADDR=127.0.0.1:18081 \
@@ -417,6 +422,114 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
+
+  decoy-image:
+    # The decoy service image: build, smoke-test and scan on every event; no write access.
+    needs: [check, deny, compose, binaries]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: palisade-*
+          path: dist
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build for scan
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile.decoy
+          build-args: DECOY_BINARY=prebuilt
+          load: true
+          tags: palisade-decoy:scan
+      - name: The image runs as the hardened compose file runs it
+        run: |
+          docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges --user 10001:10001 \
+            --network none palisade-decoy:scan --version
+          docker run --rm palisade-decoy:scan preflight-script | sh -n
+          # Without a server it must refuse to start, never serve on its own.
+          if docker run --rm --network none palisade-decoy:scan serve 2>/dev/null; then echo "decoyd started without a server" >&2; exit 1; fi
+      - name: Trivy gate (fixable HIGH/CRITICAL fail the build)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: palisade-decoy:scan
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+
+  decoy-publish:
+    # Pushes, signs and attests the decoy image (amd64 and arm64, where gVisor runs); main and tags only.
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [decoy-image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write  # cosign keyless and provenance
+      attestations: write
+    env:
+      DECOY_IMAGE: ghcr.io/${{ github.repository }}-decoy
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: palisade-*
+          path: dist
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ${{ env.DECOY_IMAGE }}
+          tags: |
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=raw,value=edge,enable={{is_default_branch}}
+            type=sha,format=short,prefix=
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: push
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile.decoy
+          build-args: DECOY_BINARY=prebuilt
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+      - if: steps.push.outputs.digest != ''
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign the decoy image by digest (cosign keyless) and check it
+        if: steps.push.outputs.digest != ''
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          printf '%s\n' "$DIGEST" | grep -Eqx 'sha256:[0-9a-f]{64}'
+          cosign sign --yes "$DECOY_IMAGE@$DIGEST"
+          cosign verify "$DECOY_IMAGE@$DIGEST" \
+            --certificate-identity-regexp '^https://github\.com/keyxmakerx/palisade/\.github/workflows/rust\.yml@refs/(heads/main|tags/v[0-9][0-9A-Za-z.+-]*)$' \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
+      - if: steps.push.outputs.digest != ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.DECOY_IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
 
   sign-image:
     # Signs the pushed image with cosign (keyless) and attests its provenance and per-platform SBOMs.

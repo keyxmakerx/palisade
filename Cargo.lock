@@ -1791,6 +1791,7 @@ dependencies = [
  "ldap3",
  "lzma-rs",
  "palisade",
+ "palisade-decoy",
  "qrcode",
  "rand 0.9.5",
  "rcgen",
@@ -1818,6 +1819,26 @@ dependencies = [
  "uuid",
  "webpki-roots",
  "zbus",
+]
+
+[[package]]
+name = "palisade-decoy"
+version = "0.1.1"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "flate2",
+ "form_urlencoded",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "webpki-roots",
 ]
 
 [[package]]

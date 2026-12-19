@@ -1,0 +1,126 @@
+# Decoy service (decoyd)
+
+A separate container that pretends to be one of your internal apps. It serves
+bait files and a fake admin sign-in, holds no real data, runs no shell and
+fetches nothing. Anyone who touches it shows up on **Traps > Decoy service**.
+Anyone who uses a credential from it trips a honeytoken, which alerts and gets
+the passkey **Ban 4h** button on **Traps > Decoys**.
+
+It is off and LAN-only until you say otherwise.
+
+## Set it up
+
+1. **Traps > Decoy service > Add a decoy.** Name it and, if you like, the agent
+   whose host it runs on. The page shows a token and a compose file once.
+2. On the decoy host, save the token as `decoy_token` (owned by UID 10001, mode
+   600) and the compose file as `docker-compose.decoy.yml`.
+3. Run the host preflight and start it:
+
+   ```sh
+   docker run --rm ghcr.io/keyxmakerx/palisade-decoy:latest preflight-script > decoy-preflight.sh
+   sh decoy-preflight.sh > preflight.json
+   docker compose -f docker-compose.decoy.yml up -d
+   ```
+
+4. Back on the page, **Turn on**. It answers within a minute, if the preflight allows it.
+
+Prefer a spare host or a VM. Re-run the preflight weekly and after a kernel or
+runsc update; decoyd picks up a changed `preflight.json` by itself.
+
+## gVisor
+
+The decoy runs under gVisor (`runsc`) by default. Palisade refuses a runsc
+older than **release-20261130.0**, which fixes the December 2026 host-root
+escape. Register it in `/etc/docker/daemon.json`:
+
+```json
+{ "runtimes": { "runsc": { "path": "/usr/local/bin/runsc",
+  "runtimeArgs": ["--platform=systrap", "--directfs=false"] } } }
+```
+
+Without runsc, remove `runtime: runsc` from the compose file. The decoy then
+runs under hardened runc, and the page shows **kernel shared with host**. A VM
+is the strongest option: run the same image and compose file inside one.
+
+Measured cost (see `rust-port/research/gvisor-bench`): about 0 CPU idle, about
+1.7 ms of CPU per request. The container is capped at 0.25 CPU and 128 MB.
+
+## Preflight verdict
+
+The script reads CPU, load, memory, architecture, kernel, cgroups, seccomp,
+runsc and its Docker runtime, `/dev/kvm`, disk, the decoy port, addresses and
+running containers, and times a test sandbox (idle, HTTP and file probes, no
+network). Palisade turns that into a verdict:
+
+- **Recommended**: nothing to fix.
+- **Allowed with warnings**: runs; the page lists why (for example no gVisor,
+  a NAS OS, one shared address).
+- **Not advised**: does not run (for example under 2 cores, under 512 MB free,
+  runsc too old, the port taken, over 5 ms CPU per request). **Run anyway**
+  overrides it with your passkey; the next preflight result clears that.
+
+## What it serves
+
+Every name, path, cookie, form field and credential comes from a 32-byte seed
+made for this decoy, so no two installs look alike. **New persona** makes a new
+one and retires the old credentials.
+
+- Bait: `/.env`, `/.git/config`, pentest notes, and most of a compose file,
+  `/.aws/credentials`, a config backup and a monthly database dump. Each
+  holds its own credential, so the alert names the file that leaked.
+- A fake sign-in with a soft lockout after 5 failures. A planted credential
+  opens a few read-only pages, an API-keys page with more planted keys, and
+  an export that hangs.
+- A small JSON API that answers planted keys.
+
+Passwords typed into the fake sign-in are never stored or sent; only 8 hex of
+a salted hash, to group repeats.
+
+## Exposure
+
+LAN only by default: decoyd closes connections from anything but private,
+CGNAT/mesh VPN (100.64.0.0/10, fc00::/7), link-local and loopback addresses.
+**Allow the internet** (passkey) lifts that. Expect a lot of noise if you also
+forward a port to it.
+
+Docker keeps the client address for published ports when it runs rootful with
+its iptables rules on. Rootless Docker, Podman, `docker-proxy` relaying (Docker's
+iptables off, or IPv6 without ip6tables) and any reverse proxy or port forwarder
+in front show every client as the container's gateway. LAN-only then fails
+closed: decoyd refuses peers equal to its default gateway, counts them, and the
+Decoy service page says so. Publish the port on a LAN address
+(`"192.168.x.y:8081:8080"`) with rootful Docker, or allow the internet. The
+preflight warns when Docker is rootless or Podman. A side effect: the host
+itself reaching the decoy through its published port is refused in LAN mode.
+
+## Limits
+
+256 connections, 4 per address, 64 held open, 120 s per connection, 8 KB of
+headers, 16 KB sign-in bodies, 64 KB pages, 2 GB egress a day, 5 requests a
+second per address (then slower answers). Events are deduped per address and
+kind each minute and spooled (1000) while Palisade is away.
+
+## Signals
+
+| Signal | Example | Result |
+|---|---|---|
+| Weak | 10 unknown paths in 10 minutes | stored |
+| Medium | fetched bait, tried a sign-in or a key | alert (`decoy.alert`) |
+| Strong | used a planted credential, here or on Palisade's own sign-in | honeytoken trip, alert, Ban button |
+
+Palisade checks every strong event against the persona it derives itself; one
+that does not match is kept as an unverified medium. Tags (`fast`, `script`,
+`ai-agent`, `no-sec-fetch`) are hints only.
+
+## Token
+
+A `pal_decoy_` token reaches only `/decoy/v1/config`, `/decoy/v1/events` and
+`/decoy/v1/preflight`. Agent routes refuse it, so a decoy that is taken over
+gets no jobs. **New token** replaces it at once.
+
+## Not yet
+
+- The crawler maze (beta 1 W13), the response engine (W14).
+- Egress is not firewalled by the compose file: decoyd only ever connects to
+  Palisade, but a host rule allowing only the server's port is stronger.
+- The host agent does not yet watch the runsc process tree for an escape.

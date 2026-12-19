@@ -196,6 +196,13 @@ pub static SECTIONS: &[Section] = &[
                 "fa-box-open",
                 Admin,
             ),
+            p(
+                "decoyd",
+                "/admin/decoy-service",
+                "Decoy service",
+                "fa-box",
+                Admin,
+            ),
         ],
     },
     Section {

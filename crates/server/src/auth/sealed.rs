@@ -76,6 +76,18 @@ pub async fn sealed_values(db: &Db) -> Result<Vec<SealedValue>, crate::db::DbErr
             });
         }
     }
+    for r in sqlx::query(db.sql("SELECT id, seed_sealed FROM decoy_services"))
+        .fetch_all(db.pool())
+        .await?
+    {
+        let id: String = r.try_get("id")?;
+        out.push(SealedValue {
+            what: "decoy seed",
+            context: Some(crate::decoyd::seed_context(&id)),
+            owner: id,
+            value: r.try_get("seed_sealed")?,
+        });
+    }
     Ok(out)
 }
 

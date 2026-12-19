@@ -1,0 +1,43 @@
+# syntax=docker/dockerfile:1
+# The decoy service image (decoyd only, no Palisade server). build: compile here. prebuilt: CI's static binaries in dist/.
+ARG DECOY_BINARY=build
+
+# ---- build ----
+# nosemgrep: dockerfile.audit.dockerfile-source-not-pinned, dockerfile.audit.dockerfile-source-not-pinned.dockerfile-source-not-pinned -- floating tags (:latest, major tags) by policy
+FROM rust:1-alpine AS build
+RUN apk add --no-cache musl-dev
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY dashboards ./dashboards
+COPY examples/host-checks ./examples/host-checks
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked -p palisade-decoy && \
+    install -D -m 0555 target/release/decoyd /out/decoyd
+
+# ---- prebuilt: the static binary CI built for this platform, checked against its sum ----
+# nosemgrep: dockerfile.audit.dockerfile-source-not-pinned, dockerfile.audit.dockerfile-source-not-pinned.dockerfile-source-not-pinned, dockerfile.best-practice.avoid-platform-with-from, dockerfile.best-practice.avoid-platform-with-from.avoid-platform-with-from -- floating tags by policy; cross-build stage on purpose
+FROM --platform=$BUILDPLATFORM alpine:3 AS prebuilt
+ARG TARGETARCH
+WORKDIR /dist
+COPY dist/ ./
+RUN case "$TARGETARCH" in amd64) a=x86_64 ;; arm64) a=aarch64 ;; \
+      *) echo "no prebuilt decoyd binary for $TARGETARCH" >&2; exit 1 ;; esac && \
+    sha256sum -c "decoyd-$a.sha256" && \
+    install -D -m 0555 "decoyd-$a" /out/decoyd
+
+# nosemgrep: dockerfile.best-practice.missing-image-version, dockerfile.best-practice.missing-image-version.missing-image-version -- a build stage alias, not an image
+FROM ${DECOY_BINARY} AS bin
+
+# ---- runtime: no shell, no package manager, nothing to run but decoyd ----
+# nosemgrep: dockerfile.audit.dockerfile-source-not-pinned, dockerfile.audit.dockerfile-source-not-pinned.dockerfile-source-not-pinned -- floating tags (:latest, major tags) by policy
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=bin --chown=0:0 /out/decoyd /app/decoyd
+USER 10001:10001
+ENV DECOY_LISTEN=0.0.0.0:8080
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/app/decoyd", "healthcheck"]
+ENTRYPOINT ["/app/decoyd"]
+CMD ["serve"]
