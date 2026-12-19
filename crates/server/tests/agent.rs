@@ -596,6 +596,23 @@ async fn bait_kit_files_reach_the_agent_and_are_then_forgotten() {
         .add_kit_canary(&id, Some(agent.id), &file_s, &kit, &sealed, "admin")
         .await
         .expect("add");
+    // A folder in the kit swapped for a link to somewhere outside CANARY_DIRS.
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&outside).expect("mkdir");
+    std::os::unix::fs::symlink(&outside, dir.join("dumps")).expect("link");
+    let linked = dir.join("dumps").join("crm-2026-04.sql");
+    let linked_s = linked.to_str().expect("utf8").to_owned();
+    let id2 = palisade::db::new_id();
+    let sealed2 = srv
+        .st
+        .sealer
+        .seal(body.as_bytes(), &palisade::canary::bait_context(&id2))
+        .expect("seal");
+    srv.st
+        .db
+        .add_kit_canary(&id2, Some(agent.id), &linked_s, &kit, &sealed2, "admin")
+        .await
+        .expect("add");
     let mut cli = agent_cli(&srv.url, &token, clamd, &root_s);
     cli.config.canary_dirs = vec![dir.clone()];
     let handle = tokio::spawn(palisade::agent::client::run(cli.config));

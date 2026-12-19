@@ -181,83 +181,8 @@ fn stored(id: &str) -> Option<String> {
 
 // ---- symlink-safe file steps ----
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, ResolveFlags, Stat};
-
-/// Set once openat2 proves missing (kernel before 5.6, or a seccomp filter without it).
-static NO_OPENAT2: AtomicBool = AtomicBool::new(false);
-
-/// Open `path` under `dirfd` (absolute paths ignore it), refusing a symlink anywhere
-/// on the way. Without openat2 the same rule holds by walking one name at a time.
-fn open_strict(
-    dirfd: impl AsFd,
-    path: &Path,
-    flags: OFlags,
-    mode: Mode,
-) -> std::io::Result<OwnedFd> {
-    let flags = flags | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-    if !NO_OPENAT2.load(Ordering::Relaxed) {
-        let how = ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
-        match rustix::fs::openat2(dirfd.as_fd(), path, flags, mode, how) {
-            Err(rustix::io::Errno::NOSYS | rustix::io::Errno::PERM) => {
-                NO_OPENAT2.store(true, Ordering::Relaxed);
-            }
-            r => return r.map_err(Into::into),
-        }
-    }
-    open_walk(dirfd, path, flags, mode)
-}
-
-/// [`open_strict`] without openat2: each folder is opened with O_NOFOLLOW, so a link fails.
-fn open_walk(dirfd: impl AsFd, path: &Path, flags: OFlags, mode: Mode) -> std::io::Result<OwnedFd> {
-    use std::path::Component;
-    let loops = || std::io::Error::from(rustix::io::Errno::LOOP);
-    let mut names = Vec::new();
-    let mut absolute = false;
-    for c in path.components() {
-        match c {
-            Component::RootDir => absolute = true,
-            Component::Normal(n) => names.push(n),
-            // Paths here are resolved already; `.` or `..` means something is off.
-            _ => return Err(loops()),
-        }
-    }
-    let last = names.pop().ok_or_else(loops)?;
-    let dir_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut cur: Option<OwnedFd> = None;
-    if absolute {
-        cur = Some(rustix::fs::openat(
-            rustix::fs::CWD,
-            "/",
-            dir_flags,
-            Mode::empty(),
-        )?);
-    }
-    for n in names {
-        let next = match &cur {
-            Some(fd) => rustix::fs::openat(fd, n, dir_flags, Mode::empty()),
-            None => rustix::fs::openat(dirfd.as_fd(), n, dir_flags, Mode::empty()),
-        }?;
-        cur = Some(next);
-    }
-    let r = match &cur {
-        Some(fd) => rustix::fs::openat(fd, last, flags, mode),
-        None => rustix::fs::openat(dirfd.as_fd(), last, flags, mode),
-    };
-    r.map_err(Into::into)
-}
-
-/// A handle on the folder `p` itself, with no symlink anywhere in `p`.
-fn open_dir(p: &Path) -> std::io::Result<OwnedFd> {
-    if !p.is_absolute() {
-        return Err(rustix::io::Errno::INVAL.into());
-    }
-    open_strict(
-        rustix::fs::CWD,
-        p,
-        OFlags::PATH | OFlags::DIRECTORY,
-        Mode::empty(),
-    )
-}
+use crate::safefs::{open_dir, open_strict};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 
 /// Set once the warning that QUARANTINE_DIR cannot be resolved has been logged.
 static QDIR_WARNED: AtomicBool = AtomicBool::new(false);
@@ -906,6 +831,7 @@ pub async fn auto(st: &AppState, job_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::safefs::open_walk;
 
     #[test]
     fn ops_round_trip_and_ids_are_plain() {

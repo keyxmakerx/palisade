@@ -2008,7 +2008,7 @@ fn spawn_canaries(a: Arc<Agent>) {
     let files = a.cfg.canary_files.clone();
     let conf = a.conf.load(a.cfg.clamd_conf_file.as_deref()).ok().flatten();
     crate::canary::check_placement(&files, &a.cfg.scan_roots, conf.as_deref());
-    let mut r = crate::canary::run(files, a.canaries.subscribe());
+    let mut r = crate::canary::run(files, a.canaries.subscribe(), a.cfg.canary_dirs.clone());
     if let Ok(mut g) = a.canary_states.lock() {
         *g = Some(r.states.clone());
     }
