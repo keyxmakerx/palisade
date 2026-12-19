@@ -54,14 +54,19 @@ Status colour only means status; decoration uses neutrals and the accent.
 
 ## Shell
 
-- **Sidebar** (`#app-sidebar`): brand mark, groups *Operations* / *Administration* (admins only, role-filtered
-  on the server), `a.nav-item > i.nav-icon + span.nav-label`, current page `aria-current="page"`. On desktop
+- **Sidebar** (`#app-sidebar`): brand mark, then one entry per menu section (`crates/server/src/web/menu.rs`,
+  about ten), grouped *Operations* / *Administration* and role-filtered on the server; a section links to the
+  first of its pages the user may open. A user's pinned pages (up to 6, `users.nav_pins`) sit in a *Pinned*
+  group on top. `a.nav-item > i.nav-icon + span.nav-label`, current section `aria-current="page"`. On desktop
   (≥ 1024px) "Collapse sidebar" folds it to a 64px icon rail (`html[data-sidebar="collapsed"]`, remembered in
   `localStorage.sidebar`, applied before paint; links get `title` tooltips while folded).
+- **Section tabs** (`nav.section-tabs`): above the page, the other pages of the current section that the user
+  may open; left out when there is only one. New pages join a section in `menu.rs`, never the sidebar itself.
 - **Narrow (< 1024px):** an off-canvas drawer opened by `#nav-toggle` (`.nav-open`): scrim, focus moved in, Tab
   trapped, Esc / scrim / close button dismiss, focus returns to the toggle, the page behind is `inert`. Without
   script the menu sits above the page as a compact link grid.
-- **Topbar:** breadcrumb (group / page), search & jump (`[data-palette-open]`, Ctrl K / ⌘K), theme toggle, user
+- **Topbar:** breadcrumb (section / page), pin toggle (`/account/pins`), search & jump (every page, from
+  `[data-palette-pages]`) (`[data-palette-open]`, Ctrl K / ⌘K), theme toggle, user
   menu (`<details class="user-menu" data-menu>`: account, sign-out form). Script-only buttons hide without `.js`.
 - **Flash messages** render server-side in `.flash-region` as callouts (`role="alert"` errors, `role="status"`
   success). With script, success messages become toasts (6 s or longer for long text, paused while hovered or

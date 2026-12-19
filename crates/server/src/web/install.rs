@@ -1,4 +1,4 @@
-//! Admin > Agents > Set up a host: tick what a host should run and get one script that
+//! Hosts > Agents > Set up a host: tick what a host should run and get one script that
 //! installs it and enrolls the host. The script is fetched once, by a one-time link or a
 //! download, and is kept only in memory until then.
 
@@ -384,7 +384,7 @@ fn gone() -> Response {
             (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        "echo 'This install link was already used or has expired. Make a new one under Admin > Agents.' >&2; exit 1\n",
+        "echo 'This install link was already used or has expired. Make a new one under Hosts > Agents.' >&2; exit 1\n",
     )
         .into_response()
 }

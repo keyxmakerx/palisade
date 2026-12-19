@@ -9,40 +9,16 @@
 <button type="button" class="icon-btn nav-close" data-nav-close aria-label="{{ nav.t("Close menu") }}"><i class="fas fa-times" aria-hidden="true"></i></button>
 </div>
 <div class="sidebar-scroll">
+{% let pinned = nav.pinned() %}{% if !pinned.is_empty() %}<nav class="sidebar-nav nav-pins" aria-label="{{ nav.t("Pinned") }}"><div class="nav-group-title" aria-hidden="true">{{ nav.t("Pinned") }}</div>
+{% for m in pinned %}<a class="nav-item" href="{{ m.href }}"{% if m.current %} aria-current="page"{% endif %}><i class="fas {{ m.icon }} nav-icon" aria-hidden="true"></i><span class="nav-label">{{ m.label }}</span></a>
+{% endfor %}</nav>{% endif %}
 <nav class="sidebar-nav" aria-label="{{ nav.t("Operations") }}"><div class="nav-group-title" aria-hidden="true">{{ nav.t("Operations") }}</div>
-<a class="nav-item" href="/dashboard"{% if nav.page == "dashboard" %} aria-current="page"{% endif %}><i class="fas fa-tachometer-alt nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("Dashboard") }}</span></a>
-<a class="nav-item" href="/clamd"{% if nav.page == "clamd" %} aria-current="page"{% endif %}><i class="fas fa-server nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("clamd Status") }}</span></a>
-{% if nav.is_operator %}
-<a class="nav-item" href="/scan"{% if nav.page == "scan" %} aria-current="page"{% endif %}><i class="fas fa-search nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("Scan") }}</span></a>
-<a class="nav-item" href="/jobs"{% if nav.page == "jobs" %} aria-current="page"{% endif %}><i class="fas fa-tasks nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("Jobs") }}</span></a>
-<a class="nav-item" href="/timeline"{% if nav.page == "timeline" %} aria-current="page"{% endif %}><i class="fas fa-stream nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("Timeline") }}</span></a>
-<a class="nav-item" href="/integrity"{% if nav.page == "integrity" %} aria-current="page"{% endif %}><i class="fas fa-fingerprint nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("Host Checks") }}</span></a>
-<a class="nav-item" href="/crowdsec"{% if nav.page == "crowdsec" %} aria-current="page"{% endif %}><i class="fas fa-user-shield nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("CrowdSec") }}</span></a>
-<a class="nav-item" href="/detections"{% if nav.page == "detections" %} aria-current="page"{% endif %}><i class="fas fa-biohazard nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("Detections") }}</span></a>
-{% endif %}
-<a class="nav-item" href="/coverage"{% if nav.page == "coverage" %} aria-current="page"{% endif %}><i class="fas fa-shield-alt nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("Coverage") }}</span></a>
-</nav>
-{% if nav.is_admin %}
-<nav class="sidebar-nav" aria-label="{{ nav.t("Administration") }}"><div class="nav-group-title" aria-hidden="true">{{ nav.t("Administration") }}</div>
-<a class="nav-item" href="/admin/setup"{% if nav.page == "setup" %} aria-current="page"{% endif %}><i class="fas fa-clipboard-check nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("Setup") }}</span></a>
-<a class="nav-item" href="/admin/users"{% if nav.page == "users" %} aria-current="page"{% endif %}><i class="fas fa-users nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("Users") }}</span></a>
-<a class="nav-item" href="/admin/endpoints"{% if nav.page == "endpoints" %} aria-current="page"{% endif %}><i class="fas fa-server nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("clamd Endpoints") }}</span></a>
-<a class="nav-item" href="/admin/schedules"{% if nav.page == "schedules" %} aria-current="page"{% endif %}><i class="fas fa-calendar-alt nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("Schedules") }}</span></a>
-<a class="nav-item" href="/admin/canaries"{% if nav.page == "canaries" %} aria-current="page"{% endif %}><i class="fas fa-crow nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("Canaries") }}</span></a>
-<a class="nav-item" href="/admin/decoys"{% if nav.page == "decoys" %} aria-current="page"{% endif %}><i class="fas fa-mask nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("Decoys") }}</span></a>
-<a class="nav-item" href="/admin/quarantine"{% if nav.page == "quarantine" %} aria-current="page"{% endif %}><i class="fas fa-box nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("Quarantine") }}</span></a>
-<a class="nav-item" href="/admin/firewall"{% if nav.page == "firewall" %} aria-current="page"{% endif %}><i class="fas fa-fire-alt nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("Firewall") }}</span></a>
-<a class="nav-item" href="/admin/watch"{% if nav.page == "watch" %} aria-current="page"{% endif %}><i class="fas fa-eye nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("Watched Folders") }}</span></a>
-<a class="nav-item" href="/admin/clamd-config"{% if nav.page == "clamdconf" %} aria-current="page"{% endif %}><i class="fas fa-file-alt nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("clamd Config") }}</span></a>
-<a class="nav-item" href="/admin/integrations"{% if nav.page == "integrations" %} aria-current="page"{% endif %}><i class="fas fa-plug nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("Integrations") }}</span></a>
-<a class="nav-item" href="/admin/settings"{% if nav.page == "settings" %} aria-current="page"{% endif %}><i class="fas fa-sliders-h nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("Settings") }}</span></a>
-<a class="nav-item" href="/admin/agents"{% if nav.page == "agents" %} aria-current="page"{% endif %}><i class="fas fa-network-wired nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("Agents") }}</span></a>
-<a class="nav-item" href="/admin/apps"{% if nav.page == "apps" %} aria-current="page"{% endif %}><i class="fas fa-cubes nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("Apps") }}</span></a>
-<a class="nav-item" href="/admin/signatures"{% if nav.page == "signatures" %} aria-current="page"{% endif %}><i class="fas fa-fingerprint nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("Extra signatures") }}</span></a>
-<a class="nav-item" href="/admin/api-tokens"{% if nav.page == "tokens" %} aria-current="page"{% endif %}><i class="fas fa-key nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("API Tokens") }}</span></a>
-<a class="nav-item" href="/admin/audit"{% if nav.page == "audit" %} aria-current="page"{% endif %}><i class="fas fa-clipboard-list nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("Audit Log") }}</span></a>
-</nav>
-{% endif %}
+{% for m in nav.menu(false) %}<a class="nav-item" href="{{ m.href }}"{% if m.current %} aria-current="page"{% endif %}><i class="fas {{ m.icon }} nav-icon" aria-hidden="true"></i><span class="nav-label">{{ m.label }}</span></a>
+{% endfor %}</nav>
+{% let admin_menu = nav.menu(true) %}{% if !admin_menu.is_empty() %}<nav class="sidebar-nav" aria-label="{{ nav.t("Administration") }}"><div class="nav-group-title" aria-hidden="true">{{ nav.t("Administration") }}</div>
+{% for m in admin_menu %}<a class="nav-item" href="{{ m.href }}"{% if m.current %} aria-current="page"{% endif %}><i class="fas {{ m.icon }} nav-icon" aria-hidden="true"></i><span class="nav-label">{{ m.label }}</span></a>
+{% endfor %}</nav>{% endif %}
+<div hidden data-palette-pages>{% for m in nav.pages() %}<a href="{{ m.href }}" data-group="{{ m.group }}" data-icon="fas {{ m.icon }}"{% if m.current %} aria-current="page"{% endif %}>{{ m.label }}</a>{% endfor %}</div>
 </div>
 <div class="sidebar-foot">
 <button type="button" class="nav-item sidebar-collapse" data-sidebar-toggle aria-controls="app-sidebar" aria-expanded="true"><i class="fas fa-angle-double-left nav-icon" aria-hidden="true"></i><span class="nav-label">{{ nav.t("Collapse sidebar") }}</span></button>
@@ -54,6 +30,7 @@
 <button type="button" class="icon-btn nav-toggle" id="nav-toggle" aria-controls="app-sidebar" aria-expanded="false" aria-label="{{ nav.t("Menu") }}"><i class="fas fa-bars" aria-hidden="true"></i></button>
 <div class="topbar-title">{% if nav.section() != nav.title() %}<span class="crumb">{{ nav.section() }}</span><span class="crumb-sep" aria-hidden="true">/</span>{% endif %}<span class="topbar-page">{{ nav.title() }}</span></div>
 <div class="topbar-actions">
+{% if nav.pinnable() %}<form method="post" action="/account/pins" class="pin-form"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><input type="hidden" name="page" value="{{ nav.page }}"><input type="hidden" name="back" value="" data-pin-back>{% if nav.is_pinned() %}<input type="hidden" name="pin" value="0"><button type="submit" class="icon-btn pin-btn is-pinned" title="{{ nav.t("Unpin this page") }}" aria-label="{{ nav.t("Unpin this page") }}" aria-pressed="true"><i class="fas fa-thumbtack" aria-hidden="true"></i></button>{% else %}<input type="hidden" name="pin" value="1"><button type="submit" class="icon-btn pin-btn" title="{{ nav.t("Pin this page to the menu") }}" aria-label="{{ nav.t("Pin this page to the menu") }}" aria-pressed="false"><i class="fas fa-thumbtack" aria-hidden="true"></i></button>{% endif %}</form>{% endif %}
 <button type="button" class="palette-trigger" data-palette-open aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K"><i class="fas fa-search" aria-hidden="true"></i><span class="palette-trigger-label">{{ nav.t("Search or jump to") }}</span><kbd class="palette-kbd" data-palette-kbd>Ctrl K</kbd></button>
 <button type="button" class="icon-btn" id="theme-toggle" title="{{ nav.t("Switch light or dark theme") }}" aria-label="{{ nav.t("Switch light or dark theme") }}"><i class="fas fa-moon theme-icon-dark" aria-hidden="true"></i><i class="fas fa-sun theme-icon-light" aria-hidden="true"></i></button>
 <details class="user-menu" data-menu>
@@ -69,6 +46,7 @@
 </header>
 <main class="app-content" id="main" tabindex="-1">
 <div class="flash-region">{% if let Some(msg) = nav.error %}<div class="callout callout-danger flash" role="alert"><i class="fas fa-exclamation-circle callout-icon" aria-hidden="true"></i><div class="callout-body">{{ msg }}</div><button type="button" class="icon-btn callout-close" data-dismiss aria-label="{{ nav.t("Dismiss") }}"><i class="fas fa-times" aria-hidden="true"></i></button></div>{% endif %}{% if let Some(msg) = nav.success %}<div class="callout callout-ok flash" role="status"><i class="fas fa-check-circle callout-icon" aria-hidden="true"></i><div class="callout-body">{{ msg }}</div><button type="button" class="icon-btn callout-close" data-dismiss aria-label="{{ nav.t("Dismiss") }}"><i class="fas fa-times" aria-hidden="true"></i></button></div>{% endif %}</div>
+{% let tabs = nav.tabs() %}{% if !tabs.is_empty() %}<nav class="section-tabs" aria-label="{{ nav.section() }}">{% for m in tabs %}<a class="section-tab" href="{{ m.href }}"{% if m.current %} aria-current="page"{% endif %}><i class="fas {{ m.icon }}" aria-hidden="true"></i>{{ m.label }}</a>{% endfor %}</nav>{% endif %}
 {% block content %}{% endblock %}
 </main>
 <footer class="app-footer">Palisade {{ crate::VERSION }} · {{ nav.t("Host security console") }}</footer>

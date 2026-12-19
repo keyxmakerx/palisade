@@ -6,7 +6,12 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 ### Added
 
-- Honeytokens (Admin > Decoys): fake API tokens, agent tokens, sign-ins and links minted per host and checked in Palisade's own auth path. A use is answered like any wrong credential, then alerted (severity 5, Timeline, audit `HONEYTOKEN_TRIPPED`). Each use has a passkey "Ban 4h" that bans through CrowdSec when writable, otherwise through the new `palisade-firewall-ban` unit and its own `inet palisade_ban` nftables set (run `host-setup` again). Migration 0016. See docs/decisions/0001-honeytokens.md.
+- Honeytokens (Traps > Decoys): fake API tokens, agent tokens, sign-ins and links minted per host and checked in Palisade's own auth path. A use is answered like any wrong credential, then alerted (severity 5, Timeline, audit `HONEYTOKEN_TRIPPED`). Each use has a passkey "Ban 4h" that bans through CrowdSec when writable, otherwise through the new `palisade-firewall-ban` unit and its own `inet palisade_ban` nftables set (run `host-setup` again). Migration 0016. See docs/decisions/0001-honeytokens.md.
+- Pin pages to the top of the menu with the pin button in the top bar (up to 6 per user). Migration 0018.
+
+### Changed
+
+- The menu has 10 entries instead of 27: Dashboard, Activity (Timeline, Jobs, Audit Log), Scan (Scan, Schedules, Watched Folders), Detections (Detections, Quarantine), Hosts (Agents, Coverage, Host Checks, Firewall), CrowdSec, Traps (Canaries, Decoys), Scanners (clamd Status, Endpoints, Config, Extra signatures, Apps), Users (Users, API Tokens) and Settings (Setup, Settings, Integrations). A section's other pages show as tabs above the page, and Ctrl K still finds every page. Every page keeps its address. CrowdSec is hidden from non-admins until `CROWDSEC_LAPI_URL` is set. Messages and docs that said "Admin > …" now name the new place.
 
 ## [0.1.1] - 2026-12-19
 

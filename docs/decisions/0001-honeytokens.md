@@ -8,7 +8,7 @@ The operator signed off on decoys (p-decoy-scope C) and on the trip response "al
 
 ## Decision
 
-1. **Four kinds**, minted per host on Admin > Decoys: an API token (`pal_…`), an agent token (`pal_agent_…`), a sign-in (user name and password) and a link (`/backup/…`, `/exports/…` and similar). Each looks exactly like the real thing and is unique per mint, so no two hosts share a fingerprint and the alert names the host that leaked.
+1. **Four kinds**, minted per host on Traps > Decoys: an API token (`pal_…`), an agent token (`pal_agent_…`), a sign-in (user name and password) and a link (`/backup/…`, `/exports/…` and similar). Each looks exactly like the real thing and is unique per mint, so no two hosts share a fingerprint and the alert names the host that leaked.
 2. **Checked only by Palisade.** The bearer-token check (API and agent), local and LDAP sign-in, and the unknown-page handler look the value up in an in-memory set of SHA-256 hashes. No outside canary service sees them (the TruffleHog lesson: a shared backend is itself a fingerprint).
 3. **Indistinguishable answers.** A honeytoken gets the same status and body as any wrong credential or unknown page. Recording runs in a background worker fed by a bounded queue (`try_send`, dropped when full), so neither the answer nor its timing changes.
 4. **Nothing secret is stored.** Only the lookup hash and a short hint (a token's first characters, the user name, the path). The planted values are shown once, on the response that made them. Sign-in decoys never keep the password; any attempt with the user name trips, unless a real account has since taken that name.

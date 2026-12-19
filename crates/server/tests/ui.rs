@@ -2329,3 +2329,207 @@ async fn installer_page_makes_a_one_time_script() {
     let script = body(res).await;
     assert!(script.contains("CODE=''") && !script.contains("pal_enroll_"));
 }
+
+/// The menu (W10): about ten sidebar entries, every link opens for the roles
+/// that see it, section tabs reach the rest, and pins are per user.
+#[tokio::test]
+async fn menu_sections_tabs_and_pins() {
+    use palisade::auth::{Role, password};
+    use palisade::web::menu;
+    let (app, st) = app().await;
+    st.advanced
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    for role in [Role::Viewer, Role::Operator, Role::Admin] {
+        let h = password::hash(&palisade::auth::token::random_secret()).expect("hash");
+        let u = st
+            .db
+            .create_user(&format!("m-{role}"), &h, role, false)
+            .await
+            .expect("user");
+        let (raw, _) = st
+            .db
+            .create_session(&u.id, 3_600_000, None, None)
+            .await
+            .expect("session");
+        let c = format!("palisade_session={raw}");
+        // Every menu page opens for exactly the roles the menu shows it to.
+        for p in menu::SECTIONS.iter().flat_map(|s| s.pages) {
+            let res = app
+                .clone()
+                .oneshot(get(p.href, Some(&c)))
+                .await
+                .expect("res");
+            let want = if role.allows(p.min) {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            assert_eq!(res.status(), want, "GET {} as {role}", p.href);
+        }
+        let html = body(
+            app.clone()
+                .oneshot(get("/dashboard", Some(&c)))
+                .await
+                .expect("res"),
+        )
+        .await;
+        let side = &html[html.find("id=\"app-sidebar\"").expect("sidebar")
+            ..html.find("data-palette-pages").expect("palette list")];
+        let entries = side.matches("class=\"nav-item\" href=").count();
+        assert!(entries <= 10, "{role} sees {entries} sidebar entries");
+        // The palette still lists every page this role may open.
+        let pal = &html[html.find("data-palette-pages").expect("palette")..];
+        for p in menu::SECTIONS.iter().flat_map(|s| s.pages) {
+            if p.key != "crowdsec" {
+                assert_eq!(
+                    pal.contains(&format!("href=\"{}\"", p.href)),
+                    role.allows(p.min),
+                    "{} in the palette for {role}",
+                    p.href
+                );
+            }
+        }
+    }
+
+    let (c, csrf) = admin_cookie(&st).await;
+    // A section with several pages shows them as tabs above the page.
+    let html = body(
+        app.clone()
+            .oneshot(get("/admin/schedules", Some(&c)))
+            .await
+            .expect("res"),
+    )
+    .await;
+    let tabs = &html[html.find("class=\"section-tabs\"").expect("tabs")..];
+    let tabs = &tabs[..tabs.find("</nav>").expect("end")];
+    for href in ["/scan", "/admin/schedules", "/admin/watch"] {
+        assert!(tabs.contains(&format!("href=\"{href}\"")), "{href} tab");
+    }
+    assert!(tabs.contains("href=\"/admin/schedules\" aria-current=\"page\""));
+    // A one-page section has no tabs.
+    let html = body(
+        app.clone()
+            .oneshot(get("/dashboard", Some(&c)))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(!html.contains("class=\"section-tabs\""));
+    assert!(!html.contains("nav-pins"), "nothing pinned yet");
+
+    let pin = |body: String| form("/account/pins", &body, Some(&c));
+    // No CSRF token: refused.
+    let res = app
+        .clone()
+        .oneshot(pin("page=scan&pin=1".into()))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    // Unknown page: refused.
+    let res = app
+        .clone()
+        .oneshot(pin(format!("_csrf={csrf}&page=nope&pin=1")))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    // Pin, and go back to the exact page asked for.
+    let res = app
+        .clone()
+        .oneshot(pin(format!(
+            "_csrf={csrf}&page=scan&pin=1&back=%2Fscan%3Fx%3D1"
+        )))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(res.headers()[header::LOCATION], "/scan?x=1");
+    // An off-site "back" is ignored for the page's own link.
+    let res = app
+        .clone()
+        .oneshot(pin(format!(
+            "_csrf={csrf}&page=audit&pin=1&back=%2F%2Fevil.example%2F"
+        )))
+        .await
+        .expect("res");
+    assert_eq!(res.headers()[header::LOCATION], "/admin/audit");
+    let html = body(
+        app.clone()
+            .oneshot(get("/dashboard", Some(&c)))
+            .await
+            .expect("res"),
+    )
+    .await;
+    let pins = &html[html.find("nav-pins").expect("pins group")..];
+    let pins = &pins[..pins.find("</nav>").expect("end")];
+    assert!(pins.find("/scan").expect("scan") < pins.find("/admin/audit").expect("audit"));
+    // The pinned page offers to unpin.
+    let html = body(
+        app.clone()
+            .oneshot(get("/scan", Some(&c)))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(html.contains("aria-pressed=\"true\""));
+    // Fill the list; one more is refused with a message, not a change.
+    for k in ["jobs", "timeline", "coverage", "clamd"] {
+        let res = app
+            .clone()
+            .oneshot(pin(format!("_csrf={csrf}&page={k}&pin=1")))
+            .await
+            .expect("res");
+        assert_eq!(res.status(), StatusCode::SEE_OTHER, "{k}");
+    }
+    let res = send(app.clone(), pin(format!("_csrf={csrf}&page=users&pin=1")))
+        .await
+        .expect("res");
+    assert!(body(res).await.contains("You can pin up to 6 pages"));
+    let admin = st
+        .db
+        .user_by_username("admin")
+        .await
+        .expect("q")
+        .expect("admin");
+    assert_eq!(
+        admin.nav_pins.as_deref(),
+        Some("scan,audit,jobs,timeline,coverage,clamd")
+    );
+    // Unpin.
+    let res = app
+        .clone()
+        .oneshot(pin(format!("_csrf={csrf}&page=audit&pin=0")))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    let admin = st
+        .db
+        .user_by_username("admin")
+        .await
+        .expect("q")
+        .expect("admin");
+    assert_eq!(
+        admin.nav_pins.as_deref(),
+        Some("scan,jobs,timeline,coverage,clamd")
+    );
+    // A viewer cannot pin a page they may not open.
+    let h = password::hash(&palisade::auth::token::random_secret()).expect("hash");
+    let v = st
+        .db
+        .create_user("m-pin-viewer", &h, Role::Viewer, false)
+        .await
+        .expect("user");
+    let (raw, s) = st
+        .db
+        .create_session(&v.id, 3_600_000, None, None)
+        .await
+        .expect("session");
+    let res = app
+        .clone()
+        .oneshot(form(
+            "/account/pins",
+            &format!("_csrf={}&page=users&pin=1", s.csrf_token),
+            Some(&format!("palisade_session={raw}")),
+        ))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}

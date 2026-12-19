@@ -249,6 +249,7 @@ const SECURITY_HEADERS: &[(&str, &str)] = &[
 ];
 
 pub fn router(state: Arc<AppState>, cfg: &Config) -> Router {
+    crate::web::menu::set_crowdsec_configured(cfg.crowdsec_lapi_url.is_some());
     let pages = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))

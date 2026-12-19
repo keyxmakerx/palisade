@@ -390,7 +390,7 @@ fn back_to(raw: &str) -> String {
 }
 
 /// Mark a detection as a false positive, or open it again. It only changes the counts
-/// (Admin > Extra signatures); nothing is rescanned or released.
+/// (Scanners > Extra signatures); nothing is rescanned or released.
 async fn false_positive(
     State(st): State<Arc<AppState>>,
     auth: Auth,
@@ -432,7 +432,7 @@ async fn false_positive(
     super::admin::audit(&st, &u, &info, action, format!("detection {id}: {sig}")).await;
     tracing::info!(event = "detection.triage", id, signature = %sig, false_positive = mark, by = %u.username, "detection marked");
     let msg = if mark {
-        "Marked as a false positive. It counts against its rule under Admin > Extra signatures; the file was not touched."
+        "Marked as a false positive. It counts against its rule under Scanners > Extra signatures; the file was not touched."
     } else {
         "No longer marked as a false positive."
     };

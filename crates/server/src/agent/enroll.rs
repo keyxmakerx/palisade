@@ -23,7 +23,7 @@ use crate::db::enrollments::Enrollment;
 pub const PER_IP_PER_MIN: u32 = 10;
 /// Enrollment attempts per minute from everywhere together.
 pub const ALL_PER_MIN: u32 = 60;
-/// Agents a server keeps at most (the same cap as Admin > Agents).
+/// Agents a server keeps at most (the same cap as Hosts > Agents).
 pub const MAX_AGENTS: usize = 100;
 
 const BAD_CODE: &str = "invalid, expired or used-up enrollment code";
@@ -285,7 +285,7 @@ async fn re_enroll(
             StatusCode::FORBIDDEN,
             "agent disabled",
             &a,
-            "The agent for this host is disabled, so it cannot enroll again. Enable it in Admin > Agents first, or remove it and enroll this host anew.",
+            "The agent for this host is disabled, so it cannot enroll again. Enable it in Hosts > Agents first, or remove it and enroll this host anew.",
         );
     }
     // A running agent keeps its identity: a copied host id must not take over a live host.
@@ -306,12 +306,12 @@ async fn re_enroll(
         let (why, msg) = if es.host_secret_hash.is_none() {
             (
                 "has no host secret (enrolled before they existed)",
-                "This agent enrolled before host secrets existed, so --force alone cannot replace it. In Admin > Agents, use Re-enroll code on its row and enroll with that code.",
+                "This agent enrolled before host secrets existed, so --force alone cannot replace it. In Hosts > Agents, use Re-enroll code on its row and enroll with that code.",
             )
         } else {
             (
                 "host secret did not match",
-                "This host could not prove it is the agent's host (its host_secret file is missing or differs). In Admin > Agents, use Re-enroll code on the agent's row and enroll with that code.",
+                "This host could not prove it is the agent's host (its host_secret file is missing or differs). In Hosts > Agents, use Re-enroll code on the agent's row and enroll with that code.",
             )
         };
         tracing::warn!(event = "agent.enroll_unproven", agent = %a.name, ip = %ip, reason = why, "forced re-enrollment refused");

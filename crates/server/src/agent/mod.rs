@@ -945,7 +945,7 @@ fn failure_outcome(f: &Failure, relay: bool) -> jobs::Outcome {
         // A relay host has no clamd: the endpoint missing is this server's.
         scan::CONFIGURATION_UNAVAILABLE if relay => scan::failure(
             scan::CONFIGURATION_UNAVAILABLE,
-            "This server has no usable clamd endpoint for relayed files: check RELAY_ENDPOINT, or the default endpoint in Admin > Endpoints.",
+            "This server has no usable clamd endpoint for relayed files: check RELAY_ENDPOINT, or the default endpoint in Scanners > clamd Endpoints.",
         ),
         scan::CONFIGURATION_UNAVAILABLE => scan::failure(
             scan::CONFIGURATION_UNAVAILABLE,

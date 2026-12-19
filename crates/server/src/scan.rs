@@ -103,7 +103,7 @@ pub fn reason_text(code: &str) -> &'static str {
         PATH_MISSING => PATH_MISSING_TEXT,
         INTERRUPTED => "Interrupted by a restart.",
         RELAY_NOT_ALLOWED => {
-            "This host has no clamd of its own and relay is off for it: allow relay for this agent in Admin > Agents, or run clamd on the host."
+            "This host has no clamd of its own and relay is off for it: allow relay for this agent in Hosts > Agents, or run clamd on the host."
         }
         RELAY_PLAINTEXT => {
             "Relay needs HTTPS between the agent and this server: file contents would travel unencrypted."

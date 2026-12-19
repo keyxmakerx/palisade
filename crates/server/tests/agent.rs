@@ -339,7 +339,7 @@ async fn agent_pins_the_server_certificate() {
         .await
         .expect_err("wrong pin");
     assert!(
-        e.contains("wrong AGENT_SERVER_FINGERPRINT") && e.contains("Admin > Agents"),
+        e.contains("wrong AGENT_SERVER_FINGERPRINT") && e.contains("Hosts > Agents"),
         "{e}"
     );
     let e = palisade::agent::client::check(agent_cli(&url, &token, clamd, &data).config)

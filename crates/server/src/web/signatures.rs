@@ -1,4 +1,4 @@
-//! Admin > Extra signatures: third-party and local signature sets for clamd
+//! Scanners > Extra signatures: third-party and local signature sets for clamd
 //! (Sanesecurity, URLhaus, your own `.ndb` or YARA rules), their false-positive
 //! counts per set and per rule, and rules switched off (left out of clamd's copy).
 //!

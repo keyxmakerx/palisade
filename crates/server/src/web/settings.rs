@@ -396,7 +396,7 @@ async fn apply(
 }
 
 /// Firewall writes and CrowdSec ban editing are refused while "Advanced features" is off.
-pub const ADVANCED_OFF: &str = "Firewall changes and CrowdSec ban editing are Advanced features, which are off. An admin can turn them on under Admin > Settings > Advanced features.";
+pub const ADVANCED_OFF: &str = "Firewall changes and CrowdSec ban editing are Advanced features, which are off. An admin can turn them on under Settings > Advanced features.";
 
 /// A 403 page when "Advanced features" is off, else None.
 pub fn advanced_refusal(st: &AppState) -> Option<Response> {

@@ -18,6 +18,7 @@ pub mod install;
 pub mod integrations;
 pub mod integrity;
 pub mod jobcancel;
+pub mod menu;
 pub mod mfa;
 pub mod oidc;
 pub mod passkeys;
@@ -102,6 +103,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(since::routes())
         .merge(approvals::routes())
         .merge(signatures::routes())
+        .merge(menu::routes())
         .route(
             "/{*path}",
             get(asset).layer(tower_http::compression::CompressionLayer::new()),
@@ -140,6 +142,18 @@ pub struct Nav {
     pub error: Option<String>,
     pub success: Option<String>,
     pub lang: &'static str,
+    /// Page keys this user pinned, known pages only.
+    pub pins: Vec<&'static str>,
+}
+
+/// One link in the sidebar, the section tabs or the command palette.
+pub struct MenuItem {
+    pub label: &'static str,
+    pub href: &'static str,
+    pub icon: &'static str,
+    pub current: bool,
+    /// The section's name, for the palette.
+    pub group: &'static str,
 }
 
 impl Nav {
@@ -148,48 +162,96 @@ impl Nav {
         crate::i18n::t(self.lang, s)
     }
 
-    /// The current page's name for the top bar, as the sidebar labels it.
+    /// The current page's name for the top bar, as the menu labels it.
     pub fn title(&self) -> &'static str {
-        self.t(match self.page {
-            "dashboard" => "Dashboard",
-            "clamd" => "clamd Status",
-            "scan" => "Scan",
-            "jobs" => "Jobs",
-            "timeline" => "Timeline",
-            "integrity" => "Host Checks",
-            "crowdsec" => "CrowdSec",
-            "detections" => "Detections",
-            "coverage" => "Coverage",
-            "setup" => "Setup",
-            "users" => "Users",
-            "endpoints" => "clamd Endpoints",
-            "schedules" => "Schedules",
-            "canaries" => "Canaries",
-            "decoys" => "Decoys",
-            "quarantine" => "Quarantine",
-            "firewall" => "Firewall",
-            "watch" => "Watched Folders",
-            "clamdconf" => "clamd Config",
-            "integrations" => "Integrations",
-            "settings" => "Settings",
-            "agents" => "Agents",
-            "apps" => "Apps",
-            "signatures" => "Extra signatures",
-            "tokens" => "API Tokens",
-            "audit" => "Audit Log",
-            "security" => "Account",
+        match (menu::page(self.page), self.page) {
+            (Some(p), _) => self.t(p.label),
+            (None, "security") => self.t("Account"),
             _ => "Palisade",
-        })
+        }
     }
 
-    /// The sidebar group the current page sits in, for the top bar's breadcrumb.
+    /// The menu section the current page sits in, for the top bar's breadcrumb.
     pub fn section(&self) -> &'static str {
-        self.t(match self.page {
-            "dashboard" | "clamd" | "scan" | "jobs" | "timeline" | "integrity" | "crowdsec"
-            | "detections" | "coverage" => "Operations",
-            "security" => "Account",
-            _ => "Administration",
-        })
+        match menu::section_of(self.page) {
+            Some(s) => self.t(s.label),
+            None => self.title(),
+        }
+    }
+
+    fn item(&self, p: &'static menu::Page, current: bool) -> MenuItem {
+        MenuItem {
+            label: self.t(p.label),
+            href: p.href,
+            icon: p.icon,
+            current,
+            group: menu::section_of(p.key).map_or("", |s| self.t(s.label)),
+        }
+    }
+
+    /// Sidebar entries of one group: each section links to the first page in
+    /// it this user may open, and sections with none are left out.
+    pub fn menu(&self, admin_group: bool) -> Vec<MenuItem> {
+        let here = menu::section_of(self.page).map(|s| s.key);
+        menu::SECTIONS
+            .iter()
+            .filter(|s| s.admin_group == admin_group)
+            .filter_map(|s| {
+                let first = s.pages.iter().find(|p| menu::visible(p, self.role))?;
+                Some(MenuItem {
+                    label: self.t(s.label),
+                    href: first.href,
+                    icon: s.icon,
+                    current: here == Some(s.key),
+                    group: "",
+                })
+            })
+            .collect()
+    }
+
+    /// The current section's pages as tabs; empty when it has only one page
+    /// this user may open.
+    pub fn tabs(&self) -> Vec<MenuItem> {
+        let Some(s) = menu::section_of(self.page) else {
+            return Vec::new();
+        };
+        let v: Vec<_> = s
+            .pages
+            .iter()
+            .filter(|p| menu::visible(p, self.role))
+            .map(|p| self.item(p, p.key == self.page))
+            .collect();
+        if v.len() > 1 { v } else { Vec::new() }
+    }
+
+    /// This user's pinned pages they may still open.
+    pub fn pinned(&self) -> Vec<MenuItem> {
+        self.pins
+            .iter()
+            .filter_map(|k| menu::page(k))
+            .filter(|p| menu::visible(p, self.role))
+            .map(|p| self.item(p, p.key == self.page))
+            .collect()
+    }
+
+    /// Every page this user may open, for the command palette.
+    pub fn pages(&self) -> Vec<MenuItem> {
+        menu::SECTIONS
+            .iter()
+            .flat_map(|s| s.pages)
+            .filter(|p| menu::visible(p, self.role))
+            .map(|p| self.item(p, p.key == self.page))
+            .collect()
+    }
+
+    /// Whether the current page can be pinned (it is in the menu and the
+    /// list has room, or it is pinned already).
+    pub fn pinnable(&self) -> bool {
+        menu::page(self.page).is_some() && (self.is_pinned() || self.pins.len() < menu::MAX_PINS)
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.pins.contains(&self.page)
     }
 
     /// First letter of the user name, for the user menu's avatar.
@@ -213,6 +275,7 @@ impl Nav {
             error,
             success,
             lang: s.lang,
+            pins: menu::parse_pins(u.nav_pins.as_deref()),
         }
     }
 }

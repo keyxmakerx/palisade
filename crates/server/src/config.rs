@@ -97,7 +97,7 @@ pub struct AgentArgs {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum AgentAction {
-    /// Trade an enrollment code (Admin > Agents) for this agent's token; prints nothing secret.
+    /// Trade an enrollment code (Hosts > Agents) for this agent's token; prints nothing secret.
     Enroll(EnrollArgs),
     /// Set this agent up as a service on a host without Docker (systemd, OpenRC or any supervisor).
     Install(InstallArgs),
@@ -396,15 +396,15 @@ pub struct Config {
     )]
     pub health_alert_delay_secs: u64,
 
-    /// Send the weekly digest to destinations that get service health; wins over Admin > Integrations.
+    /// Send the weekly digest to destinations that get service health; wins over Settings > Integrations.
     #[arg(long, env = "DIGEST_ENABLED", global = true)]
     pub digest_enabled: Option<bool>,
 
-    /// Weekday of the weekly digest (mon … sun); wins over Admin > Integrations.
+    /// Weekday of the weekly digest (mon … sun); wins over Settings > Integrations.
     #[arg(long, env = "DIGEST_DAY", value_parser = crate::digest::parse_day, global = true)]
     pub digest_day: Option<u8>,
 
-    /// Hour of the weekly digest (0-23, local to DIGEST_TZ); wins over Admin > Integrations.
+    /// Hour of the weekly digest (0-23, local to DIGEST_TZ); wins over Settings > Integrations.
     #[arg(long, env = "DIGEST_HOUR", value_parser = clap::value_parser!(u8).range(0..=23), global = true)]
     pub digest_hour: Option<u8>,
 

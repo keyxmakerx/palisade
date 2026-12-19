@@ -208,7 +208,7 @@ pub async fn config(cfg: &Config) -> anyhow::Result<(RustlsConfig, PathBuf)> {
 }
 
 /// The TLS acceptor, noting handshakes the client refused (an agent with a stale
-/// pin sends an alert) so Admin > Agents can say why that host never connects.
+/// pin sends an alert) so Hosts > Agents can say why that host never connects.
 #[derive(Clone)]
 pub struct WatchedAcceptor {
     inner: axum_server::tls_rustls::RustlsAcceptor,

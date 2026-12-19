@@ -17,6 +17,8 @@ pub struct User {
     pub must_change_password: bool,
     pub created_at: i64,
     pub last_login_at: Option<i64>,
+    /// Menu pages pinned to the sidebar, comma-separated page keys.
+    pub nav_pins: Option<String>,
 }
 
 /// Stored instead of a hash for SSO users; it never verifies.
@@ -41,6 +43,7 @@ fn from_row(r: &AnyRow) -> Result<User, DbError> {
         must_change_password: r.try_get::<i64, _>("must_change_password")? != 0,
         created_at: r.try_get("created_at")?,
         last_login_at: r.try_get("last_login_at")?,
+        nav_pins: r.try_get("nav_pins")?,
     })
 }
 
@@ -75,6 +78,7 @@ impl Db {
             must_change_password,
             created_at: now_ms(),
             last_login_at: None,
+            nav_pins: None,
         };
         sqlx::query(self.sql(
             "INSERT INTO users (id, username, password_hash, role, enabled, must_change_password, created_at) \
@@ -93,7 +97,7 @@ impl Db {
 
     pub async fn user_by_username(&self, username: &str) -> Result<Option<User>, DbError> {
         let row = sqlx::query(self.sql(
-            "SELECT id, username, password_hash, role, enabled, must_change_password, created_at, last_login_at \
+            "SELECT id, username, password_hash, role, enabled, must_change_password, created_at, last_login_at, nav_pins \
              FROM users WHERE username = ?",
         ))
         .bind(username).fetch_optional(self.pool()).await?;
@@ -102,7 +106,7 @@ impl Db {
 
     pub async fn user_by_id(&self, id: &str) -> Result<Option<User>, DbError> {
         let row = sqlx::query(self.sql(
-            "SELECT id, username, password_hash, role, enabled, must_change_password, created_at, last_login_at \
+            "SELECT id, username, password_hash, role, enabled, must_change_password, created_at, last_login_at, nav_pins \
              FROM users WHERE id = ?",
         ))
         .bind(id)
@@ -113,12 +117,22 @@ impl Db {
 
     pub async fn list_users(&self) -> Result<Vec<User>, DbError> {
         let rows = sqlx::query(self.sql(
-            "SELECT id, username, password_hash, role, enabled, must_change_password, created_at, last_login_at \
+            "SELECT id, username, password_hash, role, enabled, must_change_password, created_at, last_login_at, nav_pins \
              FROM users ORDER BY username",
         ))
         .fetch_all(self.pool())
         .await?;
         rows.iter().map(from_row).collect()
+    }
+
+    /// Replace this user's pinned menu pages.
+    pub async fn set_nav_pins(&self, id: &str, pins: &str) -> Result<(), DbError> {
+        sqlx::query(self.sql("UPDATE users SET nav_pins = ? WHERE id = ?"))
+            .bind(pins)
+            .bind(id)
+            .execute(self.pool())
+            .await?;
+        Ok(())
     }
 
     pub async fn touch_login(&self, id: &str) -> Result<(), DbError> {

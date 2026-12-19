@@ -58,7 +58,7 @@ avoids putting the credential in the command's arguments. A successful login is
 verified against the server before credentials are saved. No token issuance or
 privilege change is performed by `login`.
 
-For API tokens, create an appropriately scoped token under Administration → API
+For API tokens, create an appropriately scoped token under Users → API
 Tokens, then either save it with `clamctl login --token-stdin < token-file` or
 supply it through the environment without logging in:
 

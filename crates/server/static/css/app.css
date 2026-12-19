@@ -805,6 +805,26 @@ a.chip:hover, button.chip:hover { border-color: var(--accent); color: var(--acce
 .tab:hover { color: var(--text); text-decoration: none; }
 .tab.active, .tab[aria-current], .tab[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
 
+/* Section tabs: the other pages of the current menu section, above the page */
+.section-tabs {
+  display: flex; flex-wrap: wrap; gap: var(--sp-1); margin: 0 0 var(--sp-4);
+  padding: 3px; width: fit-content; max-width: 100%;
+  border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2);
+}
+.section-tab {
+  display: inline-flex; align-items: center; gap: var(--sp-2); min-height: 30px; padding: 0 var(--sp-3);
+  border-radius: var(--r-sm); color: var(--text-muted); font-size: var(--fs-sm); font-weight: 500;
+  text-decoration: none; white-space: nowrap;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+.section-tab i { font-size: 12px; color: var(--text-subtle); }
+.section-tab:hover { color: var(--text); background: var(--surface); text-decoration: none; }
+.section-tab[aria-current="page"] { background: var(--surface); color: var(--text); font-weight: 600; box-shadow: var(--shadow-sm, 0 1px 2px rgba(0,0,0,.08)); }
+.section-tab[aria-current="page"] i { color: var(--accent); }
+.pin-form { display: contents; }
+.pin-btn.is-pinned { color: var(--accent); }
+.pin-btn:not(.is-pinned) i { transform: rotate(30deg); }
+
 /* Callout (structured notice: icon, body, optional dismiss) */
 .callout {
   display: flex; align-items: flex-start; gap: var(--sp-3);
