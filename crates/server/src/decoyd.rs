@@ -361,9 +361,15 @@ pub fn evaluate(f: &Facts) -> (Verdict, Vec<Finding>) {
             ),
         );
     }
+    if f.rootless == Some(true) {
+        say(Warn, HIDDEN_SOURCE.into());
+    }
     let v = out.iter().map(|f| f.level).max().unwrap_or(Ok_);
     (v, out)
 }
+
+/// Shown when client addresses are hidden from the decoy (preflight or live).
+pub const HIDDEN_SOURCE: &str = "Clients reach the decoy through a proxy that hides their address (rootless Docker, Podman, docker-proxy or a reverse proxy), so LAN-only can't be enforced and those connections are refused. Publish the port on a LAN address (ports: \"192.168.x.y:8081:8080\") with rootful Docker, or allow the internet.";
 
 /// Why the decoy may not serve now, or None.
 pub fn refusal(svc: &DecoyService) -> Option<String> {
@@ -441,10 +447,13 @@ async fn config(State(st): State<Arc<AppState>>, c: Caller, Json(s): Json<Status
         .decoy_seen(
             &c.svc.id,
             &c.ip.to_canonical().to_string(),
-            &clean(&s.version, 64),
-            &clean(&s.kernel, 128),
-            runtime,
-            i64::try_from(s.served).unwrap_or(i64::MAX),
+            &crate::db::decoyd::Seen {
+                version: &clean(&s.version, 64),
+                kernel: &clean(&s.kernel, 128),
+                runtime,
+                served: i64::try_from(s.served).unwrap_or(i64::MAX),
+                hidden: i64::try_from(s.hidden).unwrap_or(i64::MAX),
+            },
         )
         .await;
     let mut cfg = Config {
@@ -672,6 +681,7 @@ mod tests {
             shared_ip: Some(false),
             containers: Some(4),
             nas: None,
+            rootless: Some(false),
         }
     }
 
@@ -715,6 +725,11 @@ mod tests {
         let mut f = facts();
         f.nas = Some("Synology DSM".into());
         assert_eq!(evaluate(&f).0, Verdict::Warn);
+        let mut f = facts();
+        f.rootless = Some(true);
+        let (v, why) = evaluate(&f);
+        assert_eq!(v, Verdict::Warn);
+        assert!(why.iter().any(|w| w.text == HIDDEN_SOURCE));
     }
 
     #[test]
@@ -784,6 +799,7 @@ mod tests {
             kernel: None,
             runtime: None,
             served: 0,
+            hidden: 0,
             preflight_json: None,
             preflight_at: None,
             verdict: None,

@@ -9,7 +9,9 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
 
 use super::Shared;
-use super::budget::{CONN_TIMEOUT, HEADER_TIMEOUT, is_local};
+use std::sync::atomic::Ordering;
+
+use super::budget::{Admit, CONN_TIMEOUT, HEADER_TIMEOUT, admit};
 
 pub async fn serve(listener: TcpListener, shared: Arc<Shared>) {
     loop {
@@ -26,8 +28,19 @@ pub async fn serve(listener: TcpListener, shared: Arc<Shared>) {
         let Some(live) = shared.live() else {
             continue;
         };
-        if !live.internet && !is_local(ip) {
-            continue;
+        match admit(live.internet, ip, &shared.gateways) {
+            Admit::Yes => {}
+            Admit::Outside => continue,
+            Admit::Hidden => {
+                if shared.hidden.fetch_add(1, Ordering::Relaxed) == 0 {
+                    super::log(
+                        "warn",
+                        "decoy.hidden",
+                        "a client came through the container's gateway, so its real address is hidden; LAN-only can't be enforced and these connections are refused",
+                    );
+                }
+                continue;
+            }
         }
         let Some(slot) = shared.limits.enter(ip) else {
             continue;

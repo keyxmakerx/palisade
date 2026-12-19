@@ -58,8 +58,12 @@ grep -qi truenas /etc/version 2>/dev/null && nas="TrueNAS"
 [ -f /etc/config/qpkg.conf ] && nas="QNAP QTS"
 
 runsc="" ; runtime=0 ; directfs=""
-containers="" ; disk=""
+containers="" ; disk="" ; rootless=""
 if have docker && docker info >/dev/null 2>&1; then
+  # Rootless Docker and Podman forward ports through a userspace proxy that hides client addresses.
+  rootless=0
+  case "$(docker info --format '{{json .SecurityOptions}}' 2>/dev/null)" in *rootless*) rootless=1 ;; esac
+  docker version 2>/dev/null | grep -qi podman && rootless=1
   rts=$(docker info --format '{{json .Runtimes}}' 2>/dev/null)
   case "$rts" in *'"runsc"'*) runtime=1 ;; esac
   if [ "$runtime" = 1 ]; then
@@ -153,5 +157,5 @@ printf '{"ran_at":%s,"script":"1","facts":{' "$(date +%s)"
 printf '"cores":%s,"load15":%s,"mem_available_mb":%s,"arch":%s,"kernel":%s,' "$(num "$cores")" "$(num "$load15")" "$(num "$mem")" "$(str "$arch")" "$(str "$kernel")"
 printf '"cgroup":%s,"seccomp":%s,"limits":%s,"runsc":%s,"runsc_runtime":%s,"directfs_off":%s,' "$(str "$cgroup")" "$(bool "$seccomp")" "$(bool "$limits")" "$(str "$runsc")" "$(bool "$runtime")" "$(bool "$directfs")"
 printf '"sandbox_ok":%s,"idle_pct":%s,"req_ms":%s,"file_us":%s,"kvm":%s,"virt":%s,' "$(bool "$sandbox")" "$(num "$idle")" "$(num "$req")" "$(num "$file")" "$(bool "$kvm")" "$(str "$virt")"
-printf '"disk_free_mb":%s,"port_taken":%s,"shared_ip":%s,"containers":%s,"nas":%s}}\n' "$(num "$disk")" "$(bool "$port_taken")" "$(bool "$shared_ip")" "$(num "$containers")" "$(str "$nas")"
+printf '"disk_free_mb":%s,"port_taken":%s,"shared_ip":%s,"containers":%s,"nas":%s,"rootless":%s}}\n' "$(num "$disk")" "$(bool "$port_taken")" "$(bool "$shared_ip")" "$(num "$containers")" "$(str "$nas")" "$(bool "$rootless")"
 say "done; put this output in preflight.json next to docker-compose.decoy.yml, then start or restart the decoy"

@@ -46,8 +46,20 @@ pub async fn run(what: &str) -> Result<(), String> {
             mark("done");
         }
         "file" => {
-            let p = std::env::temp_dir().join("decoyd-probe");
-            std::fs::write(&p, [7u8; 512]).map_err(|e| e.to_string())?;
+            let mut id = [0u8; 16];
+            ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id)
+                .map_err(|_| "no randomness".to_string())?;
+            let name: String = id.iter().map(|b| format!("{b:02x}")).collect();
+            // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- random name, created with create_new so a planted link is refused
+            let p = std::env::temp_dir().join(format!("decoyd-probe-{name}"));
+            {
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&p)
+                    .map_err(|e| e.to_string())?;
+                f.write_all(&[7u8; 512]).map_err(|e| e.to_string())?;
+            }
             mark("ready");
             let mut buf = [0u8; 512];
             for _ in 0..FILE_OPS {

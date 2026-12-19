@@ -1,4 +1,4 @@
-//! decoyd: Palisade's decoy service. See docs/decoy-service.md.
+//! decoyd: Palisade's decoy service. See docs/DECOY-SERVICE.md.
 //!
 //! `decoyd` serves; `decoyd healthcheck` checks the listener; `decoyd probe
 //! idle|http|file` runs a preflight workload; `decoyd preflight-script` prints
@@ -11,6 +11,7 @@ use palisade_decoy::daemon;
 const SCRIPT: &str = include_str!("../decoy-preflight.sh");
 
 fn main() -> ExitCode {
+    // nosemgrep: rust.lang.security.args, rust.lang.security.args.args -- argv[0] is skipped; the rest only picks a subcommand
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

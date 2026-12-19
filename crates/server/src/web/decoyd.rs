@@ -139,6 +139,16 @@ fn row(st: &AppState, d: &DecoyService, host: String, now: i64) -> Row {
         }
         None => (Vec::new(), String::new()),
     };
+    let mut findings: Vec<Finding> = findings;
+    if d.hidden > 0 && d.exposure != "internet" {
+        findings.insert(
+            0,
+            Finding {
+                bad: true,
+                text: format!("{} ({} refused)", core::HIDDEN_SOURCE, d.hidden),
+            },
+        );
+    }
     let persona = core::open_seed(st, d).ok().map(|s| Persona::derive(&s));
     let (y, m, _) = palisade_decoy::persona::civil(now.div_euclid(86_400_000));
     let link = match d.last_seen_at {
@@ -269,7 +279,7 @@ services:
     tmpfs:
       - /tmp:size=16m,mode=1777
     ports:
-      - \"8081:8080\"  # host port for the decoy; LAN only unless Palisade allows the internet
+      - \"8081:8080\"  # bind to this host's LAN address, e.g. \"192.168.1.10:8081:8080\"; rootful Docker keeps client addresses
     environment:
       DECOY_SERVER_URL: {server}  # this server as the decoy host reaches it; https only
 {pin}

@@ -29,6 +29,8 @@ pub struct Status {
     /// Requests answered and events dropped since start.
     pub served: u64,
     pub dropped: u64,
+    /// LAN-only connections refused since start because a proxy hid the source.
+    pub hidden: u64,
 }
 
 /// What the decoy should do now.
@@ -150,6 +152,8 @@ pub struct Facts {
     pub containers: Option<u32>,
     /// A NAS OS name, when one was recognised.
     pub nas: Option<String>,
+    /// Rootless Docker or Podman: published ports hide the client's address.
+    pub rootless: Option<bool>,
 }
 
 /// The preflight file as the script writes it.

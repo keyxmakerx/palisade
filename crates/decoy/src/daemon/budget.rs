@@ -233,6 +233,89 @@ pub fn is_local(ip: IpAddr) -> bool {
     }
 }
 
+/// What the listener does with a new connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admit {
+    Yes,
+    /// LAN only and the peer is outside it.
+    Outside,
+    /// LAN only and the peer is the container's own gateway: a proxy or
+    /// port forwarder (rootless Docker, Podman, docker-proxy, a reverse
+    /// proxy) hides the real address, so LAN-only can't be told apart.
+    Hidden,
+}
+
+/// Fail closed: in LAN mode a peer that is the default gateway is refused,
+/// because every client looks like that address when sources are hidden.
+pub fn admit(internet: bool, ip: IpAddr, gateways: &[IpAddr]) -> Admit {
+    if internet {
+        return Admit::Yes;
+    }
+    let ip = ip.to_canonical();
+    if gateways.contains(&ip) {
+        return Admit::Hidden;
+    }
+    if is_local(ip) {
+        Admit::Yes
+    } else {
+        Admit::Outside
+    }
+}
+
+/// Default gateways from `/proc/net/route` and `/proc/net/ipv6_route`.
+pub fn gateways() -> Vec<IpAddr> {
+    let v4 = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+    let v6 = std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
+    let mut out = parse_route(&v4);
+    out.extend(parse_ipv6_route(&v6));
+    out
+}
+
+/// IPv4 default routes: destination 00000000, gateway in little-endian hex.
+pub fn parse_route(text: &str) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    for line in text.lines().skip(1) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 3 || f[1] != "00000000" {
+            continue;
+        }
+        if let Ok(g) = u32::from_str_radix(f[2], 16)
+            && g != 0
+        {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(g.to_le_bytes()));
+            if !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+    }
+    out
+}
+
+/// IPv6 default routes (::/0) with a non-zero next hop.
+pub fn parse_ipv6_route(text: &str) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 5 || f[0].len() != 32 || f[4].len() != 32 {
+            continue;
+        }
+        if f[0].bytes().any(|b| b != b'0') || f[1] != "00" {
+            continue;
+        }
+        let Ok(n) = u128::from_str_radix(f[4], 16) else {
+            continue;
+        };
+        if n == 0 {
+            continue;
+        }
+        let ip = IpAddr::V6(std::net::Ipv6Addr::from(n));
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,5 +385,24 @@ mod tests {
             l.fail(a);
         }
         assert_eq!(l.fails(a), LOCK_AFTER);
+    }
+
+    #[test]
+    fn gateway_peers_are_refused_in_lan_mode() {
+        let route = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\n\
+eth0\t00000000\t010012AC\t0003\t0\t0\t0\t00000000\n\
+eth0\t000012AC\t00000000\t0001\t0\t0\t0\t0000FFFF\n";
+        let gw = parse_route(route);
+        assert_eq!(gw, vec![ip("172.18.0.1")]);
+        let v6 = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fd000000000000000000000000000001 00000400 00000001 00000000 00000003 eth0\n\
+fd000000000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 eth0\n";
+        assert_eq!(parse_ipv6_route(v6), vec![ip("fd00::1")]);
+
+        assert_eq!(admit(false, ip("172.18.0.1"), &gw), Admit::Hidden);
+        assert_eq!(admit(false, ip("::ffff:172.18.0.1"), &gw), Admit::Hidden);
+        assert_eq!(admit(false, ip("192.168.1.20"), &gw), Admit::Yes);
+        assert_eq!(admit(false, ip("8.8.8.8"), &gw), Admit::Outside);
+        assert_eq!(admit(true, ip("172.18.0.1"), &gw), Admit::Yes);
+        assert_eq!(admit(true, ip("8.8.8.8"), &gw), Admit::Yes);
     }
 }

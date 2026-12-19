@@ -83,10 +83,15 @@ CGNAT/mesh VPN (100.64.0.0/10, fc00::/7), link-local and loopback addresses.
 **Allow the internet** (passkey) lifts that. Expect a lot of noise if you also
 forward a port to it.
 
-Docker keeps the client address for published IPv4 ports. Setups where
-`docker-proxy` relays external traffic (for example IPv6 without ip6tables)
-show every client as the bridge gateway, which is private; bind the port to a
-LAN address there.
+Docker keeps the client address for published ports when it runs rootful with
+its iptables rules on. Rootless Docker, Podman, `docker-proxy` relaying (Docker's
+iptables off, or IPv6 without ip6tables) and any reverse proxy or port forwarder
+in front show every client as the container's gateway. LAN-only then fails
+closed: decoyd refuses peers equal to its default gateway, counts them, and the
+Decoy service page says so. Publish the port on a LAN address
+(`"192.168.x.y:8081:8080"`) with rootful Docker, or allow the internet. The
+preflight warns when Docker is rootless or Podman. A side effect: the host
+itself reaching the decoy through its published port is refused in LAN mode.
 
 ## Limits
 

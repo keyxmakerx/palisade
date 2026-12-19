@@ -19,7 +19,7 @@ services:
     tmpfs:
       - /tmp:size=16m,mode=1777
     ports:
-      - "8081:8080"  # host port for the decoy; LAN only unless Palisade allows the internet
+      - "8081:8080"  # bind to this host's LAN address, e.g. "192.168.1.10:8081:8080"; rootful Docker keeps client addresses
     environment:
       DECOY_SERVER_URL: https://100.82.0.5:8080  # the server as this host reaches it; https only
       DECOY_SERVER_FINGERPRINT: AB:CD:EF:...  # server certificate SHA-256 from Traps > Decoy service

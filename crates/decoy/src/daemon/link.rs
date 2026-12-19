@@ -64,6 +64,7 @@ impl Link {
             runtime: runtime.into(),
             served: shared.served.load(Ordering::Relaxed),
             dropped: shared.spool.dropped(),
+            hidden: shared.hidden.load(Ordering::Relaxed),
         };
         let r = self
             .http

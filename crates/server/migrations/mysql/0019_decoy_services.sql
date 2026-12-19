@@ -18,6 +18,7 @@ CREATE TABLE decoy_services (
     kernel VARCHAR(128),
     runtime VARCHAR(16),
     served BIGINT NOT NULL DEFAULT 0,
+    hidden BIGINT NOT NULL DEFAULT 0,
     preflight_json TEXT,
     preflight_at BIGINT,
     verdict VARCHAR(16),

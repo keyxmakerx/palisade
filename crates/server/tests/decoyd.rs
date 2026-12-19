@@ -106,7 +106,7 @@ async fn decoy_link_end_to_end() {
         &app,
         "/decoy/v1/config",
         &token,
-        json!({"runtime":"gvisor"}),
+        json!({"runtime":"gvisor","hidden":3}),
     )
     .await;
     assert_eq!(c["run"], true, "{c}");
@@ -118,6 +118,8 @@ async fn decoy_link_end_to_end() {
     let svc = st.db.decoy_service(&id).await.expect("q").expect("svc");
     assert_eq!(svc.verdict.as_deref(), Some("recommended"));
     assert_eq!(svc.runtime.as_deref(), Some("gvisor"));
+    // Hidden sources (a proxy in front) are counted for the page's finding.
+    assert_eq!(svc.hidden, 3);
 
     // A Not advised preflight stops it again until an override.
     let mut bad = good_facts();

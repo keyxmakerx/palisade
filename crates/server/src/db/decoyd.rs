@@ -12,6 +12,15 @@ pub const MAX_SERVICES: usize = 20;
 /// Event rows kept; older ones are pruned.
 pub const MAX_EVENTS: i64 = 5000;
 
+/// A decoy's status report, as stored by [`Db::decoy_seen`].
+pub struct Seen<'a> {
+    pub version: &'a str,
+    pub kernel: &'a str,
+    pub runtime: &'a str,
+    pub served: i64,
+    pub hidden: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct DecoyService {
     pub id: String,
@@ -31,6 +40,8 @@ pub struct DecoyService {
     pub kernel: Option<String>,
     pub runtime: Option<String>,
     pub served: i64,
+    /// LAN-only connections refused since the decoy started because the source was hidden.
+    pub hidden: i64,
     pub preflight_json: Option<String>,
     pub preflight_at: Option<i64>,
     pub verdict: Option<String>,
@@ -56,7 +67,7 @@ pub struct DecoyEvent {
 macro_rules! cols {
     () => {
         "id, name, agent_id, prefix, seed_sealed, enabled, exposure, internet_by, created_at, created_by, \
-         last_seen_at, last_ip, version, kernel, runtime, served, preflight_json, preflight_at, verdict, \
+         last_seen_at, last_ip, version, kernel, runtime, served, hidden, preflight_json, preflight_at, verdict, \
          override_by, override_at"
     };
 }
@@ -84,6 +95,7 @@ fn from_row(r: &AnyRow) -> Result<DecoyService, DbError> {
         kernel: r.try_get("kernel")?,
         runtime: r.try_get("runtime")?,
         served: r.try_get("served")?,
+        hidden: r.try_get("hidden")?,
         preflight_json: r.try_get("preflight_json")?,
         preflight_at: r.try_get("preflight_at")?,
         verdict: r.try_get("verdict")?,
@@ -250,24 +262,17 @@ impl Db {
     }
 
     /// What the decoy said about itself on its last config call.
-    pub async fn decoy_seen(
-        &self,
-        id: &str,
-        ip: &str,
-        version: &str,
-        kernel: &str,
-        runtime: &str,
-        served: i64,
-    ) -> Result<(), DbError> {
+    pub async fn decoy_seen(&self, id: &str, ip: &str, seen: &Seen<'_>) -> Result<(), DbError> {
         sqlx::query(self.sql(
-            "UPDATE decoy_services SET last_seen_at = ?, last_ip = ?, version = ?, kernel = ?, runtime = ?, served = ? WHERE id = ?",
+            "UPDATE decoy_services SET last_seen_at = ?, last_ip = ?, version = ?, kernel = ?, runtime = ?, served = ?, hidden = ? WHERE id = ?",
         ))
         .bind(now_ms())
         .bind(ip)
-        .bind(version)
-        .bind(kernel)
-        .bind(runtime)
-        .bind(served)
+        .bind(seen.version)
+        .bind(seen.kernel)
+        .bind(seen.runtime)
+        .bind(seen.served)
+        .bind(seen.hidden)
         .bind(id)
         .execute(self.pool())
         .await?;

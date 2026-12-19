@@ -101,6 +101,10 @@ pub struct Shared {
     pub spool: events::Spool,
     pub limits: budget::Limits,
     pub served: AtomicU64,
+    /// Default gateways, read at start: a peer equal to one is a hidden source.
+    pub gateways: Vec<std::net::IpAddr>,
+    /// Connections refused because the source address was hidden.
+    pub hidden: AtomicU64,
 }
 
 impl Default for Shared {
@@ -110,6 +114,8 @@ impl Default for Shared {
             spool: events::Spool::default(),
             limits: budget::Limits::default(),
             served: AtomicU64::new(0),
+            gateways: Vec::new(),
+            hidden: AtomicU64::new(0),
         }
     }
 }
@@ -189,7 +195,10 @@ pub fn runtime() -> (String, &'static str) {
 /// Run the service until the process is stopped.
 pub async fn run() -> Result<(), String> {
     let s = Settings::from_env()?;
-    let shared = Arc::new(Shared::default());
+    let shared = Arc::new(Shared {
+        gateways: budget::gateways(),
+        ..Shared::default()
+    });
     let link = link::Link::new(&s)?;
     let listener = tokio::net::TcpListener::bind(s.listen)
         .await
