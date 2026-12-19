@@ -204,7 +204,7 @@ async fn create(
 }
 
 /// Where a canary may go on its host. `skip` is the canary being edited.
-async fn placement(
+pub(super) async fn placement(
     st: &AppState,
     agent: Option<&crate::db::agents::Agent>,
     path: &str,

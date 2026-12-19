@@ -556,6 +556,77 @@ async fn canaries_set_in_the_ui_reach_the_agent() {
 }
 
 #[tokio::test]
+async fn bait_kit_files_reach_the_agent_and_are_then_forgotten() {
+    let srv = server().await;
+    let clamd = fake_clamd().await;
+    let base = std::env::temp_dir().join(format!("palisade-agent-kit-{}", palisade::db::new_id()));
+    std::fs::create_dir_all(base.join("media")).expect("mkdir");
+    std::fs::create_dir_all(base.join("app")).expect("mkdir");
+    let root_s = base.join("media").to_str().expect("utf8").to_owned();
+    let (agent, token) = srv
+        .st
+        .db
+        .create_agent("web-2", "admin")
+        .await
+        .expect("agent");
+    let dir = base.join("app");
+    let kit = srv
+        .st
+        .db
+        .add_bait_kit(Some(agent.id), dir.to_str().expect("utf8"), "admin")
+        .await
+        .expect("kit");
+    // A file in a subfolder that does not exist yet.
+    let file = dir.join("backup").join("crm-2026-03.sql");
+    let file_s = file.to_str().expect("utf8").to_owned();
+    let body = "-- crm database dump\nINSERT INTO `accounts` VALUES (3,'ops-k2m4','pw','console-service',NULL);\n";
+    srv.st
+        .sealer
+        .prepare(&srv.st.db, &base, false)
+        .await
+        .expect("key");
+    let id = palisade::db::new_id();
+    let sealed = srv
+        .st
+        .sealer
+        .seal(body.as_bytes(), &palisade::canary::bait_context(&id))
+        .expect("seal");
+    srv.st
+        .db
+        .add_kit_canary(&id, Some(agent.id), &file_s, &kit, &sealed, "admin")
+        .await
+        .expect("add");
+    let mut cli = agent_cli(&srv.url, &token, clamd, &root_s);
+    cli.config.canary_dirs = vec![dir.clone()];
+    let handle = tokio::spawn(palisade::agent::client::run(cli.config));
+    let mut forgotten = false;
+    for _ in 0..150 {
+        let list = srv.st.db.host_canaries(Some(agent.id)).await.expect("q");
+        if list
+            .iter()
+            .any(|c| c.path == file_s && c.armed == Some(true) && c.bait.is_none())
+        {
+            forgotten = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(std::fs::read_to_string(&file).expect("written"), body);
+    let age = std::fs::metadata(&file)
+        .and_then(|m| m.modified())
+        .expect("mtime")
+        .elapsed()
+        .expect("past");
+    assert!(age > Duration::from_secs(19 * 86_400), "dated back");
+    assert!(
+        forgotten,
+        "the sealed contents are dropped once the file is in place"
+    );
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
 async fn integrity_runs_from_an_agent_are_stored_once_and_alerted() {
     let srv = server().await;
     let (agent, token) = srv

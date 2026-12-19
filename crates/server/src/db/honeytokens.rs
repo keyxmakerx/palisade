@@ -24,6 +24,8 @@ pub struct Honeytoken {
     pub revoked_at: Option<i64>,
     pub trips: i64,
     pub last_tripped_at: Option<i64>,
+    /// The bait kit it was minted for, if any.
+    pub kit_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -41,7 +43,7 @@ pub struct Trip {
 
 macro_rules! cols {
     () => {
-        "id, agent_id, kind, label, lookup, hint, created_at, created_by, revoked_at, trips, last_tripped_at"
+        "id, agent_id, kind, label, lookup, hint, created_at, created_by, revoked_at, trips, last_tripped_at, kit_id"
     };
 }
 macro_rules! trip_cols {
@@ -63,6 +65,7 @@ fn from_row(r: &AnyRow) -> Result<Honeytoken, DbError> {
         revoked_at: r.try_get("revoked_at")?,
         trips: r.try_get("trips")?,
         last_tripped_at: r.try_get("last_tripped_at")?,
+        kit_id: r.try_get("kit_id")?,
     })
 }
 
@@ -87,6 +90,7 @@ pub struct NewHoneytoken<'a> {
     pub lookup: &'a str,
     pub hint: &'a str,
     pub by: &'a str,
+    pub kit_id: Option<&'a str>,
 }
 
 impl Db {
@@ -117,8 +121,8 @@ impl Db {
     pub async fn add_honeytoken(&self, t: NewHoneytoken<'_>) -> Result<String, DbError> {
         let id = new_id();
         sqlx::query(self.sql(
-            "INSERT INTO honeytokens (id, agent_id, kind, label, lookup, hint, created_at, created_by, trips) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+            "INSERT INTO honeytokens (id, agent_id, kind, label, lookup, hint, created_at, created_by, trips, kit_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
         ))
         .bind(&id)
         .bind(t.agent_id)
@@ -128,6 +132,7 @@ impl Db {
         .bind(t.hint)
         .bind(now_ms())
         .bind(t.by)
+        .bind(t.kit_id)
         .execute(self.pool())
         .await?;
         Ok(id)

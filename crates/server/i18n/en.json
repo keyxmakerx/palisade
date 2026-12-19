@@ -1393,5 +1393,20 @@
   "Uses": "Uses",
   "banned": "banned",
   "retired": "retired",
-  "where you will put it, e.g. backup.env in /root": "where you will put it, e.g. backup.env in /root"
+  "where you will put it, e.g. backup.env in /root": "where you will put it, e.g. backup.env in /root",
+  "Bait kits · Palisade": "Bait kits · Palisade",
+  "Bait kits": "Bait kits",
+  "Ordinary-looking files planted in one folder on a host. Opening one raises a canary alert; using the sign-in or tokens inside raises a honeytoken alert that names the host.": "Ordinary-looking files planted in one folder on a host. Opening one raises a canary alert; using the sign-in or tokens inside raises a honeytoken alert that names the host.",
+  "Files in this kit": "Files in this kit",
+  "Plant a bait kit": "Plant a bait kit",
+  "an app's .env with an API token": "an app's .env with an API token",
+  "a compose override with an agent token": "a compose override with an agent token",
+  "security review notes with a sign-in and an export link": "security review notes with a sign-in and an export link",
+  "a database dump with the same sign-in": "a database dump with the same sign-in",
+  "Names and contents differ on every kit. Pick a folder where these names don't exist yet: an existing file is never overwritten, but it would be watched. Keep it outside scanned folders and away from backup or indexing jobs, which open every file. On an agent, files are written only inside its CANARY_DIRS.": "Names and contents differ on every kit. Pick a folder where these names don't exist yet: an existing file is never overwritten, but it would be watched. Keep it outside scanned folders and away from backup or indexing jobs, which open every file. On an agent, files are written only inside its CANARY_DIRS.",
+  "Plant": "Plant",
+  "Planted kits": "Planted kits",
+  "Honeytoken uses": "Honeytoken uses",
+  "Stop watching this kit and revoke its tokens? Delete its files from the host too.": "Stop watching this kit and revoke its tokens? Delete its files from the host too.",
+  "Retire kit": "Retire kit"
 }

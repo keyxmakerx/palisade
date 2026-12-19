@@ -189,6 +189,13 @@ pub static SECTIONS: &[Section] = &[
         pages: &[
             p("canaries", "/admin/canaries", "Canaries", "fa-crow", Admin),
             p("decoys", "/admin/decoys", "Decoys", "fa-mask", Admin),
+            p(
+                "baitkits",
+                "/admin/bait-kits",
+                "Bait kits",
+                "fa-box-open",
+                Admin,
+            ),
         ],
     },
     Section {
@@ -423,6 +430,7 @@ mod tests {
             "schedules",
             "canaries",
             "decoys",
+            "baitkits",
             "quarantine",
             "firewall",
             "watch",

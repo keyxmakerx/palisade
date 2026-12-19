@@ -1393,5 +1393,20 @@
   "Uses": "Utilizări",
   "banned": "blocat",
   "retired": "retras",
-  "where you will put it, e.g. backup.env in /root": "unde o vei pune, de ex. backup.env în /root"
+  "where you will put it, e.g. backup.env in /root": "unde o vei pune, de ex. backup.env în /root",
+  "Bait kits · Palisade": "Kituri momeală · Palisade",
+  "Bait kits": "Kituri momeală",
+  "Ordinary-looking files planted in one folder on a host. Opening one raises a canary alert; using the sign-in or tokens inside raises a honeytoken alert that names the host.": "Fișiere cu aspect obișnuit puse într-un folder de pe o gazdă. Deschiderea unuia declanșează o alertă canary; folosirea autentificării sau a tokenurilor din el declanșează o alertă honeytoken care numește gazda.",
+  "Files in this kit": "Fișierele din acest kit",
+  "Plant a bait kit": "Plasează un kit momeală",
+  "an app's .env with an API token": "fișierul .env al unei aplicații cu un token API",
+  "a compose override with an agent token": "un override compose cu un token de agent",
+  "security review notes with a sign-in and an export link": "note dintr-o evaluare de securitate cu o autentificare și un link de export",
+  "a database dump with the same sign-in": "un dump de bază de date cu aceeași autentificare",
+  "Names and contents differ on every kit. Pick a folder where these names don't exist yet: an existing file is never overwritten, but it would be watched. Keep it outside scanned folders and away from backup or indexing jobs, which open every file. On an agent, files are written only inside its CANARY_DIRS.": "Numele și conținutul diferă la fiecare kit. Alegeți un folder în care aceste nume nu există încă: un fișier existent nu este suprascris niciodată, dar ar fi supravegheat. Țineți-l în afara folderelor scanate și departe de joburile de backup sau indexare, care deschid fiecare fișier. Pe un agent, fișierele se scriu doar în CANARY_DIRS ale lui.",
+  "Plant": "Plasează",
+  "Planted kits": "Kituri plasate",
+  "Honeytoken uses": "Utilizări honeytoken",
+  "Stop watching this kit and revoke its tokens? Delete its files from the host too.": "Opriți supravegherea acestui kit și revocați tokenurile lui? Ștergeți și fișierele lui de pe gazdă.",
+  "Retire kit": "Retrage kitul"
 }

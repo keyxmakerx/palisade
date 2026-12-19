@@ -20,6 +20,16 @@ pub struct Canary {
     pub last_tripped_at: Option<i64>,
     pub created_at: i64,
     pub created_by: Option<String>,
+    /// The bait kit this file belongs to, if any.
+    pub kit_id: Option<String>,
+    /// The kit file's sealed contents, until the host reports it in place.
+    pub bait: Option<String>,
+}
+
+macro_rules! cols {
+    () => {
+        "id, agent_id, path, create_file, armed, checked_at, last_tripped_at, created_at, created_by, kit_id, bait"
+    };
 }
 
 fn from_row(r: &AnyRow) -> Result<Canary, DbError> {
@@ -33,15 +43,18 @@ fn from_row(r: &AnyRow) -> Result<Canary, DbError> {
         last_tripped_at: r.try_get("last_tripped_at")?,
         created_at: r.try_get("created_at")?,
         created_by: r.try_get("created_by")?,
+        kit_id: r.try_get("kit_id")?,
+        bait: r.try_get("bait")?,
     })
 }
 
 impl Db {
     pub async fn list_canaries(&self) -> Result<Vec<Canary>, DbError> {
-        let rows = sqlx::query(self.sql(
-            "SELECT id, agent_id, path, create_file, armed, checked_at, last_tripped_at, created_at, created_by \
-             FROM canaries ORDER BY agent_id, path",
-        ))
+        let rows = sqlx::query(self.sql(concat!(
+            "SELECT ",
+            cols!(),
+            " FROM canaries ORDER BY agent_id, path"
+        )))
         .fetch_all(self.pool())
         .await?;
         rows.iter().map(from_row).collect()
@@ -51,19 +64,21 @@ impl Db {
     pub async fn host_canaries(&self, agent_id: Option<i64>) -> Result<Vec<Canary>, DbError> {
         let rows = match agent_id {
             Some(a) => {
-                sqlx::query(self.sql(
-                    "SELECT id, agent_id, path, create_file, armed, checked_at, last_tripped_at, created_at, created_by \
-                     FROM canaries WHERE agent_id = ? ORDER BY path",
-                ))
+                sqlx::query(self.sql(concat!(
+                    "SELECT ",
+                    cols!(),
+                    " FROM canaries WHERE agent_id = ? ORDER BY path"
+                )))
                 .bind(a)
                 .fetch_all(self.pool())
                 .await?
             }
             None => {
-                sqlx::query(self.sql(
-                    "SELECT id, agent_id, path, create_file, armed, checked_at, last_tripped_at, created_at, created_by \
-                     FROM canaries WHERE agent_id IS NULL ORDER BY path",
-                ))
+                sqlx::query(self.sql(concat!(
+                    "SELECT ",
+                    cols!(),
+                    " FROM canaries WHERE agent_id IS NULL ORDER BY path"
+                )))
                 .fetch_all(self.pool())
                 .await?
             }
@@ -94,13 +109,10 @@ impl Db {
     }
 
     pub async fn canary(&self, id: &str) -> Result<Option<Canary>, DbError> {
-        let row = sqlx::query(self.sql(
-            "SELECT id, agent_id, path, create_file, armed, checked_at, last_tripped_at, created_at, created_by \
-             FROM canaries WHERE id = ?",
-        ))
-        .bind(id)
-        .fetch_optional(self.pool())
-        .await?;
+        let row = sqlx::query(self.sql(concat!("SELECT ", cols!(), " FROM canaries WHERE id = ?")))
+            .bind(id)
+            .fetch_optional(self.pool())
+            .await?;
         row.as_ref().map(from_row).transpose()
     }
 
@@ -148,6 +160,50 @@ impl Db {
         let mut s = sqlx::query(self.sql(q))
             .bind(i64::from(armed))
             .bind(now_ms());
+        if let Some(a) = agent_id {
+            s = s.bind(a);
+        }
+        s.bind(path).execute(self.pool()).await?;
+        Ok(())
+    }
+
+    /// A bait kit file: written by the host from `bait` (sealed), then watched.
+    pub async fn add_kit_canary(
+        &self,
+        id: &str,
+        agent_id: Option<i64>,
+        path: &str,
+        kit_id: &str,
+        bait: &str,
+        by: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query(self.sql(
+            "INSERT INTO canaries (id, agent_id, path, create_file, created_at, created_by, kit_id, bait) \
+             VALUES (?, ?, ?, 1, ?, ?, ?, ?)",
+        ))
+        .bind(id)
+        .bind(agent_id)
+        .bind(path)
+        .bind(now_ms())
+        .bind(by)
+        .bind(kit_id)
+        .bind(bait)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// The host has the file in place, so its contents need not be kept.
+    pub async fn clear_bait(&self, agent_id: Option<i64>, path: &str) -> Result<(), DbError> {
+        let q = match agent_id {
+            Some(_) => {
+                "UPDATE canaries SET bait = NULL WHERE agent_id = ? AND path = ? AND bait IS NOT NULL"
+            }
+            None => {
+                "UPDATE canaries SET bait = NULL WHERE agent_id IS NULL AND path = ? AND bait IS NOT NULL"
+            }
+        };
+        let mut s = sqlx::query(self.sql(q));
         if let Some(a) = agent_id {
             s = s.bind(a);
         }

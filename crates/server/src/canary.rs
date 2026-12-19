@@ -78,6 +78,9 @@ pub struct Spec {
     /// Write a decoy when the file does not exist (never overwrites).
     #[serde(default)]
     pub create: bool,
+    /// A bait kit file's contents, written instead of the stock decoy (only with `create`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
 }
 
 /// The audit rule key the alert enrichment looks for.
@@ -103,18 +106,38 @@ pub fn valid_path(p: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Write a plausible decoy if nothing is there yet. Never overwrites.
-fn ensure_decoy(path: &Path) {
+const STOCK: &[u8] =
+    b"# Accounts\nservice,user,password\nbackup-nas,admin,Winter2024!\nvpn,ops,changeme-7731\n";
+
+/// Write a plausible decoy (or a bait kit file's `body`) if nothing is there yet. Never overwrites.
+fn ensure_decoy(path: &Path, body: Option<&str>) {
     if path.symlink_metadata().is_ok() {
         return;
     }
-    let body =
-        b"# Accounts\nservice,user,password\nbackup-nas,admin,Winter2024!\nvpn,ops,changeme-7731\n";
-    let r = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, body));
+    let r = (|| {
+        if body.is_some()
+            && let Some(dir) = path.parent()
+        {
+            // Kit files may sit in a subfolder (backup/...); the path was checked against CANARY_DIRS.
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        std::io::Write::write_all(&mut f, body.map_or(STOCK, str::as_bytes))?;
+        if body.is_some() {
+            // A file made today next to old ones stands out; date it back a few weeks or months.
+            use rand::Rng;
+            let ago = Duration::from_secs(
+                rand::rng().random_range(20..240) * 86_400 + rand::rng().random_range(0..86_400),
+            );
+            if let Some(t) = std::time::SystemTime::now().checked_sub(ago) {
+                let _ = f.set_times(std::fs::FileTimes::new().set_accessed(t).set_modified(t));
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    })();
     match r {
         Ok(()) => {
             tracing::info!(event = "canary.created", path = %path.display(), "decoy file written")
@@ -154,7 +177,7 @@ fn arm(fixed: &[PathBuf], list: &[Spec], states: &States) -> (Vec<PathBuf>, Opti
     for s in list {
         let p = PathBuf::from(&s.path);
         if s.create {
-            ensure_decoy(&p);
+            ensure_decoy(&p, s.body.as_deref());
         }
         if !files.contains(&p) {
             files.push(p);
@@ -316,16 +339,34 @@ impl Central {
     }
 }
 
+/// The sealing context of a kit file's contents.
+pub fn bait_context(canary_id: &str) -> String {
+    format!("bait:{canary_id}")
+}
+
+/// How a host receives a managed canary. A kit file is written only while its
+/// contents are on hand (`open` unseals them); never as the stock decoy.
+pub fn spec(c: crate::db::canaries::Canary, open: impl Fn(&str, &str) -> Option<Vec<u8>>) -> Spec {
+    let body = c
+        .bait
+        .as_deref()
+        .and_then(|b| open(b, &bait_context(&c.id)))
+        .and_then(|b| String::from_utf8(b).ok());
+    let create = c.create_file && (c.kit_id.is_none() || body.is_some());
+    Spec {
+        path: c.path,
+        create,
+        body: body.filter(|_| create),
+    }
+}
+
 /// Reload this server's canaries from the database into the runner.
 pub async fn reload(st: &AppState) {
     match st.db.host_canaries(None).await {
         Ok(list) => {
             let specs: Vec<Spec> = list
                 .into_iter()
-                .map(|c| Spec {
-                    path: c.path,
-                    create: c.create_file,
-                })
+                .map(|c| spec(c, |b, ctx| st.sealer.open(b, ctx).ok()))
                 .collect();
             st.canaries.specs.send_if_modified(|cur| {
                 let changed = *cur != specs;
@@ -353,6 +394,28 @@ pub fn spawn(st: Arc<AppState>) {
         *g = Some(r.states.clone());
     }
     let host = hostname();
+    let st2 = st.clone();
+    tokio::spawn(async move {
+        // Once a kit file is in place its contents need not be kept.
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            let Ok(list) = st2.db.host_canaries(None).await else {
+                continue;
+            };
+            let mut done = false;
+            for c in list.iter().filter(|c| c.bait.is_some()) {
+                if st2.canaries.armed(&c.path) == Some(true)
+                    && st2.db.clear_bait(None, &c.path).await.is_ok()
+                {
+                    done = true;
+                }
+            }
+            if done {
+                reload(&st2).await;
+            }
+        }
+    });
     tokio::spawn(async move {
         reload(&st).await;
         while let Some((p, what)) = r.hits.recv().await {
@@ -409,6 +472,7 @@ type=PATH msg=audit(1700000001.200:42): item=0 name=\"/srv/share/passwords.xlsx\
         tx.send_replace(vec![Spec {
             path: f.to_string_lossy().into_owned(),
             create: true,
+            body: None,
         }]);
         for _ in 0..50 {
             if r.states

@@ -323,7 +323,18 @@ pub struct Minted {
     /// Lines to copy onto the host.
     pub plant: String,
     pub hint: String,
+    /// The value itself: the token, the sign-in user name or the path.
+    pub secret: String,
+    /// A sign-in decoy's password; empty for the other kinds.
+    pub pass: String,
     lookup: String,
+}
+
+impl Minted {
+    /// The hash Palisade matches on.
+    pub fn lookup(&self) -> &str {
+        &self.lookup
+    }
 }
 
 fn pick<'a>(r: &mut impl Rng, list: &[&'a str]) -> &'a str {
@@ -352,6 +363,8 @@ pub fn mint(kind: &str, base: &str) -> Option<Minted> {
                 ),
                 hint: secret.chars().take(10).collect(),
                 lookup: hash_secret(&secret),
+                pass: String::new(),
+                secret,
             }
         }
         AGENT_TOKEN => {
@@ -364,6 +377,8 @@ pub fn mint(kind: &str, base: &str) -> Option<Minted> {
                 ),
                 hint: secret.chars().take(16).collect(),
                 lookup: hash_secret(&secret),
+                pass: String::new(),
+                secret,
             }
         }
         LOGIN => {
@@ -392,7 +407,9 @@ pub fn mint(kind: &str, base: &str) -> Option<Minted> {
                 label: String::new(),
                 plant: format!("{base}/login\nuser: {user}\npassword: {pass}\n"),
                 lookup: login_lookup(&user),
-                hint: user,
+                hint: user.clone(),
+                secret: user,
+                pass,
             }
         }
         URL => {
@@ -418,12 +435,18 @@ pub fn mint(kind: &str, base: &str) -> Option<Minted> {
                 label: String::new(),
                 plant: format!("{base}{path}\n"),
                 lookup: url_lookup(&path),
-                hint: path,
+                hint: path.clone(),
+                secret: path,
+                pass: String::new(),
             }
         }
         _ => return None,
     };
     Some(m)
+}
+
+pub fn kind_name(kind: &str) -> &'static str {
+    kind_label(kind)
 }
 
 fn default_label(kind: &str, host: &str) -> String {
@@ -780,6 +803,7 @@ async fn create(
                 lookup: &m.lookup,
                 hint: &m.hint,
                 by: &me.username,
+                kit_id: None,
             })
             .await;
         if added.is_err() {

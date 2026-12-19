@@ -324,6 +324,7 @@ async fn poll_loop(a: Arc<Agent>) {
             running: a.running.lock().await.iter().cloned().collect(),
             wait: free > 0,
             canaries: canary_states(&a),
+            bait: true,
             host_checks: a.host_units.lock().ok().and_then(|g| g.clone()),
             kinds: super::proto::KINDS
                 .iter()
@@ -382,6 +383,16 @@ async fn poll_loop(a: Arc<Agent>) {
                 {
                     // The server checks these too; a decoy is never written to a path this host would not accept.
                     list.retain(|s| crate::canary::valid_path(&s.path).is_ok());
+                    for sp in list.iter_mut() {
+                        if sp
+                            .body
+                            .as_ref()
+                            .is_some_and(|b| b.len() > crate::bait::MAX_BODY)
+                        {
+                            sp.body = None;
+                            sp.create = false;
+                        }
+                    }
                     // Decoys are written only inside this host's CANARY_DIRS; elsewhere the file is just watched.
                     for sp in list.iter_mut().filter(|sp| sp.create) {
                         if !super::path_in_roots(&dirs_text(&a.cfg.canary_dirs), &sp.path) {
@@ -629,6 +640,7 @@ pub async fn check(cfg: Config) -> Result<(), String> {
         running: Vec::new(),
         wait: false,
         canaries: Vec::new(),
+        bait: true,
         host_checks: None,
         kinds: super::proto::KINDS
             .iter()
