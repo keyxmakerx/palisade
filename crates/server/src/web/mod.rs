@@ -10,6 +10,7 @@ pub mod clamdconf;
 pub mod coverage;
 pub mod crowdsec;
 pub mod csrf;
+pub mod decoys;
 pub mod detections;
 pub mod endpoints;
 pub mod firewall;
@@ -88,6 +89,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(passkeys::routes())
         .merge(detections::routes())
         .merge(canaries::routes())
+        .merge(decoys::routes())
         .merge(coverage::routes())
         .merge(integrity::routes())
         .merge(timeline::routes())
@@ -163,6 +165,7 @@ impl Nav {
             "endpoints" => "clamd Endpoints",
             "schedules" => "Schedules",
             "canaries" => "Canaries",
+            "decoys" => "Decoys",
             "quarantine" => "Quarantine",
             "firewall" => "Firewall",
             "watch" => "Watched Folders",
@@ -242,7 +245,13 @@ pub fn error_page(status: StatusCode, message: &str) -> Response {
     )
 }
 
-async fn asset(Path(path): Path<String>, uri: axum::http::Uri, headers: HeaderMap) -> Response {
+async fn asset(
+    State(st): State<Arc<AppState>>,
+    info: RequestInfo,
+    Path(path): Path<String>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
     match Assets::get(&path) {
         Some(file) => {
             let etag: String = file.metadata.sha256_hash()[..16]
@@ -279,7 +288,11 @@ async fn asset(Path(path): Path<String>, uri: axum::http::Uri, headers: HeaderMa
             }
             res
         }
-        None => error_page(StatusCode::NOT_FOUND, "Page not found."),
+        None => {
+            // A honeytoken URL gets the same 404 as any other unknown page.
+            st.decoys.url(&path, info.ip, info.user_agent.as_deref());
+            error_page(StatusCode::NOT_FOUND, "Page not found.")
+        }
     }
 }
 

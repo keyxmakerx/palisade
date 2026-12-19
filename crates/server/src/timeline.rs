@@ -106,6 +106,22 @@ pub async fn collect(st: &AppState, since: i64) -> Vec<Item> {
             href: "/admin/canaries".into(),
         });
     }
+    for (at, details) in st
+        .db
+        .audit_by_action("HONEYTOKEN_TRIPPED", since)
+        .await
+        .unwrap_or_default()
+    {
+        let (h, rest) = details.split_once(": ").unwrap_or(("?", details.as_str()));
+        out.push(Item {
+            at,
+            host: h.to_owned(),
+            sensor: "Honeytoken",
+            title: "honeytoken used".into(),
+            detail: rest.to_owned(),
+            href: "/admin/decoys".into(),
+        });
+    }
     for r in st.db.recent_integrity(500).await.unwrap_or_default() {
         if r.report.ok || r.report.ran_at < since {
             continue;

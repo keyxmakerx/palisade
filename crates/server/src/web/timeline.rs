@@ -53,6 +53,7 @@ impl TimelinePage {
         match s {
             "ClamAV" => "badge-danger",
             "Canary" => "badge-warn",
+            "Honeytoken" => "badge-danger",
             "Integrity" => "badge-info",
             "CrowdSec" => "badge-accent",
             _ => "badge-muted",

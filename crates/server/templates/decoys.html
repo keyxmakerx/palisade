@@ -1,0 +1,62 @@
+{% extends "shell.html" %}
+{% block title %}{{ nav.t("Decoys · Palisade") }}{% endblock %}
+{% block content %}
+<div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Decoys") }}</h1>
+<p class="page-sub">{{ nav.t("Honeytokens: fake API tokens, agent tokens, sign-ins and links that nobody honest ever uses. Plant each one on the host it was made for; if it is ever used, that host leaked and you get an alert naming it.") }}</p></div></div>
+<div id="stepup-ok" class="alert alert-success d-none" role="status"></div>
+{% if !minted.is_empty() %}<section class="card secret-reveal mt-3" role="alert">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-mask" aria-hidden="true"></i> {{ nav.t("Plant these now") }}</h2><span class="badge badge-warn">{{ nav.t("shown once") }}</span></div>
+<div class="card-body">
+{% for m in minted %}<p class="small mb-1 mt-2"><strong>{{ m.label }}</strong></p>
+<div class="code-block"><pre id="plant-{{ loop.index }}"><code>{{ m.plant }}</code></pre><button type="button" class="btn btn-sm code-copy" data-copy="plant-{{ loop.index }}"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div>{% endfor %}
+<p class="small mb-0 mt-2"><i class="fas fa-exclamation-triangle text-warning" aria-hidden="true"></i> {{ nav.t("Put them where a real secret would sit (a .env file, a script, a password export) on that host. Only their hashes are kept.") }}</p>
+{% if !public_url %}<p class="small mb-0 mt-1">{{ nav.t("Set PUBLIC_URL so the links and addresses point at this server.") }}</p>{% endif %}
+</div></section>{% endif %}
+<details class="card add-panel mt-3" id="add-decoy"{% if tokens.is_empty() || nav.error.is_some() %} open{% endif %}>
+<summary class="card-head"><h2 class="card-title"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Make decoys") }}</h2><i class="fas fa-chevron-down add-panel-chevron" aria-hidden="true"></i></summary>
+<div class="card-body">
+<form method="post" action="/admin/decoys" class="form-stack">
+<input type="hidden" name="_csrf" value="{{ nav.csrf }}">
+<div class="form-grid">
+<div class="field"><label class="form-label" for="dh">{{ nav.t("Host") }}</label><select class="form-select" id="dh" name="host">
+{% for (v, l) in hosts %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select></div>
+<div class="field"><label class="form-label" for="dk">{{ nav.t("Kind") }}</label><select class="form-select" id="dk" name="kind">
+<option value="all">{{ nav.t("One of each") }}</option>
+<option value="api_token">{{ nav.t("API token") }}</option>
+<option value="agent_token">{{ nav.t("Agent token") }}</option>
+<option value="login">{{ nav.t("Sign-in") }}</option>
+<option value="url">{{ nav.t("Link") }}</option></select></div>
+<div class="field field-wide"><label class="form-label" for="dl">{{ nav.t("Label") }}</label><input class="form-control" id="dl" name="label" maxlength="120" placeholder="{{ nav.t("where you will put it, e.g. backup.env in /root") }}" autocomplete="off"></div>
+</div>
+<div class="form-actions"><button class="btn btn-primary" type="submit"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Make") }}</button></div>
+</form>
+</div></details>
+{% if !trips.is_empty() %}<section class="card mt-3">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-exclamation-triangle text-danger" aria-hidden="true"></i> {{ nav.t("Recent uses") }}</h2><p class="card-sub">{% if route == "crowdsec" %}{{ nav.t("Bans go to CrowdSec, so every bouncer applies them.") }}{% else %}{{ nav.t("Bans go to Palisade's own firewall set on this server.") }}{% endif %}</p></div>
+<div class="table-responsive">
+<table class="table table-sm align-middle">
+<thead><tr><th>{{ nav.t("When") }}</th><th>{{ nav.t("Decoy") }}</th><th>{{ nav.t("From") }}</th><th><span class="visually-hidden">{{ nav.t("Actions") }}</span></th></tr></thead>
+<tbody>
+{% for t in trips %}<tr id="trip-{{ t.id }}">
+<td class="small text-nowrap tabular">{{ t.at }}</td>
+<td><strong>{{ t.label }}</strong><div class="small text-muted">{{ t.host }} · {{ t.via }}</div></td>
+<td><code>{{ t.ip }}</code>{% if !t.user_agent.is_empty() %}<div class="small text-muted text-break">{{ t.user_agent }}</div>{% endif %}</td>
+<td class="text-nowrap text-end">{% if !t.banned.is_empty() %}<span class="badge badge-muted">{{ nav.t("banned") }} {{ t.banned }}</span>{% else if !t.refused.is_empty() %}<span class="small text-muted">{{ t.refused }}</span>{% else %}<button class="btn btn-sm btn-danger" type="button" data-stepup="decoys.ban" data-item="{{ t.id }}" data-csrf="{{ nav.csrf }}" title="{{ nav.t("Needs your passkey") }}"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Ban 4h") }}</button>{% endif %}</td>
+</tr>{% endfor %}
+</tbody></table>
+</div></section>{% endif %}
+{% if !tokens.is_empty() %}<section class="card mt-3">
+<div class="card-head"><h2 class="card-title">{{ nav.t("Planted decoys") }}</h2></div>
+<div class="table-responsive">
+<table class="table table-sm align-middle">
+<thead><tr><th>{{ nav.t("Host") }}</th><th>{{ nav.t("Decoy") }}</th><th>{{ nav.t("Uses") }}</th><th><span class="visually-hidden">{{ nav.t("Actions") }}</span></th></tr></thead>
+<tbody>
+{% for t in tokens %}<tr>
+<td class="small">{{ t.host }}</td>
+<td><strong>{{ t.label }}</strong> <span class="badge badge-muted">{% if t.kind == "api_token" %}{{ nav.t("API token") }}{% else if t.kind == "agent_token" %}{{ nav.t("Agent token") }}{% else if t.kind == "login" %}{{ nav.t("Sign-in") }}{% else %}{{ nav.t("Link") }}{% endif %}</span><div class="small text-muted"><code>{{ t.hint }}</code> · {{ t.created }}</div></td>
+<td class="small text-nowrap tabular">{% if t.trips == 0 %}<span class="text-muted">{{ nav.t("never") }}</span>{% else %}<span class="text-danger"><i class="fas fa-exclamation-triangle" aria-hidden="true"></i> {{ t.trips }} · {{ t.last }}</span>{% endif %}</td>
+<td>{% if t.live %}<details class="confirm"><summary class="btn btn-sm btn-outline-danger">{{ nav.t("Retire") }}</summary><div class="confirm-box"><p>{{ nav.t("Stop watching this decoy? Remove it from the host too.") }}</p><form method="post" action="/admin/decoys/{{ t.id }}/revoke"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-danger" type="submit">{{ nav.t("Retire decoy") }}</button></form></div></details>{% else %}<span class="badge badge-muted">{{ nav.t("retired") }}</span>{% endif %}</td>
+</tr>{% endfor %}
+</tbody></table>
+</div></section>{% endif %}
+<script defer src="/js/passkey.js?v={{ crate::web::asset_v() }}"></script>{% endblock %}

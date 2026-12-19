@@ -4,6 +4,10 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Added
+
+- Honeytokens (Admin > Decoys): fake API tokens, agent tokens, sign-ins and links minted per host and checked in Palisade's own auth path. A use is answered like any wrong credential, then alerted (severity 5, Timeline, audit `HONEYTOKEN_TRIPPED`). Each use has a passkey "Ban 4h" that bans through CrowdSec when writable, otherwise through the new `palisade-firewall-ban` unit and its own `inet palisade_ban` nftables set (run `host-setup` again). Migration 0016. See docs/decisions/0001-honeytokens.md.
+
 ## [0.1.1] - 2026-12-19
 
 ### Added

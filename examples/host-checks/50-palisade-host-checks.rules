@@ -8,7 +8,8 @@ polkit.addRule(function (action, subject) {
   var run = ["palisade-aide-check.service", "palisade-aide-accept.service",
              "palisade-rkhunter-check.service", "palisade-rkhunter-propupd.service",
              "palisade-firewall-snapshot.service", "palisade-firewall-apply.service",
-             "palisade-firewall-remove.service", "palisade-timer-set.service",
+             "palisade-firewall-remove.service", "palisade-firewall-ban.service",
+             "palisade-timer-set.service",
              "palisade-packages-check.service", "palisade-drift-check.service",
              "palisade-mirror-facts.service"];
   var timers = ["palisade-aide-check.timer", "palisade-rkhunter-check.timer",
