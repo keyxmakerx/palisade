@@ -219,10 +219,14 @@ jobs:
             arch="${t%%:*}"; target="${t#*:}"
             cargo cyclonedx --manifest-path crates/server/Cargo.toml --format json --spec-version 1.5 \
               --target "$target" --override-filename "palisade-$arch.cdx"
-            # The same commit gives the same bytes: no random serial number, the commit's time.
-            jq --arg ts "$ts" 'del(.serialNumber) | .metadata.timestamp = $ts' \
+            # The same commit gives the same bytes: a serial number from the commit and arch, the commit's time.
+            # actions/attest rejects a CycloneDX file without serialNumber.
+            h="$(printf 'palisade-%s-%s' "$arch" "$GITHUB_SHA" | sha256sum | cut -c1-32)"
+            sn="urn:uuid:${h:0:8}-${h:8:4}-5${h:13:3}-8${h:17:3}-${h:20:12}"
+            jq --arg ts "$ts" --arg sn "$sn" '.serialNumber = $sn | .metadata.timestamp = $ts' \
               "crates/server/palisade-$arch.cdx.json" > "sbom/palisade-$arch.cdx.json"
             test "$(jq '.components | length' "sbom/palisade-$arch.cdx.json")" -gt 100
+            jq -e '.bomFormat == "CycloneDX" and (.serialNumber | test("^urn:uuid:")) and .specVersion' "sbom/palisade-$arch.cdx.json" >/dev/null
           done
           ls -l sbom
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -280,8 +284,11 @@ jobs:
           set -eu
           ts="$(TZ=UTC0 git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)"
           syft scan dir:dist-clamctl -q -o "cyclonedx-json=$RUNNER_TEMP/clamctl.cdx.json"
-          jq --arg ts "$ts" 'del(.serialNumber) | .metadata.timestamp = $ts' \
+          h="$(printf 'clamctl-%s' "$GITHUB_SHA" | sha256sum | cut -c1-32)"
+          sn="urn:uuid:${h:0:8}-${h:8:4}-5${h:13:3}-8${h:17:3}-${h:20:12}"  # deterministic; actions/attest needs one
+          jq --arg ts "$ts" --arg sn "$sn" '.serialNumber = $sn | .metadata.timestamp = $ts' \
             "$RUNNER_TEMP/clamctl.cdx.json" > dist-clamctl/clamctl.cdx.json
+          jq -e '.bomFormat == "CycloneDX" and (.serialNumber | test("^urn:uuid:")) and .specVersion' dist-clamctl/clamctl.cdx.json >/dev/null
           jq -e '[.components[] | select(.name == "stdlib")] | length > 0' dist-clamctl/clamctl.cdx.json >/dev/null
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
