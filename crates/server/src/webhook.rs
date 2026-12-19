@@ -613,7 +613,7 @@ fn severity(e: &Event) -> u8 {
     match (e.event, e.verdict.as_str()) {
         ("canary.tripped" | "honeytoken.tripped" | "incident.correlated", _) => 5,
         ("falco.alert", _) if matches!(e.kind.as_str(), "CRITICAL" | "ALERT" | "EMERGENCY") => 5,
-        ("falco.alert" | "crowdsec.lapi_down", _) => 4,
+        ("falco.alert" | "crowdsec.lapi_down" | "decoy.alert", _) => 4,
         ("crowdsec.lapi_up", _) => 2,
         (h, _) if h.starts_with("health.") => {
             if crate::health::is_problem(h) {
@@ -653,6 +653,7 @@ fn title(e: &Event) -> String {
         ("test", _) => "Test from palisade".to_owned(),
         ("canary.tripped", _) => format!("Canary file touched on {}", e.endpoint),
         ("honeytoken.tripped", _) => format!("Honeytoken from {} used", e.endpoint),
+        ("decoy.alert", _) => format!("Decoy {}: {}", e.endpoint, e.target),
         ("eicar.control_failed", _) => format!("EICAR check failed on {}", e.endpoint),
         ("falco.alert", _) => format!("Falco: {} on {}", e.target, e.endpoint),
         ("incident.correlated", _) => format!("Incident on {}", e.endpoint),
@@ -711,6 +712,11 @@ fn discord_text(e: &Event) -> String {
         ("honeytoken.tripped", _) => format!(
             "**Honeytoken used**: `{}` planted on `{}`. Someone has secrets from that host. {}",
             clean(&e.target),
+            clean(&e.endpoint),
+            clean(e.error.as_deref().unwrap_or_default())
+        ),
+        ("decoy.alert", _) => format!(
+            "**Decoy touched**: `{}`. {}",
             clean(&e.endpoint),
             clean(e.error.as_deref().unwrap_or_default())
         ),
@@ -800,7 +806,7 @@ fn discord_text(e: &Event) -> String {
         Some(m)
             if !matches!(
                 e.event,
-                "canary.tripped" | "honeytoken.tripped" | "crowdsec.lapi_down"
+                "canary.tripped" | "honeytoken.tripped" | "decoy.alert" | "crowdsec.lapi_down"
             ) && !e.event.starts_with("health.") =>
         {
             lines.push(format!("Reason: {}", clean(m)))
@@ -837,6 +843,7 @@ pub fn category(event: &str) -> Category {
         "scan.finished" => Category::Scans,
         "canary.tripped"
         | "honeytoken.tripped"
+        | "decoy.alert"
         | "falco.alert"
         | "incident.correlated"
         | "integrity.findings" => Category::Intrusion,

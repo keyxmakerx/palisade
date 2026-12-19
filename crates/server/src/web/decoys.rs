@@ -164,6 +164,11 @@ impl Registry {
         path.len() <= 512 && self.hit(&url_lookup(path), ip, ua, "URL", None)
     }
 
+    /// A use of the honeytoken stored under `lookup`, seen somewhere else (a decoy service).
+    pub fn lookup(&self, lookup: &str, ip: IpAddr, ua: Option<&str>, via: &'static str) -> bool {
+        self.hit(lookup, ip, ua, via, None)
+    }
+
     pub fn len(&self) -> usize {
         self.live.read().map(|g| g.len()).unwrap_or(0)
     }
@@ -578,6 +583,8 @@ struct TokenRow {
     trips: i64,
     last: String,
     live: bool,
+    /// Planted by a decoy service, which retires it itself.
+    managed: bool,
 }
 
 struct TripRow {
@@ -670,6 +677,7 @@ async fn show(st: &AppState, nav: Nav, info: &RequestInfo, minted: Vec<Minted>) 
             trips: h.trips,
             last: h.last_tripped_at.map(fmt_ts).unwrap_or_default(),
             live: h.revoked_at.is_none(),
+            managed: h.decoy_id.is_some(),
         })
         .collect();
     let mut hosts = vec![(String::new(), format!("{server} (this server)"))];
@@ -743,7 +751,7 @@ async fn create(
     };
     let live = list
         .iter()
-        .filter(|t| t.agent_id == agent_id && t.revoked_at.is_none())
+        .filter(|t| t.agent_id == agent_id && t.revoked_at.is_none() && t.decoy_id.is_none())
         .count();
     if live + kinds.len() > MAX_PER_HOST {
         return back(
@@ -826,6 +834,13 @@ async fn revoke(
     let Ok(Some(t)) = st.db.honeytoken(&id).await else {
         return back(&s, Some("No such decoy.".into()), None);
     };
+    if t.decoy_id.is_some() {
+        return back(
+            &s,
+            Some("That one belongs to a decoy service: reroll or remove the service under Decoy service.".into()),
+            None,
+        );
+    }
     match st.db.revoke_honeytoken(&id).await {
         Ok(true) => {}
         Ok(false) => return back(&s, Some("That decoy is already retired.".into()), None),

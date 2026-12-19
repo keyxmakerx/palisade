@@ -20,6 +20,7 @@ pub mod config;
 pub mod cron;
 pub mod crowdsec;
 pub mod db;
+pub mod decoyd;
 pub mod digest;
 pub mod drift;
 pub mod falco;

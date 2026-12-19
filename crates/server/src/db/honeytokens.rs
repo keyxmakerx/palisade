@@ -24,6 +24,8 @@ pub struct Honeytoken {
     pub revoked_at: Option<i64>,
     pub trips: i64,
     pub last_tripped_at: Option<i64>,
+    /// Planted by this decoy service; Palisade makes and retires these itself.
+    pub decoy_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -41,7 +43,7 @@ pub struct Trip {
 
 macro_rules! cols {
     () => {
-        "id, agent_id, kind, label, lookup, hint, created_at, created_by, revoked_at, trips, last_tripped_at"
+        "id, agent_id, kind, label, lookup, hint, created_at, created_by, revoked_at, trips, last_tripped_at, decoy_id"
     };
 }
 macro_rules! trip_cols {
@@ -63,6 +65,7 @@ fn from_row(r: &AnyRow) -> Result<Honeytoken, DbError> {
         revoked_at: r.try_get("revoked_at")?,
         trips: r.try_get("trips")?,
         last_tripped_at: r.try_get("last_tripped_at")?,
+        decoy_id: r.try_get("decoy_id")?,
     })
 }
 
@@ -131,6 +134,43 @@ impl Db {
         .execute(self.pool())
         .await?;
         Ok(id)
+    }
+
+    /// A honeytoken a decoy service planted (one of its sign-ins or keys).
+    pub async fn add_decoy_honeytoken(
+        &self,
+        t: NewHoneytoken<'_>,
+        decoy_id: &str,
+    ) -> Result<String, DbError> {
+        let id = new_id();
+        sqlx::query(self.sql(
+            "INSERT INTO honeytokens (id, agent_id, kind, label, lookup, hint, created_at, created_by, trips, decoy_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+        ))
+        .bind(&id)
+        .bind(t.agent_id)
+        .bind(t.kind)
+        .bind(t.label)
+        .bind(t.lookup)
+        .bind(t.hint)
+        .bind(now_ms())
+        .bind(t.by)
+        .bind(decoy_id)
+        .execute(self.pool())
+        .await?;
+        Ok(id)
+    }
+
+    /// Retire every live honeytoken a decoy planted (on reroll or removal).
+    pub async fn retire_decoy_honeytokens(&self, decoy_id: &str) -> Result<(), DbError> {
+        sqlx::query(self.sql(
+            "UPDATE honeytokens SET revoked_at = ? WHERE decoy_id = ? AND revoked_at IS NULL",
+        ))
+        .bind(now_ms())
+        .bind(decoy_id)
+        .execute(self.pool())
+        .await?;
+        Ok(())
     }
 
     /// True if a live honeytoken was revoked. Its row stays, so old trips keep their name.

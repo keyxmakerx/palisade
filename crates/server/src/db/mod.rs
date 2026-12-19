@@ -9,6 +9,7 @@ pub mod alerts;
 pub mod apps;
 pub mod audit;
 pub mod canaries;
+pub mod decoyd;
 pub mod digest;
 pub mod endpoints;
 pub mod enrollments;

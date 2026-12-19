@@ -1,0 +1,74 @@
+{% extends "shell.html" %}
+{% block title %}{{ nav.t("Decoy service · Palisade") }}{% endblock %}
+{% block content %}
+<div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Decoy service") }}</h1>
+<p class="page-sub">{{ nav.t("A separate, sandboxed container that pretends to be an internal app: bait files and a fake sign-in, made fresh for each install. It holds no real data and can run nothing. Anyone who touches it is reported here; anyone who uses a credential from it gets the Ban button on Decoys.") }}</p></div></div>
+<div id="stepup-ok" class="alert alert-success d-none" role="status"></div>
+{% if let Some(x) = setup %}<section class="card secret-reveal mt-3" role="alert">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-box" aria-hidden="true"></i> {{ nav.t("Set up") }} {{ x.name }}</h2><span class="badge badge-warn">{{ nav.t("shown once") }}</span></div>
+<div class="card-body">
+<p class="small mb-1">{{ nav.t("1. Save this token as decoy_token on the decoy host:") }}</p>
+<div class="code-block"><pre id="decoy-token"><code>{{ x.token }}</code></pre><button type="button" class="btn btn-sm code-copy" data-copy="decoy-token"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div>
+<p class="small mb-1 mt-2">{{ nav.t("2. Save this as docker-compose.decoy.yml next to it:") }}</p>
+<div class="code-block"><pre id="decoy-compose"><code>{{ x.compose }}</code></pre><button type="button" class="btn btn-sm code-copy" data-copy="decoy-compose"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div>
+<p class="small mb-1 mt-2">{{ nav.t("3. Run the host preflight, then start it:") }}</p>
+<div class="code-block"><pre id="decoy-run"><code>docker run --rm ghcr.io/keyxmakerx/palisade-decoy:latest preflight-script > decoy-preflight.sh
+sh decoy-preflight.sh > preflight.json
+docker compose -f docker-compose.decoy.yml up -d</code></pre><button type="button" class="btn btn-sm code-copy" data-copy="decoy-run"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div>
+{% if !x.pinned %}<p class="small mb-0 mt-2"><i class="fas fa-exclamation-triangle text-warning" aria-hidden="true"></i> {{ nav.t("This server has no self-signed certificate to pin: the decoy checks it against public CAs, or set DECOY_CA_FILE.") }}</p>{% endif %}
+<p class="small mb-0 mt-2">{{ nav.t("gVisor needs runsc in Docker's daemon.json with runtimeArgs --platform=systrap and --directfs=false. Re-run the preflight weekly and after a kernel or runsc update; the decoy picks up a new preflight.json on its own.") }}</p>
+</div></section>{% endif %}
+{% for r in rows %}<section class="card mt-3" id="decoy-{{ r.id }}">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-box" aria-hidden="true"></i> {{ r.name }}{% if !r.host.is_empty() %} <span class="small text-muted">{{ r.host }}</span>{% endif %}</h2>
+<div>{% if r.answering %}<span class="badge badge-ok">{{ nav.t("answering") }}</span>{% else if r.enabled %}<span class="badge badge-warn">{{ nav.t("not answering") }}</span>{% else %}<span class="badge badge-muted">{{ nav.t("off") }}</span>{% endif %}
+{% if r.runtime == "gvisor" %} <span class="badge badge-ok">gVisor</span>{% else if r.runtime == "runc" %} <span class="badge badge-warn" title="{{ nav.t("A kernel bug reachable from the container reaches the real host. Install gVisor for a stronger boundary.") }}">{{ nav.t("kernel shared with host") }}</span>{% endif %}
+{% if r.internet %} <span class="badge badge-danger">{{ nav.t("internet") }}</span>{% else %} <span class="badge badge-muted">{{ nav.t("LAN only") }}</span>{% endif %}</div></div>
+<div class="card-body">
+{% if !r.why.is_empty() %}<p class="small"><i class="fas fa-info-circle" aria-hidden="true"></i> {{ nav.t("Not answering:") }} {{ r.why }}</p>{% endif %}
+<dl class="kv small">
+<dt>{{ nav.t("Link") }}</dt><dd>{% if r.link == "online" %}{{ nav.t("online") }}{% else if r.link == "offline" %}{{ nav.t("offline") }}{% else %}{{ nav.t("never connected") }}{% endif %}{% if !r.seen.is_empty() %} · {{ r.seen }}{% endif %}{% if !r.version.is_empty() %} · decoyd {{ r.version }}{% endif %}{% if !r.kernel.is_empty() %} · {{ nav.t("kernel") }} {{ r.kernel }}{% endif %} · {{ r.served }} {{ nav.t("requests") }}</dd>
+<dt>{{ nav.t("Preflight") }}</dt><dd>{% if r.verdict == "recommended" %}<span class="text-success">{{ nav.t("Recommended") }}</span>{% else if r.verdict == "warn" %}<span class="text-warning">{{ nav.t("Allowed with warnings") }}</span>{% else if r.verdict == "not_advised" %}<span class="text-danger">{{ nav.t("Not advised") }}</span>{% else %}{{ nav.t("not run yet") }}{% endif %}{% if !r.preflight_at.is_empty() %} · {{ r.preflight_at }}{% endif %}{% if r.stale %} <span class="badge badge-warn">{{ nav.t("over a week old") }}</span>{% endif %}{% if !r.measured.is_empty() %} · {{ r.measured }}{% endif %}
+{% if !r.findings.is_empty() %}<ul class="mb-0">{% for f in r.findings %}<li class="{% if f.bad %}text-danger{% else %}text-warning{% endif %}">{{ f.text }}</li>{% endfor %}</ul>{% endif %}
+{% if !r.override_by.is_empty() %}<div>{{ nav.t("Running against the verdict, allowed by") }} {{ r.override_by }}.</div>{% endif %}</dd>
+<dt>{{ nav.t("Persona") }}</dt><dd>{{ r.app }} ({{ r.product }}) · {{ nav.t("sign-in at") }} <code>{{ r.login }}</code> · {{ nav.t("cookie") }} <code>{{ r.cookie }}</code>
+<div>{{ nav.t("Bait:") }} {% for b in r.bait %}<code>{{ b }}</code> {% endfor %}</div></dd>
+{% if r.internet %}<dt>{{ nav.t("Exposure") }}</dt><dd class="text-danger">{{ nav.t("Answers any address, allowed by") }} {{ r.internet_by }}. {{ nav.t("Internet scanners will find it; expect many alerts.") }}</dd>{% endif %}
+</dl>
+<div class="form-actions">
+<form method="post" action="/admin/decoy-service/{{ r.id }}/{% if r.enabled %}off{% else %}on{% endif %}" class="d-inline"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm {% if r.enabled %}btn-outline-secondary{% else %}btn-primary{% endif %}" type="submit">{% if r.enabled %}{{ nav.t("Turn off") }}{% else %}{{ nav.t("Turn on") }}{% endif %}</button></form>
+{% if r.verdict == "not_advised" && r.override_by.is_empty() %}<button class="btn btn-sm btn-outline-danger" type="button" data-stepup="decoyd.override" data-item="{{ r.id }}" data-csrf="{{ nav.csrf }}" title="{{ nav.t("Needs your passkey") }}"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Run anyway") }}</button>{% endif %}
+{% if !r.override_by.is_empty() %}<form method="post" action="/admin/decoy-service/{{ r.id }}/clear-override" class="d-inline"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-outline-secondary" type="submit">{{ nav.t("Follow the verdict") }}</button></form>{% endif %}
+{% if r.internet %}<form method="post" action="/admin/decoy-service/{{ r.id }}/lan" class="d-inline"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-primary" type="submit">{{ nav.t("Back to LAN only") }}</button></form>{% else %}<button class="btn btn-sm btn-outline-danger" type="button" data-stepup="decoyd.internet" data-item="{{ r.id }}" data-csrf="{{ nav.csrf }}" title="{{ nav.t("Needs your passkey") }}"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Allow the internet") }}</button>{% endif %}
+<details class="confirm"><summary class="btn btn-sm btn-outline-secondary">{{ nav.t("New persona") }}</summary><div class="confirm-box"><p>{{ nav.t("Make a new name, look, paths and credentials? The old credentials are retired; remove copies you planted elsewhere.") }}</p><form method="post" action="/admin/decoy-service/{{ r.id }}/reroll"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-primary" type="submit">{{ nav.t("New persona") }}</button></form></div></details>
+<details class="confirm"><summary class="btn btn-sm btn-outline-secondary">{{ nav.t("New token") }}</summary><div class="confirm-box"><p>{{ nav.t("The old token stops working at once.") }}</p><form method="post" action="/admin/decoy-service/{{ r.id }}/token"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-primary" type="submit">{{ nav.t("New token") }}</button></form></div></details>
+<details class="confirm"><summary class="btn btn-sm btn-outline-danger">{{ nav.t("Remove") }}</summary><div class="confirm-box"><p>{{ nav.t("Remove this decoy and its events? Its credentials are retired.") }}</p><form method="post" action="/admin/decoy-service/{{ r.id }}/delete"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-danger" type="submit">{{ nav.t("Remove") }}</button></form></div></details>
+</div>
+</div></section>{% endfor %}
+<details class="card add-panel mt-3" id="add-decoyd"{% if rows.is_empty() || nav.error.is_some() %} open{% endif %}>
+<summary class="card-head"><h2 class="card-title"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Add a decoy") }}</h2><i class="fas fa-chevron-down add-panel-chevron" aria-hidden="true"></i></summary>
+<div class="card-body">
+<p class="small">{{ nav.t("Best on a spare host or a VM. It starts off and answers only addresses on your networks (private, CGNAT and mesh VPN ranges). gVisor must be") }} {{ floor }} {{ nav.t("or later.") }}</p>
+<form method="post" action="/admin/decoy-service" class="form-stack">
+<input type="hidden" name="_csrf" value="{{ nav.csrf }}">
+<div class="form-grid">
+<div class="field"><label class="form-label" for="dn">{{ nav.t("Name") }}</label><input class="form-control" id="dn" name="name" maxlength="40" pattern="[A-Za-z0-9._-]+" required autocomplete="off"></div>
+<div class="field"><label class="form-label" for="dh">{{ nav.t("Runs on (optional)") }}</label><select class="form-select" id="dh" name="host">
+{% for (v, l) in hosts %}<option value="{{ v }}">{{ l }}</option>{% endfor %}</select></div>
+</div>
+<div class="form-actions"><button class="btn btn-primary" type="submit"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Add") }}</button></div>
+</form>
+</div></details>
+{% if !events.is_empty() %}<section class="card mt-3">
+<div class="card-head"><h2 class="card-title">{{ nav.t("What visitors did") }}</h2><p class="card-sub">{{ nav.t("Strong: a planted credential was used (ban it from Decoys). Medium: bait fetched or a sign-in tried. Weak: scanning. Tags are hints, never a reason to ban on their own.") }}</p></div>
+<div class="table-responsive">
+<table class="table table-sm align-middle">
+<thead><tr><th>{{ nav.t("When") }}</th><th>{{ nav.t("What") }}</th><th>{{ nav.t("From") }}</th></tr></thead>
+<tbody>
+{% for e in events %}<tr>
+<td class="small text-nowrap tabular">{{ e.at }}<div class="text-muted">{{ e.decoy }}</div></td>
+<td>{% if e.strength == "strong" %}<span class="badge badge-danger">{{ nav.t("strong") }}</span>{% else if e.strength == "medium" %}<span class="badge badge-warn">{{ nav.t("medium") }}</span>{% else %}<span class="badge badge-muted">{{ nav.t("weak") }}</span>{% endif %} {{ e.detail }}<div class="small text-muted text-break"><code>{{ e.path }}</code> · {{ e.face }}{% if !e.tags.is_empty() %} · {{ e.tags }}{% endif %}</div>{% if e.strength == "strong" %}<a class="small" href="/admin/decoys">{{ nav.t("Ban from Decoys") }}</a>{% endif %}</td>
+<td><code>{{ e.ip }}</code>{% if !e.user_agent.is_empty() %}<div class="small text-muted text-break">{{ e.user_agent }}</div>{% endif %}</td>
+</tr>{% endfor %}
+</tbody></table>
+</div></section>{% endif %}
+<script defer src="/js/passkey.js?v={{ crate::web::asset_v() }}"></script>{% endblock %}

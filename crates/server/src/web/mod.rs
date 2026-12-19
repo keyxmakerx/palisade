@@ -10,6 +10,7 @@ pub mod clamdconf;
 pub mod coverage;
 pub mod crowdsec;
 pub mod csrf;
+pub mod decoyd;
 pub mod decoys;
 pub mod detections;
 pub mod endpoints;
@@ -91,6 +92,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(detections::routes())
         .merge(canaries::routes())
         .merge(decoys::routes())
+        .merge(decoyd::routes())
         .merge(coverage::routes())
         .merge(integrity::routes())
         .merge(timeline::routes())

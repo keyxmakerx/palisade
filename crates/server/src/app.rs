@@ -50,6 +50,7 @@ pub struct AppState {
     pub canaries: crate::canary::Central,
     /// Live honeytokens and the worker queue that records their use.
     pub decoys: crate::web::decoys::Registry,
+    pub decoyd: crate::decoyd::Hub,
     pub falco_throttle: crate::falco::Throttle,
     pub crowdsec: crate::crowdsec::Console,
     pub host_units: crate::hostchecks::States,
@@ -164,6 +165,7 @@ impl AppState {
             updates: crate::update::Updates::default(),
             canaries: crate::canary::Central::default(),
             decoys: crate::web::decoys::Registry::default(),
+            decoyd: crate::decoyd::Hub::default(),
             falco_throttle: crate::falco::Throttle::default(),
             host_units: crate::hostchecks::States::default(),
             firewalls: crate::firewall::Snapshots::default(),
@@ -282,6 +284,14 @@ pub fn router(state: Arc<AppState>, cfg: &Config) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             crate::agent::POLL_HOLD + std::time::Duration::from_secs(30),
         ));
+    // Decoy services: config, events and preflight only; small bodies.
+    let decoyd = crate::decoyd::routes()
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(256 * 1024))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            std::time::Duration::from_secs(30),
+        ));
     // Relay mode: one file per request, streamed to clamd; capped at RELAY_MAX_FILE_MB.
     let relay_limit =
         usize::try_from(crate::agent::relay::max_bytes(cfg).saturating_add(64 * 1024))
@@ -306,6 +316,7 @@ pub fn router(state: Arc<AppState>, cfg: &Config) -> Router {
     let mut app = pages
         .merge(uploads)
         .merge(agents)
+        .merge(decoyd)
         .merge(relay)
         .merge(sigs)
         .merge(sig_uploads)

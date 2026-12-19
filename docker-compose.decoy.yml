@@ -1,0 +1,41 @@
+# Decoy service (decoyd): bait files and a fake sign-in, sandboxed, reporting to Palisade.
+# Traps > Decoy service on the server gives a ready-made copy of this file and a token.
+# Run decoy-preflight.sh first: docker run --rm ghcr.io/keyxmakerx/palisade-decoy:latest preflight-script > decoy-preflight.sh
+services:
+  palisade-decoy:
+    image: ghcr.io/keyxmakerx/palisade-decoy:latest
+    container_name: palisade-decoy
+    runtime: runsc  # gVisor; remove this line to fall back to hardened runc (shares the host kernel)
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 128m
+    cpus: 0.25
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    ports:
+      - "8081:8080"  # host port for the decoy; LAN only unless Palisade allows the internet
+    environment:
+      DECOY_SERVER_URL: https://100.82.0.5:8080  # the server as this host reaches it; https only
+      DECOY_SERVER_FINGERPRINT: AB:CD:EF:...  # server certificate SHA-256 from Traps > Decoy service
+      # DECOY_CA_FILE: /run/palisade/ca.pem  # a private CA instead of a pin; mount it read-only
+      DECOY_TOKEN_FILE: /run/secrets/decoy_token
+      DECOY_PREFLIGHT_FILE: /run/palisade/preflight.json
+    volumes:
+      - ./preflight.json:/run/palisade/preflight.json:ro  # from decoy-preflight.sh
+    secrets:
+      - decoy_token
+    networks:
+      - decoy
+
+networks:
+  decoy:  # its own bridge: nothing else on this host shares it
+
+secrets:
+  decoy_token:
+    file: ./decoy_token  # token from Traps > Decoy service; sudo chown 10001 decoy_token && sudo chmod 600 decoy_token
