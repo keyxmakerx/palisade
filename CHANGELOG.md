@@ -1,0 +1,48 @@
+# Changelog
+
+All notable changes to Palisade. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/). Released migrations never change; see `crates/server/migrations.sha256`.
+
+## [Unreleased]
+
+## [0.1.1] - 2026-12-19
+
+### Added
+
+- A `release` workflow: run it from the Actions tab with a version and it checks Cargo.toml and the CHANGELOG, tags `main` and starts the signed release build, so a release needs no git command.
+- `palisade backup`: a consistent copy of the SQLite database (`VACUUM INTO`, safe while running), `secret.key` and the TLS files agents pin, in a new mode-0700 folder with a SHA-256 manifest. `--without-keys` leaves the keys out.
+- `palisade restore DIR`: checks hashes, `integrity_check`, schema version and that the key opens the sealed values, and changes nothing without `--yes`. With it, the current files are renamed to `*.pre-restore-<time>`, never deleted, every sign-in session ends and the restore is audited (`BACKUP_RESTORED`). Refuses while a server answers on `LISTEN_ADDR`.
+
+### Fixed
+
+- Release builds: the CycloneDX SBOMs keep a serial number (derived from the commit, so still reproducible); without one the SBOM attestation step refused them and the v0.1.0 release stopped before publishing its files.
+- Opening a SQLite database read-only (`mode=ro`, as `audit verify` does) no longer fails on a file that is not in WAL mode, such as a backup copy.
+
+## [0.1.0] - 2026-12-19
+
+The first release of the Rust rewrite of clamv-webui, renamed Palisade.
+
+### Added
+
+- Server and agent in one binary and image: a web UI, JSON API (`/api/v1`, OpenAPI) and agents that connect out over pinned HTTPS with a send queue, cancel and enrollment codes (#1, #8).
+- Path and upload scans, cron schedules in the user's time zone with night windows and an EICAR self-check, and watched folders (#1, #6).
+- Optional quarantine with a deny-list of folders it never touches, caps on what it moves, and false-positive marking (#1, #23, #24).
+- Sign-in: Argon2id passwords, TOTP and passkeys, OIDC and LDAP with roles from groups, scoped API tokens, step-up confirmation and sign-in flood limits (#1, #7, #15).
+- Alerts to webhooks, Discord, Slack, Mattermost, ntfy and Gotify; Prometheus metrics with Grafana dashboards; a weekly digest (#1, #18, #20).
+- Canary files, AIDE, rkhunter and Falco reports, and a CrowdSec console feeding one timeline with incidents (#1, #18).
+- Host checks: off-host baselines, package integrity, drift detection and a distro mirror hash check (#22).
+- A managed nftables firewall in Palisade's own `inet palisade` table, with optional Docker port coverage and an SSH guard (#23, #24).
+- Shared ClamAV for apps over the clamd protocol, extra signature sets and a signature explainer (#20, #21).
+- Signed releases with an SBOM, a tamper-evident audit log (`palisade audit verify`) and signed agent jobs (`palisade sign-job`) (#21).
+- First-run setup checklist, zero-prep compose files and **Set up a host**: one install-and-enroll script from checkboxes (#14, #17).
+- A redesigned UI with accessibility fixes, phone layouts and partial refresh, in English, Ukrainian, Romanian, French, Spanish and German (#9, #10, #16).
+- The `clamctl` CLI and an MCP server for AI assistants, with assistant-scoped tokens (#1, #23).
+- SQLite by default, or PostgreSQL, MySQL or MariaDB; stored 2FA seeds and alert destinations sealed with AES-256-GCM under `secret.key` (#1, #6).
+
+### Changed
+
+- Renamed from clamv-webui to Palisade; an old `clamv-webui.db` is adopted as `palisade.db` on start (#13).
+- `:latest` moves only on release tags (#15, #19).
+
+### Security
+
+- Fixes from the security audits before release, including safer bans, heartbeat checks and blocking Semgrep and cargo-fuzz in CI (#23, #24).

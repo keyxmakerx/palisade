@@ -84,15 +84,23 @@ These match the items on **Admin > Setup**. Each one is an environment variable 
 
 ### Backups
 
-The `palisade-data` volume holds everything Palisade keeps: the database, `secret.key` (it encrypts 2FA secrets), the TLS certificate that agents pin, and quarantined files. Copy it out while Palisade is stopped, and keep the copy private:
+`palisade backup` writes a consistent copy of the database, `secret.key` (it encrypts 2FA secrets) and the TLS certificate that agents pin to a new private folder. It is safe while Palisade runs:
+
+```sh
+docker compose exec palisade /app/palisade backup
+docker compose cp palisade:/app/data/backups ./palisade-backups
+```
+
+To restore, stop Palisade, copy the folder back in and run `restore`. Without `--yes` it only checks the backup:
 
 ```sh
 docker compose stop palisade
-docker compose cp palisade:/app/data ./palisade-backup
+docker compose cp ./palisade-backups/palisade-<time> palisade:/app/data/backups/restore
+docker compose run --rm --user 0 palisade restore --yes /app/data/backups/restore
 docker compose start palisade
 ```
 
-With `DATABASE_URL` pointing at PostgreSQL, MySQL or MariaDB, back up that database as well.
+Quarantined files are not in the backup; copy the volume while stopped to keep them. With `DATABASE_URL` pointing at PostgreSQL, MySQL or MariaDB, back that database up with its own tools and keep `secret.key` with it. Details: [backup and restore](docs/CONFIGURATION.md#backup-and-restore).
 
 ## Agents
 
@@ -122,6 +130,7 @@ Each agent scans only its own `SCAN_ROOTS`, and does only what its host allows i
 | [Reverse proxy](docs/REVERSE_PROXY.md) | Running behind Caddy, nginx or Traefik |
 | [CLI](docs/CLI.md) and [MCP](docs/MCP.md) | `clamctl` and its MCP server |
 | [Grafana and Prometheus](dashboards/) | Dashboard, scrape config and alert rules |
+| [Changelog](CHANGELOG.md) | What changed in each release |
 
 ## Building
 

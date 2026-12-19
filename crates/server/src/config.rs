@@ -32,6 +32,29 @@ pub enum Command {
     Audit(AuditArgs),
     /// Sign a job approval with an offline Ed25519 key, on the approver's own machine.
     SignJob(SignJobArgs),
+    /// Copy the SQLite database, secret.key and TLS files to a new private folder; safe while running.
+    Backup(BackupArgs),
+    /// Put a `palisade backup` folder back in place, with Palisade stopped; checks only, unless --yes.
+    Restore(RestoreArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct BackupArgs {
+    /// New folder to write (default: DATA_DIR/backups/palisade-<UTC time>).
+    #[arg(long)]
+    pub out: Option<std::path::PathBuf>,
+    /// Leave secret.key and the TLS files out; a restore then needs the current secret.key.
+    #[arg(long)]
+    pub without_keys: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct RestoreArgs {
+    /// The folder `palisade backup` wrote.
+    pub from: std::path::PathBuf,
+    /// Replace the current files (they are renamed aside, never deleted).
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(Debug, Clone, Args)]

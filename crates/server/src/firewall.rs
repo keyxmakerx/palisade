@@ -75,10 +75,12 @@ pub fn check(mut rules: Vec<Rule>) -> Result<Vec<Rule>, String> {
             crate::webhook::Cidr::parse(s)?;
             let (ip, bits) = s.split_once('/').unwrap_or((s, ""));
             let ip: IpAddr = ip.parse().map_err(|_| format!("bad source {s:?}"))?;
+            // The prefix as a number: "+8" or "08" parse, but only "8" may reach the plan.
             let canon = if bits.is_empty() {
                 ip.to_string()
             } else {
-                format!("{ip}/{bits}")
+                let n: u8 = bits.parse().map_err(|_| format!("bad source {s:?}"))?;
+                format!("{ip}/{n}")
             };
             if !clean.contains(&canon) {
                 clean.push(canon);
@@ -1032,6 +1034,20 @@ tcp LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:* users:((\"systemd-resolve\",pid=5,f
 udp UNCONN 0 0 0.0.0.0:68 0.0.0.0:* users:((\"systemd\",pid=1,fd=9))\n",
         );
         assert_eq!(ssh_listeners(&s), vec![2200, 2222]);
+    }
+
+    #[test]
+    fn source_prefixes_are_written_as_plain_numbers() {
+        // Found by the firewall_plan fuzz target: Rust's u8 parser takes "+8".
+        let rules = check(vec![Rule {
+            port: 22,
+            proto: Proto::Tcp,
+            allow: vec!["10.0.0.0/+8".into(), "fd00::/08".into()],
+            docker: false,
+        }])
+        .expect("ok");
+        assert_eq!(rules[0].allow, vec!["10.0.0.0/8", "fd00::/8"]);
+        assert!(!body(&rules).contains('+'));
     }
 
     #[test]

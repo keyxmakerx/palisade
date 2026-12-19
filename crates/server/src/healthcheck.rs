@@ -11,6 +11,15 @@ use tokio::time::timeout;
 use crate::config::Config;
 
 pub async fn run(cfg: &Config) -> ExitCode {
+    if server_answers(cfg).await {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Whether a Palisade server answers /healthz on this config's listener.
+pub async fn server_answers(cfg: &Config) -> bool {
     let mut addr = if cfg.tls_enabled() {
         SocketAddr::from((Ipv4Addr::LOCALHOST, cfg.health_port))
     } else {
@@ -22,10 +31,10 @@ pub async fn run(cfg: &Config) -> ExitCode {
             SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::LOCALHOST, addr.port())),
         };
     }
-    match timeout(Duration::from_secs(3), probe(addr)).await {
-        Ok(Ok(true)) => ExitCode::SUCCESS,
-        _ => ExitCode::FAILURE,
-    }
+    matches!(
+        timeout(Duration::from_secs(3), probe(addr)).await,
+        Ok(Ok(true))
+    )
 }
 
 async fn probe(addr: SocketAddr) -> std::io::Result<bool> {

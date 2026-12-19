@@ -56,6 +56,14 @@ async fn main() -> ExitCode {
             logging::init(&cli.config);
             palisade::auditlog::cli(&cli.config, a.action).await
         }
+        Command::Backup(a) => {
+            logging::init(&cli.config);
+            palisade::backup::backup(&cli.config, &a).await
+        }
+        Command::Restore(a) => {
+            logging::init(&cli.config);
+            palisade::backup::restore(&cli.config, &a).await
+        }
         Command::SignJob(a) => match palisade::agent::approval::sign_job_main(&a) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
