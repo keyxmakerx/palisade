@@ -1,0 +1,89 @@
+{% extends "shell.html" %}
+{% block title %}{{ nav.t("Response · Palisade") }}{% endblock %}
+{% block content %}
+<div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Response") }}</h1>
+<p class="page-sub">{{ nav.t("What happens when a decoy trips. Each trip is graded, checked against the protected list and the rate caps, then recorded. In simulate mode nothing is blocked; in live mode a block lapses on its own, even if Palisade stops.") }}</p></div></div>
+<div id="stepup-ok" class="alert alert-success d-none" role="status"></div>
+<section class="card mt-3">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-bolt" aria-hidden="true"></i> {{ nav.t("Mode") }}</h2>
+<div>{% if mode == "live" %}<span class="badge badge-danger">{{ nav.t("live") }}</span>{% else if mode == "simulate" %}<span class="badge badge-info">{{ nav.t("simulate") }} {{ days }}/{{ need }}</span>{% else %}<span class="badge badge-muted">{{ nav.t("off") }}</span>{% endif %}
+{% if !breaker.is_empty() %} <span class="badge badge-warn">{{ nav.t("paused until") }} {{ breaker }}</span>{% endif %}</div></div>
+<div class="card-body">
+<dl class="kv small">
+<dt>{{ nav.t("Last 14 days") }}</dt><dd>{{ would_block }} {{ nav.t("would-be blocks") }} · {{ refused }} {{ nav.t("protected") }} · {{ capped }} {{ nav.t("capped") }} · {{ active }} {{ nav.t("blocks in force") }}</dd>
+<dt>{{ nav.t("Fleet-wide") }}</dt><dd>{% if fleet.is_empty() %}{{ nav.t("Tier 1 blocks also go to CrowdSec, so every bouncer applies them.") }}{% else %}{{ nav.t("Not available, so fleet means this server only:") }} {{ fleet }}.{% endif %}</dd>
+</dl>
+{% if mode != "live" && !live_ready %}<p class="small text-muted">{{ live_why }}</p>{% endif %}
+<div class="form-actions">
+{% if mode != "simulate" %}<form method="post" action="/admin/response/mode" class="d-inline"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><input type="hidden" name="mode" value="simulate"><button class="btn btn-sm btn-primary" type="submit">{{ nav.t("Simulate") }}</button></form>{% endif %}
+{% if mode != "live" && live_ready %}<button class="btn btn-sm btn-danger" type="button" data-stepup="response.live" data-item="" data-csrf="{{ nav.csrf }}" title="{{ nav.t("Needs your passkey") }}"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Go live") }}</button>{% endif %}
+{% if mode != "off" %}<form method="post" action="/admin/response/mode" class="d-inline"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><input type="hidden" name="mode" value="off"><button class="btn btn-sm btn-outline-secondary" type="submit">{{ nav.t("Turn off") }}</button></form>{% endif %}
+{% if !breaker.is_empty() %}<button class="btn btn-sm btn-outline-danger" type="button" data-stepup="response.breaker" data-item="" data-csrf="{{ nav.csrf }}" title="{{ nav.t("Needs your passkey") }}"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Resume now") }}</button>{% endif %}
+{% if active > 0 %}<details class="confirm d-inline"><summary class="btn btn-sm btn-outline-danger">{{ nav.t("Undo the last hour") }}</summary><div class="confirm-box"><p>{{ nav.t("Lift every automatic block made in the last hour?") }}</p><form method="post" action="/admin/response/panic"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-danger" type="submit">{{ nav.t("Lift them") }}</button></form></div></details>{% endif %}
+</div>
+</div></section>
+<details class="card add-panel mt-3"{% if mode != "live" %} open{% endif %}>
+<summary class="card-head"><h2 class="card-title"><i class="fas fa-sliders-h" aria-hidden="true"></i> {{ nav.t("Policy") }}</h2><i class="fas fa-chevron-down add-panel-chevron" aria-hidden="true"></i></summary>
+<div class="card-body">
+{% if mode == "live" %}<p class="small">{{ nav.t("Switch to simulate to change the policy, so a change is tried before it blocks.") }}</p>{% endif %}
+<form method="post" action="/admin/response/policy" class="form-stack">
+<input type="hidden" name="_csrf" value="{{ nav.csrf }}">
+<fieldset{% if mode == "live" %} disabled{% endif %}>
+<div class="form-grid">
+<div class="field"><label class="form-label" for="t1">{{ nav.t("Tier 1: a planted credential used") }}</label><select class="form-select" id="t1" name="tier1">
+<option value="alert"{% if tier1 == "alert" %} selected{% endif %}>{{ nav.t("Alert only") }}</option>
+<option value="button"{% if tier1 == "button" %} selected{% endif %}>{{ nav.t("Alert with the Ban button") }}</option>
+<option value="local"{% if tier1 == "local" %} selected{% endif %}>{{ nav.t("Block on this server") }}</option>
+<option value="fleet"{% if tier1 == "fleet" %} selected{% endif %}>{{ nav.t("Block fleet-wide") }}</option></select></div>
+<div class="field"><label class="form-label" for="t2">{{ nav.t("Tier 2: bait fetched, maze crawled, wrong password") }}</label><select class="form-select" id="t2" name="tier2">
+<option value="alert"{% if tier2 == "alert" %} selected{% endif %}>{{ nav.t("Alert only") }}</option>
+<option value="button"{% if tier2 == "button" %} selected{% endif %}>{{ nav.t("Alert with the Ban button") }}</option>
+<option value="local"{% if tier2 == "local" %} selected{% endif %}>{{ nav.t("Block on this server") }}</option></select></div>
+<div class="field"><label class="form-label" for="ceil">{{ nav.t("Longest automatic block") }}</label><select class="form-select" id="ceil" name="ceiling">
+<option value="7d"{% if ceiling_7d %} selected{% endif %}>{{ nav.t("7 days (4 h, then 24 h, then 7 days)") }}</option>
+<option value="24h"{% if !ceiling_7d %} selected{% endif %}>{{ nav.t("24 hours (4 h, then 24 h)") }}</option></select></div>
+</div>
+<div class="form-check small mt-2"><input class="form-check-input" type="checkbox" id="priv" name="private_ok" value="1"{% if private_ok %} checked{% endif %}><label class="form-check-label" for="priv">{{ nav.t("Also block private, CGNAT and ULA addresses automatically (off: they get the Ban button)") }}</label></div>
+<p class="small text-muted mt-2 mb-0">{{ nav.t("Tier 3 (port and banner hits) is only ever an alert. At most 10 new blocks a minute, 200 in force and 20 an hour from one decoy; past a cap the engine pauses for an hour.") }}</p>
+<div class="form-actions"><button class="btn btn-primary" type="submit">{{ nav.t("Save") }}</button></div>
+</fieldset>
+</form>
+</div></details>
+<section class="card mt-3">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-user-shield" aria-hidden="true"></i> {{ nav.t("Protected") }}</h2><p class="card-sub">{{ nav.t("Never blocked automatically, as well as this server, its gateway and DNS, your agents and decoys, TRUSTED_PROXIES, PUBLIC_URL and any address an admin signed in from in the last 24 hours.") }}</p></div>
+<div class="card-body">
+<form method="post" action="/admin/response/protect" class="form-stack">
+<input type="hidden" name="_csrf" value="{{ nav.csrf }}">
+<div class="form-grid">
+<div class="field"><label class="form-label" for="pc">{{ nav.t("Address or range") }}</label><input class="form-control" id="pc" name="cidr" maxlength="64" placeholder="203.0.113.0/24" autocomplete="off" required></div>
+<div class="field"><label class="form-label" for="pn">{{ nav.t("What it is") }}</label><input class="form-control" id="pn" name="note" maxlength="120" autocomplete="off" required></div>
+<div class="field"><label class="form-label" for="pd">{{ nav.t("Expires after (days)") }}</label><input class="form-control" id="pd" name="days" inputmode="numeric" maxlength="3" placeholder="{{ nav.t("never") }}"></div>
+</div>
+<div class="form-actions"><button class="btn btn-primary" type="submit"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Protect") }}</button></div>
+</form>
+{% if !protected.is_empty() %}<div class="table-responsive mt-2"><table class="table table-sm align-middle">
+<tbody>{% for p in protected %}<tr><td><code>{{ p.cidr }}</code></td><td>{{ p.note }}<div class="small text-muted">{{ p.by }}{% if !p.expires.is_empty() %} · {{ nav.t("until") }} {{ p.expires }}{% endif %}</div></td>
+<td class="text-end"><form method="post" action="/admin/response/protect/{{ p.id }}/remove"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-outline-secondary" type="submit">{{ nav.t("Remove") }}</button></form></td></tr>{% endfor %}</tbody>
+</table></div>{% endif %}
+</div></section>
+<section class="card mt-3">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-list" aria-hidden="true"></i> {{ nav.t("Decisions") }}</h2></div>
+{% if rows.is_empty() %}<div class="card-body"><p class="small text-muted mb-0">{{ nav.t("No trips yet. Plant decoys, bait kits or a decoy service under Traps.") }}</p></div>{% else %}
+<div class="table-responsive">
+<table class="table table-sm align-middle">
+<thead><tr><th>{{ nav.t("When") }}</th><th>{{ nav.t("From") }}</th><th>{{ nav.t("Trip") }}</th><th>{{ nav.t("Decision") }}</th><th><span class="visually-hidden">{{ nav.t("Actions") }}</span></th></tr></thead>
+<tbody>
+{% for r in rows %}<tr id="decision-{{ r.id }}">
+<td class="small text-nowrap tabular">{{ r.at }}</td>
+<td><code>{{ r.ip }}</code></td>
+<td><span class="badge badge-muted">{{ nav.t("tier") }} {{ r.tier }}</span> {{ r.label }}<div class="small text-muted">{{ r.source }}</div></td>
+<td>{% if r.outcome == "applied" %}<span class="badge badge-danger">{{ nav.t("blocked") }}</span>{% else if r.outcome == "simulated" %}<span class="badge badge-info">{{ nav.t("would block") }}</span>{% else if r.outcome == "refused" %}<span class="badge badge-ok">{{ nav.t("protected") }}</span>{% else if r.outcome == "capped" %}<span class="badge badge-warn">{{ nav.t("capped") }}</span>{% else if r.outcome == "failed" %}<span class="badge badge-danger">{{ nav.t("failed") }}</span>{% else if r.outcome == "button" %}<span class="badge badge-muted">{{ nav.t("button") }}</span>{% else %}<span class="badge badge-muted">{{ nav.t("alert") }}</span>{% endif %}
+{% if !r.span.is_empty() %} {{ r.span }}{% endif %} <span class="small text-muted">{{ r.action }}{% if r.planned != r.action %} ({{ nav.t("asked") }} {{ r.planned }}){% endif %} · {{ r.mode }}</span>
+{% if !r.reason.is_empty() %}<div class="small text-muted">{{ r.reason }}</div>{% endif %}
+{% if !r.undone.is_empty() %}<div class="small">{{ nav.t("undone") }} {{ r.undone }}</div>{% else if !r.expires.is_empty() %}<div class="small text-muted">{{ nav.t("until") }} {{ r.expires }}</div>{% endif %}</td>
+<td class="text-nowrap text-end">{% if r.can_undo %}<form method="post" action="/admin/response/{{ r.id }}/undo" class="d-inline"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-outline-secondary" type="submit">{{ nav.t("Undo") }}</button></form>{% else if r.can_ban %}<button class="btn btn-sm btn-danger" type="button" data-stepup="response.ban" data-item="{{ r.id }}" data-csrf="{{ nav.csrf }}" title="{{ nav.t("Needs your passkey") }}"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Ban 4h") }}</button>{% endif %}</td>
+</tr>{% endfor %}
+</tbody></table>
+</div>{% endif %}
+</section>
+{% endblock %}

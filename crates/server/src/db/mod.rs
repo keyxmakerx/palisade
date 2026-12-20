@@ -24,6 +24,7 @@ pub mod jobs;
 pub mod mfa;
 pub mod passkeys;
 pub mod quarantine;
+pub mod response;
 pub mod schedules;
 pub mod sessions;
 pub mod settings;

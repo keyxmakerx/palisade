@@ -203,6 +203,7 @@ pub static SECTIONS: &[Section] = &[
                 "fa-box",
                 Admin,
             ),
+            p("response", "/admin/response", "Response", "fa-bolt", Admin),
         ],
     },
     Section {

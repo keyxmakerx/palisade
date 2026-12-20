@@ -51,6 +51,7 @@ pub struct AppState {
     /// Live honeytokens and the worker queue that records their use.
     pub decoys: crate::web::decoys::Registry,
     pub decoyd: crate::decoyd::Hub,
+    pub response: crate::response::Engine,
     pub falco_throttle: crate::falco::Throttle,
     pub crowdsec: crate::crowdsec::Console,
     pub host_units: crate::hostchecks::States,
@@ -166,6 +167,7 @@ impl AppState {
             canaries: crate::canary::Central::default(),
             decoys: crate::web::decoys::Registry::default(),
             decoyd: crate::decoyd::Hub::default(),
+            response: crate::response::Engine::default(),
             falco_throttle: crate::falco::Throttle::default(),
             host_units: crate::hostchecks::States::default(),
             firewalls: crate::firewall::Snapshots::default(),
@@ -465,6 +467,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     crate::watch::spawn_realtime(state.clone());
     crate::canary::spawn(state.clone());
     crate::web::decoys::spawn(state.clone());
+    crate::response::spawn(state.clone());
     crate::webhook::spawn(state.clone());
     crate::metrics::spawn(state.clone());
     crate::agent::spawn_monitor(state.clone());

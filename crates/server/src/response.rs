@@ -1,0 +1,1238 @@
+//! The response engine: one decision pipeline for every decoy trip.
+//!
+//! A trip (a honeytoken used, a decoy touched) becomes a decision that passes
+//! the same guards whatever the action: grade the evidence into a tier, look
+//! up the operator's policy for that tier, drop to the Ban button if the
+//! address is protected or a rate cap is hit, then record it. In simulate mode
+//! (the default, for at least [`SIMULATE_DAYS`] days) that is all it does; in
+//! live mode it also blocks, with a kernel timeout so a block lapses even if
+//! Palisade dies:
+//!
+//! - `local`: Palisade's own `inet palisade_ban` set on this server.
+//! - `fleet`: a CrowdSec decision as well, so every bouncer that pulls this
+//!   LAPI applies it. Needs CrowdSec writes (CROWDSEC_READ_ONLY off) and the
+//!   Advanced switch; otherwise it falls back to `local`.
+//!
+//! Only tier 1 (a planted credential used over a completed connection) may go
+//! fleet-wide. Tier 2 may block this server at most. Tier 3 is never acted on.
+//! See docs/RESPONSE-ENGINE.md.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+use crate::app::AppState;
+use crate::db::audit::AuditEntry;
+use crate::db::now_ms;
+use crate::db::response::{Decision, NewDecision};
+use crate::webhook::{Cidr, Event};
+
+/// Days of simulate before live mode can be turned on.
+pub const SIMULATE_DAYS: i64 = 14;
+const DAY_MS: i64 = 86_400_000;
+/// First block, repeat, and third or later within [`LADDER_WINDOW_MS`].
+pub const LADDER: [i64; 3] = [4 * 3600, 24 * 3600, 7 * 86_400];
+pub const LADDER_WINDOW_MS: i64 = 30 * DAY_MS;
+/// New automatic blocks per minute, across the fleet.
+pub const PER_MINUTE: usize = 10;
+/// Automatic blocks in force at once.
+pub const MAX_ACTIVE: usize = 200;
+/// Automatic blocks per hour caused by any one decoy service.
+pub const PER_DECOY_HOUR: usize = 20;
+/// How long the breaker keeps the engine at the button after a cap is hit.
+pub const BREAKER_MS: i64 = 3_600_000;
+/// The same address is decided again only after this, unless the tier rises.
+const REPEAT: Duration = Duration::from_secs(600);
+/// A ban taken with the button lasts this long, as on the Decoys page.
+pub const BUTTON_SECS: i64 = 4 * 3600;
+/// Trips waiting for the worker; more are dropped (a flood is capped anyway).
+const QUEUE: usize = 512;
+/// Marker in CrowdSec scenarios, so undo removes only Palisade's own decisions.
+pub const CROWDSEC_BY: &str = "response engine";
+
+/// Step-up actions: each needs a fresh passkey.
+pub const LIVE: &str = "response.live";
+pub const RESET_BREAKER: &str = "response.breaker";
+pub const BAN: &str = "response.ban";
+pub const STEPUPS: [&str; 3] = [LIVE, RESET_BREAKER, BAN];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Off,
+    Simulate,
+    Live,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Off => "off",
+            Mode::Simulate => "simulate",
+            Mode::Live => "live",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Act {
+    /// Record and notify only.
+    Alert,
+    /// Offer the passkey Ban button.
+    Button,
+    /// Block on this server.
+    Local,
+    /// Block on this server and through CrowdSec.
+    Fleet,
+}
+
+impl Act {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Act::Alert => "alert",
+            Act::Button => "button",
+            Act::Local => "local",
+            Act::Fleet => "fleet",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "alert" => Act::Alert,
+            "button" => Act::Button,
+            "local" => Act::Local,
+            "fleet" => Act::Fleet,
+            _ => return None,
+        })
+    }
+
+    fn blocks(self) -> bool {
+        matches!(self, Act::Local | Act::Fleet)
+    }
+}
+
+/// What the operator chose. Stored as JSON in `response_state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Config {
+    pub mode: Mode,
+    /// When the current simulate run started (unix ms).
+    pub simulate_since: i64,
+    /// A full simulate period has been done once; going live again needs only the passkey.
+    #[serde(default)]
+    pub simulate_done: bool,
+    pub tier1: Act,
+    pub tier2: Act,
+    /// Let private, CGNAT and ULA sources be blocked automatically.
+    #[serde(default)]
+    pub private_ok: bool,
+    /// Longest automatic block, in seconds: one day or seven.
+    pub ceiling: i64,
+}
+
+impl Config {
+    pub fn fresh(now: i64) -> Self {
+        Self {
+            mode: Mode::Simulate,
+            simulate_since: now,
+            simulate_done: false,
+            tier1: Act::Local,
+            tier2: Act::Alert,
+            private_ok: false,
+            ceiling: LADDER[2],
+        }
+    }
+
+    /// Bring a stored value back inside the rules, whatever was written.
+    fn sane(mut self) -> Self {
+        if self.tier2 == Act::Fleet {
+            self.tier2 = Act::Local;
+        }
+        if self.ceiling != LADDER[1] {
+            self.ceiling = LADDER[2];
+        }
+        self
+    }
+
+    /// Whole days simulated so far in this run.
+    pub fn simulated_days(&self, now: i64) -> i64 {
+        if self.mode == Mode::Simulate {
+            ((now - self.simulate_since) / DAY_MS).max(0)
+        } else {
+            0
+        }
+    }
+
+    /// Whether live mode may be turned on now, and why not.
+    pub fn can_go_live(&self, now: i64) -> Result<(), String> {
+        match self.mode {
+            Mode::Live => Err("The engine is already live.".into()),
+            _ if self.simulate_done => Ok(()),
+            Mode::Off => Err(format!(
+                "Run simulate for {SIMULATE_DAYS} days first, then check what it would have blocked."
+            )),
+            Mode::Simulate => {
+                let d = self.simulated_days(now);
+                if d >= SIMULATE_DAYS {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "Simulate has run {d} of {SIMULATE_DAYS} days. Check the would-be blocks below until then."
+                    ))
+                }
+            }
+        }
+    }
+
+    /// The policy's action for a tier; tier 3 is never more than an alert.
+    pub fn planned(&self, tier: u8) -> Act {
+        match tier {
+            1 => self.tier1,
+            2 => match self.tier2 {
+                Act::Fleet => Act::Local,
+                a => a,
+            },
+            _ => Act::Alert,
+        }
+    }
+}
+
+pub async fn config(st: &AppState) -> Config {
+    let now = now_ms();
+    match st.db.response_state("config").await {
+        Ok(Some(raw)) => match serde_json::from_str::<Config>(&raw) {
+            Ok(c) => c.sane(),
+            Err(e) => {
+                // Never widen on a bad row: fall back to simulate.
+                tracing::error!(event = "response.config_invalid", error = %e, "response engine state unreadable; simulating");
+                Config::fresh(now)
+            }
+        },
+        Ok(None) => {
+            let c = Config::fresh(now);
+            let _ = save(st, &c, None).await;
+            c
+        }
+        Err(_) => Config {
+            mode: Mode::Off,
+            ..Config::fresh(now)
+        },
+    }
+}
+
+pub async fn save(st: &AppState, c: &Config, by: Option<&str>) -> Result<(), String> {
+    let raw = serde_json::to_string(c).map_err(|e| e.to_string())?;
+    st.db
+        .set_response_state("config", &raw, by)
+        .await
+        .map_err(|_| "Service unavailable.".to_owned())
+}
+
+/// Until when the breaker holds the engine at the button (0 when it doesn't).
+pub async fn breaker_until(st: &AppState) -> i64 {
+    st.db
+        .response_state("breaker")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+pub async fn set_breaker(st: &AppState, until: i64, by: Option<&str>) {
+    let _ = st
+        .db
+        .set_response_state("breaker", &until.to_string(), by)
+        .await;
+}
+
+// ---- trips ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Honeytoken,
+    Decoy,
+}
+
+impl Source {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Source::Honeytoken => "honeytoken",
+            Source::Decoy => "decoy",
+        }
+    }
+}
+
+/// One trip, as the engine sees it.
+#[derive(Debug, Clone)]
+pub struct Trip {
+    pub source: Source,
+    pub source_id: String,
+    /// The decoy service behind it, for the per-decoy cap.
+    pub decoy_id: Option<String>,
+    pub label: String,
+    pub ip: IpAddr,
+    pub tier: u8,
+}
+
+/// Tier of a honeytoken use: a planted credential is 1, a planted link is 2
+/// (link scanners and previews follow links, never sign in).
+pub fn honeytoken_tier(kind: &str) -> u8 {
+    if kind == crate::web::decoys::URL {
+        2
+    } else {
+        1
+    }
+}
+
+/// Tier of a decoy event that did not name a planted credential: a bait fetch,
+/// a deep maze crawl or a wrong password is 2; anything weaker is 3.
+pub fn decoy_tier(strength: &str, face: &str) -> u8 {
+    if strength == "medium" && face != "scan" {
+        2
+    } else {
+        3
+    }
+}
+
+/// Queue of trips and the worker's memory of recent addresses.
+pub struct Engine {
+    tx: mpsc::Sender<Trip>,
+    rx: Mutex<Option<mpsc::Receiver<Trip>>>,
+    recent: Mutex<HashMap<IpAddr, (Instant, u8)>>,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel(QUEUE);
+        Self {
+            tx,
+            rx: Mutex::new(Some(rx)),
+            recent: Mutex::default(),
+        }
+    }
+}
+
+impl Engine {
+    /// Hand a trip to the worker; never waits.
+    pub fn submit(&self, t: Trip) {
+        if t.tier >= 3 {
+            return;
+        }
+        let _ = self.tx.try_send(t);
+    }
+
+    /// Whether this address should be decided again now.
+    fn fresh(&self, ip: IpAddr, tier: u8) -> bool {
+        let mut g = self.recent.lock().unwrap_or_else(|p| p.into_inner());
+        if g.len() > 10_000 {
+            g.retain(|_, (t, _)| t.elapsed() < REPEAT);
+        }
+        if let Some((t, was)) = g.get(&ip)
+            && t.elapsed() < REPEAT
+            && *was <= tier
+        {
+            return false;
+        }
+        g.insert(ip, (Instant::now(), tier));
+        true
+    }
+}
+
+/// Start the worker. Decisions run one at a time, so the caps can't race.
+pub fn spawn(st: Arc<AppState>) {
+    let Some(mut rx) = st.response.rx.lock().ok().and_then(|mut g| g.take()) else {
+        return;
+    };
+    tokio::spawn(async move {
+        while let Some(t) = rx.recv().await {
+            process(&st, t).await;
+        }
+    });
+}
+
+// ---- guards ----
+
+/// Why an address is never blocked automatically whatever the lists say, if it is.
+pub fn builtin_reason(ip: IpAddr, private_ok: bool) -> Option<&'static str> {
+    let ip = ip.to_canonical();
+    match ip {
+        IpAddr::V4(a) => {
+            if a.is_loopback() || a.is_unspecified() || a.is_broadcast() {
+                return Some("loopback or unspecified");
+            }
+            if a.is_link_local() {
+                return Some("link-local");
+            }
+            if a.is_multicast() || a.octets()[0] >= 240 {
+                return Some("multicast or reserved");
+            }
+            if !private_ok && (a.is_private() || in_v4(a, [100, 64, 0, 0], 10)) {
+                return Some("a private or CGNAT address");
+            }
+        }
+        IpAddr::V6(a) => {
+            if a.is_loopback() || a.is_unspecified() {
+                return Some("loopback or unspecified");
+            }
+            if a.is_unicast_link_local() {
+                return Some("link-local");
+            }
+            if a.is_multicast() {
+                return Some("multicast or reserved");
+            }
+            if !private_ok && a.is_unique_local() {
+                return Some("a private (ULA) address");
+            }
+        }
+    }
+    None
+}
+
+fn in_v4(a: Ipv4Addr, net: [u8; 4], bits: u32) -> bool {
+    let mask = u32::MAX << (32 - bits);
+    u32::from(a) & mask == u32::from(Ipv4Addr::from(net)) & mask
+}
+
+/// Everything the engine must not block, gathered once per decision.
+#[derive(Debug, Default, Clone)]
+pub struct Shield {
+    pub private_ok: bool,
+    /// (address, why) for single addresses: this server, agents, decoys, gateway, DNS, admins.
+    pub addrs: Vec<(IpAddr, &'static str)>,
+    /// (range, why): trusted proxies and the operator's own entries.
+    pub ranges: Vec<(Cidr, String)>,
+}
+
+impl Shield {
+    pub fn reason(&self, ip: IpAddr) -> Option<String> {
+        let ip = ip.to_canonical();
+        if let Some(r) = builtin_reason(ip, self.private_ok) {
+            return Some(format!("{ip} is {r}."));
+        }
+        if let Some((_, why)) = self.addrs.iter().find(|(a, _)| a.to_canonical() == ip) {
+            return Some(format!("{ip} is {why}."));
+        }
+        if let Some((_, why)) = self.ranges.iter().find(|(c, _)| c.contains(ip)) {
+            return Some(format!("{ip} is in {why}."));
+        }
+        None
+    }
+}
+
+/// Local addresses from /proc/net/fib_trie ("/32 host LOCAL" under each address).
+pub fn parse_fib_trie(raw: &str) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    let mut last: Option<IpAddr> = None;
+    for line in raw.lines() {
+        let t = line.trim();
+        if let Some(a) = t.strip_prefix("|-- ") {
+            last = a.trim().parse().ok();
+        } else if t.contains("/32 host LOCAL")
+            && let Some(a) = last
+            && !out.contains(&a)
+        {
+            out.push(a);
+        }
+    }
+    out
+}
+
+fn hex_v6(h: &str) -> Option<Ipv6Addr> {
+    (h.len() == 32)
+        .then(|| u128::from_str_radix(h, 16).ok())
+        .flatten()
+        .map(Ipv6Addr::from)
+}
+
+/// Addresses from /proc/net/if_inet6.
+pub fn parse_if_inet6(raw: &str) -> Vec<IpAddr> {
+    raw.lines()
+        .filter_map(|l| l.split_whitespace().next().and_then(hex_v6))
+        .map(IpAddr::V6)
+        .collect()
+}
+
+/// Default gateways from /proc/net/route (little-endian hex) and /proc/net/ipv6_route.
+pub fn parse_gateways(route: &str, route6: &str) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    for l in route.lines().skip(1) {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.len() > 2
+            && f[1] == "00000000"
+            && let Ok(g) = u32::from_str_radix(f[2], 16)
+            && g != 0
+        {
+            out.push(IpAddr::V4(Ipv4Addr::from(g.swap_bytes())));
+        }
+    }
+    for l in route6.lines() {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.len() > 4
+            && f[1] == "00"
+            && f[0].chars().all(|c| c == '0')
+            && let Some(g) = hex_v6(f[4])
+            && !g.is_unspecified()
+        {
+            out.push(IpAddr::V6(g));
+        }
+    }
+    out
+}
+
+/// Name servers from resolv.conf.
+pub fn parse_resolv(raw: &str) -> Vec<IpAddr> {
+    raw.lines()
+        .filter_map(|l| l.trim().strip_prefix("nameserver"))
+        .filter_map(|r| r.split_whitespace().next()?.split('%').next()?.parse().ok())
+        .collect()
+}
+
+fn read(path: &str) -> String {
+    use std::io::Read;
+    let mut s = String::new();
+    if let Ok(f) = std::fs::File::open(path) {
+        let _ = f.take(1 << 20).read_to_string(&mut s);
+    }
+    s
+}
+
+pub async fn shield(st: &AppState, private_ok: bool) -> Shield {
+    let mut sh = Shield {
+        private_ok,
+        ..Default::default()
+    };
+    for a in parse_fib_trie(&read("/proc/net/fib_trie"))
+        .into_iter()
+        .chain(parse_if_inet6(&read("/proc/net/if_inet6")))
+    {
+        sh.addrs.push((a, "one of this server's own addresses"));
+    }
+    for a in parse_gateways(&read("/proc/net/route"), &read("/proc/net/ipv6_route")) {
+        sh.addrs.push((a, "this server's default gateway"));
+    }
+    for a in parse_resolv(&read("/etc/resolv.conf")) {
+        sh.addrs.push((a, "one of this server's DNS resolvers"));
+    }
+    if let Some(u) = &st.cfg.public_url
+        && let Some(host) = u.host_str()
+    {
+        let port = u.port_or_known_default().unwrap_or(443);
+        let h = host.trim_matches(['[', ']']).to_owned();
+        if let Ok(ip) = h.parse::<IpAddr>() {
+            sh.addrs.push((ip, "PUBLIC_URL's address"));
+        } else if let Ok(Ok(list)) = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::net::lookup_host((h.as_str(), port)),
+        )
+        .await
+        {
+            for a in list.take(16) {
+                sh.addrs.push((a.ip(), "PUBLIC_URL's address"));
+            }
+        }
+    }
+    for a in st.db.list_agents().await.unwrap_or_default() {
+        if let Some(ip) = a.last_ip.and_then(|s| s.parse().ok()) {
+            sh.addrs
+                .push((ip, "where one of your agents connects from"));
+        }
+    }
+    for d in st.db.list_decoy_services().await.unwrap_or_default() {
+        if let Some(ip) = d.last_ip.and_then(|s| s.parse().ok()) {
+            sh.addrs
+                .push((ip, "where one of your decoy services connects from"));
+        }
+    }
+    for s in st
+        .db
+        .admin_ips_since(now_ms() - DAY_MS)
+        .await
+        .unwrap_or_default()
+    {
+        if let Ok(ip) = s.parse() {
+            sh.addrs.push((
+                ip,
+                "an address an admin signed in from in the last 24 hours",
+            ));
+        }
+    }
+    for c in &st.trusted_proxies {
+        sh.ranges.push((*c, "TRUSTED_PROXIES".into()));
+    }
+    let now = now_ms();
+    for p in st.db.list_protected().await.unwrap_or_default() {
+        if p.expires_at.is_some_and(|e| e <= now) {
+            continue;
+        }
+        if let Ok(c) = Cidr::parse(&p.cidr) {
+            sh.ranges
+                .push((c, format!("your protected list ({})", p.note)));
+        }
+    }
+    sh
+}
+
+/// Clean an operator's protected entry: one address or a range, stored canonically.
+pub fn check_protected(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    let (ip, bits) = match raw.split_once('/') {
+        Some((a, b)) => (a, Some(b)),
+        None => (raw, None),
+    };
+    let ip: IpAddr = ip
+        .parse::<IpAddr>()
+        .map_err(|_| format!("{raw:?} is not an address or range."))?
+        .to_canonical();
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    let bits: u8 = match bits {
+        None => max,
+        Some(b) => b
+            .parse()
+            .ok()
+            .filter(|b| *b <= max)
+            .ok_or_else(|| format!("{raw:?} is not an address or range."))?,
+    };
+    let net = match ip {
+        IpAddr::V4(a) => {
+            let m = u32::MAX.checked_shl(32 - u32::from(bits)).unwrap_or(0);
+            IpAddr::V4(Ipv4Addr::from(u32::from(a) & m))
+        }
+        IpAddr::V6(a) => {
+            let m = u128::MAX.checked_shl(128 - u32::from(bits)).unwrap_or(0);
+            IpAddr::V6(Ipv6Addr::from(u128::from(a) & m))
+        }
+    };
+    Ok(if bits == max {
+        net.to_string()
+    } else {
+        format!("{net}/{bits}")
+    })
+}
+
+// ---- caps and the ladder ----
+
+/// How long an automatic block lasts, given earlier blocks on the address.
+pub fn ladder(prior: usize, ceiling: i64) -> i64 {
+    LADDER[prior.min(LADDER.len() - 1)].min(ceiling)
+}
+
+/// Why a new automatic block would pass a cap, if it would.
+pub fn over_cap(recent: &[Decision], decoy: Option<&str>, now: i64) -> Option<String> {
+    let minute = recent.iter().filter(|d| d.at > now - 60_000).count();
+    if minute >= PER_MINUTE {
+        return Some(format!("{PER_MINUTE} automatic blocks in the last minute"));
+    }
+    let active = recent.iter().filter(|d| d.active(now)).count();
+    if active >= MAX_ACTIVE {
+        return Some(format!("{MAX_ACTIVE} automatic blocks in force"));
+    }
+    if let Some(id) = decoy {
+        let n = recent
+            .iter()
+            .filter(|d| d.at > now - 3_600_000 && d.decoy_id.as_deref() == Some(id))
+            .count();
+        if n >= PER_DECOY_HOUR {
+            return Some(format!(
+                "{PER_DECOY_HOUR} automatic blocks from one decoy in the last hour"
+            ));
+        }
+    }
+    None
+}
+
+/// Earlier blocks that count toward the ladder and the caps in this mode.
+fn counts(d: &Decision, mode: Mode) -> bool {
+    match mode {
+        Mode::Simulate => d.outcome == "simulated",
+        _ => d.outcome == "applied" && d.mode != "simulate",
+    }
+}
+
+/// Whether a block can go to CrowdSec, and why not.
+pub fn fleet_ready(st: &AppState) -> Result<(), &'static str> {
+    if !st.crowdsec.configured() {
+        Err("CrowdSec is not configured")
+    } else if st.cfg.crowdsec_read_only {
+        Err("CROWDSEC_READ_ONLY is on")
+    } else if !st.advanced() {
+        Err("the Advanced switch is off")
+    } else {
+        Ok(())
+    }
+}
+
+// ---- the pipeline ----
+
+/// Decide one trip; returns the stored decision's id, if one was stored.
+pub async fn process(st: &Arc<AppState>, t: Trip) -> Option<String> {
+    let cfg = config(st).await;
+    if cfg.mode == Mode::Off || t.tier >= 3 {
+        return None;
+    }
+    let ip = t.ip.to_canonical();
+    if !st.response.fresh(ip, t.tier) {
+        return None;
+    }
+    let ip_s = ip.to_string();
+    let now = now_ms();
+    let planned = cfg.planned(t.tier);
+    let mode = cfg.mode.as_str();
+    let mut d = NewDecision {
+        source: t.source.as_str(),
+        source_id: Some(&t.source_id),
+        decoy_id: t.decoy_id.as_deref(),
+        label: Some(&t.label),
+        ip: &ip_s,
+        tier: i64::from(t.tier),
+        planned: planned.as_str(),
+        action: planned.as_str(),
+        mode,
+        outcome: planned.as_str(),
+        ..Default::default()
+    };
+    if !planned.blocks() {
+        return st.db.add_decision(d).await.ok();
+    }
+    // Already blocked (or would be): nothing new to do.
+    if let Ok(list) = st.db.decisions_for_ip(&ip_s, now - LADDER_WINDOW_MS).await
+        && list.iter().any(|x| counts(x, cfg.mode) && x.active(now))
+    {
+        return None;
+    }
+    let sh = shield(st, cfg.private_ok).await;
+    if let Some(why) = sh.reason(ip) {
+        d.action = Act::Button.as_str();
+        d.outcome = "refused";
+        let why = format!("Protected: {why}");
+        d.reason = Some(&why);
+        return st.db.add_decision(d).await.ok();
+    }
+    let mut act = planned;
+    let mut note = String::new();
+    if act == Act::Fleet
+        && let Err(why) = fleet_ready(st)
+    {
+        act = Act::Local;
+        note = format!("Fleet-wide needs CrowdSec writes ({why}); this server only.");
+    }
+    d.action = act.as_str();
+    if cfg.mode == Mode::Live {
+        let until = breaker_until(st).await;
+        if until > now {
+            d.action = Act::Button.as_str();
+            d.outcome = "capped";
+            let why = format!(
+                "The breaker holds the engine at the button until {}.",
+                crate::timefmt::display(until)
+            );
+            d.reason = Some(&why);
+            return st.db.add_decision(d).await.ok();
+        }
+    }
+    let recent: Vec<Decision> = st
+        .db
+        .decisions_since(now - LADDER[2] * 1000)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|x| counts(x, cfg.mode) && x.mode != "manual")
+        .collect();
+    if let Some(cap) = over_cap(&recent, t.decoy_id.as_deref(), now) {
+        d.action = Act::Button.as_str();
+        d.outcome = "capped";
+        let why = if cfg.mode == Mode::Live {
+            format!("Cap reached: {cap}. Paused for an hour.")
+        } else {
+            format!("Cap reached: {cap}. Live mode would pause for an hour.")
+        };
+        d.reason = Some(&why);
+        let id = st.db.add_decision(d).await.ok();
+        if cfg.mode == Mode::Live {
+            trip_breaker(st, &cap).await;
+        }
+        return id;
+    }
+    let prior = st
+        .db
+        .decisions_for_ip(&ip_s, now - LADDER_WINDOW_MS)
+        .await
+        .unwrap_or_default()
+        .iter()
+        // An undone block was likely a mistake, so it does not lengthen the next one.
+        .filter(|x| {
+            x.undone_at.is_none()
+                && (counts(x, cfg.mode)
+                    || (cfg.mode == Mode::Live && x.mode == "manual" && x.outcome == "applied"))
+        })
+        .count();
+    let secs = ladder(prior, cfg.ceiling);
+    d.secs = secs;
+    let via = if act == Act::Fleet {
+        "nft+crowdsec"
+    } else {
+        "nft"
+    };
+    d.via = Some(via);
+    if cfg.mode == Mode::Simulate {
+        d.outcome = "simulated";
+        if !note.is_empty() {
+            d.reason = Some(&note);
+        }
+        return st.db.add_decision(d).await.ok();
+    }
+    let (outcome, why) = apply(st, ip, secs, act, &t.label).await;
+    let why = match (why.is_empty(), note.is_empty()) {
+        (true, _) => note,
+        (false, true) => why,
+        (false, false) => format!("{note} {why}"),
+    };
+    d.outcome = outcome;
+    d.decided_by = Some("engine");
+    if !why.is_empty() {
+        d.reason = Some(&why);
+    }
+    let id = st.db.add_decision(d).await.ok();
+    if outcome == "applied" {
+        announce(st, &t, ip, secs, act).await;
+    } else {
+        tracing::error!(event = "response.apply_failed", ip = %ip, reason = %why, "automatic block failed");
+    }
+    id
+}
+
+/// Block `ip` for `secs`. Returns the outcome and what went wrong, if anything.
+async fn apply(
+    st: &AppState,
+    ip: IpAddr,
+    secs: i64,
+    act: Act,
+    label: &str,
+) -> (&'static str, String) {
+    let s = u32::try_from(secs).unwrap_or(BUTTON_SECS as u32);
+    let mut errs = Vec::new();
+    let local = crate::firewall::ban(crate::firewall::dir(), ip, s).await;
+    if let Err(e) = &local {
+        errs.push(format!("This server's ban set refused: {}.", e.message));
+    }
+    let mut fleet_ok = false;
+    if act == Act::Fleet {
+        let reason = crate::web::decoys::clean_label(&format!("decoy trip: {label}"));
+        match crate::crowdsec::check_ban(
+            &ip.to_string(),
+            "ban",
+            &format!("{}h", secs / 3600),
+            &reason,
+            None,
+        ) {
+            Ok(b) => match st.crowdsec.ban(&b, CROWDSEC_BY).await {
+                Ok(()) => fleet_ok = true,
+                Err(e) => errs.push(format!("CrowdSec refused: {e}.")),
+            },
+            Err(m) => errs.push(m),
+        }
+    }
+    let outcome = if local.is_ok() || fleet_ok {
+        "applied"
+    } else {
+        "failed"
+    };
+    (outcome, errs.join(" "))
+}
+
+async fn announce(st: &AppState, t: &Trip, ip: IpAddr, secs: i64, act: Act) {
+    let how = if act == Act::Fleet {
+        "on this server and through CrowdSec"
+    } else {
+        "on this server"
+    };
+    let span = human(secs);
+    tracing::warn!(event = "response.blocked", ip = %ip, secs, tier = t.tier, action = act.as_str(), "address blocked automatically");
+    st.db
+        .audit(AuditEntry {
+            username: Some("response engine".into()),
+            action: "RESPONSE_BLOCK",
+            outcome: "OK",
+            details: Some(format!(
+                "{ip} for {span} {how} (tier {}: {})",
+                t.tier, t.label
+            )),
+            transport: Some("ENGINE"),
+            ip: Some(ip.to_string()),
+            ..Default::default()
+        })
+        .await;
+    let link = st.cfg.public_url.as_ref().map_or_else(String::new, |u| {
+        format!(" Undo: {}/admin/response", u.as_str().trim_end_matches('/'))
+    });
+    st.notifier.notify(event(
+        "response.blocked",
+        &ip.to_string(),
+        &t.label,
+        format!("Blocked for {span} {how} after tier {} trip.{link}", t.tier),
+    ));
+}
+
+async fn trip_breaker(st: &AppState, cap: &str) {
+    let until = now_ms() + BREAKER_MS;
+    set_breaker(st, until, None).await;
+    tracing::error!(event = "response.breaker", cap = %cap, "response engine hit a cap and paused automatic blocks for an hour");
+    st.db
+        .audit(AuditEntry {
+            username: Some("response engine".into()),
+            action: "RESPONSE_BREAKER",
+            outcome: "ALERT",
+            details: Some(format!("{cap}; automatic blocks paused for 1 hour")),
+            transport: Some("ENGINE"),
+            ..Default::default()
+        })
+        .await;
+    st.notifier.notify(event(
+        "response.breaker",
+        "breaker",
+        &crate::canary::hostname(),
+        format!("{cap}. Automatic blocks are paused for 1 hour; turning them back on early needs a passkey."),
+    ));
+}
+
+fn event(name: &'static str, target: &str, endpoint: &str, msg: String) -> Event {
+    Event {
+        event: name,
+        job_id: String::new(),
+        kind: "RESPONSE".into(),
+        target: target.to_owned(),
+        endpoint: endpoint.to_owned(),
+        submitted_by: None,
+        verdict: "ALERT".into(),
+        found_viruses: Vec::new(),
+        detections: Default::default(),
+        files_scanned: 0,
+        file_errors: 0,
+        error_code: None,
+        error: Some(msg),
+        finished_at: crate::timefmt::rfc3339(now_ms()),
+    }
+}
+
+/// 4 h, 24 h, 7 days.
+pub fn human(secs: i64) -> String {
+    if secs >= 2 * 86_400 && secs % 86_400 == 0 {
+        format!("{} days", secs / 86_400)
+    } else if secs >= 3600 {
+        format!("{} h", secs / 3600)
+    } else {
+        format!("{} min", (secs / 60).max(1))
+    }
+}
+
+// ---- undo ----
+
+/// Lift one block early. Lifting is the safe direction, so it needs no passkey.
+pub async fn undo(st: &AppState, d: &Decision, by: &str) -> Result<String, String> {
+    let now = now_ms();
+    if !d.active(now) {
+        return Err("That block is not in force.".into());
+    }
+    let ip: IpAddr =
+        d.ip.parse()
+            .map_err(|_| "That decision has no address.".to_owned())?;
+    let via = d.via.as_deref().unwrap_or_default();
+    let mut notes = Vec::new();
+    if d.outcome == "applied" {
+        if via.contains("nft") {
+            // The ban unit replaces the element, so a one-minute ban lifts it.
+            if let Err(e) = crate::firewall::ban(crate::firewall::dir(), ip, 60).await {
+                notes.push(format!(
+                    "This server's set: {} (it still lapses on its own).",
+                    e.message
+                ));
+            }
+        }
+        if via.contains("crowdsec") {
+            notes.extend(lift_crowdsec(st, ip).await);
+        }
+    }
+    if !st.db.undo_decision(&d.id, by).await.unwrap_or(false) {
+        return Err("That block was already undone.".into());
+    }
+    let msg = if d.outcome == "simulated" {
+        format!("Marked the would-be block on {ip} as undone.")
+    } else if notes.is_empty() {
+        format!("Lifted the block on {ip}; it is gone within a minute.")
+    } else {
+        format!(
+            "Lifted the block on {ip}, with problems: {}",
+            notes.join(" ")
+        )
+    };
+    Ok(msg)
+}
+
+/// Remove the engine's and Palisade's own CrowdSec decisions on `ip`.
+async fn lift_crowdsec(st: &AppState, ip: IpAddr) -> Vec<String> {
+    if st.crowdsec.configured() {
+        let _ = st.crowdsec.refresh(false).await;
+    }
+    let want = ip.to_string();
+    let mut notes = Vec::new();
+    for c in st.crowdsec.active() {
+        if c.value == want
+            && c.scenario.contains("from Palisade user")
+            && let Err(e) = st.crowdsec.unban(c.id).await
+        {
+            notes.push(format!("CrowdSec: {e}."));
+        }
+    }
+    notes
+}
+
+/// Undo every automatic block made in the last hour. Returns how many.
+pub async fn panic(st: &AppState, by: &str) -> (usize, Vec<String>) {
+    let now = now_ms();
+    let list = st
+        .db
+        .decisions_since(now - 3_600_000)
+        .await
+        .unwrap_or_default();
+    let mut n = 0;
+    let mut problems = Vec::new();
+    for d in list.iter().filter(|d| d.mode == "live" && d.active(now)) {
+        match undo(st, d, by).await {
+            Ok(m) if m.contains("problems") => {
+                n += 1;
+                problems.push(m);
+            }
+            Ok(_) => n += 1,
+            Err(m) => problems.push(format!("{}: {m}", d.ip)),
+        }
+    }
+    (n, problems)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dec(at: i64, outcome: &str, expires: Option<i64>, decoy: Option<&str>) -> Decision {
+        Decision {
+            id: "x".into(),
+            at,
+            source: "decoy".into(),
+            source_id: None,
+            decoy_id: decoy.map(str::to_owned),
+            label: None,
+            ip: "203.0.113.5".into(),
+            tier: 1,
+            planned: "local".into(),
+            action: "local".into(),
+            mode: "live".into(),
+            outcome: outcome.into(),
+            reason: None,
+            secs: 3600,
+            expires_at: expires,
+            via: Some("nft".into()),
+            decided_by: None,
+            undone_at: None,
+            undone_by: None,
+        }
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().expect("ip")
+    }
+
+    #[test]
+    fn simulate_gates_live_for_fourteen_days() {
+        let now = 1_800_000_000_000;
+        let mut c = Config::fresh(now);
+        assert_eq!(c.mode, Mode::Simulate);
+        assert!(c.can_go_live(now + 13 * DAY_MS).is_err());
+        assert!(c.can_go_live(now + 14 * DAY_MS).is_ok());
+        c.mode = Mode::Off;
+        assert!(c.can_go_live(now + 30 * DAY_MS).is_err());
+        c.simulate_done = true;
+        assert!(c.can_go_live(now).is_ok());
+        c.mode = Mode::Live;
+        assert!(c.can_go_live(now).is_err());
+    }
+
+    #[test]
+    fn only_tier_one_reaches_the_fleet() {
+        let mut c = Config::fresh(0);
+        c.tier1 = Act::Fleet;
+        c.tier2 = Act::Fleet;
+        assert_eq!(c.planned(1), Act::Fleet);
+        assert_eq!(c.planned(2), Act::Local);
+        assert_eq!(c.planned(3), Act::Alert);
+        let c = c.sane();
+        assert_eq!(c.tier2, Act::Local);
+        // A stored ceiling outside the two choices is the safe 7 days, never more.
+        let mut c = Config::fresh(0);
+        c.ceiling = 365 * 86_400;
+        assert_eq!(c.sane().ceiling, LADDER[2]);
+    }
+
+    #[test]
+    fn tiers_follow_the_evidence() {
+        assert_eq!(honeytoken_tier("api_token"), 1);
+        assert_eq!(honeytoken_tier("login"), 1);
+        assert_eq!(honeytoken_tier("url"), 2);
+        assert_eq!(decoy_tier("medium", "bait"), 2);
+        assert_eq!(decoy_tier("medium", "scan"), 3);
+        assert_eq!(decoy_tier("weak", "login"), 3);
+    }
+
+    #[test]
+    fn builtin_guards_cover_local_and_private_space() {
+        for a in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "169.254.1.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(builtin_reason(ip(a), true).is_some(), "{a}");
+        }
+        for a in [
+            "10.1.2.3",
+            "192.168.1.1",
+            "172.16.0.1",
+            "100.64.0.1",
+            "fd00::1",
+        ] {
+            assert!(builtin_reason(ip(a), false).is_some(), "{a}");
+            assert!(builtin_reason(ip(a), true).is_none(), "{a}");
+        }
+        assert!(builtin_reason(ip("203.0.113.9"), false).is_none());
+        assert!(builtin_reason(ip("2001:db8::1"), false).is_none());
+        assert!(builtin_reason(ip("100.128.0.1"), false).is_none());
+    }
+
+    #[test]
+    fn shield_matches_addresses_and_ranges() {
+        let sh = Shield {
+            private_ok: false,
+            addrs: vec![(ip("198.51.100.7"), "where one of your agents connects from")],
+            ranges: vec![(
+                Cidr::parse("203.0.113.0/24").expect("c"),
+                "TRUSTED_PROXIES".into(),
+            )],
+        };
+        assert!(
+            sh.reason(ip("198.51.100.7"))
+                .expect("agent")
+                .contains("agents")
+        );
+        assert!(sh.reason(ip("::ffff:198.51.100.7")).is_some());
+        assert!(
+            sh.reason(ip("203.0.113.200"))
+                .expect("proxy")
+                .contains("TRUSTED_PROXIES")
+        );
+        assert!(sh.reason(ip("192.0.2.1")).is_none());
+        assert!(sh.reason(ip("10.0.0.1")).is_some());
+    }
+
+    #[test]
+    fn ladder_grows_and_stops_at_the_ceiling() {
+        assert_eq!(ladder(0, LADDER[2]), 4 * 3600);
+        assert_eq!(ladder(1, LADDER[2]), 24 * 3600);
+        assert_eq!(ladder(2, LADDER[2]), 7 * 86_400);
+        assert_eq!(ladder(9, LADDER[2]), 7 * 86_400);
+        assert_eq!(ladder(9, LADDER[1]), 24 * 3600);
+        assert_eq!(human(4 * 3600), "4 h");
+        assert_eq!(human(7 * 86_400), "7 days");
+    }
+
+    #[test]
+    fn caps_trip_per_minute_active_and_per_decoy() {
+        let now = 1_800_000_000_000;
+        let mut v: Vec<Decision> = (0..PER_MINUTE)
+            .map(|i| dec(now - 1000 * i as i64, "applied", Some(now + 1), None))
+            .collect();
+        assert!(over_cap(&v, None, now).expect("minute").contains("minute"));
+        v.truncate(PER_MINUTE - 1);
+        assert!(over_cap(&v, None, now).is_none());
+        let old: Vec<Decision> = (0..MAX_ACTIVE)
+            .map(|_| dec(now - 120_000, "applied", Some(now + 1000), None))
+            .collect();
+        assert!(
+            over_cap(&old, None, now)
+                .expect("active")
+                .contains("in force")
+        );
+        let expired: Vec<Decision> = (0..MAX_ACTIVE)
+            .map(|_| dec(now - 120_000, "applied", Some(now - 1), None))
+            .collect();
+        assert!(over_cap(&expired, None, now).is_none());
+        let decoy: Vec<Decision> = (0..PER_DECOY_HOUR)
+            .map(|_| dec(now - 600_000, "applied", Some(now - 1), Some("d1")))
+            .collect();
+        assert!(
+            over_cap(&decoy, Some("d1"), now)
+                .expect("decoy")
+                .contains("one decoy")
+        );
+        assert!(over_cap(&decoy, Some("d2"), now).is_none());
+    }
+
+    #[test]
+    fn proc_parsers_read_real_layouts() {
+        let fib = "Main:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 0.0.0.0\n        /0 universe UNICAST\n     +-- 172.17.0.0/16 2 0 2\n        |-- 172.17.0.2\n           /32 host LOCAL\n        |-- 172.17.255.255\n           /32 link BROADCAST\nLocal:\n        |-- 172.17.0.2\n           /32 host LOCAL\n";
+        assert_eq!(parse_fib_trie(fib), vec![ip("172.17.0.2")]);
+        let v6 = "00000000000000000000000000000001 01 80 10 80       lo\nfe800000000000000000000000000001 02 40 20 80     eth0\n";
+        assert_eq!(parse_if_inet6(v6), vec![ip("::1"), ip("fe80::1")]);
+        let route = "Iface\tDestination\tGateway \tFlags\nEth0\t00000000\t010011AC\t0003\neth0\t000011AC\t00000000\t0001\n";
+        let r6 = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000001 00000000 00000003 eth0\n";
+        assert_eq!(
+            parse_gateways(route, r6),
+            vec![ip("172.17.0.1"), ip("fe80::1")]
+        );
+        assert_eq!(
+            parse_resolv("# x\nnameserver 1.1.1.1\nnameserver fe80::1%eth0\nsearch lan\n"),
+            vec![ip("1.1.1.1"), ip("fe80::1")]
+        );
+    }
+
+    #[test]
+    fn protected_entries_are_canonical() {
+        assert_eq!(
+            check_protected(" 203.0.113.77 ").expect("one"),
+            "203.0.113.77"
+        );
+        assert_eq!(
+            check_protected("203.0.113.77/24").expect("range"),
+            "203.0.113.0/24"
+        );
+        assert_eq!(
+            check_protected("::ffff:198.51.100.1").expect("mapped"),
+            "198.51.100.1"
+        );
+        assert_eq!(
+            check_protected("2001:db8::1/64").expect("v6"),
+            "2001:db8::/64"
+        );
+        assert!(check_protected("nope").is_err());
+        assert!(check_protected("1.2.3.4/33").is_err());
+    }
+
+    #[test]
+    fn active_means_in_force_and_not_undone() {
+        let now = 1000;
+        assert!(dec(0, "applied", Some(2000), None).active(now));
+        assert!(dec(0, "simulated", Some(2000), None).active(now));
+        assert!(!dec(0, "applied", Some(500), None).active(now));
+        assert!(!dec(0, "refused", Some(2000), None).active(now));
+        let mut d = dec(0, "applied", Some(2000), None);
+        d.undone_at = Some(10);
+        assert!(!d.active(now));
+    }
+}
