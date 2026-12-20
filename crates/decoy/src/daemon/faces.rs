@@ -1,4 +1,5 @@
-//! The faces: bait files, the fake sign-in and the shallow dashboard behind it.
+//! The faces: bait files, the fake sign-in, the shallow dashboard behind it
+//! and the crawler maze (see [`crate::maze`]).
 //!
 //! Every answer is plain, fast and the same on every visit. Nothing a visitor
 //! sends is echoed into a page. Wrong credentials get an ordinary failure and a
@@ -9,7 +10,7 @@ use std::convert::Infallible;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -18,8 +19,10 @@ use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 
 use super::budget::{LOCK_AFTER, LOGIN_BODY, MAX_PAGE, Pace};
+use super::burn;
 use super::{Live, Shared, now_ms, today};
 use crate::content::{self, app_host};
+use crate::maze::Answer;
 use crate::persona::{BaitId, Persona, Product, civil};
 use crate::proto::{Event, Signal};
 
@@ -163,6 +166,9 @@ async fn route(shared: &Shared, live: &Live, c: &Ctx, req: Request<Incoming>) ->
         set(&mut r, header::CONTENT_TYPE, f.content_type);
         return r;
     }
+    if read && live.maze.owns(path) {
+        return maze(shared, live, c).await;
+    }
     if shared.limits.miss(c.ip) {
         shared.spool.push(c.event(
             "scan",
@@ -171,6 +177,46 @@ async fn route(shared: &Shared, live: &Live, c: &Ctx, req: Request<Incoming>) ->
         ));
     }
     not_found(p)
+}
+
+/// A maze page. Fast at first; once an address has crawled a few pages that
+/// robots.txt disallows, a weak event and slower, long-tailed answers.
+async fn maze(shared: &Shared, live: &Live, c: &Ctx) -> Resp {
+    let p = &live.persona;
+    match live.maze.answer(p, &live.seed, &c.path, today()) {
+        Answer::NotFound => {
+            if shared.limits.miss(c.ip) {
+                shared.spool.push(c.event(
+                    "scan",
+                    Signal::Weak,
+                    "asked for many paths that do not exist".into(),
+                ));
+            }
+            not_found(p)
+        }
+        Answer::Redirect(to) => redirect(&to),
+        Answer::Page { title, body } => {
+            let n = shared.trail.page(c.ip, Instant::now());
+            if n == burn::CRAWLER {
+                shared.spool.push(c.event(
+                    "maze",
+                    Signal::Weak,
+                    format!("crawled {n} docs pages that robots.txt disallows"),
+                ));
+            }
+            if n > burn::CRAWLER
+                && let Some(_held) = shared.limits.slow()
+            {
+                let m = live
+                    .seed
+                    .mac("maze:delay", format!("{}/{n}/{}", c.ip, c.path).as_bytes());
+                tokio::time::sleep(burn::delay([m[0], m[1]])).await;
+            }
+            let r = html(StatusCode::OK, &page(p, &title, &body, false));
+            shared.trail.done(c.ip, Instant::now());
+            r
+        }
+    }
 }
 
 fn bait_name(id: BaitId) -> &'static str {
@@ -590,10 +636,11 @@ fn page(p: &Persona, title: &str, body: &str, signed_in: bool) -> String {
     );
     let who = if signed_in { " · signed in" } else { "" };
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex, nofollow\"><title>{t} · {app}</title><style>{css}</style></head><body><header>{app}{who}</header><main>{body}</main><footer>{org} · internal use only</footer></body></html>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex, nofollow\"><title>{t} · {app}</title><style>{css}</style></head><body><header>{app}{who}</header><main>{body}</main><footer>{org} · internal use only · <a href=\"{docs}/\">Help</a></footer></body></html>",
         t = esc(title),
         app = esc(&p.app),
         org = esc(&p.org),
+        docs = esc(p.maze_root),
     )
 }
 

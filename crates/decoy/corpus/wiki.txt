@@ -1,0 +1,15 @@
+This space collects how-to pages for everyone at @org.
+New pages should start from the template and carry an owner and a review date.
+The handbook is the source of truth, and older copies in shared folders should be deleted.
+Onboarding takes about a week, and the first day is mostly accounts and equipment.
+Every laptop is set up from the standard image and enrolled before it is handed out.
+Meeting rooms are booked through the calendar, and the large room needs a day of notice.
+Expenses are submitted by the end of the month, with receipts attached as a scan or photo.
+The printer on the second floor jams with thick paper, so use the one by the kitchen.
+Guest Wi-Fi codes change every week and are posted at reception.
+Pages that have not been reviewed for a year are marked as stale.
+The search on this site only finds page titles, so give pages clear names.
+If you leave the company, your pages are handed over to your team lead.
+The policies section is reviewed by @person once a quarter.
+The security team asks that you report lost badges on the same day.
+A short summary at the top of each page saves everyone time.

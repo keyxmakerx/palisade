@@ -169,3 +169,51 @@ async fn closed_while_stopped() {
     let r = send(addr, get("/.env", "")).await;
     assert!(r.is_empty(), "stopped decoy answers nothing: {r}");
 }
+
+#[tokio::test]
+async fn maze_is_on_the_path_and_counts_time() {
+    let (addr, shared) = start(false).await;
+    let live = shared.live().expect("live");
+    let p = &live.persona;
+    let root = p.maze_root;
+
+    let r = send(addr, get("/robots.txt", "")).await;
+    assert!(r.contains(&format!("Disallow: {root}/")));
+    let r = send(addr, get(p.login_path, "")).await;
+    assert!(
+        r.contains(&format!("href=\"{root}/\"")),
+        "the sign-in links the docs"
+    );
+
+    let r = send(addr, get(root, "")).await;
+    assert_eq!(status(&r), "302");
+    let front = send(addr, get(&format!("{root}/"), "")).await;
+    assert_eq!(status(&front), "200");
+    assert!(front.contains("<h2>Latest</h2>"));
+    let item = front
+        .split("<h2>Latest</h2>")
+        .nth(1)
+        .and_then(|s| s.split("href=\"").nth(1))
+        .and_then(|s| s.split('"').next())
+        .expect("a latest page")
+        .to_owned();
+    let r = send(addr, get(&item, "")).await;
+    assert_eq!(status(&r), "200");
+    assert!(r.contains("noindex"));
+    let r = send(addr, get(&format!("{item}-x"), "")).await;
+    assert_eq!(status(&r), "404", "a wrong slug is a 404");
+    let section = item.rsplitn(3, '/').nth(2).expect("section").to_owned() + "/";
+    let r = send(addr, get(&section, "")).await;
+    assert_eq!(status(&r), "200");
+
+    // Three pages make a crawler: one weak event, and the visit is reported.
+    let (events, _) = shared.spool.peek(100);
+    let crawl: Vec<_> = events.iter().filter(|e| e.face == "maze").collect();
+    assert_eq!(crawl.len(), 1);
+    assert_eq!(crawl[0].signal, Signal::Weak);
+    shared.trail.sweep_at(std::time::Instant::now(), true);
+    let burns = shared.trail.take(10);
+    assert_eq!(burns.len(), 1);
+    assert_eq!(burns[0].pages, 3);
+    assert!(burns[0].new && burns[0].ip == "127.0.0.1");
+}

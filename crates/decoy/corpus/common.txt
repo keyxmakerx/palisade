@@ -1,0 +1,45 @@
+This page is kept by @person and was last checked against the live setup on @day.
+If something here is out of date, tell the owner of the page before you change anything.
+The old process is kept below for reference, but nobody should follow it any more.
+Most of the steps take a few minutes, but the first run can take up to an hour.
+Ask in the team channel before you restart anything during working hours.
+The main server is @host and the standby copy runs on a second machine in the same rack.
+Access is granted per team, so a new starter needs a request from their manager first.
+We moved this service to the new network in the spring and the old addresses no longer answer.
+The checklist below is the short version, and the full notes are linked at the bottom.
+Do not share the admin account, because every change made with it shows up under one name.
+Keep a note of what you changed and when, so the next person can follow your steps.
+The nightly job starts at two in the morning and usually finishes before four.
+When the job fails, it sends a mail to the shared inbox and opens a ticket on its own.
+@person owns this area, and @person covers for them during holidays.
+The last review found @num small issues, and all of them were fixed within a week.
+Some of these settings were copied from the vendor guide and were never tuned for our size.
+There is a known problem with the export screen, which times out on large folders.
+Restart the service only after the queue is empty, otherwise jobs are lost.
+The test machine is rebuilt every Monday, so anything you leave there is wiped.
+Logs are kept for ninety days and then moved to cold storage.
+If you cannot sign in, check that your account is in the right group before calling IT.
+The password policy changed this year, and old passwords stop working after ninety days.
+A copy of the configuration is kept with the backups, but it may lag a few days behind.
+We plan to replace this setup next year, so only fix what is actually broken.
+The monitoring page shows a warning when the disk passes eighty percent.
+Most alerts clear on their own, but a second alert within an hour means someone should look.
+Write down the ticket number in the change log when you finish.
+The service account is used by the sync job and should never be used to sign in by hand.
+For anything urgent outside office hours, call the on-call number listed on the contacts page.
+The steps below assume you are on the office network or connected through the VPN.
+We tried a cheaper option last year, but it could not keep up with the morning rush.
+The vendor contract runs until the end of next year and includes phone support.
+Each team has its own folder, and the shared folder is cleaned out at the end of every quarter.
+This was discussed at the planning meeting and agreed by @person.
+The numbers in the table are rough and were taken from the last @num days.
+Please do not paste passwords into tickets or chat, even for a moment.
+The upgrade went smoothly apart from one plugin, which had to be turned off.
+Until the fix is rolled out, the workaround is to run the job twice.
+The firewall only allows this from the management network.
+Each change should be tested on the staging copy first, then rolled out on a quiet afternoon.
+Nobody has touched this part of the setup since it was installed, so be careful.
+The documentation from the vendor is linked below, but our setup differs in a few places.
+After the move, a few people reported slow logins, which turned out to be a DNS cache.
+Check the status page first, since most problems are already known and being worked on.
+If in doubt, leave it as it is and ask.

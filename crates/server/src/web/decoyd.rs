@@ -20,10 +20,11 @@ use super::session::Auth;
 use super::{Nav, RequestInfo, error_page, render};
 use crate::app::AppState;
 use crate::auth::Role;
-use crate::db::decoyd::{DecoyService, MAX_SERVICES};
+use crate::db::decoyd::{DecoyService, MAX_SERVICES, MazeHour};
 use crate::db::sessions::Session;
 use crate::db::users::User;
 use crate::decoyd::{self as core, Verdict};
+use palisade_decoy::maze::Maze;
 use palisade_decoy::persona::Persona;
 
 /// Step-up actions: open a decoy to the internet, run one on a Not advised host.
@@ -73,6 +74,13 @@ struct Row {
     login: String,
     bait: Vec<String>,
     cookie: String,
+    maze_root: String,
+    maze_sections: String,
+    maze_size: usize,
+    maze_sample: String,
+    maze_sample_title: String,
+    /// Time burned in the maze over [`BURN_DAYS`], or "" when none.
+    burned: String,
 }
 
 struct EventRow {
@@ -104,17 +112,85 @@ struct DecoydPage {
     hosts: Vec<(String, String)>,
     setup: Option<Setup>,
     floor: &'static str,
+    /// The time-burned chart (server-drawn SVG), or "" with no maze time yet.
+    chart: String,
+    burned_total: String,
 }
 
-async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
+/// Days the time-burned chart and totals cover.
+const BURN_DAYS: i64 = 14;
+const DAY: i64 = 86_400_000;
+
+async fn page(State(st): State<Arc<AppState>>, auth: Auth, headers: HeaderMap) -> Response {
     let (s, u) = match auth.require(Role::Admin) {
         Ok(x) => x,
         Err(r) => return r,
     };
-    show(&st, Nav::new("decoyd", &s, &u), None).await
+    show(&st, Nav::new("decoyd", &s, &u), None, &headers).await
 }
 
-fn row(st: &AppState, d: &DecoyService, host: String, now: i64) -> Row {
+/// "2 h 5 min", "4 min", "40 s".
+pub fn span(ms: i64) -> String {
+    let s = ms.max(0) / 1000;
+    match s {
+        0..60 => format!("{s} s"),
+        60..3600 => format!("{} min", s / 60),
+        _ => format!("{} h {} min", s / 3600, (s % 3600) / 60),
+    }
+}
+
+fn burned_line(m: &MazeHour) -> String {
+    format!(
+        "{} in the maze · {} pages · {} visitors",
+        span(m.burned_ms),
+        m.pages,
+        m.visitors
+    )
+}
+
+/// Minutes burned per local day, as bars that link to the visitor list.
+pub fn burn_chart(hours: &[MazeHour], now: i64, offset_ms: i64) -> String {
+    let today = (now + offset_ms) - (now + offset_ms).rem_euclid(DAY) - offset_ms;
+    let first = today - (BURN_DAYS - 1) * DAY;
+    let mut days = vec![MazeHour::default(); usize::try_from(BURN_DAYS).unwrap_or(14)];
+    for h in hours {
+        if let Ok(i) = usize::try_from((h.hour - first).div_euclid(DAY))
+            && h.hour >= first
+            && let Some(d) = days.get_mut(i)
+        {
+            d.burned_ms += h.burned_ms;
+            d.pages += h.pages;
+            d.visitors += h.visitors;
+        }
+    }
+    let starts: Vec<i64> = (0..BURN_DAYS).map(|i| first + i * DAY).collect();
+    let ticks = super::charts::ticks(&starts, offset_ms, DAY);
+    let bars: Vec<super::charts::Bar> = starts
+        .iter()
+        .zip(ticks)
+        .zip(&days)
+        .map(|((&start, tick), d)| super::charts::Bar {
+            href: format!("{HERE}#visitors"),
+            tip: format!(
+                "{}: {}",
+                super::charts::label(start, offset_ms, false),
+                burned_line(d)
+            ),
+            tick,
+            segs: vec![(d.burned_ms / 60_000, "bar-hit")],
+        })
+        .collect();
+    super::charts::stacked(
+        &bars,
+        (520.0, 200.0),
+        "maze-burn",
+        "Attacker time burned in the maze, minutes per day",
+        "Bars: minutes visitors spent crawling the decoys' docs maze each day. Each bar links to the visitor list.",
+        true,
+    )
+}
+
+fn row(st: &AppState, d: &DecoyService, host: String, now: i64, burned: Option<&MazeHour>) -> Row {
     let facts: Option<palisade_decoy::proto::Facts> = d
         .preflight_json
         .as_deref()
@@ -149,7 +225,27 @@ fn row(st: &AppState, d: &DecoyService, host: String, now: i64) -> Row {
             },
         );
     }
-    let persona = core::open_seed(st, d).ok().map(|s| Persona::derive(&s));
+    if d.no_gateway && d.exposure != "internet" {
+        findings.push(Finding {
+            bad: false,
+            text: core::NO_GATEWAY.into(),
+        });
+    }
+    let seed = core::open_seed(st, d).ok();
+    let persona = seed.as_ref().map(Persona::derive);
+    let days = now.div_euclid(DAY);
+    let maze = match (&persona, &seed) {
+        (Some(p), Some(s)) => {
+            let m = Maze::new(p, s);
+            let sample = m.sample_path(p, s, days).unwrap_or_default();
+            let title = match m.answer(p, s, &sample, days) {
+                palisade_decoy::maze::Answer::Page { title, .. } => title,
+                _ => String::new(),
+            };
+            Some((m, s, sample, title))
+        }
+        _ => None,
+    };
     let (y, m, _) = palisade_decoy::persona::civil(now.div_euclid(86_400_000));
     let link = match d.last_seen_at {
         None => "never",
@@ -192,18 +288,42 @@ fn row(st: &AppState, d: &DecoyService, host: String, now: i64) -> Row {
             .map(|p| p.bait.iter().map(|b| p.bait_path(b, y, m)).collect())
             .unwrap_or_default(),
         cookie: persona.map(|p| p.cookie).unwrap_or_default(),
+        maze_root: maze
+            .as_ref()
+            .map(|m| format!("{}/", m.0.root))
+            .unwrap_or_default(),
+        maze_sections: maze
+            .as_ref()
+            .map(|m| {
+                m.0.sections
+                    .iter()
+                    .map(|s| s.name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default(),
+        maze_size: maze.as_ref().map_or(0, |m| m.0.size(m.1, days)),
+        maze_sample: maze.as_ref().map(|m| m.2.clone()).unwrap_or_default(),
+        maze_sample_title: maze.map(|m| m.3).unwrap_or_default(),
+        burned: burned
+            .filter(|m| m.pages > 0)
+            .map(burned_line)
+            .unwrap_or_default(),
     }
 }
 
-async fn show(st: &AppState, nav: Nav, setup: Option<Setup>) -> Response {
-    let (Ok(list), Ok(agents), Ok(events)) = (
+async fn show(st: &AppState, nav: Nav, setup: Option<Setup>, headers: &HeaderMap) -> Response {
+    let now = crate::db::now_ms();
+    let since = now - (BURN_DAYS + 1) * DAY;
+    let (Ok(list), Ok(agents), Ok(events), Ok(hours), Ok(per)) = (
         st.db.list_decoy_services().await,
         st.db.list_agents().await,
         st.db.recent_decoy_events(100).await,
+        st.db.maze_hours(since).await,
+        st.db.maze_by_decoy(now - BURN_DAYS * DAY).await,
     ) else {
         return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
     };
-    let now = crate::db::now_ms();
     let host = |a: Option<i64>| match a {
         None => String::new(),
         Some(id) => agents
@@ -213,8 +333,25 @@ async fn show(st: &AppState, nav: Nav, setup: Option<Setup>) -> Response {
     };
     let rows = list
         .iter()
-        .map(|d| row(st, d, host(d.agent_id), now))
+        .map(|d| {
+            let b = per.iter().find(|(id, _)| *id == d.id).map(|(_, m)| m);
+            row(st, d, host(d.agent_id), now, b)
+        })
         .collect();
+    let total = per.iter().fold(MazeHour::default(), |mut a, (_, m)| {
+        a.burned_ms += m.burned_ms;
+        a.pages += m.pages;
+        a.visitors += m.visitors;
+        a
+    });
+    let (chart, burned_total) = if total.pages > 0 {
+        (
+            burn_chart(&hours, now, super::tz_offset_ms(headers)),
+            burned_line(&total),
+        )
+    } else {
+        (String::new(), String::new())
+    };
     let events = events
         .into_iter()
         .map(|e| EventRow {
@@ -249,6 +386,8 @@ async fn show(st: &AppState, nav: Nav, setup: Option<Setup>) -> Response {
             hosts,
             setup,
             floor: core::RUNSC_FLOOR_NAME,
+            chart,
+            burned_total,
         },
     )
 }
@@ -411,7 +550,7 @@ async fn create(
     nav.success = Some(format!(
         "Added {name}. It stays off until you turn it on and its host preflight comes in."
     ));
-    show(&st, nav, Some(setup(&st, &headers, name, token))).await
+    show(&st, nav, Some(setup(&st, &headers, name, token)), &headers).await
 }
 
 #[derive(Deserialize)]
@@ -530,7 +669,13 @@ async fn act(
                 "New token for {}. The old one no longer works: put this one in decoy_token and restart the decoy.",
                 d.name
             ));
-            return show(&st, nav, Some(setup(&st, &headers, d.name.clone(), token))).await;
+            return show(
+                &st,
+                nav,
+                Some(setup(&st, &headers, d.name.clone(), token)),
+                &headers,
+            )
+            .await;
         }
         "delete" => match st.db.delete_decoy_service(&id).await {
             Ok(_) => {
@@ -634,5 +779,36 @@ mod tests {
         assert!(clean_name("").is_none());
         assert!(clean_name("a b").is_none());
         assert!(clean_name(&"x".repeat(41)).is_none());
+    }
+
+    #[test]
+    fn burn_chart_buckets_local_days() {
+        assert_eq!(span(40_000), "40 s");
+        assert_eq!(span(4 * 60_000 + 5), "4 min");
+        assert_eq!(span(2 * 3_600_000 + 5 * 60_000), "2 h 5 min");
+        let now = 20_000 * DAY + 3_600_000;
+        let hours = [
+            MazeHour {
+                hour: now - 3_600_000,
+                burned_ms: 30 * 60_000,
+                pages: 40,
+                visitors: 2,
+            },
+            MazeHour {
+                hour: now - 30 * DAY,
+                burned_ms: 99 * 60_000,
+                pages: 1,
+                visitors: 1,
+            },
+        ];
+        let svg = burn_chart(&hours, now, 0);
+        assert_eq!(
+            svg.matches("<a href=\"/admin/decoy-service#visitors\"")
+                .count(),
+            14
+        );
+        assert!(svg.contains("30 min in the maze · 40 pages · 2 visitors"));
+        assert!(!svg.contains("99"), "older than the window is left out");
+        assert!(!svg.contains("style="));
     }
 }

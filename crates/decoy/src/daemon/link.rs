@@ -65,6 +65,9 @@ impl Link {
             served: shared.served.load(Ordering::Relaxed),
             dropped: shared.spool.dropped(),
             hidden: shared.hidden.load(Ordering::Relaxed),
+            no_gateway: shared
+                .live()
+                .is_some_and(|l| !l.internet && shared.gateways.is_empty()),
         };
         let r = self
             .http
@@ -161,18 +164,23 @@ impl Link {
     }
 
     async fn flush(&self, shared: &Shared) {
+        shared.trail.sweep_at(std::time::Instant::now(), false);
+        let mut maze = shared.trail.take(proto::MAX_BURNS);
         loop {
             let (events, dropped) = shared.spool.peek(proto::MAX_BATCH);
-            if events.is_empty() && dropped == 0 {
+            if events.is_empty() && dropped == 0 && maze.is_empty() {
                 return;
             }
             let n = events.len();
-            match self
-                .post(proto::EVENTS_PATH, &Batch { events, dropped })
-                .await
-            {
+            let batch = Batch {
+                events,
+                dropped,
+                maze: std::mem::take(&mut maze),
+            };
+            match self.post(proto::EVENTS_PATH, &batch).await {
                 Ok(()) => shared.spool.sent(n, dropped),
                 Err(e) => {
+                    shared.trail.put_back(batch.maze);
                     log("warn", "decoy.events", &format!("{e}; events stay queued"));
                     return;
                 }
@@ -208,6 +216,7 @@ fn apply(
             let key = (seed.as_bytes().to_vec(), internet);
             if current.as_ref() != Some(&key) {
                 let live = Live::new(seed, internet);
+                shared.check_gateway(internet);
                 log(
                     "info",
                     "decoy.serving",
@@ -382,6 +391,9 @@ mod tests {
         apply(&shared, &c, &mut cur, &mut why);
         let a = shared.live().expect("live");
         assert!(!a.internet);
+        // No gateways read in a test: LAN mode warns once and reports it.
+        assert!(shared.warned_no_gateway.load(Ordering::Relaxed));
+        assert!(shared.check_gateway(false) && !shared.check_gateway(true));
         apply(&shared, &c, &mut cur, &mut why);
         assert!(Arc::ptr_eq(&a, &shared.live().expect("live")));
         apply(

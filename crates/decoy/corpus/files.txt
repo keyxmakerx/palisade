@@ -1,0 +1,15 @@
+The file portal holds shared documents for @org and our clients.
+Client folders are created by the account team and shared with named contacts only.
+Links to outside people expire after fourteen days unless someone extends them.
+Large uploads are split into parts and joined again on the server.
+The archive keeps every version of a file for one year.
+Templates live in their own folder, and changes to them need a second pair of eyes.
+Contracts are stored as signed copies, and drafts stay in the team folder.
+The sync client sometimes stalls on very long file names.
+Deleted files stay in the bin for thirty days before they are removed for good.
+Quotas are set per team, and the finance team has the largest share.
+Reports are generated on the first of each month and dropped into the reports folder.
+If a client cannot open a link, check that it has not expired before you send a new one.
+Marketing keeps final artwork here, while working files stay on the design machines.
+Please keep personal files out of shared folders.
+The portal is backed up every night to @host.

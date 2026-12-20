@@ -1,0 +1,15 @@
+The storage console manages the shared volumes for @org.
+Snapshots are taken every hour and kept for two days, then thinned to one per day.
+The offsite copy runs every night over the backup link to @host.
+A failed disk shows an amber light, and the spare is on the shelf next to the rack.
+Rebuilding the array after a disk swap takes most of a day, and the volumes stay online.
+Replication between the two sites lags by a few minutes during the evening backup.
+Shares are mapped through group policy, so most people never see the console.
+Quota warnings go to the team lead before the volume is full.
+The UPS test runs on the first Saturday of each month.
+Restores from the last week come from snapshots, older ones from the offsite copy.
+The maintenance window is Sunday morning, when hardly anyone is working.
+Firmware updates are applied one controller at a time to keep the volumes up.
+Check the replication page before you plan any network work between the sites.
+Old volumes are archived rather than deleted, in case a project comes back.
+The recovery plan was last tested by @person, and the full restore took about six hours.

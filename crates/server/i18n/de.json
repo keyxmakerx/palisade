@@ -1461,7 +1461,7 @@
   "2. Save this as docker-compose.decoy.yml next to it:": "2. Speichern Sie dies daneben als docker-compose.decoy.yml:",
   "3. Run the host preflight, then start it:": "3. Führen Sie die Host-Vorprüfung aus und starten Sie ihn dann:",
   "A kernel bug reachable from the container reaches the real host. Install gVisor for a stronger boundary.": "Ein Kernel-Fehler, der aus dem Container erreichbar ist, erreicht den echten Host. Installieren Sie gVisor für eine stärkere Grenze.",
-  "A separate, sandboxed container that pretends to be an internal app: bait files and a fake sign-in, made fresh for each install. It holds no real data and can run nothing. Anyone who touches it is reported here; anyone who uses a credential from it gets the Ban button on Decoys.": "Ein separater, abgeschotteter Container, der eine interne App vortäuscht: Köderdateien und eine falsche Anmeldung, für jede Installation neu erzeugt. Er enthält keine echten Daten und kann nichts ausführen. Jeder Zugriff wird hier gemeldet; wer eine Zugangsangabe daraus verwendet, bekommt auf Decoys die Schaltfläche Sperren.",
+  "A separate, sandboxed container that pretends to be an internal app: bait files, a fake sign-in and a docs maze for crawlers, made fresh for each install. It holds no real data and can run nothing. Anyone who touches it is reported here; anyone who uses a credential from it gets the Ban button on Decoys.": "Ein separater, abgeschotteter Container, der eine interne App vortäuscht: Köderdateien, eine falsche Anmeldung und ein Doku-Labyrinth für Crawler, für jede Installation neu erzeugt. Er enthält keine echten Daten und kann nichts ausführen. Jeder Zugriff wird hier gemeldet; wer eine Zugangsangabe daraus verwendet, bekommt auf Decoys die Schaltfläche Sperren.",
   "Add a decoy": "Köder hinzufügen",
   "Allow the internet": "Internet erlauben",
   "Allowed with warnings": "Mit Warnungen erlaubt",
@@ -1504,5 +1504,13 @@
   "requests": "Anfragen",
   "sign-in at": "Anmeldung unter",
   "strong": "stark",
-  "weak": "schwach"
+  "weak": "schwach",
+  "Docs maze:": "Doku-Labyrinth:",
+  "pages today": "Seiten heute",
+  "Newest page:": "Neueste Seite:",
+  "Time burned": "Verbrannte Zeit",
+  "14 days": "14 Tage",
+  "Attacker time burned": "Verbrannte Angreiferzeit",
+  "Time crawlers spent in the docs maze, last 14 days:": "Zeit, die Crawler in den letzten 14 Tagen im Doku-Labyrinth verbracht haben:",
+  "Crawling the maze is a weak signal: it is never a reason to ban on its own.": "Das Durchsuchen des Labyrinths ist ein schwaches Signal: allein nie ein Grund zum Sperren."
 }

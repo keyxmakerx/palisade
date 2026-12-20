@@ -184,6 +184,33 @@ async fn decoy_link_end_to_end() {
             .all(|e| !e.user_agent.as_deref().unwrap_or("").contains('\u{202E}'))
     );
 
+    // Maze time adds up per hour; a crawl event is stored as weak.
+    let now = palisade::db::now_ms();
+    let burn = json!({ "at": now, "ip": "192.168.7.9", "pages": 4, "ms": 90_000, "new": true });
+    for _ in 0..2 {
+        let (s, _) = call(
+            &app,
+            "/decoy/v1/events",
+            &token,
+            json!({ "events": [{ "at": 1, "ip": "192.168.7.9", "face": "maze", "signal": "weak",
+                                 "detail": "crawled 3 docs pages" }], "maze": [burn] }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+    }
+    let hours = st.db.maze_hours(now - 7_200_000).await.expect("maze");
+    assert_eq!(hours.len(), 1);
+    assert_eq!(
+        (hours[0].burned_ms, hours[0].pages, hours[0].visitors),
+        (180_000, 8, 2)
+    );
+    let events = st.db.recent_decoy_events(10).await.expect("events");
+    assert!(
+        events
+            .iter()
+            .any(|e| e.face == "maze" && e.strength == "weak")
+    );
+
     // Every honeytoken here belongs to the decoy and is managed by it.
     let tokens = st.db.list_honeytokens().await.expect("list");
     assert!(
@@ -194,6 +221,7 @@ async fn decoy_link_end_to_end() {
 
     // Removing it retires its credentials and kills the token.
     assert!(st.db.delete_decoy_service(&id).await.expect("delete"));
+    assert!(st.db.maze_hours(0).await.expect("maze").is_empty());
     let tokens = st.db.list_honeytokens().await.expect("list");
     assert!(tokens.iter().all(|t| t.revoked_at.is_some()));
     let (s, _) = call(&app, "/decoy/v1/config", &token, json!({})).await;

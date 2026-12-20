@@ -2,7 +2,7 @@
 {% block title %}{{ nav.t("Decoy service · Palisade") }}{% endblock %}
 {% block content %}
 <div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Decoy service") }}</h1>
-<p class="page-sub">{{ nav.t("A separate, sandboxed container that pretends to be an internal app: bait files and a fake sign-in, made fresh for each install. It holds no real data and can run nothing. Anyone who touches it is reported here; anyone who uses a credential from it gets the Ban button on Decoys.") }}</p></div></div>
+<p class="page-sub">{{ nav.t("A separate, sandboxed container that pretends to be an internal app: bait files, a fake sign-in and a docs maze for crawlers, made fresh for each install. It holds no real data and can run nothing. Anyone who touches it is reported here; anyone who uses a credential from it gets the Ban button on Decoys.") }}</p></div></div>
 <div id="stepup-ok" class="alert alert-success d-none" role="status"></div>
 {% if let Some(x) = setup %}<section class="card secret-reveal mt-3" role="alert">
 <div class="card-head"><h2 class="card-title"><i class="fas fa-box" aria-hidden="true"></i> {{ nav.t("Set up") }} {{ x.name }}</h2><span class="badge badge-warn">{{ nav.t("shown once") }}</span></div>
@@ -31,7 +31,10 @@ docker compose -f docker-compose.decoy.yml up -d</code></pre><button type="butto
 {% if !r.findings.is_empty() %}<ul class="mb-0">{% for f in r.findings %}<li class="{% if f.bad %}text-danger{% else %}text-warning{% endif %}">{{ f.text }}</li>{% endfor %}</ul>{% endif %}
 {% if !r.override_by.is_empty() %}<div>{{ nav.t("Running against the verdict, allowed by") }} {{ r.override_by }}.</div>{% endif %}</dd>
 <dt>{{ nav.t("Persona") }}</dt><dd>{{ r.app }} ({{ r.product }}) · {{ nav.t("sign-in at") }} <code>{{ r.login }}</code> · {{ nav.t("cookie") }} <code>{{ r.cookie }}</code>
-<div>{{ nav.t("Bait:") }} {% for b in r.bait %}<code>{{ b }}</code> {% endfor %}</div></dd>
+<div>{{ nav.t("Bait:") }} {% for b in r.bait %}<code>{{ b }}</code> {% endfor %}</div>
+{% if !r.maze_root.is_empty() %}<div>{{ nav.t("Docs maze:") }} <code>{{ r.maze_root }}</code> · {{ r.maze_size }} {{ nav.t("pages today") }} · {{ r.maze_sections }}</div>
+{% if !r.maze_sample.is_empty() %}<div class="text-break">{{ nav.t("Newest page:") }} <code>{{ r.maze_sample }}</code> {{ r.maze_sample_title }}</div>{% endif %}{% endif %}</dd>
+{% if !r.burned.is_empty() %}<dt>{{ nav.t("Time burned") }}</dt><dd>{{ r.burned }} <span class="text-muted">({{ nav.t("14 days") }})</span></dd>{% endif %}
 {% if r.internet %}<dt>{{ nav.t("Exposure") }}</dt><dd class="text-danger">{{ nav.t("Answers any address, allowed by") }} {{ r.internet_by }}. {{ nav.t("Internet scanners will find it; expect many alerts.") }}</dd>{% endif %}
 </dl>
 <div class="form-actions">
@@ -58,7 +61,10 @@ docker compose -f docker-compose.decoy.yml up -d</code></pre><button type="butto
 <div class="form-actions"><button class="btn btn-primary" type="submit"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Add") }}</button></div>
 </form>
 </div></details>
-{% if !events.is_empty() %}<section class="card mt-3">
+{% if !chart.is_empty() %}<section class="card mt-3">
+<div class="card-head"><h2 class="card-title">{{ nav.t("Attacker time burned") }}</h2><p class="card-sub">{{ nav.t("Time crawlers spent in the docs maze, last 14 days:") }} {{ burned_total }}. {{ nav.t("Crawling the maze is a weak signal: it is never a reason to ban on its own.") }}</p></div>
+<div class="card-body"><div class="chart-wrap">{{ chart|safe }}</div></div></section>{% endif %}
+{% if !events.is_empty() %}<section class="card mt-3" id="visitors">
 <div class="card-head"><h2 class="card-title">{{ nav.t("What visitors did") }}</h2><p class="card-sub">{{ nav.t("Strong: a planted credential was used (ban it from Decoys). Medium: bait fetched or a sign-in tried. Weak: scanning. Tags are hints, never a reason to ban on their own.") }}</p></div>
 <div class="table-responsive">
 <table class="table table-sm align-middle">

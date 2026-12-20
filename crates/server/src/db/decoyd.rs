@@ -3,7 +3,7 @@
 use sqlx::Row;
 use sqlx::any::AnyRow;
 
-use super::{Db, DbError, new_id, now_ms};
+use super::{Db, DbError, Kind, new_id, now_ms};
 use crate::auth::token::{hash_secret, random_secret};
 
 pub const SECRET_PREFIX: &str = palisade_decoy::proto::TOKEN_PREFIX;
@@ -19,6 +19,20 @@ pub struct Seen<'a> {
     pub runtime: &'a str,
     pub served: i64,
     pub hidden: i64,
+    pub no_gateway: bool,
+}
+
+/// Maze rows older than this are pruned.
+pub const MAZE_KEEP_MS: i64 = 90 * 86_400_000;
+
+/// Time burned in the maze for one hour (summed over decoys when read back).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MazeHour {
+    /// Start of the UTC hour, ms.
+    pub hour: i64,
+    pub burned_ms: i64,
+    pub pages: i64,
+    pub visitors: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +56,8 @@ pub struct DecoyService {
     pub served: i64,
     /// LAN-only connections refused since the decoy started because the source was hidden.
     pub hidden: i64,
+    /// LAN mode with no default route seen inside the container.
+    pub no_gateway: bool,
     pub preflight_json: Option<String>,
     pub preflight_at: Option<i64>,
     pub verdict: Option<String>,
@@ -68,7 +84,7 @@ macro_rules! cols {
     () => {
         "id, name, agent_id, prefix, seed_sealed, enabled, exposure, internet_by, created_at, created_by, \
          last_seen_at, last_ip, version, kernel, runtime, served, hidden, preflight_json, preflight_at, verdict, \
-         override_by, override_at"
+         override_by, override_at, no_gateway"
     };
 }
 macro_rules! event_cols {
@@ -96,6 +112,7 @@ fn from_row(r: &AnyRow) -> Result<DecoyService, DbError> {
         runtime: r.try_get("runtime")?,
         served: r.try_get("served")?,
         hidden: r.try_get("hidden")?,
+        no_gateway: r.try_get::<i64, _>("no_gateway")? != 0,
         preflight_json: r.try_get("preflight_json")?,
         preflight_at: r.try_get("preflight_at")?,
         verdict: r.try_get("verdict")?,
@@ -264,7 +281,7 @@ impl Db {
     /// What the decoy said about itself on its last config call.
     pub async fn decoy_seen(&self, id: &str, ip: &str, seen: &Seen<'_>) -> Result<(), DbError> {
         sqlx::query(self.sql(
-            "UPDATE decoy_services SET last_seen_at = ?, last_ip = ?, version = ?, kernel = ?, runtime = ?, served = ?, hidden = ? WHERE id = ?",
+            "UPDATE decoy_services SET last_seen_at = ?, last_ip = ?, version = ?, kernel = ?, runtime = ?, served = ?, hidden = ?, no_gateway = ? WHERE id = ?",
         ))
         .bind(now_ms())
         .bind(ip)
@@ -273,6 +290,7 @@ impl Db {
         .bind(seen.runtime)
         .bind(seen.served)
         .bind(seen.hidden)
+        .bind(i64::from(seen.no_gateway))
         .bind(id)
         .execute(self.pool())
         .await?;
@@ -306,6 +324,10 @@ impl Db {
     /// Remove a decoy and its events; its honeytokens are retired, not deleted.
     pub async fn delete_decoy_service(&self, id: &str) -> Result<bool, DbError> {
         sqlx::query(self.sql("DELETE FROM decoy_events WHERE decoy_id = ?"))
+            .bind(id)
+            .execute(self.pool())
+            .await?;
+        sqlx::query(self.sql("DELETE FROM decoy_maze WHERE decoy_id = ?"))
             .bind(id)
             .execute(self.pool())
             .await?;
@@ -367,5 +389,110 @@ impl Db {
         .fetch_all(self.pool())
         .await?;
         rows.iter().map(event_row).collect()
+    }
+
+    /// Add maze time to one decoy's hour (`m.hour` must be an hour start).
+    pub async fn add_maze_time(&self, decoy_id: &str, m: &MazeHour) -> Result<(), DbError> {
+        let update = || {
+            sqlx::query(self.sql(
+                "UPDATE decoy_maze SET burned_ms = burned_ms + ?, pages = pages + ?, visitors = visitors + ? \
+                 WHERE decoy_id = ? AND hour_start = ?",
+            ))
+            .bind(m.burned_ms)
+            .bind(m.pages)
+            .bind(m.visitors)
+            .bind(decoy_id)
+            .bind(m.hour)
+        };
+        if update().execute(self.pool()).await?.rows_affected() > 0 {
+            return Ok(());
+        }
+        let ins = sqlx::query(self.sql(
+            "INSERT INTO decoy_maze (decoy_id, hour_start, burned_ms, pages, visitors) VALUES (?, ?, ?, ?, ?)",
+        ))
+        .bind(decoy_id)
+        .bind(m.hour)
+        .bind(m.burned_ms)
+        .bind(m.pages)
+        .bind(m.visitors)
+        .execute(self.pool())
+        .await;
+        if ins.is_err() {
+            // Another batch inserted the row first: add to it.
+            update().execute(self.pool()).await?;
+        }
+        sqlx::query(self.sql("DELETE FROM decoy_maze WHERE hour_start < ?"))
+            .bind(now_ms() - MAZE_KEEP_MS)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    /// Maze sums grouped by `key`, as BIGINT on every backend (MySQL and Postgres widen SUM).
+    fn maze_query(&self, by_decoy: bool) -> &'static str {
+        macro_rules! q {
+            ($key:literal, $order:literal, $t:literal) => {
+                concat!(
+                    "SELECT ",
+                    $key,
+                    ", CAST(SUM(burned_ms) AS ",
+                    $t,
+                    ") AS b, CAST(SUM(pages) AS ",
+                    $t,
+                    ") AS p, CAST(SUM(visitors) AS ",
+                    $t,
+                    ") AS v FROM decoy_maze WHERE hour_start >= ? GROUP BY ",
+                    $key,
+                    $order
+                )
+            };
+        }
+        match (self.kind(), by_decoy) {
+            (Kind::MySql, false) => q!("hour_start", " ORDER BY hour_start", "SIGNED"),
+            (Kind::MySql, true) => q!("decoy_id", "", "SIGNED"),
+            (Kind::Postgres | Kind::Sqlite, false) => {
+                q!("hour_start", " ORDER BY hour_start", "BIGINT")
+            }
+            (Kind::Postgres | Kind::Sqlite, true) => q!("decoy_id", "", "BIGINT"),
+        }
+    }
+
+    /// Maze time per hour since `since`, summed over every decoy.
+    pub async fn maze_hours(&self, since: i64) -> Result<Vec<MazeHour>, DbError> {
+        let rows = sqlx::query(self.sql(self.maze_query(false)))
+            .bind(since)
+            .fetch_all(self.pool())
+            .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(MazeHour {
+                    hour: r.try_get("hour_start")?,
+                    burned_ms: r.try_get("b")?,
+                    pages: r.try_get("p")?,
+                    visitors: r.try_get("v")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Maze time since `since` per decoy: (decoy id, totals).
+    pub async fn maze_by_decoy(&self, since: i64) -> Result<Vec<(String, MazeHour)>, DbError> {
+        let rows = sqlx::query(self.sql(self.maze_query(true)))
+            .bind(since)
+            .fetch_all(self.pool())
+            .await?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    r.try_get("decoy_id")?,
+                    MazeHour {
+                        hour: since,
+                        burned_ms: r.try_get("b")?,
+                        pages: r.try_get("p")?,
+                        visitors: r.try_get("v")?,
+                    },
+                ))
+            })
+            .collect()
     }
 }
