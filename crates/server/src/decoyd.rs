@@ -31,7 +31,7 @@ use rand::RngCore;
 use crate::app::AppState;
 use crate::auth::token::hash_secret;
 use crate::db::audit::AuditEntry;
-use crate::db::decoyd::{DecoyService, NewEvent};
+use crate::db::decoyd::{DecoyService, MazeHour, NewEvent};
 use crate::db::honeytokens::NewHoneytoken;
 use crate::web::decoys::{API_TOKEN, LOGIN, login_lookup};
 use crate::webhook::Event;
@@ -372,6 +372,9 @@ pub fn evaluate(f: &Facts) -> (Verdict, Vec<Finding>) {
 /// Shown when client addresses are hidden from the decoy (preflight or live).
 pub const HIDDEN_SOURCE: &str = "Clients reach the decoy through a proxy that hides their address (rootless Docker, Podman, docker-proxy or a reverse proxy), so LAN-only can't be enforced and those connections are refused. Publish the port on a LAN address (ports: \"192.168.x.y:8081:8080\") with rootful Docker, or allow the internet.";
 
+/// Shown when a LAN-only decoy sees no default route in its container.
+pub const NO_GATEWAY: &str = "The decoy sees no default route inside its container (gVisor can hide it), so it can't tell when a proxy hides client addresses. Check that the addresses under What visitors did are real LAN addresses, not one gateway address.";
+
 /// Why the decoy may not serve now, or None.
 pub fn refusal(svc: &DecoyService) -> Option<String> {
     if !svc.enabled {
@@ -454,6 +457,7 @@ async fn config(State(st): State<Arc<AppState>>, c: Caller, Json(s): Json<Status
                 runtime,
                 served: i64::try_from(s.served).unwrap_or(i64::MAX),
                 hidden: i64::try_from(s.hidden).unwrap_or(i64::MAX),
+                no_gateway: s.no_gateway && c.svc.exposure != "internet",
             },
         )
         .await;
@@ -625,7 +629,7 @@ async fn events(State(st): State<Arc<AppState>>, c: Caller, Json(b): Json<Batch>
             }
         }
         let face = match e.face.as_str() {
-            f @ ("bait" | "login" | "dashboard" | "api" | "scan") => f,
+            f @ ("bait" | "login" | "dashboard" | "api" | "maze" | "scan") => f,
             _ => "other",
         };
         let tags: Vec<String> = e.tags.iter().take(8).map(|t| clean(t, 16)).collect();
@@ -650,8 +654,48 @@ async fn events(State(st): State<Arc<AppState>>, c: Caller, Json(b): Json<Batch>
             alert(&st, &c.svc.name, &detail, &format!("{detail} from {ip}.")).await;
         }
     }
+    for (hour, m) in maze_hours(&b.maze, crate::db::now_ms()) {
+        let _ = st
+            .db
+            .add_maze_time(&c.svc.id, &MazeHour { hour, ..m })
+            .await;
+    }
     let _ = st.db.prune_decoy_events().await;
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// Maze reports summed per UTC hour, with every number capped: a decoy can
+/// claim at most an hour of time and 10 000 pages per report.
+pub fn maze_hours(burns: &[proto::Burn], now: i64) -> Vec<(i64, MazeHour)> {
+    const HOUR: i64 = 3_600_000;
+    let mut out: Vec<(i64, MazeHour)> = Vec::new();
+    for b in burns.iter().take(proto::MAX_BURNS) {
+        if b.ip.parse::<IpAddr>().is_err() {
+            continue;
+        }
+        // A clock far off (or a decoy lying about it) counts as now.
+        let at = if b.at > now + HOUR || b.at < now - 7 * 86_400_000 {
+            now
+        } else {
+            b.at
+        };
+        let hour = at - at.rem_euclid(HOUR);
+        let add = MazeHour {
+            hour,
+            burned_ms: i64::try_from(b.ms.min(HOUR as u64)).unwrap_or(0),
+            pages: i64::try_from(b.pages.min(10_000)).unwrap_or(0),
+            visitors: i64::from(b.new),
+        };
+        match out.iter_mut().find(|(h, _)| *h == hour) {
+            Some((_, m)) => {
+                m.burned_ms += add.burned_ms;
+                m.pages += add.pages;
+                m.visitors += add.visitors;
+            }
+            None => out.push((hour, add)),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -782,6 +826,40 @@ mod tests {
     }
 
     #[test]
+    fn maze_reports_are_summed_per_hour_and_capped() {
+        let now = 10 * 3_600_000 + 5;
+        let b = |at: i64, ms: u64, pages: u64, new: bool| proto::Burn {
+            at,
+            ip: "192.0.2.1".into(),
+            pages,
+            ms,
+            new,
+        };
+        let out = maze_hours(
+            &[
+                b(now, 1000, 3, true),
+                b(now - 3, 500, 1, false),
+                b(now - 3_600_000, u64::MAX, u64::MAX, true),
+                b(now + 86_400_000, 7, 1, false),
+                proto::Burn {
+                    ip: "not an ip".into(),
+                    ..b(now, 1, 1, true)
+                },
+            ],
+            now,
+        );
+        assert_eq!(out.len(), 2);
+        let this = &out[0].1;
+        assert_eq!(out[0].0, 10 * 3_600_000);
+        assert_eq!((this.burned_ms, this.pages, this.visitors), (1507, 5, 1));
+        let last = &out[1].1;
+        assert_eq!(
+            (last.burned_ms, last.pages, last.visitors),
+            (3_600_000, 10_000, 1)
+        );
+    }
+
+    #[test]
     fn refusal_follows_switch_preflight_and_override() {
         let mut s = DecoyService {
             id: "d".into(),
@@ -801,6 +879,7 @@ mod tests {
             runtime: None,
             served: 0,
             hidden: 0,
+            no_gateway: false,
             preflight_json: None,
             preflight_at: None,
             verdict: None,

@@ -1413,7 +1413,7 @@
   "2. Save this as docker-compose.decoy.yml next to it:": "2. Збережіть це поруч як docker-compose.decoy.yml:",
   "3. Run the host preflight, then start it:": "3. Запустіть попередню перевірку хоста, потім запустіть його:",
   "A kernel bug reachable from the container reaches the real host. Install gVisor for a stronger boundary.": "Помилка ядра, доступна з контейнера, досягає справжнього хоста. Встановіть gVisor для надійнішої межі.",
-  "A separate, sandboxed container that pretends to be an internal app: bait files and a fake sign-in, made fresh for each install. It holds no real data and can run nothing. Anyone who touches it is reported here; anyone who uses a credential from it gets the Ban button on Decoys.": "Окремий ізольований контейнер, що вдає внутрішній застосунок: файли-приманки й фальшивий вхід, створені заново для кожного встановлення. Він не містить справжніх даних і нічого не може запустити. Кожен, хто його торкнеться, з'явиться тут; хто скористається обліковими даними з нього, отримає кнопку Заблокувати на сторінці Приманки.",
+  "A separate, sandboxed container that pretends to be an internal app: bait files, a fake sign-in and a docs maze for crawlers, made fresh for each install. It holds no real data and can run nothing. Anyone who touches it is reported here; anyone who uses a credential from it gets the Ban button on Decoys.": "Окремий ізольований контейнер, що вдає внутрішній застосунок: файли-приманки, фальшивий вхід і лабіринт документації для краулерів, створені заново для кожного встановлення. Він не містить справжніх даних і нічого не може запустити. Кожен, хто його торкнеться, з'явиться тут; хто скористається обліковими даними з нього, отримає кнопку Заблокувати на сторінці Приманки.",
   "Add a decoy": "Додати приманку",
   "Allow the internet": "Дозволити інтернет",
   "Allowed with warnings": "Дозволено з попередженнями",
@@ -1456,5 +1456,13 @@
   "requests": "запитів",
   "sign-in at": "вхід за адресою",
   "strong": "сильний",
-  "weak": "слабкий"
+  "weak": "слабкий",
+  "Docs maze:": "Лабіринт документації:",
+  "pages today": "сторінок сьогодні",
+  "Newest page:": "Найновіша сторінка:",
+  "Time burned": "Змарнований час",
+  "14 days": "14 днів",
+  "Attacker time burned": "Час, змарнований нападниками",
+  "Time crawlers spent in the docs maze, last 14 days:": "Час, який краулери провели в лабіринті документації за останні 14 днів:",
+  "Crawling the maze is a weak signal: it is never a reason to ban on its own.": "Обхід лабіринту — слабкий сигнал: сам по собі він ніколи не є причиною для блокування."
 }

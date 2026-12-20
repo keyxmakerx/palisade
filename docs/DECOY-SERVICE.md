@@ -1,7 +1,7 @@
 # Decoy service (decoyd)
 
 A separate container that pretends to be one of your internal apps. It serves
-bait files and a fake admin sign-in, holds no real data, runs no shell and
+bait files, a fake admin sign-in and a docs maze for crawlers, holds no real data, runs no shell and
 fetches nothing. Anyone who touches it shows up on **Traps > Decoy service**.
 Anyone who uses a credential from it trips a honeytoken, which alerts and gets
 the passkey **Ban 4h** button on **Traps > Decoys**.
@@ -72,6 +72,15 @@ one and retires the old credentials.
   opens a few read-only pages, an API-keys page with more planted keys, and
   an export that hangs.
 - A small JSON API that answers planted keys.
+- A docs maze for crawlers, under a root such as `/docs/` or `/kb/` that
+  robots.txt disallows and every page's footer links. Sections, years, paged
+  listings and a few thousand items (`/docs/ops/2026/37-backup-runbook`), each
+  built from `HMAC(seed, path)` with text from a Markov chain over
+  `crates/decoy/corpus/`. The same page every visit; a wrong slug, an item
+  dated in the future or a path off that grammar is a 404. Items of the
+  current year appear as their date passes, and the front page's Latest list
+  moves weekly. Items link to 5 to 15 other items and to the sign-in or a bait
+  file, never outside the decoy.
 
 Passwords typed into the fake sign-in are never stored or sent; only 8 hex of
 a salted hash, to group repeats.
@@ -93,6 +102,10 @@ Decoy service page says so. Publish the port on a LAN address
 preflight warns when Docker is rootless or Podman. A side effect: the host
 itself reaching the decoy through its published port is refused in LAN mode.
 
+If decoyd finds no default route at all (gVisor can hide `/proc/net/route`),
+it can't spot such a proxy. It logs `decoy.no_gateway` once and the page shows
+a warning: check that **What visitors did** lists real LAN addresses.
+
 ## Limits
 
 256 connections, 4 per address, 64 held open, 120 s per connection, 8 KB of
@@ -100,11 +113,20 @@ headers, 16 KB sign-in bodies, 64 KB pages, 2 GB egress a day, 5 requests a
 second per address (then slower answers). Events are deduped per address and
 kind each minute and spooled (1000) while Palisade is away.
 
+## Time burned
+
+A visit is an address's maze pages until it pauses for 10 minutes. After 3
+pages each answer waits a long-tailed delay (mostly under a second, rarely up
+to 20 s, at most 64 held at once), like a busy small server. decoyd reports
+pages and time per visit every minute; **Attacker time burned** on the page
+charts minutes per day for 14 days, and each decoy shows its total. Maze
+traffic counts against the same rate, connection and egress limits.
+
 ## Signals
 
 | Signal | Example | Result |
 |---|---|---|
-| Weak | 10 unknown paths in 10 minutes | stored |
+| Weak | 10 unknown paths in 10 minutes, or 3 maze pages in one visit | stored |
 | Medium | fetched bait, tried a sign-in or a key | alert (`decoy.alert`) |
 | Strong | used a planted credential, here or on Palisade's own sign-in | honeytoken trip, alert, Ban button |
 
@@ -120,7 +142,7 @@ gets no jobs. **New token** replaces it at once.
 
 ## Not yet
 
-- The crawler maze (beta 1 W13), the response engine (W14).
+- The response engine (W14).
 - Egress is not firewalled by the compose file: decoyd only ever connects to
   Palisade, but a host rule allowing only the server's port is stronger.
 - The host agent does not yet watch the runsc process tree for an escape.

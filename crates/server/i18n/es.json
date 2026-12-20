@@ -1413,7 +1413,7 @@
   "2. Save this as docker-compose.decoy.yml next to it:": "2. Guarda esto como docker-compose.decoy.yml junto a él:",
   "3. Run the host preflight, then start it:": "3. Ejecuta la comprobación previa del host y luego inícialo:",
   "A kernel bug reachable from the container reaches the real host. Install gVisor for a stronger boundary.": "Un fallo del kernel alcanzable desde el contenedor llega al host real. Instala gVisor para un límite más fuerte.",
-  "A separate, sandboxed container that pretends to be an internal app: bait files and a fake sign-in, made fresh for each install. It holds no real data and can run nothing. Anyone who touches it is reported here; anyone who uses a credential from it gets the Ban button on Decoys.": "Un contenedor aparte y aislado que se hace pasar por una aplicación interna: archivos cebo y un inicio de sesión falso, generados de nuevo en cada instalación. No guarda datos reales y no puede ejecutar nada. Quien lo toque aparece aquí; quien use una credencial suya recibe el botón Bloquear en Señuelos.",
+  "A separate, sandboxed container that pretends to be an internal app: bait files, a fake sign-in and a docs maze for crawlers, made fresh for each install. It holds no real data and can run nothing. Anyone who touches it is reported here; anyone who uses a credential from it gets the Ban button on Decoys.": "Un contenedor aparte y aislado que se hace pasar por una aplicación interna: archivos cebo, un inicio de sesión falso y un laberinto de documentación para rastreadores, generados de nuevo en cada instalación. No guarda datos reales y no puede ejecutar nada. Quien lo toque aparece aquí; quien use una credencial suya recibe el botón Bloquear en Señuelos.",
   "Add a decoy": "Añadir un señuelo",
   "Allow the internet": "Permitir internet",
   "Allowed with warnings": "Permitido con avisos",
@@ -1456,5 +1456,13 @@
   "requests": "solicitudes",
   "sign-in at": "inicio de sesión en",
   "strong": "fuerte",
-  "weak": "débil"
+  "weak": "débil",
+  "Docs maze:": "Laberinto de documentación:",
+  "pages today": "páginas hoy",
+  "Newest page:": "Página más reciente:",
+  "Time burned": "Tiempo consumido",
+  "14 days": "14 días",
+  "Attacker time burned": "Tiempo consumido por atacantes",
+  "Time crawlers spent in the docs maze, last 14 days:": "Tiempo que los rastreadores pasaron en el laberinto de documentación en los últimos 14 días:",
+  "Crawling the maze is a weak signal: it is never a reason to ban on its own.": "Rastrear el laberinto es una señal débil: por sí sola nunca es motivo para bloquear."
 }

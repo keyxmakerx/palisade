@@ -232,6 +232,8 @@ pub struct Persona {
     /// The signed-in area, without a trailing slash.
     pub home: String,
     pub api: &'static str,
+    /// The crawler maze's docs root, without a trailing slash.
+    pub maze_root: &'static str,
     pub frame_header: bool,
     pub bait: Vec<Bait>,
     pub creds: Vec<Cred>,
@@ -370,6 +372,7 @@ impl Persona {
         .to_owned();
         let api = *r.pick(&["/api/v1", "/api/v2", "/api", "/rest/api/1"]);
         let frame_header = seed.rng("headers").chance(60);
+        let maze_root = crate::maze::root_for(product, &mut seed.rng("maze:root"));
 
         let mut r = seed.rng("bait");
         let backup_dir = *r.pick(&["/backup", "/backups", "/db", "/dump", "/export"]);
@@ -467,6 +470,7 @@ impl Persona {
             login_path,
             home,
             api,
+            maze_root,
             frame_header,
             bait,
             creds,
@@ -515,7 +519,11 @@ impl Persona {
 
     /// Paths to list as "Disallow" in robots.txt: the hints that lead to bait.
     pub fn robots_hints(&self) -> Vec<String> {
-        let mut v = vec![format!("{}/", self.home), format!("{}/", self.api)];
+        let mut v = vec![
+            format!("{}/", self.home),
+            format!("{}/", self.api),
+            format!("{}/", self.maze_root),
+        ];
         for b in &self.bait {
             if let Some((dir, _)) = b.path.rsplit_once('/')
                 && !dir.is_empty()

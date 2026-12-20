@@ -1,6 +1,7 @@
 //! The decoy service: listener, faces, link to Palisade, probes.
 
 pub mod budget;
+pub mod burn;
 pub mod events;
 pub mod faces;
 pub mod link;
@@ -10,9 +11,10 @@ pub mod server;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, RwLock};
 
+use crate::maze::Maze;
 use crate::persona::{CredKind, Persona, Seed};
 
 /// One JSON line on stderr. Never given a secret, a seed or a visitor's password.
@@ -41,6 +43,7 @@ pub fn today() -> i64 {
 /// The persona in force, with lookups built once.
 pub struct Live {
     pub persona: Persona,
+    pub maze: Maze,
     pub seed: Seed,
     pub internet: bool,
     /// Lowercased user name to (password, bait id).
@@ -72,6 +75,7 @@ impl Live {
             }
         }
         Self {
+            maze: Maze::new(&persona, &seed),
             persona,
             seed,
             internet,
@@ -105,6 +109,10 @@ pub struct Shared {
     pub gateways: Vec<std::net::IpAddr>,
     /// Connections refused because the source address was hidden.
     pub hidden: AtomicU64,
+    /// Time spent in the maze, per address.
+    pub trail: burn::Trail,
+    /// The "no default route in LAN mode" warning was logged.
+    pub warned_no_gateway: AtomicBool,
 }
 
 impl Default for Shared {
@@ -116,6 +124,8 @@ impl Default for Shared {
             served: AtomicU64::new(0),
             gateways: Vec::new(),
             hidden: AtomicU64::new(0),
+            trail: burn::Trail::default(),
+            warned_no_gateway: AtomicBool::new(false),
         }
     }
 }
@@ -123,6 +133,24 @@ impl Default for Shared {
 impl Shared {
     pub fn live(&self) -> Option<Arc<Live>> {
         self.live.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// LAN-only with no default route seen: a proxy that hides client addresses
+    /// can't be detected. Logged once; the Decoy service page shows it too.
+    pub fn check_gateway(&self, internet: bool) -> bool {
+        let blind = !internet && self.gateways.is_empty();
+        if blind
+            && !self
+                .warned_no_gateway
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            log(
+                "warn",
+                "decoy.no_gateway",
+                "no default route found in /proc/net/route or /proc/net/ipv6_route (gVisor can hide it), so LAN-only can't spot a proxy that hides client addresses; check that the Decoy service page shows real client addresses",
+            );
+        }
+        blind
     }
 }
 

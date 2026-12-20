@@ -1413,7 +1413,7 @@
   "2. Save this as docker-compose.decoy.yml next to it:": "2. Save this as docker-compose.decoy.yml next to it:",
   "3. Run the host preflight, then start it:": "3. Run the host preflight, then start it:",
   "A kernel bug reachable from the container reaches the real host. Install gVisor for a stronger boundary.": "A kernel bug reachable from the container reaches the real host. Install gVisor for a stronger boundary.",
-  "A separate, sandboxed container that pretends to be an internal app: bait files and a fake sign-in, made fresh for each install. It holds no real data and can run nothing. Anyone who touches it is reported here; anyone who uses a credential from it gets the Ban button on Decoys.": "A separate, sandboxed container that pretends to be an internal app: bait files and a fake sign-in, made fresh for each install. It holds no real data and can run nothing. Anyone who touches it is reported here; anyone who uses a credential from it gets the Ban button on Decoys.",
+  "A separate, sandboxed container that pretends to be an internal app: bait files, a fake sign-in and a docs maze for crawlers, made fresh for each install. It holds no real data and can run nothing. Anyone who touches it is reported here; anyone who uses a credential from it gets the Ban button on Decoys.": "A separate, sandboxed container that pretends to be an internal app: bait files, a fake sign-in and a docs maze for crawlers, made fresh for each install. It holds no real data and can run nothing. Anyone who touches it is reported here; anyone who uses a credential from it gets the Ban button on Decoys.",
   "Add a decoy": "Add a decoy",
   "Allow the internet": "Allow the internet",
   "Allowed with warnings": "Allowed with warnings",
@@ -1456,5 +1456,13 @@
   "requests": "requests",
   "sign-in at": "sign-in at",
   "strong": "strong",
-  "weak": "weak"
+  "weak": "weak",
+  "Docs maze:": "Docs maze:",
+  "pages today": "pages today",
+  "Newest page:": "Newest page:",
+  "Time burned": "Time burned",
+  "14 days": "14 days",
+  "Attacker time burned": "Attacker time burned",
+  "Time crawlers spent in the docs maze, last 14 days:": "Time crawlers spent in the docs maze, last 14 days:",
+  "Crawling the maze is a weak signal: it is never a reason to ban on its own.": "Crawling the maze is a weak signal: it is never a reason to ban on its own."
 }

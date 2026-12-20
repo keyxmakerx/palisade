@@ -1,0 +1,15 @@
+Every push to the main branch starts a build on one of the shared agents.
+A build that fails twice in a row pauses the pipeline until someone looks at it.
+Releases are cut on Tuesdays and rolled out to production on Wednesday morning.
+The deploy job pulls images from the internal registry on @host.
+Secrets are injected at deploy time and never written into the repository.
+The staging environment mirrors production but runs on smaller machines.
+Flaky tests are tagged and tracked on the testing page until they are fixed.
+Rollbacks use the previous image tag and take about five minutes.
+The on-call engineer gets paged when error rates double over ten minutes.
+Database migrations run before the new version starts, and they must be reversible.
+Each incident gets a short write-up within two working days.
+Build agents are rebuilt from the base image every Sunday night.
+The release checklist lives in this space, and each item needs a name next to it.
+Long builds are usually caused by the dependency cache being cleared.
+Monitoring dashboards are linked from each service page.

@@ -1413,7 +1413,7 @@
   "2. Save this as docker-compose.decoy.yml next to it:": "2. Salvați acest conținut ca docker-compose.decoy.yml lângă el:",
   "3. Run the host preflight, then start it:": "3. Rulați verificarea prealabilă a gazdei, apoi porniți-l:",
   "A kernel bug reachable from the container reaches the real host. Install gVisor for a stronger boundary.": "O eroare de kernel accesibilă din container ajunge la gazda reală. Instalați gVisor pentru o barieră mai puternică.",
-  "A separate, sandboxed container that pretends to be an internal app: bait files and a fake sign-in, made fresh for each install. It holds no real data and can run nothing. Anyone who touches it is reported here; anyone who uses a credential from it gets the Ban button on Decoys.": "Un container separat, izolat, care se dă drept o aplicație internă: fișiere momeală și o autentificare falsă, generate din nou la fiecare instalare. Nu conține date reale și nu poate rula nimic. Oricine îl atinge apare aici; cine folosește o credențială din el primește butonul Blochează în Momeli.",
+  "A separate, sandboxed container that pretends to be an internal app: bait files, a fake sign-in and a docs maze for crawlers, made fresh for each install. It holds no real data and can run nothing. Anyone who touches it is reported here; anyone who uses a credential from it gets the Ban button on Decoys.": "Un container separat, izolat, care se dă drept o aplicație internă: fișiere momeală, o autentificare falsă și un labirint de documentație pentru crawlere, generate din nou la fiecare instalare. Nu conține date reale și nu poate rula nimic. Oricine îl atinge apare aici; cine folosește o credențială din el primește butonul Blochează în Momeli.",
   "Add a decoy": "Adăugați o momeală",
   "Allow the internet": "Permiteți internetul",
   "Allowed with warnings": "Permis cu avertismente",
@@ -1456,5 +1456,13 @@
   "requests": "cereri",
   "sign-in at": "autentificare la",
   "strong": "puternic",
-  "weak": "slab"
+  "weak": "slab",
+  "Docs maze:": "Labirint de documentație:",
+  "pages today": "pagini azi",
+  "Newest page:": "Cea mai nouă pagină:",
+  "Time burned": "Timp irosit",
+  "14 days": "14 zile",
+  "Attacker time burned": "Timp irosit de atacatori",
+  "Time crawlers spent in the docs maze, last 14 days:": "Timpul petrecut de crawlere în labirintul de documentație în ultimele 14 zile:",
+  "Crawling the maze is a weak signal: it is never a reason to ban on its own.": "Parcurgerea labirintului este un semnal slab: singur nu este niciodată un motiv de blocare."
 }

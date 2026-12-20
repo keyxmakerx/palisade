@@ -31,6 +31,8 @@ pub struct Status {
     pub dropped: u64,
     /// LAN-only connections refused since start because a proxy hid the source.
     pub hidden: u64,
+    /// No default route inside the container, so a hidden source can't be told apart.
+    pub no_gateway: bool,
 }
 
 /// What the decoy should do now.
@@ -75,7 +77,7 @@ impl Signal {
 pub struct Event {
     pub at: i64,
     pub ip: String,
-    /// "bait", "login", "dashboard", "api" or "scan".
+    /// "bait", "login", "dashboard", "api", "maze" or "scan".
     pub face: String,
     pub signal: Signal,
     #[serde(default)]
@@ -105,12 +107,33 @@ pub struct Event {
     pub tags: Vec<String>,
 }
 
+/// Most maze reports in one post.
+pub const MAX_BURNS: usize = 200;
+
+/// Time one address spent in the crawler maze since the last report.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Burn {
+    /// When it was counted, ms since 1970.
+    pub at: i64,
+    pub ip: String,
+    /// Maze pages served in this stretch.
+    pub pages: u64,
+    /// Wall time from its first maze page to the end of its last one, in this stretch.
+    pub ms: u64,
+    /// The first report of a visit: counts a visitor.
+    pub new: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Batch {
     pub events: Vec<Event>,
     /// Events the decoy dropped since its last post (spool full or deduped flood).
     #[serde(default)]
     pub dropped: u64,
+    /// Crawler maze time, for the "time burned" chart. Older servers ignore it.
+    #[serde(default)]
+    pub maze: Vec<Burn>,
 }
 
 /// The host facts `decoy-preflight.sh` collects. Every field may be missing.
