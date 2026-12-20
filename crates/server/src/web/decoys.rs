@@ -64,6 +64,8 @@ struct Entry {
     agent_id: Option<i64>,
     kind: String,
     label: String,
+    /// The decoy service that planted it, if any.
+    decoy_id: Option<String>,
 }
 
 /// One use, as seen in the auth path.
@@ -207,6 +209,7 @@ pub async fn load(st: &AppState) {
                     agent_id: t.agent_id,
                     kind: t.kind,
                     label: t.label,
+                    decoy_id: t.decoy_id,
                 },
             )
         })
@@ -272,6 +275,16 @@ async fn record(st: &AppState, h: Hit) {
     };
     let host = host_name(st, h.entry.agent_id).await;
     let what = kind_label(&h.entry.kind);
+    if !trip.is_empty() {
+        st.response.submit(crate::response::Trip {
+            source: crate::response::Source::Honeytoken,
+            source_id: trip.clone(),
+            decoy_id: h.entry.decoy_id.clone(),
+            label: clean_label(&format!("{}: {}", host, h.entry.label)),
+            ip: h.ip,
+            tier: crate::response::honeytoken_tier(&h.entry.kind),
+        });
+    }
     tracing::error!(
         event = "honeytoken.tripped",
         host = %host,
@@ -571,6 +584,25 @@ pub async fn confirm_ban(
             .map_err(|e| format!("Palisade's ban set refused: {}", e.message))?;
     }
     let _ = st.db.trip_banned(trip, &me.username, via).await;
+    let ip_s = ip.to_string();
+    let _ = st
+        .db
+        .add_decision(crate::db::response::NewDecision {
+            source: "manual",
+            source_id: Some(trip),
+            label: Some(&reason),
+            ip: &ip_s,
+            tier: 1,
+            planned: "button",
+            action: "button",
+            mode: "manual",
+            outcome: "applied",
+            secs: i64::from(BAN_SECS),
+            via: Some(via),
+            decided_by: Some(&me.username),
+            ..Default::default()
+        })
+        .await;
     tracing::warn!(event = "honeytoken.ban", user = %me.username, ip = %ip, via, "address that used a honeytoken banned for 4h with a passkey");
     audit(
         st,
@@ -924,6 +956,7 @@ mod tests {
             agent_id: None,
             kind: URL.into(),
             label: "x".into(),
+            decoy_id: None,
         };
         r.live
             .write()

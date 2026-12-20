@@ -40,6 +40,7 @@ pub mod metrics;
 pub mod mirror;
 pub mod outage;
 pub mod quarantine;
+pub mod response;
 pub mod safefs;
 pub mod scan;
 pub mod schedule;

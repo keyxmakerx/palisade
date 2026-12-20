@@ -26,6 +26,7 @@ pub mod oidc;
 pub mod passkeys;
 pub mod protect;
 pub mod quarantine;
+pub mod response;
 pub mod scan;
 pub mod schedules;
 pub mod search;
@@ -95,6 +96,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(decoys::routes())
         .merge(baitkits::routes())
         .merge(decoyd::routes())
+        .merge(response::routes())
         .merge(coverage::routes())
         .merge(integrity::routes())
         .merge(timeline::routes())

@@ -633,7 +633,7 @@ async fn events(State(st): State<Arc<AppState>>, c: Caller, Json(b): Json<Batch>
             _ => "other",
         };
         let tags: Vec<String> = e.tags.iter().take(8).map(|t| clean(t, 16)).collect();
-        let _ = st
+        let ev = st
             .db
             .add_decoy_event(NewEvent {
                 decoy_id: &c.svc.id,
@@ -647,6 +647,18 @@ async fn events(State(st): State<Arc<AppState>>, c: Caller, Json(b): Json<Batch>
                 tags: &clean(&tags.join(","), 128),
             })
             .await;
+        if strength == Signal::Medium
+            && let Ok(ev) = &ev
+        {
+            st.response.submit(crate::response::Trip {
+                source: crate::response::Source::Decoy,
+                source_id: ev.clone(),
+                decoy_id: Some(c.svc.id.clone()),
+                label: clean(&format!("{}: {detail}", c.svc.name), 200),
+                ip,
+                tier: crate::response::decoy_tier(strength.as_str(), face),
+            });
+        }
         if strength == Signal::Medium
             && st.decoyd.first(&c.svc.id, ip)
             && st.decoyd.alerts.allow("all")
