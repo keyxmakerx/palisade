@@ -613,7 +613,8 @@ fn severity(e: &Event) -> u8 {
     match (e.event, e.verdict.as_str()) {
         ("canary.tripped" | "honeytoken.tripped" | "incident.correlated", _) => 5,
         ("falco.alert", _) if matches!(e.kind.as_str(), "CRITICAL" | "ALERT" | "EMERGENCY") => 5,
-        ("falco.alert" | "crowdsec.lapi_down" | "decoy.alert", _) => 4,
+        ("falco.alert" | "crowdsec.lapi_down" | "decoy.alert" | "response.blocked", _) => 4,
+        ("response.breaker", _) => 5,
         ("crowdsec.lapi_up", _) => 2,
         (h, _) if h.starts_with("health.") => {
             if crate::health::is_problem(h) {
@@ -654,6 +655,8 @@ fn title(e: &Event) -> String {
         ("canary.tripped", _) => format!("Canary file touched on {}", e.endpoint),
         ("honeytoken.tripped", _) => format!("Honeytoken from {} used", e.endpoint),
         ("decoy.alert", _) => format!("Decoy {}: {}", e.endpoint, e.target),
+        ("response.blocked", _) => format!("Blocked {} automatically", e.target),
+        ("response.breaker", _) => "Response engine paused itself".to_owned(),
         ("eicar.control_failed", _) => format!("EICAR check failed on {}", e.endpoint),
         ("falco.alert", _) => format!("Falco: {} on {}", e.target, e.endpoint),
         ("incident.correlated", _) => format!("Incident on {}", e.endpoint),
@@ -718,6 +721,16 @@ fn discord_text(e: &Event) -> String {
         ("decoy.alert", _) => format!(
             "**Decoy touched**: `{}`. {}",
             clean(&e.endpoint),
+            clean(e.error.as_deref().unwrap_or_default())
+        ),
+        ("response.blocked", _) => format!(
+            "**Blocked automatically**: `{}` on `{}`. {}",
+            clean(&e.target),
+            clean(&e.endpoint),
+            clean(e.error.as_deref().unwrap_or_default())
+        ),
+        ("response.breaker", _) => format!(
+            "**Response engine paused**: {} New trips get the Ban button only.",
             clean(e.error.as_deref().unwrap_or_default())
         ),
         ("eicar.control_failed", _) => format!(
@@ -806,7 +819,12 @@ fn discord_text(e: &Event) -> String {
         Some(m)
             if !matches!(
                 e.event,
-                "canary.tripped" | "honeytoken.tripped" | "decoy.alert" | "crowdsec.lapi_down"
+                "canary.tripped"
+                    | "honeytoken.tripped"
+                    | "decoy.alert"
+                    | "crowdsec.lapi_down"
+                    | "response.blocked"
+                    | "response.breaker"
             ) && !e.event.starts_with("health.") =>
         {
             lines.push(format!("Reason: {}", clean(m)))
@@ -844,6 +862,8 @@ pub fn category(event: &str) -> Category {
         "canary.tripped"
         | "honeytoken.tripped"
         | "decoy.alert"
+        | "response.blocked"
+        | "response.breaker"
         | "falco.alert"
         | "incident.correlated"
         | "integrity.findings" => Category::Intrusion,
