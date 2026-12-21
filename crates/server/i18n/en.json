@@ -1532,5 +1532,6 @@
   "14 days": "14 days",
   "Attacker time burned": "Attacker time burned",
   "Time crawlers spent in the docs maze, last 14 days:": "Time crawlers spent in the docs maze, last 14 days:",
-  "Crawling the maze is a weak signal: it is never a reason to ban on its own.": "Crawling the maze is a weak signal: it is never a reason to ban on its own."
+  "Crawling the maze is a weak signal: it is never a reason to ban on its own.": "Crawling the maze is a weak signal: it is never a reason to ban on its own.",
+  "This host's firewall units are from an older release: bans and undos can fail when many come at once. Run host-setup on it again.": "This host's firewall units are from an older release: bans and undos can fail when many come at once. Run host-setup on it again."
 }

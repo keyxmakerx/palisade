@@ -51,6 +51,8 @@ const REPEAT: Duration = Duration::from_secs(600);
 pub const BUTTON_SECS: i64 = 4 * 3600;
 /// Trips waiting for the worker; more are dropped (a flood is capped anyway).
 const QUEUE: usize = 512;
+/// Undoing the last hour stops starting new lifts after this long.
+const PANIC_MAX: Duration = Duration::from_secs(600);
 /// Marker in CrowdSec scenarios, so undo removes only Palisade's own decisions.
 pub const CROWDSEC_BY: &str = "response engine";
 
@@ -201,9 +203,19 @@ impl Config {
     }
 }
 
+/// The stored policy; off when it can't be read, so nothing is shown as blocking.
 pub async fn config(st: &AppState) -> Config {
+    try_config(st).await.unwrap_or_else(|_| Config {
+        mode: Mode::Off,
+        ..Config::fresh(now_ms())
+    })
+}
+
+/// As [`config`], telling a database that did not answer apart, so a change is never
+/// saved over a policy that could not be read.
+pub async fn try_config(st: &AppState) -> Result<Config, String> {
     let now = now_ms();
-    match st.db.response_state("config").await {
+    Ok(match st.db.response_state("config").await {
         Ok(Some(raw)) => match serde_json::from_str::<Config>(&raw) {
             Ok(c) => c.sane(),
             Err(e) => {
@@ -217,11 +229,8 @@ pub async fn config(st: &AppState) -> Config {
             let _ = save(st, &c, None).await;
             c
         }
-        Err(_) => Config {
-            mode: Mode::Off,
-            ..Config::fresh(now)
-        },
-    }
+        Err(_) => return Err("Service unavailable.".into()),
+    })
 }
 
 pub async fn save(st: &AppState, c: &Config, by: Option<&str>) -> Result<(), String> {
@@ -233,21 +242,21 @@ pub async fn save(st: &AppState, c: &Config, by: Option<&str>) -> Result<(), Str
 }
 
 /// Until when the breaker holds the engine at the button (0 when it doesn't).
-pub async fn breaker_until(st: &AppState) -> i64 {
-    st.db
-        .response_state("breaker")
-        .await
-        .ok()
-        .flatten()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
+pub async fn breaker_until(st: &AppState) -> Result<i64, String> {
+    match st.db.response_state("breaker").await {
+        Ok(None) => Ok(0),
+        Ok(Some(v)) => v
+            .parse()
+            .map_err(|_| "The stored breaker state is damaged.".into()),
+        Err(_) => Err("Service unavailable.".into()),
+    }
 }
 
-pub async fn set_breaker(st: &AppState, until: i64, by: Option<&str>) {
-    let _ = st
-        .db
+pub async fn set_breaker(st: &AppState, until: i64, by: Option<&str>) -> Result<(), String> {
+    st.db
         .set_response_state("breaker", &until.to_string(), by)
-        .await;
+        .await
+        .map_err(|_| "Service unavailable.".to_owned())
 }
 
 // ---- trips ----
@@ -501,7 +510,8 @@ fn read(path: &str) -> String {
     s
 }
 
-pub async fn shield(st: &AppState, private_ok: bool) -> Shield {
+/// Gather the [`Shield`]; an error names what could not be read, and then nothing may be blocked.
+pub async fn shield(st: &AppState, private_ok: bool) -> Result<Shield, &'static str> {
     let mut sh = Shield {
         private_ok,
         ..Default::default()
@@ -536,13 +546,14 @@ pub async fn shield(st: &AppState, private_ok: bool) -> Shield {
             }
         }
     }
-    for a in st.db.list_agents().await.unwrap_or_default() {
+    for a in st.db.list_agents().await.map_err(|_| "the agents")? {
         if let Some(ip) = a.last_ip.and_then(|s| s.parse().ok()) {
             sh.addrs
                 .push((ip, "where one of your agents connects from"));
         }
     }
-    for d in st.db.list_decoy_services().await.unwrap_or_default() {
+    let decoys = st.db.list_decoy_services().await;
+    for d in decoys.map_err(|_| "the decoy services")? {
         if let Some(ip) = d.last_ip.and_then(|s| s.parse().ok()) {
             sh.addrs
                 .push((ip, "where one of your decoy services connects from"));
@@ -552,7 +563,7 @@ pub async fn shield(st: &AppState, private_ok: bool) -> Shield {
         .db
         .admin_ips_since(now_ms() - DAY_MS)
         .await
-        .unwrap_or_default()
+        .map_err(|_| "the admins' addresses")?
     {
         if let Ok(ip) = s.parse() {
             sh.addrs.push((
@@ -565,16 +576,16 @@ pub async fn shield(st: &AppState, private_ok: bool) -> Shield {
         sh.ranges.push((*c, "TRUSTED_PROXIES".into()));
     }
     let now = now_ms();
-    for p in st.db.list_protected().await.unwrap_or_default() {
+    let list = st.db.list_protected().await;
+    for p in list.map_err(|_| "the protected list")? {
         if p.expires_at.is_some_and(|e| e <= now) {
             continue;
         }
-        if let Ok(c) = Cidr::parse(&p.cidr) {
-            sh.ranges
-                .push((c, format!("your protected list ({})", p.note)));
-        }
+        let c = Cidr::parse(&p.cidr).map_err(|_| "the protected list")?;
+        sh.ranges
+            .push((c, format!("your protected list ({})", p.note)));
     }
-    sh
+    Ok(sh)
 }
 
 /// Clean an operator's protected entry: one address or a range, stored canonically.
@@ -668,10 +679,27 @@ pub fn fleet_ready(st: &AppState) -> Result<(), &'static str> {
 
 // ---- the pipeline ----
 
+/// A guard could not be read: block nothing, leave the Ban button and say why.
+async fn unguarded(st: &AppState, mut d: NewDecision<'_>, what: &str) -> Option<String> {
+    tracing::error!(event = "response.guard_unreadable", ip = %d.ip, guard = %what, "a guard could not be read; nothing was blocked");
+    let why = format!("Not checked: {what} could not be read, so nothing was blocked.");
+    d.action = Act::Button.as_str();
+    d.outcome = "refused";
+    d.reason = Some(&why);
+    st.db.add_decision(d).await.ok()
+}
+
 /// Decide one trip; returns the stored decision's id, if one was stored.
 pub async fn process(st: &Arc<AppState>, t: Trip) -> Option<String> {
-    let cfg = config(st).await;
-    if cfg.mode == Mode::Off || t.tier >= 3 {
+    if t.tier >= 3 {
+        return None;
+    }
+    let policy = try_config(st).await;
+    let cfg = match &policy {
+        Ok(c) => c.clone(),
+        Err(_) => Config::fresh(now_ms()),
+    };
+    if cfg.mode == Mode::Off {
         return None;
     }
     let ip = t.ip.to_canonical();
@@ -695,16 +723,23 @@ pub async fn process(st: &Arc<AppState>, t: Trip) -> Option<String> {
         outcome: planned.as_str(),
         ..Default::default()
     };
+    if policy.is_err() {
+        return unguarded(st, d, "the policy").await;
+    }
     if !planned.blocks() {
         return st.db.add_decision(d).await.ok();
     }
+    let Ok(earlier) = st.db.decisions_for_ip(&ip_s, now - LADDER_WINDOW_MS).await else {
+        return unguarded(st, d, "this address's earlier blocks").await;
+    };
     // Already blocked (or would be): nothing new to do.
-    if let Ok(list) = st.db.decisions_for_ip(&ip_s, now - LADDER_WINDOW_MS).await
-        && list.iter().any(|x| counts(x, cfg.mode) && x.active(now))
-    {
+    if earlier.iter().any(|x| counts(x, cfg.mode) && x.active(now)) {
         return None;
     }
-    let sh = shield(st, cfg.private_ok).await;
+    let sh = match shield(st, cfg.private_ok).await {
+        Ok(sh) => sh,
+        Err(what) => return unguarded(st, d, what).await,
+    };
     if let Some(why) = sh.reason(ip) {
         d.action = Act::Button.as_str();
         d.outcome = "refused";
@@ -722,7 +757,9 @@ pub async fn process(st: &Arc<AppState>, t: Trip) -> Option<String> {
     }
     d.action = act.as_str();
     if cfg.mode == Mode::Live {
-        let until = breaker_until(st).await;
+        let Ok(until) = breaker_until(st).await else {
+            return unguarded(st, d, "the breaker").await;
+        };
         if until > now {
             d.action = Act::Button.as_str();
             d.outcome = "capped";
@@ -734,11 +771,10 @@ pub async fn process(st: &Arc<AppState>, t: Trip) -> Option<String> {
             return st.db.add_decision(d).await.ok();
         }
     }
-    let recent: Vec<Decision> = st
-        .db
-        .decisions_since(now - LADDER[2] * 1000)
-        .await
-        .unwrap_or_default()
+    let Ok(recent) = st.db.blocks_since(now - LADDER[2] * 1000).await else {
+        return unguarded(st, d, "the recent blocks").await;
+    };
+    let recent: Vec<Decision> = recent
         .into_iter()
         .filter(|x| counts(x, cfg.mode) && x.mode != "manual")
         .collect();
@@ -757,11 +793,7 @@ pub async fn process(st: &Arc<AppState>, t: Trip) -> Option<String> {
         }
         return id;
     }
-    let prior = st
-        .db
-        .decisions_for_ip(&ip_s, now - LADDER_WINDOW_MS)
-        .await
-        .unwrap_or_default()
+    let prior = earlier
         .iter()
         // An undone block was likely a mistake, so it does not lengthen the next one.
         .filter(|x| {
@@ -785,18 +817,27 @@ pub async fn process(st: &Arc<AppState>, t: Trip) -> Option<String> {
         }
         return st.db.add_decision(d).await.ok();
     }
-    let (outcome, why) = apply(st, ip, secs, act, &t.label).await;
+    let (done, why) = apply(st, ip, secs, act, &t.label).await;
+    let outcome = if done.is_some() { "applied" } else { "failed" };
     let why = match (why.is_empty(), note.is_empty()) {
         (true, _) => note,
         (false, true) => why,
         (false, false) => format!("{note} {why}"),
     };
     d.outcome = outcome;
+    // Only what took hold, so undo lifts exactly that.
+    d.via = done;
     d.decided_by = Some("engine");
     if !why.is_empty() {
         d.reason = Some(&why);
     }
     let id = st.db.add_decision(d).await.ok();
+    if let (None, Some(via)) = (&id, done) {
+        // Without its row the block would escape the caps and could not be undone.
+        let left = lift(st, ip, via).await.err().unwrap_or_default();
+        tracing::error!(event = "response.not_recorded", ip = %ip, problems = %left, "an automatic block could not be recorded, so it was lifted again");
+        return None;
+    }
     if outcome == "applied" {
         announce(st, &t, ip, secs, act).await;
     } else {
@@ -805,14 +846,14 @@ pub async fn process(st: &Arc<AppState>, t: Trip) -> Option<String> {
     id
 }
 
-/// Block `ip` for `secs`. Returns the outcome and what went wrong, if anything.
+/// Block `ip` for `secs`. Returns where the block took hold and what went wrong, if anything.
 async fn apply(
     st: &AppState,
     ip: IpAddr,
     secs: i64,
     act: Act,
     label: &str,
-) -> (&'static str, String) {
+) -> (Option<&'static str>, String) {
     let s = u32::try_from(secs).unwrap_or(BUTTON_SECS as u32);
     let mut errs = Vec::new();
     let local = crate::firewall::ban(crate::firewall::dir(), ip, s).await;
@@ -836,12 +877,13 @@ async fn apply(
             Err(m) => errs.push(m),
         }
     }
-    let outcome = if local.is_ok() || fleet_ok {
-        "applied"
-    } else {
-        "failed"
+    let via = match (local.is_ok(), fleet_ok) {
+        (true, true) => Some("nft+crowdsec"),
+        (true, false) => Some("nft"),
+        (false, true) => Some("crowdsec"),
+        (false, false) => None,
     };
-    (outcome, errs.join(" "))
+    (via, errs.join(" "))
 }
 
 async fn announce(st: &AppState, t: &Trip, ip: IpAddr, secs: i64, act: Act) {
@@ -879,7 +921,9 @@ async fn announce(st: &AppState, t: &Trip, ip: IpAddr, secs: i64, act: Act) {
 
 async fn trip_breaker(st: &AppState, cap: &str) {
     let until = now_ms() + BREAKER_MS;
-    set_breaker(st, until, None).await;
+    if let Err(e) = set_breaker(st, until, None).await {
+        tracing::error!(event = "response.breaker_not_saved", error = %e, "the breaker could not be stored; the caps still hold");
+    }
     tracing::error!(event = "response.breaker", cap = %cap, "response engine hit a cap and paused automatic blocks for an hour");
     st.db
         .audit(AuditEntry {
@@ -932,6 +976,8 @@ pub fn human(secs: i64) -> String {
 // ---- undo ----
 
 /// Lift one block early. Lifting is the safe direction, so it needs no passkey.
+/// The decision stays in force until every place it blocks was lifted, so a failed
+/// undo can be tried again.
 pub async fn undo(st: &AppState, d: &Decision, by: &str) -> Result<String, String> {
     let now = now_ms();
     if !d.active(now) {
@@ -940,74 +986,75 @@ pub async fn undo(st: &AppState, d: &Decision, by: &str) -> Result<String, Strin
     let ip: IpAddr =
         d.ip.parse()
             .map_err(|_| "That decision has no address.".to_owned())?;
-    let via = d.via.as_deref().unwrap_or_default();
-    let mut notes = Vec::new();
-    if d.outcome == "applied" {
-        if via.contains("nft") {
-            // The ban unit replaces the element, so a one-minute ban lifts it.
-            if let Err(e) = crate::firewall::ban(crate::firewall::dir(), ip, 60).await {
-                notes.push(format!(
-                    "This server's set: {} (it still lapses on its own).",
-                    e.message
-                ));
-            }
-        }
-        if via.contains("crowdsec") {
-            notes.extend(lift_crowdsec(st, ip).await);
+    if d.outcome == "applied"
+        && let Err(why) = lift(st, ip, d.via.as_deref().unwrap_or_default()).await
+    {
+        tracing::error!(event = "response.undo_failed", ip = %ip, reason = %why, "a block could not be lifted and stays in force");
+        return Err(format!(
+            "The block on {ip} is still in force; try again. {why}"
+        ));
+    }
+    match st.db.undo_decision(&d.id, by).await {
+        Ok(true) => {}
+        Ok(false) => return Err("That block was already undone.".into()),
+        Err(_) => {
+            return Err(format!(
+                "The block on {ip} was lifted, but that could not be saved; try again."
+            ));
         }
     }
-    if !st.db.undo_decision(&d.id, by).await.unwrap_or(false) {
-        return Err("That block was already undone.".into());
-    }
-    let msg = if d.outcome == "simulated" {
+    Ok(if d.outcome == "simulated" {
         format!("Marked the would-be block on {ip} as undone.")
-    } else if notes.is_empty() {
-        format!("Lifted the block on {ip}; it is gone within a minute.")
     } else {
-        format!(
-            "Lifted the block on {ip}, with problems: {}",
-            notes.join(" ")
-        )
-    };
-    Ok(msg)
+        format!("Lifted the block on {ip}; it is gone within a minute.")
+    })
 }
 
-/// Remove the engine's and Palisade's own CrowdSec decisions on `ip`.
-async fn lift_crowdsec(st: &AppState, ip: IpAddr) -> Vec<String> {
-    if st.crowdsec.configured() {
-        let _ = st.crowdsec.refresh(false).await;
-    }
-    let want = ip.to_string();
-    let mut notes = Vec::new();
-    for c in st.crowdsec.active() {
-        if c.value == want
-            && c.scenario.contains("from Palisade user")
-            && let Err(e) = st.crowdsec.unban(c.id).await
-        {
-            notes.push(format!("CrowdSec: {e}."));
+/// Lift a block everywhere `via` names. Lifting what is already gone succeeds.
+async fn lift(st: &AppState, ip: IpAddr, via: &str) -> Result<(), String> {
+    let mut errs = Vec::new();
+    if via.contains("nft") {
+        // The ban unit replaces the element, so a one-minute ban lifts it.
+        if let Err(e) = crate::firewall::ban(crate::firewall::dir(), ip, 60).await {
+            errs.push(format!("This server's ban set: {}.", e.message));
         }
     }
-    notes
+    if via.contains("crowdsec")
+        && let Err(e) = st.crowdsec.unban_own(ip).await
+    {
+        errs.push(format!("CrowdSec: {e}."));
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join(" "))
+    }
 }
 
-/// Undo every automatic block made in the last hour. Returns how many.
+/// Undo every automatic block made in the last hour. Returns how many were lifted and
+/// what went wrong; a block that could not be lifted stays in force.
 pub async fn panic(st: &AppState, by: &str) -> (usize, Vec<String>) {
     let now = now_ms();
-    let list = st
-        .db
-        .decisions_since(now - 3_600_000)
-        .await
-        .unwrap_or_default();
+    let Ok(list) = st.db.active_decisions(now).await else {
+        return (
+            0,
+            vec!["The blocks in force could not be read; try again.".into()],
+        );
+    };
+    let began = Instant::now();
     let mut n = 0;
     let mut problems = Vec::new();
-    for d in list.iter().filter(|d| d.mode == "live" && d.active(now)) {
+    for d in list
+        .iter()
+        .filter(|d| d.mode == "live" && d.at >= now - 3_600_000)
+    {
+        if began.elapsed() > PANIC_MAX {
+            problems.push("Stopped after 10 minutes; undo the rest again.".into());
+            break;
+        }
         match undo(st, d, by).await {
-            Ok(m) if m.contains("problems") => {
-                n += 1;
-                problems.push(m);
-            }
             Ok(_) => n += 1,
-            Err(m) => problems.push(format!("{}: {m}", d.ip)),
+            Err(m) => problems.push(m),
         }
     }
     (n, problems)

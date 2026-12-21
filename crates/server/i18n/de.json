@@ -1532,5 +1532,6 @@
   "14 days": "14 Tage",
   "Attacker time burned": "Verbrannte Angreiferzeit",
   "Time crawlers spent in the docs maze, last 14 days:": "Zeit, die Crawler in den letzten 14 Tagen im Doku-Labyrinth verbracht haben:",
-  "Crawling the maze is a weak signal: it is never a reason to ban on its own.": "Das Durchsuchen des Labyrinths ist ein schwaches Signal: allein nie ein Grund zum Sperren."
+  "Crawling the maze is a weak signal: it is never a reason to ban on its own.": "Das Durchsuchen des Labyrinths ist ein schwaches Signal: allein nie ein Grund zum Sperren.",
+  "This host's firewall units are from an older release: bans and undos can fail when many come at once. Run host-setup on it again.": "Die Firewall-Units dieses Hosts stammen aus einer älteren Version: Sperren und deren Aufhebung können fehlschlagen, wenn viele auf einmal kommen. Führen Sie host-setup dort erneut aus."
 }

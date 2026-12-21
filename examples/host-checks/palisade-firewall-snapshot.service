@@ -8,6 +8,7 @@ Type=oneshot
 ExecStart=/usr/local/libexec/palisade/firewall-snapshot
 ProtectSystem=strict
 RuntimeDirectory=palisade-firewall
+RuntimeDirectoryPreserve=yes
 RuntimeDirectoryMode=0700
 ReadWritePaths=/var/lib/palisade/firewall
 PrivateTmp=yes

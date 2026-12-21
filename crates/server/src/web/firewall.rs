@@ -95,6 +95,8 @@ struct FirewallPage {
     backend: &'static str,
     /// "Advanced features" is on: plan editing, apply and remove are offered.
     advanced: bool,
+    /// The host's firewall units predate the last fix; `host-setup` replaces them.
+    old_units: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -320,6 +322,7 @@ async fn show(st: &AppState, mut nav: Nav, host: Option<i64>) -> Response {
             dir_mounted: crate::firewall::dir().is_dir(),
             backend: s.backend(),
             advanced: st.advanced(),
+            old_units: st.host_units.get(host).is_some_and(|(u, _)| u.firewall_old),
             nav,
         },
     )

@@ -1532,5 +1532,6 @@
   "14 days": "14 днів",
   "Attacker time burned": "Час, змарнований нападниками",
   "Time crawlers spent in the docs maze, last 14 days:": "Час, який краулери провели в лабіринті документації за останні 14 днів:",
-  "Crawling the maze is a weak signal: it is never a reason to ban on its own.": "Обхід лабіринту — слабкий сигнал: сам по собі він ніколи не є причиною для блокування."
+  "Crawling the maze is a weak signal: it is never a reason to ban on its own.": "Обхід лабіринту — слабкий сигнал: сам по собі він ніколи не є причиною для блокування.",
+  "This host's firewall units are from an older release: bans and undos can fail when many come at once. Run host-setup on it again.": "Юніти брандмауера цього хоста — зі старішого випуску: блокування та їх скасування можуть не спрацювати, коли їх багато одночасно. Запустіть на ньому host-setup ще раз."
 }

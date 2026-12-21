@@ -285,8 +285,20 @@ pub struct UnitStates {
     pub aide_at: Option<String>,
     #[serde(default)]
     pub rkhunter_at: Option<String>,
+    /// The firewall units are installed but from before their folder and start limits were
+    /// fixed: `host-setup` has to run again.
+    #[serde(default)]
+    pub firewall_old: bool,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+/// Starts the ban unit allows a minute (`StartLimitBurst` in palisade-firewall-ban.service).
+pub const BAN_BURST: u32 = 300;
+
+/// Whether what systemd reports is an older ban unit; None (not readable) is not.
+fn ban_unit_old(burst: Option<u32>, preserve: Option<&str>) -> bool {
+    burst.is_some_and(|b| b < BAN_BURST) || preserve.is_some_and(|p| p != "yes")
 }
 
 impl UnitStates {
@@ -388,6 +400,16 @@ mod imp {
     }
 
     async fn prop(c: &zbus::Connection, unit: &str, name: &str) -> Option<String> {
+        let v = get(c, unit, "org.freedesktop.systemd1.Unit", name).await?;
+        String::try_from(v).ok()
+    }
+
+    async fn get(
+        c: &zbus::Connection,
+        unit: &str,
+        iface: &str,
+        name: &str,
+    ) -> Option<OwnedVariant> {
         let reply = c
             .call_method(Some(DEST), PATH, Some(MANAGER), "LoadUnit", &(unit,))
             .await
@@ -399,12 +421,30 @@ mod imp {
                 path.as_str(),
                 Some("org.freedesktop.DBus.Properties"),
                 "Get",
-                &("org.freedesktop.systemd1.Unit", name),
+                &(iface, name),
             )
             .await
             .ok()?;
-        let v: OwnedVariant = reply.body().deserialize().ok()?;
-        String::try_from(v).ok()
+        reply.body().deserialize().ok()
+    }
+
+    async fn firewall_old(c: &zbus::Connection) -> bool {
+        const BAN: &str = "palisade-firewall-ban.service";
+        if prop(c, BAN, "LoadState").await.as_deref() != Some("loaded") {
+            return false;
+        }
+        let burst = get(c, BAN, "org.freedesktop.systemd1.Unit", "StartLimitBurst")
+            .await
+            .and_then(|v| u32::try_from(v).ok());
+        let keep = get(
+            c,
+            BAN,
+            "org.freedesktop.systemd1.Service",
+            "RuntimeDirectoryPreserve",
+        )
+        .await
+        .and_then(|v| String::try_from(v).ok());
+        super::ban_unit_old(burst, keep.as_deref())
     }
 
     pub async fn probe() -> UnitStates {
@@ -446,6 +486,7 @@ mod imp {
             ),
             aide_at: None,
             rkhunter_at: None,
+            firewall_old: firewall_old(&c).await,
             error: None,
         }
     }
@@ -542,6 +583,15 @@ pub fn spawn(st: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_ban_unit_is_recognised() {
+        assert!(!ban_unit_old(Some(BAN_BURST), Some("yes")));
+        // systemd's default, as an older unit reports it.
+        assert!(ban_unit_old(Some(5), Some("no")));
+        assert!(ban_unit_old(Some(BAN_BURST), Some("no")));
+        assert!(!ban_unit_old(None, None), "unreadable is not old");
+    }
 
     #[test]
     fn the_allow_list_is_fixed() {

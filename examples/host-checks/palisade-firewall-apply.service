@@ -9,6 +9,7 @@ ExecStart=/usr/local/libexec/palisade/firewall-apply
 TimeoutStartSec=180
 ProtectSystem=strict
 RuntimeDirectory=palisade-firewall
+RuntimeDirectoryPreserve=yes
 RuntimeDirectoryMode=0700
 StateDirectory=palisade-firewall
 StateDirectoryMode=0700
