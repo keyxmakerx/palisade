@@ -2,12 +2,15 @@
 [Unit]
 Description=Palisade firewall: ban one address for a while
 ConditionPathExists=/usr/local/libexec/palisade/firewall-ban
+StartLimitIntervalSec=60
+StartLimitBurst=300
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/libexec/palisade/firewall-ban
 ProtectSystem=strict
 RuntimeDirectory=palisade-firewall
+RuntimeDirectoryPreserve=yes
 RuntimeDirectoryMode=0700
 ReadWritePaths=/var/lib/palisade/firewall -/run
 PrivateTmp=yes

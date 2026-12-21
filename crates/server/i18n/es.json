@@ -1512,5 +1512,6 @@
   "14 days": "14 días",
   "Attacker time burned": "Tiempo consumido por atacantes",
   "Time crawlers spent in the docs maze, last 14 days:": "Tiempo que los rastreadores pasaron en el laberinto de documentación en los últimos 14 días:",
-  "Crawling the maze is a weak signal: it is never a reason to ban on its own.": "Rastrear el laberinto es una señal débil: por sí sola nunca es motivo para bloquear."
+  "Crawling the maze is a weak signal: it is never a reason to ban on its own.": "Rastrear el laberinto es una señal débil: por sí sola nunca es motivo para bloquear.",
+  "This host's firewall units are from an older release: bans and undos can fail when many come at once. Run host-setup on it again.": "Las unidades de firewall de este host son de una versión anterior: los bloqueos y su anulación pueden fallar cuando llegan muchos a la vez. Vuelve a ejecutar host-setup en él."
 }
