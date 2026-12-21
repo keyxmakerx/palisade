@@ -1419,22 +1419,35 @@ pub async fn unrecorded(st: &AppState, ip: IpAddr, via: &str) -> String {
     }
 }
 
-/// Undo every automatic block made in the last hour. Returns how many were lifted and
+/// Undo every automatic block made or taken fleet-wide in the last hour. Returns how many were lifted and
 /// what went wrong; a block that could not be lifted stays in force.
 pub async fn panic(st: &AppState, by: &str) -> (usize, Vec<String>) {
     let now = now_ms();
-    let Ok(list) = st.db.active_decisions(now).await else {
+    let since = now - 3_600_000;
+    let (Ok(list), Ok(recent)) = (
+        st.db.active_decisions(now).await,
+        st.db.blocks_since(since).await,
+    ) else {
         return (
             0,
             vec!["The blocks in force could not be read; try again.".into()],
         );
+    };
+    // An older block, or an admin's own, that the engine sent to the fleet in that hour.
+    let sent_out = |d: &Decision| {
+        d.action == Act::Fleet.as_str()
+            && recent.iter().any(|w| {
+                widened(w, Mode::Live)
+                    && (w.ip == d.ip || (w.scope.is_some() && w.scope == d.scope))
+            })
     };
     let began = Instant::now();
     let mut n = 0;
     let mut problems = Vec::new();
     for d in list
         .iter()
-        .filter(|d| d.mode == "live" && d.at >= now - 3_600_000)
+        .filter(|d| d.outcome == "applied")
+        .filter(|d| (d.mode == "live" && d.at >= since) || sent_out(d))
     {
         if began.elapsed() > PANIC_MAX {
             problems.push("Stopped after 10 minutes; undo the rest again.".into());

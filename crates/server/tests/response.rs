@@ -678,3 +678,60 @@ async fn extending_a_block_keeps_the_guards_caps_and_ladder() {
     let d = decide(&next, trip("198.51.100.1", 1, None)).await;
     assert_eq!(d.outcome, "capped");
 }
+
+#[tokio::test]
+async fn undo_the_last_hour_covers_blocks_extended_in_it() {
+    let st = state().await;
+    let fleet = host(&st, "fleet-host").await;
+    let f = json!({"mode": "fleet"});
+    fleet.poll(Some(f.clone())).await;
+    let mut cfg = engine::config(&st).await;
+    (cfg.mode, cfg.tier1) = (Mode::Live, Act::Fleet);
+    engine::save(&st, &cfg, None).await.expect("save");
+    let mut ids = Vec::new();
+    // An engine block, an admin's own ban, and an old block that nothing extends.
+    for (ip, mode, action) in [
+        ("2001:db8:4:4::1", "live", "local"),
+        ("203.0.113.61", "manual", "button"),
+        ("203.0.113.62", "live", "local"),
+    ] {
+        let scope = Net::scope(ip.parse().expect("ip")).to_string();
+        let id = st
+            .db
+            .add_decision(NewDecision {
+                source: "decoy",
+                ip,
+                tier: 2,
+                planned: action,
+                action,
+                mode,
+                outcome: "applied",
+                secs: 4 * 3600,
+                scope: scope.contains('/').then_some(scope.as_str()),
+                ..Default::default()
+            })
+            .await
+            .expect("add");
+        sqlx::query("UPDATE response_decisions SET at = at - 7200000 WHERE id = ?")
+            .bind(&id)
+            .execute(st.db.pool())
+            .await
+            .expect("age");
+        ids.push(id);
+    }
+    // Another address of the same /64, and the address the admin banned.
+    for ip in ["2001:db8:4:4::2", "203.0.113.61"] {
+        let d = decide(&st, trip(ip, 1, None)).await;
+        assert_eq!(d.outcome, "widened", "{:?}", d.reason);
+    }
+    assert_eq!(nets(&fleet.poll(Some(f.clone())).await).len(), 2);
+
+    assert_eq!(engine::panic(&st, "admin").await, (2, Vec::new()));
+    assert!(nets(&fleet.poll(Some(f)).await).is_empty());
+    let mut active = Vec::new();
+    for id in &ids {
+        let d = st.db.decision(id).await.expect("q").expect("row");
+        active.push(d.active(palisade::db::now_ms()));
+    }
+    assert_eq!(active, [false, false, true]);
+}

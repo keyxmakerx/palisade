@@ -65,7 +65,7 @@ Don't set `AUTOBLOCK` on an agent that runs on the Palisade server's own host: b
 
 `fleet` reaches every agent host with `AUTOBLOCK=fleet`. It also goes to CrowdSec when `CROWDSEC_LAPI_URL`, `CROWDSEC_READ_ONLY=false` and the Advanced switch are all set; a host takes part there by running a bouncer against that LAPI, and CrowdSec's own allowlists apply as usual. With neither, it falls back to `local` and says why.
 
-When a planted credential is used from an address that is already blocked only locally, and tier 1 is `fleet`, that block goes fleet-wide for the time it has left (if that is 5 minutes or more). The guards and caps apply as to a new block, but it stays one block with one undo and does not count as a repeat. "Undo the last hour" goes by when the block was first made.
+When a planted credential is used from an address that is already blocked only locally, and tier 1 is `fleet`, that block goes fleet-wide for the time it has left (if that is 5 minutes or more). The guards and caps apply as to a new block, but it stays one block with one undo and does not count as a repeat. "Undo the last hour" also undoes the whole block if it went fleet-wide in that hour, even when it is older or was an admin's own ban.
 
 ## Drift check
 
