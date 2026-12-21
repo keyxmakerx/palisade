@@ -22,7 +22,12 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 ### Fixed
 
-- Decoy service: **New persona** (or a second decoy) could stop registering credentials halfway when a fake user name such as `svc-backup` had been used before, leaving some or all of the decoy's credentials without an alarm. Names are now reused safely, and Palisade registers any missing ones when it starts.
+- Decoy service: **New persona** (or a second decoy) could stop registering credentials halfway when a fake user name such as `svc-backup` had been used before, leaving some or all of the decoy's credentials without an alarm. Names are now reused safely, and Palisade registers any missing ones when it starts. **If you ran an `:edge` build and used New persona there, press it once more after this update**: a user name that the old and new persona share can otherwise stay without an alarm.
+- Response engine: undoing a block (one, or the last hour) marks it undone only once every place it blocks was lifted. Before, a failed lift was shown as undone while the block stayed for up to 7 days and could not be tried again. "Undo the last hour" goes on in the background when it takes longer than the page waits.
+- Response engine: when the policy, protected list, agents, decoys, admins' addresses, breaker or earlier blocks can't be read, nothing is blocked and the trip gets the Ban button. Before, a database error could let a protected address be blocked. A block that can't be recorded is lifted again.
+- Bans made at the same time wait for each other, so none overwrites another; a request the unit missed is started again, and one reported as failed is withdrawn.
+- The ban unit takes 300 starts a minute instead of systemd's 5 in 10 s, and the four firewall units keep `/run/palisade-firewall` when one of them ends, so a snapshot or a ban no longer breaks an apply that is waiting for its confirmation. **Run `host-setup` again on every host that has the firewall units**; the Firewall and Response pages say when a host still has the old ones.
+- Decoy services can reach a server whose `PUBLIC_URL` is another name: `/decoy/v1/` is exempt from the host name check, as `/agent/` is.
 
 ## [0.1.1] - 2026-12-19
 

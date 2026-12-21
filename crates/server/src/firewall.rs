@@ -465,9 +465,44 @@ pub fn confirm(dir: &Path, hash: &str) {
     }
 }
 
+/// One ban at a time: every caller shares the request and answer files.
+static BAN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// How long the ban unit may take to answer, and how often an unread request starts it again.
+const BAN_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
+const BAN_KICK: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2000 });
+
 /// Drop every packet from `ip` for `secs` through Palisade's own timed set,
 /// `inet palisade_ban`, which the ban unit adds next to (never inside) the plan's table.
+/// Replaces an earlier ban on the address, so asking again is always safe.
 pub async fn ban(dir: &Path, ip: IpAddr, secs: u32) -> Result<(), crate::hostchecks::RunError> {
+    let dir = dir.to_path_buf();
+    // Its own task: a request that times out must not leave the files half used.
+    tokio::spawn(async move {
+        ban_with(&dir, ip, secs, || {
+            crate::hostchecks::run(unit("firewall.ban"))
+        })
+        .await
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(crate::hostchecks::RunError {
+            code: crate::hostchecks::FAILED,
+            message: "the ban was interrupted".into(),
+        })
+    })
+}
+
+/// [`ban`] with the unit's start passed in.
+async fn ban_with<F, Fut>(
+    dir: &Path,
+    ip: IpAddr,
+    secs: u32,
+    start: F,
+) -> Result<(), crate::hostchecks::RunError>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<(), crate::hostchecks::RunError>>,
+{
     let fail = |message: String| crate::hostchecks::RunError {
         code: crate::hostchecks::FAILED,
         message,
@@ -476,15 +511,42 @@ pub async fn ban(dir: &Path, ip: IpAddr, secs: u32) -> Result<(), crate::hostche
     if !(60..=7 * 86_400).contains(&secs) {
         return Err(fail("a ban lasts one minute to seven days".into()));
     }
+    let _one = BAN_LOCK.lock().await;
     let line = ban_line(ip, secs);
     let tmp = dir.join(".ban.tmp");
+    let req = dir.join("ban");
     let io = |e: std::io::Error| fail(format!("cannot write the ban to {}: {e}", dir.display()));
     std::fs::write(&tmp, &line).map_err(io)?;
     let _ = std::fs::remove_file(dir.join("ban-status"));
-    std::fs::rename(&tmp, dir.join("ban")).map_err(io)?;
-    crate::hostchecks::run(unit("firewall.ban")).await?;
+    std::fs::rename(&tmp, &req).map_err(io)?;
+    let r = ban_answer(dir, &req, ip, &start).await;
+    if r.is_err() {
+        // A request reported as failed must not be carried out by a later start.
+        let _ = std::fs::remove_file(&req);
+    }
+    r
+}
+
+/// Start the ban unit and wait for what it says about `ip`.
+async fn ban_answer<F, Fut>(
+    dir: &Path,
+    req: &Path,
+    ip: IpAddr,
+    start: &F,
+) -> Result<(), crate::hostchecks::RunError>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<(), crate::hostchecks::RunError>>,
+{
+    let fail = |message: String| crate::hostchecks::RunError {
+        code: crate::hostchecks::FAILED,
+        message,
+    };
+    start().await?;
     let want = ip.to_string();
-    for _ in 0..40 {
+    let began = tokio::time::Instant::now();
+    let mut kicked = began;
+    while began.elapsed() < BAN_WAIT {
         if let Ok(s) = std::fs::read_to_string(dir.join("ban-status")) {
             let f: Vec<&str> = s.split_whitespace().collect();
             return match f.as_slice() {
@@ -495,9 +557,17 @@ pub async fn ban(dir: &Path, ip: IpAddr, secs: u32) -> Result<(), crate::hostche
                 ))),
             };
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        // Still unread: the start merged into a run that was ending, or systemd held it back.
+        if kicked.elapsed() >= BAN_KICK && req.exists() {
+            start().await?;
+            kicked = tokio::time::Instant::now();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Err(fail("the ban unit did not answer within 10 seconds".into()))
+    Err(fail(format!(
+        "the ban unit did not answer within {} seconds",
+        BAN_WAIT.as_secs()
+    )))
 }
 
 /// What the ban unit reads: family, canonical address, seconds.
@@ -1210,6 +1280,96 @@ udp UNCONN 0 0 0.0.0.0:68 0.0.0.0:* users:((\"systemd\",pid=1,fd=9))\n",
                 docker: false
             }])
             .is_err()
+        );
+    }
+
+    fn ban_dir() -> std::path::PathBuf {
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
+        let d = std::env::temp_dir().join(format!("palisade-ban-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&d).expect("dir");
+        d
+    }
+
+    /// Stands in for the ban unit: takes the request, then answers after a moment.
+    async fn fake_unit(dir: std::path::PathBuf, log: Arc<Mutex<Vec<String>>>) {
+        let Ok(line) = std::fs::read_to_string(dir.join("ban")) else {
+            return;
+        };
+        std::fs::remove_file(dir.join("ban")).expect("take");
+        log.lock().expect("log").push(line.trim().to_owned());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let addr = line.split_whitespace().nth(1).expect("addr");
+        std::fs::write(dir.join("ban-status"), format!("ok 1 {addr}\n")).expect("status");
+    }
+
+    #[tokio::test]
+    async fn bans_at_the_same_time_are_all_carried_out() {
+        let d = ban_dir();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut all = tokio::task::JoinSet::new();
+        for i in 1..=8u8 {
+            let (dir, log) = (d.clone(), log.clone());
+            all.spawn(async move {
+                let start = || {
+                    tokio::spawn(fake_unit(dir.clone(), log.clone()));
+                    async { Ok(()) }
+                };
+                ban_with(&dir, IpAddr::from([203, 0, 113, i]), 60, start).await
+            });
+        }
+        while let Some(r) = all.join_next().await {
+            r.expect("task").expect("banned");
+        }
+        let mut got = log.lock().expect("log").clone();
+        got.sort();
+        let want: Vec<String> = (1..=8).map(|i| format!("ip 203.0.113.{i} 60")).collect();
+        assert_eq!(got, want);
+    }
+
+    #[tokio::test]
+    async fn an_unread_ban_is_started_again_and_a_failed_one_is_withdrawn() {
+        let d = ban_dir();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let starts = std::sync::atomic::AtomicUsize::new(0);
+        let ip = IpAddr::from([203, 0, 113, 9]);
+        // The first start is lost, as when it merges into a run that is ending.
+        let start = || {
+            if starts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0 {
+                tokio::spawn(fake_unit(d.clone(), log.clone()));
+            }
+            async { Ok(()) }
+        };
+        ban_with(&d, ip, 60, start).await.expect("banned");
+        assert_eq!(log.lock().expect("log").len(), 1);
+
+        let e = ban_with(&d, ip, 60, || async { Ok(()) })
+            .await
+            .expect_err("no answer");
+        assert!(e.message.contains("did not answer"), "{}", e.message);
+        assert!(!d.join("ban").exists(), "a later start would carry it out");
+    }
+
+    #[test]
+    fn firewall_units_keep_the_shared_folder_and_allow_a_full_undo() {
+        let ban = include_str!("../../../examples/host-checks/palisade-firewall-ban.service");
+        for u in [
+            ban,
+            include_str!("../../../examples/host-checks/palisade-firewall-apply.service"),
+            include_str!("../../../examples/host-checks/palisade-firewall-remove.service"),
+            include_str!("../../../examples/host-checks/palisade-firewall-snapshot.service"),
+        ] {
+            assert!(
+                u.contains("RuntimeDirectory=palisade-firewall\nRuntimeDirectoryPreserve=yes\n")
+            );
+        }
+        let (unit, _) = ban.split_once("[Service]").expect("sections");
+        assert!(unit.contains("StartLimitIntervalSec=60\n"));
+        let burst = format!("StartLimitBurst={}\n", crate::hostchecks::BAN_BURST);
+        assert!(unit.contains(&burst));
+        // Undoing every block in force, plus a minute of new ones, fits in one window.
+        assert!(
+            crate::hostchecks::BAN_BURST as usize
+                >= crate::response::MAX_ACTIVE + crate::response::PER_MINUTE
         );
     }
 

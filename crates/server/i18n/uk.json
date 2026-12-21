@@ -1524,5 +1524,6 @@
   "Built-in stop notice": "Вбудоване повідомлення про зупинку",
   "Your own text": "Власний текст",
   "Run it in its own VM": "Запустити в окремій ВМ",
-  "Time visitors spent in the docs maze and the puzzle, last 14 days:": "Час, який відвідувачі провели в лабіринті документації та за головоломкою за останні 14 днів:"
+  "Time visitors spent in the docs maze and the puzzle, last 14 days:": "Час, який відвідувачі провели в лабіринті документації та за головоломкою за останні 14 днів:",
+  "This host's firewall units are from an older release: bans and undos can fail when many come at once. Run host-setup on it again.": "Юніти брандмауера цього хоста — зі старішого випуску: блокування та їх скасування можуть не спрацювати, коли їх багато одночасно. Запустіть на ньому host-setup ще раз."
 }

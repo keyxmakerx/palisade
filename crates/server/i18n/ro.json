@@ -1524,5 +1524,6 @@
   "Built-in stop notice": "Aviz de oprire inclus",
   "Your own text": "Textul dvs.",
   "Run it in its own VM": "Rulați-l în propria mașină virtuală",
-  "Time visitors spent in the docs maze and the puzzle, last 14 days:": "Timpul petrecut de vizitatori în labirintul de documentație și în puzzle, ultimele 14 zile:"
+  "Time visitors spent in the docs maze and the puzzle, last 14 days:": "Timpul petrecut de vizitatori în labirintul de documentație și în puzzle, ultimele 14 zile:",
+  "This host's firewall units are from an older release: bans and undos can fail when many come at once. Run host-setup on it again.": "Unitățile de firewall ale acestei gazde sunt dintr-o versiune mai veche: blocările și anularea lor pot eșua când vin multe deodată. Rulați din nou host-setup pe ea."
 }

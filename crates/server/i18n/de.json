@@ -1524,5 +1524,6 @@
   "Built-in stop notice": "Eingebauter Stopp-Hinweis",
   "Your own text": "Eigener Text",
   "Run it in its own VM": "In einer eigenen VM betreiben",
-  "Time visitors spent in the docs maze and the puzzle, last 14 days:": "Zeit, die Besucher in den letzten 14 Tagen im Doku-Labyrinth und mit dem Rätsel verbracht haben:"
+  "Time visitors spent in the docs maze and the puzzle, last 14 days:": "Zeit, die Besucher in den letzten 14 Tagen im Doku-Labyrinth und mit dem Rätsel verbracht haben:",
+  "This host's firewall units are from an older release: bans and undos can fail when many come at once. Run host-setup on it again.": "Die Firewall-Units dieses Hosts stammen aus einer älteren Version: Sperren und deren Aufhebung können fehlschlagen, wenn viele auf einmal kommen. Führen Sie host-setup dort erneut aus."
 }

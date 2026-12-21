@@ -4,6 +4,7 @@
 <div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Response") }}</h1>
 <p class="page-sub">{{ nav.t("What happens when a decoy trips. Each trip is graded, checked against the protected list and the rate caps, then recorded. In simulate mode nothing is blocked; in live mode a block lapses on its own, even if Palisade stops.") }}</p></div></div>
 <div id="stepup-ok" class="alert alert-success d-none" role="status"></div>
+{% if old_units %}<div class="callout callout-warn mb-3" role="status"><i class="fas fa-exclamation-triangle callout-icon" aria-hidden="true"></i><div class="callout-body">{{ nav.t("This host's firewall units are from an older release: bans and undos can fail when many come at once. Run host-setup on it again.") }}</div></div>{% endif %}
 <section class="card mt-3">
 <div class="card-head"><h2 class="card-title"><i class="fas fa-bolt" aria-hidden="true"></i> {{ nav.t("Mode") }}</h2>
 <div>{% if mode == "live" %}<span class="badge badge-danger">{{ nav.t("live") }}</span>{% else if mode == "simulate" %}<span class="badge badge-info">{{ nav.t("simulate") }} {{ days }}/{{ need }}</span>{% else %}<span class="badge badge-muted">{{ nav.t("off") }}</span>{% endif %}

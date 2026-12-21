@@ -145,7 +145,7 @@ async fn caps_hold_per_decoy_and_per_minute() {
             .contains("would pause")
     );
     // Simulate never trips the real breaker.
-    assert_eq!(engine::breaker_until(&st).await, 0);
+    assert_eq!(engine::breaker_until(&st).await, Ok(0));
 }
 
 #[tokio::test]
@@ -154,7 +154,9 @@ async fn live_respects_the_breaker_and_off_records_nothing() {
     let mut cfg = engine::config(&st).await;
     cfg.mode = Mode::Live;
     engine::save(&st, &cfg, None).await.expect("save");
-    engine::set_breaker(&st, palisade::db::now_ms() + 60_000, None).await;
+    engine::set_breaker(&st, palisade::db::now_ms() + 60_000, None)
+        .await
+        .expect("breaker");
     let d = decide(&st, trip("203.0.113.40", 1, None)).await;
     assert_eq!(d.outcome, "capped");
     assert!(d.reason.as_deref().unwrap_or_default().contains("breaker"));
@@ -195,4 +197,111 @@ async fn a_bad_stored_state_falls_back_to_simulate() {
         .expect("set");
     let c = engine::config(&st).await;
     assert_eq!((c.tier2, c.ceiling), (Act::Local, engine::LADDER[2]));
+}
+
+async fn sql(st: &AppState, q: &'static str) {
+    sqlx::query(q).execute(st.db.pool()).await.expect(q);
+}
+
+#[tokio::test]
+async fn a_guard_that_cannot_be_read_blocks_nothing() {
+    for (i, (what, q)) in [
+        (
+            "protected list",
+            "ALTER TABLE response_protected RENAME TO gone",
+        ),
+        ("agents", "ALTER TABLE agents RENAME TO gone"),
+        (
+            "decoy services",
+            "ALTER TABLE decoy_services RENAME TO gone",
+        ),
+        ("admins", "ALTER TABLE sessions RENAME TO gone"),
+        ("policy", "ALTER TABLE response_state RENAME TO gone"),
+        // An entry that can't be understood may be the one that matters.
+        (
+            "protected list",
+            "INSERT INTO response_protected (id, cidr, note, created_at) VALUES ('x', 'nonsense', 'n', 1)",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let st = state().await;
+        engine::config(&st).await;
+        sql(&st, q).await;
+        let d = decide(&st, trip(&format!("203.0.113.{}", 70 + i), 1, None)).await;
+        assert_eq!(
+            (d.outcome.as_str(), d.action.as_str(), d.secs),
+            ("refused", "button", 0),
+            "{q}"
+        );
+        let why = d.reason.unwrap_or_default();
+        assert!(why.contains(what) && why.contains("could not be read"), "{why}");
+    }
+
+    // The breaker only counts in live mode.
+    let st = state().await;
+    let mut cfg = engine::config(&st).await;
+    cfg.mode = Mode::Live;
+    engine::save(&st, &cfg, None).await.expect("save");
+    st.db
+        .set_response_state("breaker", "damaged", None)
+        .await
+        .expect("set");
+    let d = decide(&st, trip("203.0.113.90", 1, None)).await;
+    assert_eq!(
+        (d.outcome.as_str(), d.action.as_str()),
+        ("refused", "button")
+    );
+    assert!(d.reason.unwrap_or_default().contains("breaker"));
+}
+
+/// The test host has no ban unit, so lifting an nftables block always fails here.
+#[tokio::test]
+async fn a_failed_undo_leaves_the_block_in_force() {
+    let st = state().await;
+    let id = st
+        .db
+        .add_decision(palisade::db::response::NewDecision {
+            source: "decoy",
+            ip: "203.0.113.30",
+            tier: 1,
+            planned: "local",
+            action: "local",
+            mode: "live",
+            outcome: "applied",
+            secs: 3600,
+            via: Some("nft"),
+            ..Default::default()
+        })
+        .await
+        .expect("add");
+    let d = st.db.decision(&id).await.expect("q").expect("row");
+    let e = engine::undo(&st, &d, "admin").await.expect_err("no unit");
+    assert!(e.contains("still in force"), "{e}");
+    let (n, problems) = engine::panic(&st, "admin").await;
+    assert_eq!((n, problems.len()), (0, 1), "{problems:?}");
+    let d = st.db.decision(&id).await.expect("q").expect("row");
+    assert!(d.active(palisade::db::now_ms()), "undo can be tried again");
+
+    // Blocks that can't be listed are a problem, not "nothing to lift".
+    sql(&st, "ALTER TABLE response_decisions RENAME TO gone").await;
+    let (n, problems) = engine::panic(&st, "admin").await;
+    assert_eq!((n, problems.len()), (0, 1));
+}
+
+#[tokio::test]
+async fn many_alerts_do_not_hide_the_blocks_the_caps_count() {
+    let st = state().await;
+    let now = palisade::db::now_ms();
+    decide(&st, trip("203.0.113.20", 1, None)).await;
+    sql(
+        &st,
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 6000) \
+         INSERT INTO response_decisions (id, at, source, ip, tier, planned, action, mode, outcome, secs) \
+         SELECT 'a' || i, 9000000000000, 'decoy', '203.0.113.21', 2, 'alert', 'alert', 'simulate', 'alert', 0 FROM n",
+    )
+    .await;
+    let l = st.db.blocks_since(now - 60_000).await.expect("list");
+    assert_eq!(l.len(), 1);
 }
