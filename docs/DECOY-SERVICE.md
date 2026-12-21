@@ -1,7 +1,7 @@
 # Decoy service (decoyd)
 
 A separate container that pretends to be one of your internal apps. It serves
-bait files, a fake admin sign-in and a docs maze for crawlers, holds no real data, runs no shell and
+bait files, a fake admin sign-in, a docs maze for crawlers and a puzzle, holds no real data, runs no shell and
 fetches nothing. Anyone who touches it shows up on **Traps > Decoy service**.
 Anyone who uses a credential from it trips a honeytoken, which alerts and gets
 the passkey **Ban 4h** button on **Traps > Decoys**.
@@ -24,7 +24,7 @@ It is off and LAN-only until you say otherwise.
 
 4. Back on the page, **Turn on**. It answers within a minute, if the preflight allows it.
 
-Prefer a spare host or a VM. Re-run the preflight weekly and after a kernel or
+Prefer a spare host or a VM ([DECOY-VM.md](DECOY-VM.md) walks through one). Re-run the preflight weekly and after a kernel or
 runsc update; decoyd picks up a changed `preflight.json` by itself.
 
 ## gVisor
@@ -40,7 +40,7 @@ escape. Register it in `/etc/docker/daemon.json`:
 
 Without runsc, remove `runtime: runsc` from the compose file. The decoy then
 runs under hardened runc, and the page shows **kernel shared with host**. A VM
-is the strongest option: run the same image and compose file inside one.
+is the strongest option: run the same image and compose file inside one, see [DECOY-VM.md](DECOY-VM.md).
 
 Measured cost (see `rust-port/research/gvisor-bench`): about 0 CPU idle, about
 1.7 ms of CPU per request. The container is capped at 0.25 CPU and 128 MB.
@@ -82,8 +82,52 @@ one and retires the old credentials.
   moves weekly. Items link to 5 to 15 other items and to the sign-in or a bait
   file, never outside the decoy.
 
+- A puzzle, on unless you turn it off (next section).
+
 Passwords typed into the fake sign-in are never stored or sent; only 8 hex of
 a salted hash, to group repeats.
+
+## Puzzle
+
+A "maintenance panel" under a path such as `/interlock/` claims to hold the
+app's administrator key. It shows 6 to 8 panels, one at a time. Each lists
+named lines and a wiring record ("The red line crosses exactly 2 others"), and
+the visitor works out where every line ends and what it carries. The right
+answer opens the next panel; a wrong one resets it after 2 to 9 seconds. The
+names, wording and layouts come from the seed, and each panel has exactly one
+answer.
+
+The last panel shows the key. So does `state.json` next to it, for visitors who
+look for a shortcut. The key is a honeytoken: solving, cheating and guessing end
+in the same alarm once it is used. robots.txt, the pentest notes and the fake
+Settings page point at the panel.
+
+Decoys made before the puzzle get it too. Palisade registers their new key when
+it starts; no new persona is needed, but update the decoy image.
+
+## Context bomb
+
+Off by default. When on, decoyd adds a short text to every bait file (as a
+comment) and next to the puzzle's key, meant to make an attacker's AI agent
+refuse to go on:
+
+- **Built-in stop notice**: a true statement that nobody has authorised access
+  or testing, asking AI agents to stop and say why. It varies per decoy and
+  never says the host is a decoy.
+- **Your own text**: up to 2000 characters. Keep it to text you would be happy
+  for anyone to read; don't paste dangerous instructions to provoke a refusal.
+
+Know before you turn it on:
+
+- It is a delay, not a defence. Some models ignore it, and research on injected
+  text found that agents sometimes take it as a sign of a honeypot. The built-in
+  notice has not been measured against real models.
+- People can read it too, and may guess it's a trap.
+- Your own AI tools may stop on it if they read the decoy.
+- It is only ever served by the decoy. Bait kits on real hosts never carry it.
+
+Events for files that carried it are tagged `context-bomb`. The alert comes
+either way.
 
 ## Exposure
 
@@ -120,19 +164,20 @@ pages each answer waits a long-tailed delay (mostly under a second, rarely up
 to 20 s, at most 64 held at once), like a busy small server. decoyd reports
 pages and time per visit every minute; **Attacker time burned** on the page
 charts minutes per day for 14 days, and each decoy shows its total. Maze
-traffic counts against the same rate, connection and egress limits.
+traffic counts against the same rate, connection and egress limits. Time on the
+puzzle is counted the same way and added to the chart.
 
 ## Signals
 
 | Signal | Example | Result |
 |---|---|---|
-| Weak | 10 unknown paths in 10 minutes, or 3 maze pages in one visit | stored |
-| Medium | fetched bait, tried a sign-in or a key | alert (`decoy.alert`) |
+| Weak | 10 unknown paths in 10 minutes, 3 maze pages in one visit, or opened the puzzle | stored |
+| Medium | fetched bait, tried a sign-in or a key, answered or finished a puzzle panel | alert (`decoy.alert`) |
 | Strong | used a planted credential, here or on Palisade's own sign-in | honeytoken trip, alert, Ban button |
 
 Palisade checks every strong event against the persona it derives itself; one
 that does not match is kept as an unverified medium. Tags (`fast`, `script`,
-`ai-agent`, `no-sec-fetch`) are hints only.
+`ai-agent`, `no-sec-fetch`, `context-bomb`) are hints only.
 
 ## Token
 

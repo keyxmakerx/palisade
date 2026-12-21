@@ -79,7 +79,16 @@ struct Row {
     maze_size: usize,
     maze_sample: String,
     maze_sample_title: String,
-    /// Time burned in the maze over [`BURN_DAYS`], or "" when none.
+    puzzle: bool,
+    panel_root: String,
+    /// "Interlock panel · 7 panels".
+    panel_what: String,
+    /// "off", "stop" or "custom".
+    bomb: String,
+    /// The text visitors get when it is on, or the built-in notice as a preview.
+    bomb_preview: String,
+    bomb_text: String,
+    /// Time burned in the maze and the puzzle over [`BURN_DAYS`], or "" when none.
     burned: String,
 }
 
@@ -141,7 +150,7 @@ pub fn span(ms: i64) -> String {
 
 fn burned_line(m: &MazeHour) -> String {
     format!(
-        "{} in the maze · {} pages · {} visitors",
+        "{} in the maze or puzzle · {} pages · {} visitors",
         span(m.burned_ms),
         m.pages,
         m.visitors
@@ -184,8 +193,8 @@ pub fn burn_chart(hours: &[MazeHour], now: i64, offset_ms: i64) -> String {
         &bars,
         (520.0, 200.0),
         "maze-burn",
-        "Attacker time burned in the maze, minutes per day",
-        "Bars: minutes visitors spent crawling the decoys' docs maze each day. Each bar links to the visitor list.",
+        "Attacker time burned in the maze and the puzzle, minutes per day",
+        "Bars: minutes visitors spent in the decoys' docs maze and puzzle each day. Each bar links to the visitor list.",
         true,
     )
 }
@@ -246,6 +255,14 @@ fn row(st: &AppState, d: &DecoyService, host: String, now: i64, burned: Option<&
         }
         _ => None,
     };
+    let panel = persona
+        .as_ref()
+        .zip(seed.as_ref())
+        .map(|(p, s)| palisade_decoy::panel::Panel::new(p, s));
+    let bomb_preview = seed
+        .as_ref()
+        .map(palisade_decoy::content::stop_notice)
+        .unwrap_or_default();
     let (y, m, _) = palisade_decoy::persona::civil(now.div_euclid(86_400_000));
     let link = match d.last_seen_at {
         None => "never",
@@ -305,6 +322,17 @@ fn row(st: &AppState, d: &DecoyService, host: String, now: i64, burned: Option<&
         maze_size: maze.as_ref().map_or(0, |m| m.0.size(m.1, days)),
         maze_sample: maze.as_ref().map(|m| m.2.clone()).unwrap_or_default(),
         maze_sample_title: maze.map(|m| m.3).unwrap_or_default(),
+        puzzle: d.puzzle,
+        panel_root: panel
+            .as_ref()
+            .map(|x| format!("{}/", x.root))
+            .unwrap_or_default(),
+        panel_what: panel
+            .map(|x| format!("{} · {}", x.title(), x.stages.len()))
+            .unwrap_or_default(),
+        bomb: d.bomb.clone(),
+        bomb_preview,
+        bomb_text: d.bomb_text.clone().unwrap_or_default(),
         burned: burned
             .filter(|m| m.pages > 0)
             .map(burned_line)
@@ -554,9 +582,14 @@ async fn create(
 }
 
 #[derive(Deserialize)]
-struct CsrfForm {
+struct ActForm {
     #[serde(rename = "_csrf")]
     csrf: Option<String>,
+    /// The context bomb: "off", "stop" or "custom", and the custom text.
+    #[serde(default)]
+    bomb: String,
+    #[serde(default)]
+    text: String,
 }
 
 async fn act(
@@ -565,7 +598,7 @@ async fn act(
     info: RequestInfo,
     headers: HeaderMap,
     Path((id, action)): Path<(String, String)>,
-    Form(f): Form<CsrfForm>,
+    Form(f): Form<ActForm>,
 ) -> Response {
     let (s, me) = match admin_post(auth, f.csrf.as_deref()) {
         Ok(x) => x,
@@ -616,6 +649,61 @@ async fn act(
             }
             Err(_) => Err("Service unavailable.".to_owned()),
         },
+        "puzzle-on" | "puzzle-off" => {
+            let on = action == "puzzle-on";
+            match st.db.set_decoy_puzzle(&id, on).await {
+                Ok(()) => {
+                    let what = if on {
+                        "DECOY_SERVICE_PUZZLE_ON"
+                    } else {
+                        "DECOY_SERVICE_PUZZLE_OFF"
+                    };
+                    audit(&st, &me, &info, what, d.name.clone()).await;
+                    Ok(format!(
+                        "The puzzle on {} is {}. It switches within a minute.",
+                        d.name,
+                        if on { "on" } else { "off" }
+                    ))
+                }
+                Err(_) => Err("Service unavailable.".to_owned()),
+            }
+        }
+        "bomb" => {
+            let text = palisade_decoy::content::clean_bomb(&f.text);
+            let (mode, keep) = match f.bomb.as_str() {
+                m @ ("off" | "stop") => (m, None),
+                "custom" if text.is_empty() => {
+                    return back(
+                        &s,
+                        Some("Write the context bomb's text first.".into()),
+                        None,
+                    );
+                }
+                "custom" => ("custom", Some(text.as_str())),
+                _ => return back(&s, Some("Unknown action.".into()), None),
+            };
+            match st.db.set_decoy_bomb(&id, mode, keep).await {
+                Ok(()) => {
+                    audit(
+                        &st,
+                        &me,
+                        &info,
+                        "DECOY_SERVICE_BOMB",
+                        format!("{}: {mode}", d.name),
+                    )
+                    .await;
+                    Ok(if mode == "off" {
+                        format!("The context bomb on {} is off within a minute.", d.name)
+                    } else {
+                        format!(
+                            "{} adds the context bomb to its bait files and the puzzle's key within a minute.",
+                            d.name
+                        )
+                    })
+                }
+                Err(_) => Err("Service unavailable.".to_owned()),
+            }
+        }
         "clear-override" => match st.db.set_decoy_override(&id, None).await {
             Ok(()) => {
                 audit(
@@ -679,6 +767,9 @@ async fn act(
         }
         "delete" => match st.db.delete_decoy_service(&id).await {
             Ok(_) => {
+                if let Err(e) = core::plant_missing(&st).await {
+                    tracing::error!(event = "decoy.plant_failed", error = %e, "cannot register a decoy's honeytokens");
+                }
                 crate::web::decoys::load(&st).await;
                 audit(&st, &me, &info, "DECOY_SERVICE_DELETE", d.name.clone()).await;
                 Ok(format!(
@@ -807,7 +898,7 @@ mod tests {
                 .count(),
             14
         );
-        assert!(svg.contains("30 min in the maze · 40 pages · 2 visitors"));
+        assert!(svg.contains("30 min in the maze or puzzle · 40 pages · 2 visitors"));
         assert!(!svg.contains("99"), "older than the window is left out");
         assert!(!svg.contains("style="));
     }

@@ -200,7 +200,7 @@ pub enum CredKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cred {
     pub kind: CredKind,
-    /// A bait id, or "dashboard" for keys shown after a fake sign-in.
+    /// A bait id, "dashboard" for keys shown after a fake sign-in, or "panel" for the puzzle's key.
     pub source: &'static str,
     /// Login: the user name. Key: empty.
     pub user: String,
@@ -234,6 +234,8 @@ pub struct Persona {
     pub api: &'static str,
     /// The crawler maze's docs root, without a trailing slash.
     pub maze_root: &'static str,
+    /// The puzzle's folder, without a trailing slash (see [`crate::panel`]).
+    pub panel_root: &'static str,
     pub frame_header: bool,
     pub bait: Vec<Bait>,
     pub creds: Vec<Cred>,
@@ -471,6 +473,7 @@ impl Persona {
             home,
             api,
             maze_root,
+            panel_root: crate::panel::root_for(seed),
             frame_header,
             bait,
             creds,
@@ -624,6 +627,16 @@ fn derive_creds(seed: &Seed, bait: &[Bait], people: &[(String, String)]) -> Vec<
             secret: format!("{key_prefix}{}", r.chars(LOWER_DIGITS, 32)),
         });
     }
+    // Its own label, so decoys made before the puzzle keep every other credential.
+    out.push(Cred {
+        kind: CredKind::Key,
+        source: "panel",
+        user: String::new(),
+        secret: format!(
+            "{key_prefix}{}",
+            seed.rng("panel:key").chars(LOWER_DIGITS, 32)
+        ),
+    });
     out
 }
 

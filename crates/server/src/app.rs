@@ -466,6 +466,9 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     crate::watch::spawn(state.clone());
     crate::watch::spawn_realtime(state.clone());
     crate::canary::spawn(state.clone());
+    if let Err(e) = crate::decoyd::plant_missing(&state).await {
+        tracing::error!(event = "decoy.plant_failed", error = %e, "cannot register new decoy credentials");
+    }
     crate::web::decoys::spawn(state.clone());
     crate::response::spawn(state.clone());
     crate::webhook::spawn(state.clone());
