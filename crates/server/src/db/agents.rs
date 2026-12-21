@@ -29,6 +29,8 @@ pub struct Agent {
     pub relay_mode: bool,
     /// An admin lets this agent relay files to this server's clamd. Off by default.
     pub relay_allowed: bool,
+    /// The next server key this agent said it would accept (64 hex digits).
+    pub next_pin: Option<String>,
 }
 
 /// How an agent last enrolled (all empty for agents made by hand or before 0008).
@@ -68,6 +70,7 @@ fn from_row(r: &AnyRow) -> Result<Agent, DbError> {
         online: r.try_get::<i64, _>("online")? != 0,
         relay_mode: r.try_get::<i64, _>("relay_mode")? != 0,
         relay_allowed: r.try_get::<i64, _>("relay_allowed")? != 0,
+        next_pin: r.try_get("next_pin")?,
     })
 }
 
@@ -75,7 +78,7 @@ macro_rules! select {
     ($tail:literal) => {
         concat!(
             "SELECT id, name, prefix, enabled, created_at, created_by, last_seen_at, last_ip, version, ",
-            "clamd_version, roots_json, slots, online, relay_mode, relay_allowed FROM agents ",
+            "clamd_version, roots_json, slots, online, relay_mode, relay_allowed, next_pin FROM agents ",
             $tail
         )
     };
@@ -210,10 +213,10 @@ impl Db {
         let prefix: String = secret.chars().take(SECRET_PREFIX.len() + 4).collect();
         let r = sqlx::query(self.sql(if replace_secret {
             "UPDATE agents SET token_hash = ?, prefix = ?, enroll_code_id = ?, enrolled_at = ?, \
-             relay_allowed = 0, host_secret_hash = ? WHERE id = ?"
+             relay_allowed = 0, next_pin = NULL, host_secret_hash = ? WHERE id = ?"
         } else {
             "UPDATE agents SET token_hash = ?, prefix = ?, enroll_code_id = ?, enrolled_at = ?, \
-             relay_allowed = 0, host_secret_hash = COALESCE(host_secret_hash, ?) WHERE id = ?"
+             relay_allowed = 0, next_pin = NULL, host_secret_hash = COALESCE(host_secret_hash, ?) WHERE id = ?"
         }))
         .bind(hash_secret(&secret))
         .bind(&prefix)
@@ -277,6 +280,16 @@ impl Db {
         .bind(id)
         .execute(self.pool())
         .await?;
+        Ok(())
+    }
+
+    /// Record which next server key the agent said it would accept.
+    pub async fn set_agent_next_pin(&self, id: i64, pin: Option<&str>) -> Result<(), DbError> {
+        sqlx::query(self.sql("UPDATE agents SET next_pin = ? WHERE id = ?"))
+            .bind(pin)
+            .bind(id)
+            .execute(self.pool())
+            .await?;
         Ok(())
     }
 

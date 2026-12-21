@@ -76,6 +76,8 @@ pub struct AppState {
     pub audit: crate::auditlog::State,
     /// Extra signature sets: apply status, agent reports, the wanted generation.
     pub sigsets: crate::sigsets::Central,
+    /// This server's own TLS keys while it serves HTTPS, for agents that pin it.
+    pub tls: crate::tls::Live,
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +179,7 @@ impl AppState {
             apps: crate::appscan::Apps::default(),
             audit: crate::auditlog::State::default(),
             sigsets: crate::sigsets::Central::default(),
+            tls: crate::tls::Live::default(),
         }
     }
 
@@ -497,6 +500,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     tracing::info!(listen = %cfg.listen, scheme, clamd = %cfg.clamd_endpoint, data_dir = %cfg.data_dir.display(), version = env!("CARGO_PKG_VERSION"), "started");
     if cfg.tls_enabled() {
         let (tls, cert) = crate::tls::config(&cfg).await?;
+        watched.tls.start(&cfg, tls.clone(), &cert);
         tracing::info!(event = "tls.ready", cert = %cert.display(), sha256 = crate::tls::fingerprint(&cert).as_deref().unwrap_or("?"), "serving HTTPS");
         // The container HEALTHCHECK speaks plain HTTP to loopback only.
         let health = Router::new().route("/healthz", get(healthz));

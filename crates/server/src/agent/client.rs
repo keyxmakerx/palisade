@@ -66,6 +66,10 @@ struct Agent {
     sigs: Option<Arc<crate::sigsets::agent::Sync>>,
     /// The server said on its last answer that it takes extra-signature reports.
     server_takes_signatures: std::sync::atomic::AtomicBool,
+    /// The server keys this agent trusts, when AGENT_SERVER_FINGERPRINT pins the server over HTTPS.
+    pins: Option<Arc<super::pins::Pins>>,
+    /// The server moved to another key: the next poll ends its connection, so a new one uses it.
+    reconnect: std::sync::atomic::AtomicBool,
 }
 
 /// Check the agent settings and build the HTTP client, without connecting.
@@ -142,14 +146,20 @@ fn build(cfg: Config) -> anyhow::Result<Agent> {
             "AGENT_SERVER_URL is plain HTTP (AGENT_ALLOW_PLAINTEXT=true): the token and results are unencrypted"
         );
     }
-    let tls = match configured_pin(&cfg)? {
-        Some(fp) => pinned_tls(&fp)?,
+    let pins = match configured_pin(&cfg)? {
+        Some(fp) => Some(Arc::new(super::pins::Pins::load(&fp, &cfg.data_dir)?)),
+        None => None,
+    };
+    let tls = match &pins {
+        Some(p) => pinned_tls_by(p.clone())?,
         None => crate::webhook::client_tls(cfg.agent_ca_file.as_deref())?,
     };
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(super::POLL_HOLD + Duration::from_secs(35))
+        // Says which certificate an answer came over, for learning the server's next key.
+        .tls_info(true)
         .user_agent(concat!("palisade-agent/", env!("CARGO_PKG_VERSION")))
         .tls_backend_preconfigured(tls.clone())
         .build()?;
@@ -175,6 +185,7 @@ fn build(cfg: Config) -> anyhow::Result<Agent> {
         .user_agent(concat!("palisade-agent/", env!("CARGO_PKG_VERSION")))
         .tls_backend_preconfigured(tls)
         .build()?;
+    let base_is_https = base.scheme() == "https";
     let limits = clamd::Limits {
         max_stream_bytes: cfg.clamd_max_stream_mb.saturating_mul(1024 * 1024),
         scan_timeout: cfg.clamd_scan_timeout(),
@@ -233,6 +244,9 @@ fn build(cfg: Config) -> anyhow::Result<Agent> {
         firewall_pending: std::sync::Mutex::new(None),
         relay,
         signing,
+        // Plain HTTP checks no pin, so it never learns one either.
+        pins: pins.filter(|_| base_is_https),
+        reconnect: std::sync::atomic::AtomicBool::new(false),
         warned_unsigned_server: std::sync::atomic::AtomicBool::new(false),
         cfg,
     })
@@ -338,11 +352,15 @@ async fn poll_loop(a: Arc<Agent>) {
                 .as_ref()
                 .filter(|_| a.server_takes_signatures.load(Ordering::Relaxed))
                 .map(|s| s.report()),
+            next_pin: a.pins.as_ref().and_then(|p| p.kept_next()),
         };
         let (mut req, sending) = (req, updates_to_send(&a));
         req.updates = sending.as_ref().map(|(_, s)| s.clone());
         match poll_once(&a, &req).await {
-            Ok(resp) => {
+            Ok((resp, peer)) => {
+                if let (Some(p), Some(peer), Some(named)) = (&a.pins, &peer, &resp.server_pins) {
+                    a.reconnect.store(p.learn(peer, named), Ordering::Relaxed);
+                }
                 if let Some((n, _)) = sending {
                     a.updates_sent.store(n, Ordering::Relaxed);
                 }
@@ -475,22 +493,23 @@ impl PollError {
     }
 }
 
-async fn poll_once(a: &Agent, req: &PollRequest) -> Result<PollResponse, PollError> {
+/// The server's answer, and the certificate (DER) it came over when that was HTTPS.
+async fn poll_once(
+    a: &Agent,
+    req: &PollRequest,
+) -> Result<(PollResponse, Option<Vec<u8>>), PollError> {
     let url = a
         .base
         .join("agent/v1/poll")
         .map_err(|e| PollError::other("AGENT_SERVER_URL is not usable".into(), e.to_string()))?;
-    let r = a
-        .http
-        .post(url)
-        .bearer_auth(&a.token)
-        .json(req)
-        .send()
-        .await
-        .map_err(|e| {
-            let detail = error_chain(&e);
-            PollError::other(explain(&detail, e.is_timeout(), &a.base), detail)
-        })?;
+    let mut post = a.http.post(url).bearer_auth(&a.token).json(req);
+    if a.reconnect.swap(false, Ordering::Relaxed) {
+        post = post.header(axum::http::header::CONNECTION, "close");
+    }
+    let r = post.send().await.map_err(|e| {
+        let detail = error_chain(&e);
+        PollError::other(explain(&detail, e.is_timeout(), &a.base), detail)
+    })?;
     let s = r.status();
     if matches!(s.as_u16(), 401 | 403 | 426) {
         return Err(PollError::Refused(s));
@@ -501,12 +520,18 @@ async fn poll_once(a: &Agent, req: &PollRequest) -> Result<PollResponse, PollErr
             format!("HTTP {s}"),
         ));
     }
-    r.json::<PollResponse>().await.map_err(|e| {
+    let peer = r
+        .extensions()
+        .get::<reqwest::tls::TlsInfo>()
+        .and_then(|t| t.peer_certificate())
+        .map(<[u8]>::to_vec);
+    let resp = r.json::<PollResponse>().await.map_err(|e| {
         PollError::other(
             "the answer was not from a Palisade server: check that AGENT_SERVER_URL points at Palisade".into(),
             error_chain(&e),
         )
-    })
+    })?;
+    Ok((resp, peer))
 }
 
 fn without_url(e: &reqwest::Error) -> String {
@@ -541,7 +566,12 @@ fn explain(detail: &str, timeout: bool, base: &Url) -> String {
         None => host.to_owned(),
     };
     let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
-    if has(&["agent_server_fingerprint"]) {
+    if has(&[super::pins::RETIRED]) {
+        format!(
+            "the server is back on a certificate whose key it had replaced. If you restored an older backup, delete {} in this agent's DATA_DIR and restart it; if not, something else answers at {at}",
+            super::pins::FILE
+        )
+    } else if has(&["agent_server_fingerprint"]) {
         "server certificate changed or wrong AGENT_SERVER_FINGERPRINT; copy it from Hosts > Agents"
             .into()
     } else if has(&["notvalidforname"]) {
@@ -650,6 +680,7 @@ pub async fn check(cfg: Config) -> Result<(), String> {
         updates: None,
         signing: signing_info(&a),
         signatures: None,
+        next_pin: a.pins.as_ref().and_then(|p| p.kept_next()),
     };
     match poll_once(&a, &req).await {
         Ok(_) => Ok(()),
@@ -1139,6 +1170,7 @@ async fn self_enroll(cfg: &mut Config) -> anyhow::Result<()> {
     .await?;
     tracing::info!(event = "agent.enrolled", agent = %got.name, agent_id = got.agent_id, token_file = %token.display(), "enrolled");
     forget_code(&code_file);
+    super::pins::forget(&cfg.data_dir);
     if got.fingerprint.is_some() {
         cfg.agent_server_fingerprint_file = Some(fingerprint);
     }
@@ -2035,30 +2067,24 @@ fn send_event(a: &Agent, mut ev: AgentEvent) {
 
 /// Trust exactly the server certificate with this SHA-256, as the server logs at start.
 pub fn pinned_tls(fp: &str) -> anyhow::Result<rustls::ClientConfig> {
-    let hex: String = fp.chars().filter(|c| *c != ':').collect();
-    let bytes = (0..hex.len())
-        .step_by(2)
-        .map(|i| {
-            hex.get(i..i + 2)
-                .and_then(|b| u8::from_str_radix(b, 16).ok())
-        })
-        .collect::<Option<Vec<u8>>>();
-    let Some(sha) = bytes.and_then(|b| <[u8; 32]>::try_from(b).ok()) else {
-        anyhow::bail!("AGENT_SERVER_FINGERPRINT must be a SHA-256 in hex");
-    };
+    pinned_tls_by(Arc::new(super::pins::Pins::fixed(fp)?))
+}
+
+/// Trust exactly the server certificates these pins accept.
+fn pinned_tls_by(pins: Arc<super::pins::Pins>) -> anyhow::Result<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     Ok(
         rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()?
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(Pinned { sha, provider }))
+            .with_custom_certificate_verifier(Arc::new(Pinned { pins, provider }))
             .with_no_client_auth(),
     )
 }
 
 #[derive(Debug)]
 struct Pinned {
-    sha: [u8; 32],
+    pins: Arc<super::pins::Pins>,
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
 
@@ -2071,13 +2097,10 @@ impl rustls::client::danger::ServerCertVerifier for Pinned {
         _ocsp: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        if Sha256::digest(end_entity.as_ref())[..] == self.sha[..] {
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        } else {
-            Err(rustls::Error::General(
-                "server certificate does not match AGENT_SERVER_FINGERPRINT".into(),
-            ))
-        }
+        self.pins
+            .check(end_entity.as_ref())
+            .map(|()| rustls::client::danger::ServerCertVerified::assertion())
+            .map_err(|why| rustls::Error::General(why.into()))
     }
 
     fn verify_tls12_signature(
@@ -2188,6 +2211,10 @@ mod tests {
         assert!(
             e("error sending request: client error (Connect): unexpected error: server certificate does not match AGENT_SERVER_FINGERPRINT")
                 .contains("copy it from Hosts > Agents")
+        );
+        assert!(
+            e("client error (Connect): unexpected error: server certificate uses a replaced key")
+                .contains("delete server_pins.json")
         );
         assert!(e("invalid peer certificate: UnknownIssuer").contains("AGENT_CA_FILE"));
         assert!(

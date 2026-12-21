@@ -134,7 +134,6 @@
   "Agents install the same sets only when their host sets AGENT_SIGNATURES_DIR.": "Agenții instalează aceleași seturi doar dacă gazda lor setează AGENT_SIGNATURES_DIR.",
   "Agents keep their own": "Agenții își păstrează propriul",
   "Agents need HTTPS.": "Agents need HTTPS.",
-  "Agents pinned to the old one cannot connect until their": "Agenții legați de cel vechi nu se pot conecta până când",
   "Agents · Palisade": "Agenți · Palisade",
   "Alert only": "Doar alertă",
   "Alert with the Ban button": "Alertă cu butonul Blochează",
@@ -1513,5 +1512,14 @@
   "Attacker time burned": "Timp irosit de atacatori",
   "Time crawlers spent in the docs maze, last 14 days:": "Timpul petrecut de crawlere în labirintul de documentație în ultimele 14 zile:",
   "Crawling the maze is a weak signal: it is never a reason to ban on its own.": "Parcurgerea labirintului este un semnal slab: singur nu este niciodată un motiv de blocare.",
-  "This host's firewall units are from an older release: bans and undos can fail when many come at once. Run host-setup on it again.": "Unitățile de firewall ale acestei gazde sunt dintr-o versiune mai veche: blocările și anularea lor pot eșua când vin multe deodată. Rulați din nou host-setup pe ea."
+  "This host's firewall units are from an older release: bans and undos can fail when many come at once. Run host-setup on it again.": "Unitățile de firewall ale acestei gazde sunt dintr-o versiune mai veche: blocările și anularea lor pot eșua când vin multe deodată. Rulați din nou host-setup pe ea.",
+  "Agents that learned its key keep working. Any other agent pinned to the old certificate cannot connect until its": "Agenții care i-au învățat cheia funcționează în continuare. Orice alt agent fixat pe certificatul vechi nu se poate conecta până când",
+  "Server key": "Cheia serverului",
+  "Agents that know the next key:": "Agenți care cunosc următoarea cheie:",
+  "Agents learn this server's next key over the connection they already trust, so the key can change without enrolling them again.": "Agenții află următoarea cheie a acestui server prin conexiunea în care au deja încredere, deci cheia se poate schimba fără a-i înscrie din nou.",
+  "These agents do not know it yet and would be cut off:": "Acești agenți nu o cunosc încă și ar fi deconectați:",
+  "Browsers, clamctl, decoy services, and unused enrollment codes and install commands that pin the old certificate need the new one. Take a new backup afterwards.": "Browserele, clamctl, serviciile-momeală și codurile de înscriere și comenzile de instalare nefolosite care fixează certificatul vechi au nevoie de cel nou. Faceți apoi o copie de rezervă nouă.",
+  "Change it anyway and cut those agents off": "Schimb-o oricum și deconectează acei agenți",
+  "Change the server key": "Schimbă cheia serverului",
+  "Confirm it's you above first, then change the key here.": "Confirmați mai întâi mai sus că sunteți dvs., apoi schimbați cheia aici."
 }

@@ -112,7 +112,7 @@ pub(crate) async fn agent_choices(st: &AppState) -> Vec<AgentChoice> {
 /// Where a path scan runs: this server (an endpoint, or the default) or an agent.
 pub(crate) enum RunOn {
     Endpoint(Option<i64>),
-    Agent(crate::db::agents::Agent),
+    Agent(Box<crate::db::agents::Agent>),
 }
 
 /// Parse the "Run on" select: empty, an endpoint id, or `a:<agent id>`.
@@ -121,7 +121,7 @@ pub(crate) async fn chosen_target(st: &AppState, raw: Option<&str>) -> Result<Ru
         Some(id) => {
             let id: i64 = id.parse().map_err(|_| "Unknown agent.")?;
             match st.db.agent(id).await {
-                Ok(Some(a)) if a.enabled => Ok(RunOn::Agent(a)),
+                Ok(Some(a)) if a.enabled => Ok(RunOn::Agent(Box::new(a))),
                 _ => Err("Unknown agent."),
             }
         }

@@ -30,6 +30,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/admin/agents/{id}/rename", post(rename))
         .route("/admin/agents/{id}/relay", post(relay))
         .route("/admin/agents/{id}/reenroll-code", post(reenroll_code))
+        .route("/admin/agents/server-key", post(change_server_key))
         .route("/admin/agents/enrollments", post(create_code))
         .route("/admin/agents/enrollments/{id}/revoke", post(revoke_code))
 }
@@ -129,6 +130,8 @@ struct AgentsPage {
     enroll: Option<Enroll>,
     /// Set when the self-signed certificate was replaced recently: pinned agents need the new fingerprint.
     cert_changed: Option<crate::tls::Replaced>,
+    /// Who would keep working if this server's own key changed now.
+    server_key: Option<ServerKey>,
     /// Prefilled address agents use to reach this server.
     server: String,
     /// Neither this server nor PUBLIC_URL is HTTPS, so agents cannot connect as they are.
@@ -145,6 +148,29 @@ struct AgentsPage {
     rejections: Vec<RejectionRow>,
     max_uses: i64,
     max_ttl: i64,
+}
+
+/// The "Server key" card, when this server has a next key ready.
+pub struct ServerKey {
+    ready: usize,
+    total: usize,
+    /// Agents that do not know the next key yet.
+    behind: Vec<String>,
+}
+
+impl ServerKey {
+    fn new(next: &str, agents: &[crate::db::agents::Agent]) -> Self {
+        let behind: Vec<String> = agents
+            .iter()
+            .filter(|a| a.next_pin.as_deref() != Some(next))
+            .map(|a| a.name.clone())
+            .collect();
+        Self {
+            ready: agents.len() - behind.len(),
+            total: agents.len(),
+            behind,
+        }
+    }
 }
 
 pub struct CodeRow {
@@ -215,6 +241,11 @@ async fn show(
     let now = now_ms();
     let schedules = st.db.list_schedules().await.unwrap_or_default();
     let rejections = st.agents.rejections();
+    let server_key = st
+        .tls
+        .pins()
+        .and_then(|p| p.next)
+        .map(|n| ServerKey::new(&n, &list));
     let mut rows = Vec::with_capacity(list.len());
     for a in list {
         let protect = super::protect::offer_for_agent(&a, &schedules);
@@ -313,6 +344,7 @@ async fn show(
             rows,
             enroll,
             cert_changed,
+            server_key,
             no_https: !server.starts_with("https://"),
             server,
             allow_choices: &ALLOW_CHOICES,
@@ -890,6 +922,62 @@ async fn delete(
         }
         _ => error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable."),
     }
+}
+
+#[derive(Deserialize)]
+struct ServerKeyForm {
+    #[serde(rename = "_csrf")]
+    csrf: Option<String>,
+    /// Set to go on although some agents do not know the next key.
+    anyway: Option<String>,
+}
+
+/// Move this server to its next TLS key. Agents that learned it stay connected.
+async fn change_server_key(
+    State(st): State<Arc<AppState>>,
+    auth: Auth,
+    info: RequestInfo,
+    Form(f): Form<ServerKeyForm>,
+) -> Response {
+    let (s, me) = match admin_post(auth, f.csrf.as_deref()) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if !super::mfa::is_confirmed(&st, &s) {
+        return result(&st, &s, &me, Some(CONFIRM_FIRST.into()), None, None).await;
+    }
+    let Some(next) = st.tls.pins().and_then(|p| p.next) else {
+        let m =
+            "This server has no next key: it needs TLS_SELF_SIGNED=true and a writable DATA_DIR.";
+        return result(&st, &s, &me, Some(m.into()), None, None).await;
+    };
+    let Ok(list) = st.db.list_agents().await else {
+        return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
+    };
+    let k = ServerKey::new(&next, &list);
+    if !k.behind.is_empty() && f.anyway.is_none() {
+        let m = format!(
+            "Nothing changed: {} would be cut off. Let them connect first, or tick the box to change the key anyway.",
+            k.behind.join(", ")
+        );
+        return result(&st, &s, &me, Some(m), None, None).await;
+    }
+    if let Err(e) = st.tls.change_key(&st.cfg, &next).await {
+        tracing::error!(event = "tls.key_change_failed", error = %e, by = %me.username, "could not change the server key");
+        let m = "The server key change did not finish; the log says why. Fix that and restart Palisade, then look here again.";
+        return result(&st, &s, &me, Some(m.into()), None, None).await;
+    }
+    audit(
+        &st,
+        &me,
+        &info,
+        "SERVER_KEY_CHANGE",
+        format!("{} of {} agents knew the new key", k.ready, k.total),
+    )
+    .await;
+    tracing::warn!(event = "tls.key_changed", by = %me.username, ready = k.ready, agents = k.total, "the server now uses its next TLS key");
+    let m = "The server key changed. Your browser may ask you to accept the new certificate.";
+    result(&st, &s, &me, None, Some(m.into()), None).await
 }
 
 #[derive(Deserialize)]

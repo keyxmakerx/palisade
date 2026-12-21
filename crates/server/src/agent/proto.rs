@@ -82,6 +82,10 @@ pub struct PollRequest {
         deserialize_with = "lenient_signatures"
     )]
     pub signatures: Option<crate::sigsets::AgentReport>,
+    /// The next server key this agent keeps and would accept ([`ServerPins::next`]).
+    /// Agents that do not pin the server's certificate, and older ones, omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_pin: Option<String>,
 }
 
 /// What an agent host requires approvals for, and whose keys it trusts. Set on that host only.
@@ -192,6 +196,20 @@ pub struct PollResponse {
     /// with AGENT_SIGNATURES_DIR; others ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signatures: Option<String>,
+    /// The server's own TLS keys, when it serves HTTPS itself. An agent takes them only
+    /// over a connection its pin already checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_pins: Option<ServerPins>,
+}
+
+/// SHA-256 of the server's TLS public keys (SubjectPublicKeyInfo), 64 lowercase hex digits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerPins {
+    /// The key the server uses now.
+    pub current: String,
+    /// The key it changes to next, when it has one ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 /// What the server lets a relay agent send. The server checks every file again.

@@ -1038,6 +1038,88 @@ fn plan(
     }
 }
 
+/// Changing the server's key needs a fresh confirmation, and names the agents it would cut off.
+#[tokio::test]
+async fn the_server_key_change_names_agents_that_would_be_cut_off() {
+    let dir = std::env::temp_dir().join(format!("palisade-keyui-{}", palisade::db::new_id()));
+    let data = dir.to_str().expect("utf8").to_owned();
+    let t = setup_with(
+        Db::open("sqlite::memory:", 1).await.expect("db"),
+        &["--tls-self-signed", "--data-dir", &data],
+    )
+    .await;
+    let (tls, cert) = palisade::tls::config(&t.st.cfg).await.expect("tls");
+    t.st.tls.start(&t.st.cfg, tls, &cert);
+    let before = t.st.tls.pins().expect("pins");
+    let next = before.next.clone().expect("next");
+    let mut ids = Vec::new();
+    for n in ["ready-1", "behind-1"] {
+        ids.push(t.st.db.create_agent(n, "admin").await.expect("a").0.id);
+    }
+    t.st.db
+        .set_agent_next_pin(ids[0], Some(&next))
+        .await
+        .expect("pin");
+    let admin =
+        t.st.db
+            .user_by_username("admin")
+            .await
+            .expect("q")
+            .expect("admin");
+    let (raw, s) =
+        t.st.db
+            .create_session(&admin.id, 3_600_000, None, None)
+            .await
+            .expect("session");
+    let cookie = format!("palisade_session={raw}");
+    let csrf = s.csrf_token.clone();
+    let post = |extra: &str| {
+        form(
+            "/admin/agents/server-key",
+            &format!("_csrf={csrf}{extra}"),
+            &cookie,
+        )
+    };
+    page(&t.app, post("&anyway=1")).await;
+    assert_eq!(t.st.tls.pins(), Some(before.clone()), "not confirmed");
+    page(
+        &t.app,
+        form(
+            "/account/confirm",
+            &format!("_csrf={csrf}&next=%2Fadmin%2Fagents&proof={}", pw()),
+            &cookie,
+        ),
+    )
+    .await;
+    let (_, html) = page(&t.app, get("/admin/agents", &cookie)).await;
+    assert!(html.contains("action=\"/admin/agents/server-key\""));
+    assert!(html.contains("1/2") && html.contains("<strong>behind-1</strong>"));
+    let (status, _) = page(
+        &t.app,
+        form("/admin/agents/server-key", "_csrf=x&anyway=1", &cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    page(&t.app, post("")).await;
+    assert_eq!(t.st.tls.pins(), Some(before), "an agent would be cut off");
+    let (_, html) = page(&t.app, get("/admin/agents", &cookie)).await;
+    assert!(html.contains("Nothing changed: behind-1 would be cut off"));
+
+    page(&t.app, post("&anyway=1")).await;
+    let after = t.st.tls.pins().expect("pins");
+    assert_eq!(after.current, next);
+    assert_ne!(after.next, Some(next));
+    assert!(
+        t.st.db
+            .recent_audit(5)
+            .await
+            .expect("audit")
+            .iter()
+            .any(|r| r.action == "SERVER_KEY_CHANGE")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 struct Tls {
     st: Arc<AppState>,
     url: String,

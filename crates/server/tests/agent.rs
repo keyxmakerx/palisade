@@ -401,6 +401,231 @@ async fn agent_pins_the_server_certificate() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A real HTTPS server that tells agents its keys, as `palisade` does at start.
+async fn tls_server(data: &str) -> (Arc<AppState>, Cli, String, String) {
+    let cli = Cli::parse_from([
+        "palisade",
+        "--clamd-endpoint",
+        "tcp://127.0.0.1:1",
+        "--data-dir",
+        data,
+        "--tls-self-signed",
+        "--tls-self-signed-names",
+        "localhost,127.0.0.1",
+    ]);
+    let db = Db::open("sqlite::memory:", 1).await.expect("db");
+    let st = Arc::new(AppState::new(cli.config.clone(), db));
+    let (tls, cert) = palisade::tls::config(&cli.config).await.expect("tls");
+    st.tls.start(&cli.config, tls.clone(), &cert);
+    let fp = palisade::tls::fingerprint(&cert).expect("fp");
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    l.set_nonblocking(true).expect("nb");
+    let url = format!("https://127.0.0.1:{}", l.local_addr().expect("addr").port());
+    let svc = router(st.clone(), &cli.config)
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::spawn(async move {
+        let _ = axum_server::from_tcp_rustls(l, tls)
+            .expect("listener")
+            .serve(svc)
+            .await;
+    });
+    (st, cli, url, fp)
+}
+
+async fn known_next(st: &AppState, id: i64) -> Option<String> {
+    st.db.agent(id).await.expect("q").expect("agent").next_pin
+}
+
+/// Wait until the agent says it keeps the next key the server has now.
+async fn wait_ready(st: &AppState, id: i64) -> String {
+    let next = st.tls.pins().and_then(|p| p.next).expect("next key");
+    for _ in 0..200 {
+        // Ends the long poll at once, so the agent reports on its next one.
+        st.agents.poke();
+        if known_next(st, id).await.as_deref() == Some(next.as_str()) {
+            return next;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the agent never learned the next key");
+}
+
+/// The server's key changes twice under a running agent and once while it is stopped; the
+/// host keeps its first AGENT_SERVER_FINGERPRINT throughout.
+#[tokio::test]
+async fn agents_follow_a_server_key_change() {
+    let dir = std::env::temp_dir().join(format!("palisade-keychg-{}", palisade::db::new_id()));
+    let data = dir.join("server").to_str().expect("utf8").to_owned();
+    let state = dir.join("agent");
+    std::fs::create_dir_all(&state).expect("dir");
+    let state_s = state.to_str().expect("utf8").to_owned();
+    let (st, cli, url, fp) = tls_server(&data).await;
+    let (agent, token) = st.db.create_agent("tls", "admin").await.expect("agent");
+    let clamd = fake_clamd().await;
+    let start = || {
+        let c = agent_cli_with(
+            &url,
+            &token,
+            clamd,
+            &data,
+            &["--agent-server-fingerprint", &fp, "--data-dir", &state_s],
+        );
+        tokio::spawn(palisade::agent::client::run(c.config))
+    };
+    let h = start();
+    let mut next = wait_ready(&st, agent.id).await;
+    for _ in 0..2 {
+        assert!(
+            st.tls.change_key(&cli.config, "00").await.is_err(),
+            "only the key that was checked"
+        );
+        st.tls.change_key(&cli.config, &next).await.expect("change");
+        let now = st.tls.pins().expect("pins");
+        assert_eq!(now.current, next, "the announced key is in use");
+        next = wait_ready(&st, agent.id).await;
+        assert_ne!(next, now.current);
+    }
+    h.abort();
+    let _ = h.await;
+
+    // Changed while the agent is stopped: it comes back with the key it kept.
+    st.tls.change_key(&cli.config, &next).await.expect("change");
+    st.db
+        .set_agent_next_pin(agent.id, None)
+        .await
+        .expect("reset");
+    let h = start();
+    wait_ready(&st, agent.id).await;
+    h.abort();
+    let _ = h.await;
+
+    // Without what it learned, the old fingerprint alone no longer opens a connection.
+    std::fs::remove_file(state.join(palisade::agent::pins::FILE)).expect("learned keys kept");
+    let c = agent_cli_with(
+        &url,
+        &token,
+        clamd,
+        &data,
+        &["--agent-server-fingerprint", &fp, "--data-dir", &state_s],
+    );
+    let e = palisade::agent::client::check(c.config)
+        .await
+        .expect_err("cut off");
+    assert!(e.contains("wrong AGENT_SERVER_FINGERPRINT"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An agent that trusts the server through a CA file, not a pin, never takes keys from it.
+#[tokio::test]
+async fn an_agent_without_a_pin_learns_no_key() {
+    let dir = std::env::temp_dir().join(format!("palisade-nopin-{}", palisade::db::new_id()));
+    let data = dir.join("server").to_str().expect("utf8").to_owned();
+    let state = dir.join("agent");
+    std::fs::create_dir_all(&state).expect("dir");
+    let (st, _, url, _) = tls_server(&data).await;
+    let (agent, token) = st.db.create_agent("ca", "admin").await.expect("agent");
+    let clamd = fake_clamd().await;
+    let ca = format!("{data}/tls/cert.pem");
+    let c = agent_cli_with(
+        &url,
+        &token,
+        clamd,
+        &data,
+        &[
+            "--agent-ca-file",
+            &ca,
+            "--data-dir",
+            state.to_str().expect("utf8"),
+        ],
+    );
+    let h = tokio::spawn(palisade::agent::client::run(c.config));
+    let mut polls = 0;
+    let mut last = None;
+    for _ in 0..200 {
+        st.agents.poke();
+        let seen = st
+            .db
+            .agent(agent.id)
+            .await
+            .expect("q")
+            .expect("a")
+            .last_seen_at;
+        if seen != last {
+            last = seen;
+            polls += 1;
+        }
+        if polls >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    h.abort();
+    let _ = h.await;
+    assert!(polls >= 3, "connected through the CA file and polled again");
+    assert_eq!(known_next(&st, agent.id).await, None);
+    assert!(!state.join(palisade::agent::pins::FILE).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A fingerprint on a plain http:// link checks nothing, so nothing is learned there either.
+#[tokio::test]
+async fn a_pin_over_plain_http_learns_no_key() {
+    let dir = std::env::temp_dir().join(format!("palisade-httppin-{}", palisade::db::new_id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let (n, b) = (polls.clone(), bodies.clone());
+    let app = axum::Router::new().route(
+        "/agent/v1/poll",
+        axum::routing::post(move |axum::Json(v): axum::Json<serde_json::Value>| {
+            n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            b.lock().expect("lock").push(v);
+            async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                axum::Json(serde_json::json!({
+                    "jobs": [],
+                    "server_pins": { "current": "ab".repeat(32), "next": "cd".repeat(32) }
+                }))
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}", l.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        let _ = axum::serve(l, app).await;
+    });
+    let token = format!("{}x", palisade::db::agents::SECRET_PREFIX);
+    let fp = "ab".repeat(32);
+    let c = agent_cli_with(
+        &url,
+        &token,
+        1,
+        "/data",
+        &[
+            "--agent-server-fingerprint",
+            &fp,
+            "--data-dir",
+            dir.to_str().expect("utf8"),
+        ],
+    );
+    let h = tokio::spawn(palisade::agent::client::run(c.config));
+    for _ in 0..200 {
+        if polls.load(std::sync::atomic::Ordering::Relaxed) >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    h.abort();
+    let _ = h.await;
+    let seen = bodies.lock().expect("lock");
+    assert!(seen.len() >= 3);
+    assert!(seen.iter().all(|v| v.get("next_pin").is_none()));
+    assert!(!dir.join(palisade::agent::pins::FILE).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn agent_scans_in_real_time_and_reports_canaries() {

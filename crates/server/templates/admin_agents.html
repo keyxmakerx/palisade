@@ -3,7 +3,7 @@
 {% block content %}
 <div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Agents") }}</h1>
 <p class="page-sub">{{ nav.t("An agent runs on another host next to its own clamd and scans that host's folders. It connects out to this server, so it needs no open port. Pick it under") }} <em>{{ nav.t("Run on") }}</em> {{ nav.t("when scanning a path or adding a schedule.") }}</p></div></div>
-{% if let Some(c) = cert_changed %}<div class="callout callout-warn mt-3" role="alert"><i class="fas fa-exclamation-triangle callout-icon" aria-hidden="true"></i><div class="callout-body"><strong>{{ nav.t("This server's certificate changed on") }} {{ c.when }}.</strong> {{ nav.t("Agents pinned to the old one cannot connect until their") }} <code>AGENT_SERVER_FINGERPRINT</code> {{ nav.t("is set to") }} <code class="text-break user-select-all">{{ c.fingerprint }}</code>.</div></div>{% endif %}
+{% if let Some(c) = cert_changed %}<div class="callout callout-warn mt-3" role="alert"><i class="fas fa-exclamation-triangle callout-icon" aria-hidden="true"></i><div class="callout-body"><strong>{{ nav.t("This server's certificate changed on") }} {{ c.when }}.</strong> {{ nav.t("Agents that learned its key keep working. Any other agent pinned to the old certificate cannot connect until its") }} <code>AGENT_SERVER_FINGERPRINT</code> {{ nav.t("is set to") }} <code class="text-break user-select-all">{{ c.fingerprint }}</code>.</div></div>{% endif %}
 {% if let Some(e) = enroll %}<section class="card secret-reveal mt-3" id="enroll">
 <div class="card-head"><h2 class="card-title"><i class="fas fa-network-wired" aria-hidden="true"></i> {{ nav.t("Set up") }} {{ e.name }} {{ nav.t("on its host") }}</h2><span class="badge badge-warn">{{ nav.t("shown once") }}</span></div>
 <div class="card-body">
@@ -110,6 +110,17 @@
 <td>{% if k.state == "active" %}<details class="confirm"><summary class="btn btn-sm btn-outline-danger">{{ nav.t("Revoke") }}</summary><div class="confirm-box"><p>{{ nav.t("Revoke code") }} {{ k.prefix }}…{{ nav.t("? Hosts that have not enrolled yet can no longer use it. Agents already enrolled keep working.") }}</p><form method="post" action="/admin/agents/enrollments/{{ k.id }}/revoke"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-danger" type="submit">{{ nav.t("Revoke code") }}</button></form></div></details>{% endif %}</td>
 </tr>{% endfor %}</tbody></table></div>{% endif %}
 </div></details>
+{% if let Some(k) = server_key %}<details class="card add-panel mt-3" id="server-key">
+<summary class="card-head"><h2 class="card-title"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Server key") }}</h2><span class="card-sub">{{ nav.t("Agents that know the next key:") }} {{ k.ready }}/{{ k.total }}</span><i class="fas fa-chevron-down add-panel-chevron" aria-hidden="true"></i></summary>
+<div class="card-body">
+<p class="small mt-2">{{ nav.t("Agents learn this server's next key over the connection they already trust, so the key can change without enrolling them again.") }}</p>
+{% if !k.behind.is_empty() %}<div class="callout callout-warn" role="note"><i class="fas fa-exclamation-triangle callout-icon" aria-hidden="true"></i><div class="callout-body">{{ nav.t("These agents do not know it yet and would be cut off:") }} <strong>{{ k.behind.join(", ") }}</strong></div></div>{% endif %}
+<p class="small text-muted">{{ nav.t("Browsers, clamctl, decoy services, and unused enrollment codes and install commands that pin the old certificate need the new one. Take a new backup afterwards.") }}</p>
+{% if confirm.active %}<form method="post" action="/admin/agents/server-key" class="form-stack"><input type="hidden" name="_csrf" value="{{ nav.csrf }}">
+{% if !k.behind.is_empty() %}<div class="form-check"><input class="form-check-input" type="checkbox" id="sk-anyway" name="anyway" value="1"><label class="form-check-label" for="sk-anyway">{{ nav.t("Change it anyway and cut those agents off") }}</label></div>{% endif %}
+<div class="form-actions"><button class="btn btn-warning" type="submit"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Change the server key") }}</button></div></form>
+{% else %}<p class="small text-muted mb-0">{{ nav.t("Confirm it's you above first, then change the key here.") }}</p>{% endif %}
+</div></details>{% endif %}
 <section class="card mt-3">
 <div class="card-head"><h2 class="card-title">{{ nav.t("Connected hosts") }}</h2></div>
 <div class="table-responsive">

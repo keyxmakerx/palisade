@@ -5,7 +5,14 @@ use std::path::{Path, PathBuf};
 use axum_server::tls_rustls::RustlsConfig;
 use sha2::{Digest, Sha256};
 
+use crate::agent::proto::ServerPins;
 use crate::config::Config;
+
+/// The key the self-signed certificate changes to next, in DATA_DIR/tls.
+pub const NEXT_KEY: &str = "next-key.pem";
+
+/// Only one caller at a time changes the files in DATA_DIR/tls.
+static FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Paths to the certificate and key the server should use.
 pub fn files(cfg: &Config) -> anyhow::Result<(PathBuf, PathBuf)> {
@@ -67,44 +74,86 @@ fn read_stamp(stamp: &Path) -> Option<(String, i64)> {
     Some((names, end))
 }
 
-/// Create (or reuse) a self-signed certificate for `names`. Regenerated when the names change or it has expired.
-fn self_signed(dir: &Path, names: &[String]) -> anyhow::Result<(PathBuf, PathBuf)> {
-    let names: Vec<String> = names
+/// `names` plus localhost, sorted: what the certificate is for.
+fn wanted(names: &[String]) -> Vec<String> {
+    let mut w: Vec<String> = names
         .iter()
         .map(|n| n.trim().to_owned())
         .filter(|n| !n.is_empty())
         .collect();
-    let mut wanted = names.clone();
-    wanted.push("localhost".into());
-    wanted.sort();
-    wanted.dedup();
+    w.push("localhost".into());
+    w.sort();
+    w.dedup();
+    w
+}
+
+fn read_key(path: &Path) -> Option<rcgen::KeyPair> {
+    rcgen::KeyPair::from_pem(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+fn key_pin(kp: &rcgen::KeyPair) -> String {
+    use rcgen::PublicKeyData;
+    hex(&Sha256::digest(kp.subject_public_key_info()))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Create (or reuse) a self-signed certificate for `names`. Made again when the names change,
+/// it has expired, or it is not for `key.pem` (a key change that stopped halfway). The key
+/// stays, so agents that learned it keep working.
+fn self_signed(dir: &Path, names: &[String]) -> anyhow::Result<(PathBuf, PathBuf)> {
+    let _one = FILES.lock().unwrap_or_else(|e| e.into_inner());
     let cert = dir.join("cert.pem");
     let key = dir.join("key.pem");
-    let stamp = dir.join("names");
-    let listed = wanted.join(",");
     let now = crate::db::now_ms();
     let old = if cert.exists() && key.exists() {
-        read_stamp(&stamp)
+        read_stamp(&dir.join("names"))
     } else {
         None
     };
-    if let Some((names, end)) = &old
-        && *names == listed
+    let kept = read_key(&key);
+    let halfway = kept
+        .as_ref()
+        .is_some_and(|k| file_spki(&cert).is_some_and(|c| c != key_pin(k)));
+    if let Some((names_then, end)) = &old
+        && *names_then == wanted(names).join(",")
         && *end > now
+        && !halfway
     {
         let days = (end - now) / 86_400_000;
         if days < WARN_DAYS {
             tracing::warn!(
                 event = "tls.expiring",
                 days,
-                "self-signed certificate ends soon; it is replaced when it ends, and agents will then need the new AGENT_SERVER_FINGERPRINT"
+                "self-signed certificate ends soon; it is replaced when it ends, with the same key, so only clients that pin the certificate itself then need the new fingerprint"
             );
         }
         return Ok((cert, key));
     }
-    let old_fp = old.as_ref().and_then(|_| fingerprint(&cert));
     std::fs::create_dir_all(dir)?;
-    let mut params = rcgen::CertificateParams::new(wanted.clone())?;
+    let kp = match kept {
+        Some(k) => k,
+        None => {
+            let k = rcgen::KeyPair::generate()?;
+            write_file(&key, k.serialize_pem().as_bytes(), 0o600)?;
+            k
+        }
+    };
+    issue(dir, names, &kp)?;
+    Ok((cert, key))
+}
+
+/// Write a new self-signed certificate for `kp`, which is already in `key.pem`.
+fn issue(dir: &Path, names: &[String], kp: &rcgen::KeyPair) -> anyhow::Result<()> {
+    let cert = dir.join("cert.pem");
+    let stamp = dir.join("names");
+    let wanted = wanted(names);
+    let listed = wanted.join(",");
+    let now = crate::db::now_ms();
+    let old_fp = fingerprint(&cert).filter(|_| stamp.exists());
+    let mut params = rcgen::CertificateParams::new(wanted)?;
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, "palisade");
@@ -117,11 +166,9 @@ fn self_signed(dir: &Path, names: &[String]) -> anyhow::Result<(PathBuf, PathBuf
     params.not_after = rcgen::date_time_ymd(year + VALID_YEARS, 1, 1);
     let end_ms = crate::timefmt::parse_rfc3339(&format!("{}-01-01T00:00:00Z", year + VALID_YEARS))
         .unwrap_or(now + i64::from(VALID_YEARS) * 365 * 86_400_000);
-    let kp = rcgen::KeyPair::generate()?;
-    let c = params.self_signed(&kp)?;
-    write_private(&key, kp.serialize_pem().as_bytes())?;
-    std::fs::write(&cert, c.pem())?;
-    std::fs::write(&stamp, format!("{listed}\n{end_ms}\n"))?;
+    let c = params.self_signed(kp)?;
+    write_file(&cert, c.pem().as_bytes(), 0o644)?;
+    write_file(&stamp, format!("{listed}\n{end_ms}\n").as_bytes(), 0o644)?;
     tracing::info!(event = "tls.generated", names = %listed, cert = %cert.display(), "self-signed certificate created");
     if let Some(old_fp) = old_fp {
         let _ = std::fs::write(dir.join("replaced"), now.to_string());
@@ -129,27 +176,114 @@ fn self_signed(dir: &Path, names: &[String]) -> anyhow::Result<(PathBuf, PathBuf
             event = "tls.cert_replaced",
             old_fingerprint = %old_fp,
             new_fingerprint = %fingerprint(&cert).unwrap_or_default(),
-            "self-signed certificate replaced (TLS_SELF_SIGNED_NAMES changed or it ended): every agent needs the new AGENT_SERVER_FINGERPRINT"
+            "self-signed certificate replaced: agents that learned its key keep working; anything else that pins the old certificate needs the new fingerprint"
         );
     }
-    Ok((cert, key))
+    Ok(())
 }
 
-fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        f.write_all(data)
+/// The key after this one, made when there is none.
+fn next_key(dir: &Path) -> anyhow::Result<rcgen::KeyPair> {
+    let path = dir.join(NEXT_KEY);
+    if let Some(k) = read_key(&path) {
+        return Ok(k);
     }
-    #[cfg(not(unix))]
-    std::fs::write(path, data)
+    let k = rcgen::KeyPair::generate()?;
+    write_file(&path, k.serialize_pem().as_bytes(), 0o600)?;
+    Ok(k)
+}
+
+/// Make the next key the current one, with a certificate for it. The rename decides: a stop
+/// before it changes nothing, and after it the next start (or another call) finishes.
+fn use_next_key(dir: &Path, names: &[String]) -> anyhow::Result<()> {
+    let _one = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let key = dir.join("key.pem");
+    let current = read_key(&key);
+    let halfway = current
+        .as_ref()
+        .is_some_and(|k| file_spki(&dir.join("cert.pem")).is_some_and(|c| c != key_pin(k)));
+    let kp = match current {
+        Some(k) if halfway => k,
+        _ => {
+            let k = read_key(&dir.join(NEXT_KEY)).ok_or_else(|| {
+                anyhow::anyhow!("there is no usable {NEXT_KEY} in {}", dir.display())
+            })?;
+            std::fs::rename(dir.join(NEXT_KEY), &key)?;
+            if let Ok(d) = std::fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+            k
+        }
+    };
+    issue(dir, names, &kp)
+}
+
+/// The TLS keys in use while the server runs. Empty when it serves plain HTTP.
+#[derive(Default)]
+pub struct Live {
+    on: std::sync::RwLock<Option<(RustlsConfig, ServerPins)>>,
+    changing: tokio::sync::Mutex<()>,
+}
+
+/// The key of the certificate in use, and for a self-signed one the key after it.
+fn server_pins(cfg: &Config, cert: &Path) -> Option<ServerPins> {
+    let current = file_spki(cert)?;
+    let next = if cfg.tls_cert_file.is_some() {
+        None
+    } else {
+        let _one = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        next_key(&cfg.data_dir.join("tls"))
+            .inspect_err(|e| {
+                tracing::warn!(event = "tls.no_next_key", error = %e, "cannot make the next server key; DATA_DIR/tls must be writable");
+            })
+            .ok()
+            .map(|k| key_pin(&k))
+    };
+    Some(ServerPins { current, next })
+}
+
+impl Live {
+    /// Tell agents about the keys behind `tls`, which was loaded from `cert`.
+    pub fn start(&self, cfg: &Config, tls: RustlsConfig, cert: &Path) {
+        let Some(pins) = server_pins(cfg, cert) else {
+            tracing::warn!(event = "tls.no_pins", cert = %cert.display(), "cannot read the public key of the server certificate, so agents only pin the certificate itself");
+            return;
+        };
+        if let Ok(mut g) = self.on.write() {
+            *g = Some((tls, pins));
+        }
+    }
+
+    pub fn pins(&self) -> Option<ServerPins> {
+        self.on.read().ok()?.as_ref().map(|(_, p)| p.clone())
+    }
+
+    /// Serve the next key from now on, without a restart, and make another one after it.
+    /// `expected` is the next key the caller checked its agents against.
+    pub async fn change_key(&self, cfg: &Config, expected: &str) -> anyhow::Result<()> {
+        let _one = self.changing.lock().await;
+        let tls = {
+            let g = self.on.read().map_err(|_| anyhow::anyhow!("TLS state"))?;
+            match g.as_ref() {
+                Some((tls, p)) if p.next.as_deref() == Some(expected) => tls.clone(),
+                _ => anyhow::bail!("the server key changed in the meantime"),
+            }
+        };
+        if cfg.tls_cert_file.is_some() {
+            anyhow::bail!("the certificate comes from TLS_CERT_FILE");
+        }
+        let dir = cfg.data_dir.join("tls");
+        use_next_key(&dir, &cfg.tls_self_signed_names)?;
+        let cert = dir.join("cert.pem");
+        tls.reload_from_pem_file(&cert, dir.join("key.pem")).await?;
+        self.start(cfg, tls, &cert);
+        Ok(())
+    }
+}
+
+/// Replace a file in one step, so a stop never leaves half a key or certificate.
+fn write_file(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
+    crate::agent::client::write_atomic(path, data, mode)
 }
 
 /// DER of the first certificate in a PEM file.
@@ -176,6 +310,17 @@ pub fn spki_pin(cert_pem: &Path) -> Option<String> {
         "sha256//{}",
         base64::engine::general_purpose::STANDARD.encode(Sha256::digest(spki.as_ref()))
     ))
+}
+
+/// SHA-256 of a DER certificate's public key (SubjectPublicKeyInfo), as 64 lowercase hex digits.
+pub fn spki_sha256(der: &[u8]) -> Option<String> {
+    let der = rustls::pki_types::CertificateDer::from(der);
+    let cert = webpki::EndEntityCert::try_from(&der).ok()?;
+    Some(hex(&Sha256::digest(cert.subject_public_key_info())))
+}
+
+fn file_spki(cert_pem: &Path) -> Option<String> {
+    spki_sha256(&first_der(cert_pem)?)
 }
 
 /// SHA-256 of the first certificate in a PEM file, as colon-separated hex.
@@ -301,11 +446,45 @@ mod tests {
             dir.join("replaced").exists(),
             "replacement noted for the Agents page"
         );
+        assert_eq!(file_spki(&c), read_key(&k).map(|k| key_pin(&k)));
         // A stamp from before end dates were stored keeps its certificate.
         let fp2 = fingerprint(&c);
         std::fs::write(dir.join("names"), "100.82.0.5,localhost,nas").expect("old stamp");
         self_signed(&dir, &["nas".into(), "100.82.0.5".into()]).expect("old format");
         assert_eq!(fingerprint(&c), fp2, "old-format stamp reused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_name_keeps_the_key_and_a_half_done_key_change_is_finished() {
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
+        let dir = std::env::temp_dir().join(format!("palisade-next-{}", crate::db::new_id()));
+        let names = ["nas".to_owned()];
+        let (c, k) = self_signed(&dir, &names).expect("gen");
+        let first = file_spki(&c).expect("spki");
+        self_signed(&dir, &["nas2".into()]).expect("renamed");
+        assert_eq!(file_spki(&c).as_deref(), Some(first.as_str()), "same key");
+
+        assert!(use_next_key(&dir, &names).is_err(), "no next key yet");
+        assert_eq!(file_spki(&c).as_deref(), Some(first.as_str()));
+        let next = key_pin(&next_key(&dir).expect("next"));
+        assert_eq!(key_pin(&next_key(&dir).expect("kept")), next);
+        assert_ne!(next, first);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(NEXT_KEY)).expect("meta");
+            assert_eq!(mode.permissions().mode() & 0o777, 0o600);
+        }
+        use_next_key(&dir, &names).expect("change");
+        assert_eq!(file_spki(&c).as_deref(), Some(next.as_str()));
+        assert!(!dir.join(NEXT_KEY).exists());
+
+        // Stopped right after the rename: the certificate is still for the old key.
+        let after = key_pin(&next_key(&dir).expect("next"));
+        std::fs::rename(dir.join(NEXT_KEY), &k).expect("rename");
+        self_signed(&dir, &names).expect("start");
+        assert_eq!(file_spki(&c), Some(after));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -17,7 +17,7 @@ services:
       # QUARANTINE_DIR: /app/data/quarantine  # opt-in; needs read-write scan roots
       LOG_FORMAT: json  # one JSON object per line for fluent-bit
       # TLS_SELF_SIGNED: "true"  # HTTPS for passkeys, clamctl and agents; the certificate is kept in the data volume
-      # TLS_SELF_SIGNED_NAMES: 100.82.x.y  # the mesh IP or name clients connect to; changing it means new agent fingerprints
+      # TLS_SELF_SIGNED_NAMES: 100.82.x.y  # the mesh IP or name clients connect to; changing it makes a new certificate with the same key
       # WEBHOOK_URL_FILE: /run/secrets/webhook_url  # alert URLs, comma-separated; ntfy+, gotify+ or slack+ prefix for those
       # WEBHOOK_ALLOWED_CIDRS: 100.82.0.0/16  # needed when the receiver is on the mesh
       # METRICS_TOKEN_FILE: /run/secrets/metrics_token  # enables /metrics for Prometheus

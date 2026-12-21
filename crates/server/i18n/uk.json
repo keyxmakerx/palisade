@@ -134,7 +134,6 @@
   "Agents install the same sets only when their host sets AGENT_SIGNATURES_DIR.": "Агенти встановлюють ті самі набори, лише якщо на їхньому хості задано AGENT_SIGNATURES_DIR.",
   "Agents keep their own": "Агенти мають власний",
   "Agents need HTTPS.": "Agents need HTTPS.",
-  "Agents pinned to the old one cannot connect until their": "Агенти, прив'язані до старого, не зможуть підключитися, доки їхній",
   "Agents · Palisade": "Агенти · Palisade",
   "Alert only": "Лише сповіщення",
   "Alert with the Ban button": "Сповіщення з кнопкою блокування",
@@ -1513,5 +1512,14 @@
   "Attacker time burned": "Час, змарнований нападниками",
   "Time crawlers spent in the docs maze, last 14 days:": "Час, який краулери провели в лабіринті документації за останні 14 днів:",
   "Crawling the maze is a weak signal: it is never a reason to ban on its own.": "Обхід лабіринту — слабкий сигнал: сам по собі він ніколи не є причиною для блокування.",
-  "This host's firewall units are from an older release: bans and undos can fail when many come at once. Run host-setup on it again.": "Юніти брандмауера цього хоста — зі старішого випуску: блокування та їх скасування можуть не спрацювати, коли їх багато одночасно. Запустіть на ньому host-setup ще раз."
+  "This host's firewall units are from an older release: bans and undos can fail when many come at once. Run host-setup on it again.": "Юніти брандмауера цього хоста — зі старішого випуску: блокування та їх скасування можуть не спрацювати, коли їх багато одночасно. Запустіть на ньому host-setup ще раз.",
+  "Agents that learned its key keep working. Any other agent pinned to the old certificate cannot connect until its": "Агенти, які дізналися його ключ, працюють далі. Будь-який інший агент, прив'язаний до старого сертифіката, не зможе підключитися, доки його",
+  "Server key": "Ключ сервера",
+  "Agents that know the next key:": "Агенти, які знають наступний ключ:",
+  "Agents learn this server's next key over the connection they already trust, so the key can change without enrolling them again.": "Агенти дізнаються наступний ключ цього сервера через з'єднання, якому вже довіряють, тож ключ можна змінити без їх повторної реєстрації.",
+  "These agents do not know it yet and would be cut off:": "Ці агенти ще не знають його і будуть від'єднані:",
+  "Browsers, clamctl, decoy services, and unused enrollment codes and install commands that pin the old certificate need the new one. Take a new backup afterwards.": "Браузерам, clamctl, службам-приманкам, а також невикористаним кодам реєстрації та командам встановлення, прив'язаним до старого сертифіката, потрібен новий. Після цього зробіть нову резервну копію.",
+  "Change it anyway and cut those agents off": "Усе одно змінити і від'єднати цих агентів",
+  "Change the server key": "Змінити ключ сервера",
+  "Confirm it's you above first, then change the key here.": "Спершу підтвердьте вище, що це ви, а потім змініть ключ тут."
 }
