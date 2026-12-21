@@ -1,0 +1,6 @@
+<tr{% if !r.ok %} class="row-danger"{% endif %}>
+<td><span class="kind">{{ r.tool }}</span></td>
+<td class="small text-nowrap">{{ r.ran }}</td>
+<td>{% if r.ok %}<span class="badge badge-ok">{{ nav.t("clean") }}</span>{% else %}<span class="badge badge-danger">{{ nav.t("changes") }}</span>{% endif %} <span class="small">{{ r.summary }}</span>
+{% if !r.findings.is_empty() %}<details class="small findings"><summary>{{ r.findings.len() }} {{ nav.t("finding(s)") }}</summary><ul class="findings-list">{% for f in r.findings %}<li class="text-break"><code>{{ f }}</code></li>{% endfor %}</ul></details>{% endif %}</td>
+</tr>

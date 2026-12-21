@@ -115,6 +115,30 @@ impl Db {
         rows.iter().map(from_row).collect()
     }
 
+    /// One host's recent runs, newest first; `None` is this server.
+    pub async fn host_integrity(
+        &self,
+        agent_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<StoredReport>, DbError> {
+        let sql = match agent_id {
+            Some(_) => {
+                "SELECT agent_id, tool, ran_at, ok, summary, findings_json, received_at \
+                 FROM integrity_reports WHERE agent_id = ? ORDER BY ran_at DESC LIMIT ?"
+            }
+            None => {
+                "SELECT agent_id, tool, ran_at, ok, summary, findings_json, received_at \
+                 FROM integrity_reports WHERE agent_id IS NULL ORDER BY ran_at DESC LIMIT ?"
+            }
+        };
+        let mut q = sqlx::query(self.sql(sql));
+        if let Some(a) = agent_id {
+            q = q.bind(a);
+        }
+        let rows = q.bind(limit).fetch_all(self.pool()).await?;
+        rows.iter().map(from_row).collect()
+    }
+
     pub async fn prune_integrity(&self, before_ms: i64) -> Result<u64, DbError> {
         let r = sqlx::query(self.sql("DELETE FROM integrity_reports WHERE received_at < ?"))
             .bind(before_ms)

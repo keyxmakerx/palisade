@@ -48,16 +48,21 @@ struct TimelinePage {
     rows: Vec<Row>,
 }
 
+/// The badge colour for a sensor.
+pub(super) fn sensor_class(s: &str) -> &'static str {
+    match s {
+        "ClamAV" => "badge-danger",
+        "Canary" => "badge-warn",
+        "Honeytoken" => "badge-danger",
+        "Integrity" => "badge-info",
+        "CrowdSec" => "badge-accent",
+        _ => "badge-muted",
+    }
+}
+
 impl TimelinePage {
     fn sensor_class(&self, s: &str) -> &'static str {
-        match s {
-            "ClamAV" => "badge-danger",
-            "Canary" => "badge-warn",
-            "Honeytoken" => "badge-danger",
-            "Integrity" => "badge-info",
-            "CrowdSec" => "badge-accent",
-            _ => "badge-muted",
-        }
+        sensor_class(s)
     }
 }
 
@@ -67,7 +72,7 @@ struct Q {
     host: Option<String>,
 }
 
-fn enc(s: &str) -> String {
+pub(super) fn enc(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
