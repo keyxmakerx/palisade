@@ -240,6 +240,24 @@ async fn unknown_host_names_are_refused_with_public_url() {
         .await
         .expect("res");
     assert_eq!(res.status(), StatusCode::OK, "health checks are exempt");
+    // A decoy service may reach this server by address; its token is what counts.
+    for (path, refused) in [
+        ("/decoy/v1/poll", false),
+        ("/decoy/v2/poll", true),
+        ("/decoy", true),
+        ("/admin/decoys", true),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(req("POST", path, "192.0.2.7:8080", String::new(), "{}"))
+            .await
+            .expect("res");
+        assert_eq!(
+            res.status() == StatusCode::MISDIRECTED_REQUEST,
+            refused,
+            "{path}"
+        );
+    }
 }
 
 #[tokio::test]

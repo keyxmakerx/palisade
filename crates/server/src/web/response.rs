@@ -114,6 +114,8 @@ struct ResponsePage {
     hosts: Vec<HostRow>,
     /// Agents whose AUTOBLOCK is fleet.
     fleet_hosts: usize,
+    /// This server's firewall units predate the last fix; `host-setup` replaces them.
+    old_units: bool,
 }
 
 /// This server's sets, once checked, then every agent whose host turned AUTOBLOCK on.
@@ -254,7 +256,10 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
             expires: p.expires_at.map(fmt_ts).unwrap_or_default(),
         })
         .collect();
-    let until = engine::breaker_until(&st).await;
+    let until = engine::breaker_until(&st)
+        .await
+        // Unreadable holds the engine at the button too, so offer the reset.
+        .unwrap_or(now + 60_000);
     let live = cfg.can_go_live(now);
     render(
         StatusCode::OK,
@@ -289,6 +294,7 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
                 .iter()
                 .filter(|a| a.enabled && a.autoblock == Autoblock::Fleet)
                 .count(),
+            old_units: st.host_units.get(None).is_some_and(|(u, _)| u.firewall_old),
         },
     )
 }
@@ -312,7 +318,10 @@ async fn set_mode(
         Ok(x) => x,
         Err(r) => return r,
     };
-    let mut cfg = engine::config(&st).await;
+    let mut cfg = match engine::try_config(&st).await {
+        Ok(c) => c,
+        Err(m) => return back(&s, Err(m)),
+    };
     let now = now_ms();
     let to = match f.mode.as_str() {
         "simulate" => Mode::Simulate,
@@ -368,7 +377,10 @@ async fn set_policy(
         Ok(x) => x,
         Err(r) => return r,
     };
-    let mut cfg = engine::config(&st).await;
+    let mut cfg = match engine::try_config(&st).await {
+        Ok(c) => c,
+        Err(m) => return back(&s, Err(m)),
+    };
     if cfg.mode == Mode::Live {
         return back(
             &s,
@@ -544,6 +556,9 @@ async fn undo(
     back(&s, r)
 }
 
+/// How long the page waits for "Undo the last hour" before it goes on in the background.
+const PANIC_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 async fn panic(
     State(st): State<Arc<AppState>>,
     auth: Auth,
@@ -554,16 +569,33 @@ async fn panic(
         Ok(x) => x,
         Err(r) => return r,
     };
-    let (n, problems) = engine::panic(&st, &me.username).await;
-    audit(
-        &st,
-        &me,
-        &info,
-        "RESPONSE_PANIC",
-        format!("{n} block(s) lifted"),
-    )
-    .await;
-    tracing::warn!(event = "response.panic", user = %me.username, lifted = n, "every automatic block from the last hour lifted");
+    // Its own task: many lifts can outlast this request, and none may be skipped for that.
+    let work = tokio::spawn(async move {
+        let (n, problems) = engine::panic(&st, &me.username).await;
+        audit(
+            &st,
+            &me,
+            &info,
+            "RESPONSE_PANIC",
+            format!("{n} block(s) lifted, {} problem(s)", problems.len()),
+        )
+        .await;
+        tracing::warn!(event = "response.panic", user = %me.username, lifted = n, problems = problems.len(), "automatic blocks from the last hour lifted");
+        (n, problems)
+    });
+    let (n, problems) = match tokio::time::timeout(PANIC_WAIT, work).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => return error_page(StatusCode::INTERNAL_SERVER_ERROR, "Undo failed."),
+        Err(_) => {
+            return back(
+                &s,
+                Ok(
+                    "Still lifting blocks. Reload this page in a minute to see what is left."
+                        .into(),
+                ),
+            );
+        }
+    };
     if problems.is_empty() {
         back(
             &s,
@@ -573,8 +605,9 @@ async fn panic(
         back(
             &s,
             Err(format!(
-                "Lifted {n} block(s). Problems: {}",
-                problems.join(" ")
+                "Lifted {n} block(s), {} left. {}",
+                problems.len(),
+                problems.first().map(String::as_str).unwrap_or_default()
             )),
         )
     }
@@ -590,12 +623,15 @@ pub async fn check_stepup(
     me: IpAddr,
 ) -> Result<(), String> {
     match action {
-        LIVE => engine::config(st).await.can_go_live(now_ms()),
+        LIVE => engine::try_config(st).await?.can_go_live(now_ms()),
         RESET_BREAKER => {
-            if engine::breaker_until(st).await > now_ms() {
-                Ok(())
-            } else {
+            if engine::breaker_until(st)
+                .await
+                .is_ok_and(|until| until <= now_ms())
+            {
                 Err("The breaker is not on.".into())
+            } else {
+                Ok(())
             }
         }
         BAN => check_ban(st, item, me).await.map(|_| ()),
@@ -623,7 +659,7 @@ async fn check_ban(st: &AppState, item: &str, me: IpAddr) -> Result<(Decision, I
         .db
         .list_agents()
         .await
-        .unwrap_or_default()
+        .map_err(|_| "Service unavailable.".to_owned())?
         .into_iter()
         .filter_map(|a| a.last_ip)
         .collect();
@@ -643,7 +679,7 @@ pub async fn confirm(
     check_stepup(st, action, item, info.ip).await?;
     match action {
         LIVE => {
-            let mut cfg = engine::config(st).await;
+            let mut cfg = engine::try_config(st).await?;
             cfg.can_go_live(now_ms())?;
             cfg.simulate_done = true;
             cfg.mode = Mode::Live;
@@ -653,7 +689,7 @@ pub async fn confirm(
             Ok("The engine is live: trips that pass every guard are now blocked.".into())
         }
         RESET_BREAKER => {
-            engine::set_breaker(st, 0, Some(&me.username)).await;
+            engine::set_breaker(st, 0, Some(&me.username)).await?;
             audit(st, me, info, "RESPONSE_BREAKER_RESET", "passkey".into()).await;
             Ok("Breaker reset: automatic blocks resume with the next trip.".into())
         }

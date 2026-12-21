@@ -785,6 +785,25 @@ impl Console {
         Ok(deleted(&v))
     }
 
+    /// Remove the active decisions Palisade itself put on `net`, asking the LAPI rather than
+    /// the last snapshot. None left is fine; an error means some may still be in force.
+    pub async fn unban_own(&self, net: crate::banset::Net) -> anyhow::Result<()> {
+        self.writable()?;
+        let want = net.to_string();
+        let key = if want.contains('/') { "range" } else { "ip" };
+        let found = self
+            .fetch_alerts(&[(key, want.clone()), ("has_active_decision", "true".into())])
+            .await?;
+        let now = crate::db::now_ms();
+        for d in found.iter().flat_map(|a| a.decisions.iter()) {
+            if d.value == want && d.until > now && d.scenario.contains("from Palisade user") {
+                self.unban(d.id).await?;
+            }
+        }
+        let _ = self.refresh(false).await;
+        Ok(())
+    }
+
     /// Remove every decision on one IP or range.
     pub async fn unban_value(&self, value: &str) -> anyhow::Result<u64> {
         self.writable()?;

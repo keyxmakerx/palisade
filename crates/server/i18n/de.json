@@ -1524,5 +1524,6 @@
   "last put right:": "zuletzt berichtigt:",
   "on agent hosts:": "auf Agent-Hosts:",
   "A block covers one IPv4 address or one IPv6 /64. It also reaches the agent host whose decoy tripped, and fleet-wide every opted-in agent host, only where that host sets AUTOBLOCK.": "Eine Sperre umfasst eine IPv4-Adresse oder ein IPv6-/64. Sie erreicht auch den Agent-Host, dessen Köder ausgelöst wurde, und bei „überall“ jeden teilnehmenden Agent-Host, aber nur, wenn dieser Host AUTOBLOCK setzt.",
-  "not yet": "noch nicht"
+  "not yet": "noch nicht",
+  "This host's firewall units are from an older release: bans and undos can fail when many come at once. Run host-setup on it again.": "Die Firewall-Units dieses Hosts stammen aus einer älteren Version: Sperren und deren Aufhebung können fehlschlagen, wenn viele auf einmal kommen. Führen Sie host-setup dort erneut aus."
 }

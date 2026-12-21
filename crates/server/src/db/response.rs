@@ -220,12 +220,12 @@ impl Db {
         rows.iter().map(row).collect()
     }
 
-    /// Decisions made at or after `since`, newest first (at most 5000).
-    pub async fn decisions_since(&self, since: i64) -> Result<Vec<Decision>, DbError> {
+    /// Blocks (applied or simulated) made at or after `since`, newest first (at most 5000).
+    pub async fn blocks_since(&self, since: i64) -> Result<Vec<Decision>, DbError> {
         let rows = sqlx::query(self.sql(concat!(
             "SELECT ",
             cols!(),
-            " FROM response_decisions WHERE at >= ? ORDER BY at DESC LIMIT 5000"
+            " FROM response_decisions WHERE at >= ? AND outcome IN ('applied', 'simulated') ORDER BY at DESC LIMIT 5000"
         )))
         .bind(since)
         .fetch_all(self.pool())

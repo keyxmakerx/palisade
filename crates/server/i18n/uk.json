@@ -1524,5 +1524,6 @@
   "last put right:": "останнє виправлення:",
   "on agent hosts:": "на хостах з агентом:",
   "A block covers one IPv4 address or one IPv6 /64. It also reaches the agent host whose decoy tripped, and fleet-wide every opted-in agent host, only where that host sets AUTOBLOCK.": "Блокування охоплює одну адресу IPv4 або один /64 IPv6. Воно доходить і до хоста з агентом, чия пастка спрацювала, а для всіх хостів до кожного учасника, лише якщо на цьому хості задано AUTOBLOCK.",
-  "not yet": "ще ні"
+  "not yet": "ще ні",
+  "This host's firewall units are from an older release: bans and undos can fail when many come at once. Run host-setup on it again.": "Юніти брандмауера цього хоста — зі старішого випуску: блокування та їх скасування можуть не спрацювати, коли їх багато одночасно. Запустіть на ньому host-setup ще раз."
 }

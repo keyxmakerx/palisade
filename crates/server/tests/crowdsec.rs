@@ -348,8 +348,7 @@ async fn console_reads_alerts_and_manages_decisions() {
     let (app, st, c) = app_with(&[
         "--crowdsec-lapi-url",
         &url,
-        "--crowdsec-password",
-        &pw,
+        &format!("--crowdsec-password={pw}"),
         "--crowdsec-read-only",
         "false",
         "--public-url",
@@ -710,8 +709,7 @@ async fn honeytokens_alert_quietly_and_ban_with_a_passkey() {
     let (app, st, c) = app_with(&[
         "--crowdsec-lapi-url",
         &url,
-        "--crowdsec-password",
-        &pw,
+        &format!("--crowdsec-password={pw}"),
         "--crowdsec-read-only",
         "false",
         "--public-url",
@@ -890,4 +888,80 @@ async fn honeytokens_alert_quietly_and_ban_with_a_passkey() {
         .expect("res");
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(st.db.recent_trips(50).await.expect("t").len(), 3);
+}
+
+#[tokio::test]
+async fn an_undo_is_done_only_when_crowdsec_lifted_it() {
+    let (url, fake) = fake_lapi().await;
+    let pw = fake.lock().expect("lock").password.clone();
+    let (_, st, _) = app_with(&[
+        "--crowdsec-lapi-url",
+        &url,
+        &format!("--crowdsec-password={pw}"),
+        "--crowdsec-read-only",
+        "false",
+    ])
+    .await;
+    let ip = "203.0.113.77";
+    let ban = palisade::crowdsec::check_ban(ip, "ban", "4h", "decoy trip", None).expect("ban");
+    st.crowdsec
+        .ban(&ban, palisade::response::CROWDSEC_BY)
+        .await
+        .expect("banned");
+    let id = st
+        .db
+        .add_decision(palisade::db::response::NewDecision {
+            source: "decoy",
+            ip,
+            tier: 1,
+            planned: "fleet",
+            action: "fleet",
+            mode: "live",
+            outcome: "applied",
+            secs: 4 * 3600,
+            via: Some("crowdsec"),
+            ..Default::default()
+        })
+        .await
+        .expect("add");
+    let d = st.db.decision(&id).await.expect("q").expect("row");
+
+    // The LAPI stops taking this machine: nothing was lifted, so nothing is recorded as undone.
+    let real = std::mem::take(&mut fake.lock().expect("lock").token);
+    let e = palisade::response::undo(&st, &d, "admin")
+        .await
+        .expect_err("refused");
+    assert!(e.contains("still in force"), "{e}");
+    let d = st.db.decision(&id).await.expect("q").expect("row");
+    assert!(d.active(palisade::db::now_ms()));
+
+    // Back again: the retry lifts it, and only Palisade's own decision.
+    fake.lock().expect("lock").token = real;
+    palisade::response::undo(&st, &d, "admin")
+        .await
+        .expect("lifted");
+    assert_eq!(fake.lock().expect("lock").deleted, vec![1100]);
+    let d = st.db.decision(&id).await.expect("q").expect("row");
+    assert!(d.undone_at.is_some());
+
+    // A block CrowdSec already dropped counts as lifted.
+    let (n, problems) = {
+        st.db
+            .add_decision(palisade::db::response::NewDecision {
+                source: "decoy",
+                ip,
+                tier: 1,
+                planned: "fleet",
+                action: "fleet",
+                mode: "live",
+                outcome: "applied",
+                secs: 4 * 3600,
+                via: Some("crowdsec"),
+                ..Default::default()
+            })
+            .await
+            .expect("add");
+        palisade::response::panic(&st, "admin").await
+    };
+    assert_eq!((n, problems.len()), (1, 0), "{problems:?}");
 }

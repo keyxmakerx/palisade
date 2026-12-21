@@ -20,6 +20,14 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 - The menu has 10 entries instead of 27: Dashboard, Activity (Timeline, Jobs, Audit Log), Scan (Scan, Schedules, Watched Folders), Detections (Detections, Quarantine), Hosts (Agents, Coverage, Host Checks, Firewall), CrowdSec, Traps (Canaries, Decoys), Scanners (clamd Status, Endpoints, Config, Extra signatures, Apps), Users (Users, API Tokens) and Settings (Setup, Settings, Integrations). A section's other pages show as tabs above the page, and Ctrl K still finds every page. Every page keeps its address. CrowdSec is hidden from non-admins until `CROWDSEC_LAPI_URL` is set. Messages and docs that said "Admin > …" now name the new place.
 
+### Fixed
+
+- Response engine: undoing a block (one, or the last hour) marks it undone only once every place it blocks was lifted. Before, a failed lift was shown as undone while the block stayed for up to 7 days and could not be tried again. "Undo the last hour" goes on in the background when it takes longer than the page waits.
+- Response engine: when the policy, protected list, agents, decoys, admins' addresses, breaker or earlier blocks can't be read, nothing is blocked and the trip gets the Ban button. Before, a database error could let a protected address be blocked. A block that can't be recorded is lifted again.
+- Bans made at the same time wait for each other, so none overwrites another; a request the unit missed is started again, and one reported as failed is withdrawn.
+- The ban unit takes 300 starts a minute instead of systemd's 5 in 10 s, and the four firewall units keep `/run/palisade-firewall` when one of them ends, so a snapshot or a ban no longer breaks an apply that is waiting for its confirmation. **Run `host-setup` again on every host that has the firewall units**; the Firewall and Response pages say when a host still has the old ones.
+- Decoy services can reach a server whose `PUBLIC_URL` is another name: `/decoy/v1/` is exempt from the host name check, as `/agent/` is.
+
 ## [0.1.1] - 2026-12-19
 
 ### Added

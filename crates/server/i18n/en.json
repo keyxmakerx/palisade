@@ -1524,5 +1524,6 @@
   "last put right:": "last put right:",
   "on agent hosts:": "on agent hosts:",
   "A block covers one IPv4 address or one IPv6 /64. It also reaches the agent host whose decoy tripped, and fleet-wide every opted-in agent host, only where that host sets AUTOBLOCK.": "A block covers one IPv4 address or one IPv6 /64. It also reaches the agent host whose decoy tripped, and fleet-wide every opted-in agent host, only where that host sets AUTOBLOCK.",
-  "not yet": "not yet"
+  "not yet": "not yet",
+  "This host's firewall units are from an older release: bans and undos can fail when many come at once. Run host-setup on it again.": "This host's firewall units are from an older release: bans and undos can fail when many come at once. Run host-setup on it again."
 }

@@ -539,7 +539,7 @@ pub async fn check_trip_ban(st: &AppState, trip: &str, me: IpAddr) -> Result<IpA
         .db
         .list_agents()
         .await
-        .unwrap_or_default()
+        .map_err(|_| "Service unavailable.".to_owned())?
         .into_iter()
         .filter_map(|a| a.last_ip)
         .collect();

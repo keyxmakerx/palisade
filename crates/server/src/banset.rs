@@ -21,8 +21,6 @@ pub const MAX_SECS: u32 = 7 * 86_400;
 pub const MAX_CHANGES: usize = 256;
 /// The unit reads at most this much of a request.
 const MAX_REQUEST: usize = 32_768;
-/// Largest listing read back.
-const MAX_LISTING: u64 = 512 * 1024;
 /// How far a timeout may be from the recorded one before it is set again.
 const SLACK: u32 = 120;
 /// Something about to lapse by itself is left alone.
@@ -269,11 +267,10 @@ pub fn parse_listing(raw: &str) -> Result<Listing, String> {
 /// the host's unit, and return what the sets hold afterwards.
 pub async fn run(dir: &Path, changes: &[Change]) -> Result<Listing, BanError> {
     let req = request(changes).map_err(failed)?;
-    let _one = crate::firewall::ban_lock().await;
-    let _ = std::fs::remove_file(dir.join("ban-set"));
-    let status = crate::firewall::ban_request(dir, &req)
+    let answer = crate::firewall::ban_request(dir, req)
         .await
         .map_err(BanError::Failed)?;
+    let status = answer.status;
     let f: Vec<&str> = status.split_whitespace().collect();
     match f.as_slice() {
         // "failed ... v2" still wrote the list; each caller looks for its own addresses there.
@@ -281,13 +278,9 @@ pub async fn run(dir: &Path, changes: &[Change]) -> Result<Listing, BanError> {
         ["refused", ..] => return Err(BanError::OldUnit),
         _ => return Err(failed(format!("the ban unit said: {}", status.trim()))),
     }
-    let mut raw = String::new();
-    {
-        use std::io::Read;
-        std::fs::File::open(dir.join("ban-set"))
-            .and_then(|f| f.take(MAX_LISTING).read_to_string(&mut raw))
-            .map_err(|e| failed(format!("cannot read what the ban unit wrote: {e}")))?;
-    }
+    let raw = answer
+        .set
+        .map_err(|e| failed(format!("cannot read what the ban unit wrote: {e}")))?;
     parse_listing(&raw).map_err(failed)
 }
 
