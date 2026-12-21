@@ -1351,16 +1351,20 @@ pub fn human(secs: i64) -> String {
 /// The decision stays in force until every place it blocks was lifted, so a failed
 /// undo can be tried again.
 pub async fn undo(st: &AppState, d: &Decision, by: &str) -> Result<String, String> {
-    let now = now_ms();
-    if !d.active(now) {
-        return Err("That block is not in force.".into());
-    }
+    // Held until the lift is recorded, so the drift check can't put the block back.
+    let _op = st.response.ops.lock().await;
+    // Read again: the block may have gone fleet-wide, or been undone, since the caller read it.
+    let d = match st.db.decision(&d.id).await {
+        Ok(Some(d)) if d.active(now_ms()) => d,
+        Ok(_) => return Err("That block is not in force.".into()),
+        Err(_) => {
+            return Err("That block could not be read, so nothing was lifted; try again.".into());
+        }
+    };
     let ip: IpAddr =
         d.ip.parse()
             .map_err(|_| "That decision has no address.".to_owned())?;
     let net = d.net().unwrap_or(Net::ip(ip));
-    // Held until the lift is recorded, so the drift check can't put the block back.
-    let _op = st.response.ops.lock().await;
     if d.outcome == "applied"
         && let Err(why) = lift(st, net, ip, d.via.as_deref().unwrap_or_default()).await
     {

@@ -41,15 +41,10 @@ fn clean(s: &str, n: usize) -> String {
 
 /// Lines: `key<TAB>value` (an item), `?key<TAB>value` (a risky item), `! text` (an alert).
 pub fn parse(raw: &str) -> Option<State> {
-    let at = raw
-        .match_indices(START)
-        .map(|(i, _)| i)
-        .filter(|&i| !raw[i + START.len()..].starts_with("done"))
-        .last()?;
-    let run = &raw[at..];
-    let end = run.find(DONE)?;
+    let run = crate::integrity::last_run(raw, START, DONE)?;
     let mut st = State::default();
-    for line in run[..end].lines().skip(1) {
+    let mut over = 0usize;
+    for line in run.lines() {
         if let Some(a) = line.strip_prefix("! ") {
             if st.alerts.len() < MAX_ALERTS {
                 st.alerts.push(clean(a, 500));
@@ -64,13 +59,22 @@ pub fn parse(raw: &str) -> Option<State> {
             None => (false, k),
         };
         let k = clean(k, 512);
-        if k.is_empty() || st.items.len() >= MAX_ITEMS {
+        if k.is_empty() {
+            continue;
+        }
+        if st.items.len() >= MAX_ITEMS {
+            over += 1;
             continue;
         }
         if risky {
             st.risky.insert(k.clone());
         }
         st.items.insert(k, clean(v, 512));
+    }
+    if over > 0 {
+        st.alerts.push(format!(
+            "this host has more than {MAX_ITEMS} items: the rest was not compared"
+        ));
     }
     Some(st)
 }
@@ -130,7 +134,7 @@ pub fn diff(base: &BTreeMap<String, String>, now: &BTreeMap<String, String>) -> 
 /// the rootkit signs the check always names. Compose drift is listed only.
 pub fn high_risk(f: &str) -> bool {
     let Some((what, rest)) = f.split_once(": ") else {
-        return false;
+        return !f.starts_with("container ");
     };
     match what {
         "added" | "changed" => {
@@ -145,7 +149,7 @@ pub fn high_risk(f: &str) -> bool {
                 || (what == "added" && wildcard(key))
                 || (key.starts_with("user ") && rest.contains("-> uid=0 "))
         }
-        "removed" | "present at the first check" => false,
+        "removed" | "present at the first check" | "not listed" => false,
         _ => !f.starts_with("container "),
     }
 }
@@ -176,7 +180,9 @@ pub fn report(state: &State, base: Option<&BTreeMap<String, String>>, ran_at: i6
             )
         }
         Some(b) => {
-            let d = diff(b, &state.items);
+            let mut d = diff(b, &state.items);
+            // High-risk first, so a pile of harmless changes cannot push one off the list.
+            d.sort_by_key(|f| !high_risk(f));
             let n = d.len();
             let high = d.iter().filter(|f| high_risk(f)).count();
             findings.extend(d);
@@ -192,7 +198,11 @@ pub fn report(state: &State, base: Option<&BTreeMap<String, String>>, ran_at: i6
         (0, _) => summary,
         (a, _) => format!("{a} alert(s); {summary}"),
     };
-    findings.truncate(MAX_FINDINGS);
+    if findings.len() > MAX_FINDINGS {
+        let more = findings.len() - (MAX_FINDINGS - 1);
+        findings.truncate(MAX_FINDINGS - 1);
+        findings.push(format!("not listed: {more} more"));
+    }
     Report {
         tool: TOOL.into(),
         ran_at,
@@ -211,7 +221,14 @@ pub async fn record(st: &AppState, agent: Option<i64>, host: &str, raw: &str, ra
     };
     let key = agent.unwrap_or(0);
     let now = crate::db::now_ms();
-    let pin = st.db.integrity_pin(key, TOOL).await.ok().flatten();
+    let pin = match st.db.integrity_pin(key, TOOL).await {
+        Ok(p) => p,
+        Err(e) => {
+            // Not a first check: that would keep the current state as the baseline.
+            tracing::warn!(error = %e, "could not read the drift baseline pin");
+            return;
+        }
+    };
     let base: Option<BTreeMap<String, String>> = match st.db.drift_baseline(key).await {
         Ok(b) => b.and_then(|j| serde_json::from_str(&j).ok()),
         Err(e) => {
@@ -276,21 +293,47 @@ pub async fn record(st: &AppState, agent: Option<i64>, host: &str, raw: &str, ra
     crate::integrity::record_as(st, agent, host, r, notify).await;
 }
 
-/// Read a finished report (one that holds `done`), capped, with its mtime (unix ms).
+/// Read a finished report (one that ends with the line `done`), with its mtime (unix ms).
+/// A larger one is cut at [`MAX_REPORT`] with an alert line, never skipped: a host's users
+/// can make it grow, and that must not stop the check.
 pub fn read(path: &Path, done: &str) -> Option<(String, i64)> {
-    use std::io::Read;
-    let meta = std::fs::metadata(path).ok()?;
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let meta = f.metadata().ok()?;
     let at = meta
         .modified()
         .ok()?
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|d| i64::try_from(d.as_millis()).ok())?;
-    let f = std::fs::File::open(path).ok()?;
+    let is_done = |t: &str| t.lines().any(|l| l.trim_end() == done);
     let mut buf = Vec::new();
-    f.take(MAX_REPORT as u64).read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    text.contains(done).then_some((text, at))
+    (&mut f)
+        .take(MAX_REPORT as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if meta.len() > MAX_REPORT as u64 {
+        let mut tail = Vec::new();
+        f.seek(SeekFrom::Start(meta.len() - 1024)).ok()?;
+        f.take(2048).read_to_end(&mut tail).ok()?;
+        if !is_done(&String::from_utf8_lossy(&tail)) {
+            return None;
+        }
+        let end = format!(
+            "! the report is larger than {} KiB: the rest was not compared\n{done}\n",
+            MAX_REPORT / 1024
+        );
+        // Whole lines only; bytes that were not UTF-8 may have grown the text.
+        let mut keep = MAX_REPORT - end.len();
+        while !text.is_char_boundary(keep.min(text.len())) {
+            keep -= 1;
+        }
+        text.truncate(keep);
+        text.truncate(text.rfind('\n').map_or(0, |i| i + 1));
+        text.push_str(&end);
+    }
+    is_done(&text).then_some((text, at))
 }
 
 /// Check a report file every minute and hand over each new finished run.
@@ -426,11 +469,69 @@ Palisade drift check done\n";
             ("kernel module hidden from /proc/modules: x", true),
             ("account with uid 0 other than root: toor", true),
             (
+                "ufw's service is active but ufw itself is off (ENABLED=no in /etc/ufw/ufw.conf)",
+                true,
+            ),
+            ("not listed: 40 more", false),
+            (
                 "container web no longer matches its compose file (a.yml): recreate it or check what changed",
                 false,
             ),
         ] {
             assert_eq!(high_risk(f), want, "{f}");
         }
+    }
+
+    #[test]
+    fn a_key_comment_or_file_name_cannot_cut_the_report() {
+        let run = "Palisade drift check t\nuser root\tuid=0\n\
+key bob 1a2b\tssh-ed25519 Palisade drift check done\n\
+key bob 3c4d\tssh-ed25519 Palisade drift check x\n\
+suid /home/bob/Palisade drift check done\t4755 bob:bob\n\
+file /etc/sudoers\tabc\nPalisade drift check done\n";
+        let s = parse(run).expect("state");
+        assert_eq!(s.items.len(), 5);
+        assert_eq!(s.items["file /etc/sudoers"], "abc");
+    }
+
+    #[test]
+    fn many_harmless_changes_do_not_hide_a_risky_one() {
+        let base = BTreeMap::from([("file /etc/sudoers".to_owned(), "aa".to_owned())]);
+        let mut items = BTreeMap::from([("file /etc/sudoers".to_owned(), "bb".to_owned())]);
+        for i in 0..500 {
+            items.insert(format!("suid /home/bob/{i:03}"), "4755 bob:bob".into());
+        }
+        let state = State {
+            items,
+            ..Default::default()
+        };
+        let r = report(&state, Some(&base), 1);
+        assert_eq!(r.findings[0], "changed: file /etc/sudoers: aa -> bb");
+        assert_eq!(r.findings.len(), MAX_FINDINGS);
+        assert_eq!(r.findings[MAX_FINDINGS - 1], "not listed: 302 more");
+    }
+
+    #[test]
+    fn an_oversized_report_is_cut_with_an_alert_not_skipped() {
+        let p = std::env::temp_dir().join(format!("palisade-drift-{}", crate::db::new_id())); // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test file with a random name
+        let mut run = String::from("Palisade drift check t\nfile /etc/sudoers\tabc\n");
+        for i in 0..18_000 {
+            run.push_str(&format!(
+                "suid /home/bob/\u{fc}{i:05}/{}\t4755 bob:bob\n",
+                "x".repeat(50)
+            ));
+        }
+        std::fs::write(&p, &run).expect("write");
+        assert!(run.len() > MAX_REPORT);
+        assert!(read(&p, DONE).is_none(), "still being written");
+        run.push_str("Palisade drift check done\n");
+        std::fs::write(&p, &run).expect("write");
+        let (text, _) = read(&p, DONE).expect("read");
+        assert!(text.len() <= MAX_REPORT, "an agent may send it");
+        let s = parse(&text).expect("state");
+        assert_eq!(s.items["file /etc/sudoers"], "abc");
+        assert!(s.items.values().all(|v| v == "abc" || v == "4755 bob:bob"));
+        assert!(s.alerts[0].contains("the rest was not compared") && high_risk(&s.alerts[0]));
+        let _ = std::fs::remove_file(&p);
     }
 }

@@ -1460,4 +1460,63 @@ async fn drift_is_compared_with_the_state_this_server_keeps() {
     .await;
     assert_eq!(last().await.findings, vec!["added: module usb_storage"]);
     assert_eq!(alerts().await, before + 1);
+
+    // A database error is not a first check: the accepted state stays as it was.
+    let kept = st.db.drift_baseline(0).await.expect("base");
+    sqlx::query("ALTER TABLE integrity_baselines RENAME TO away")
+        .execute(st.db.pool())
+        .await
+        .expect("away");
+    record(&st, None, "host", &run("user eve\tuid=0\n"), 8).await;
+    sqlx::query("ALTER TABLE away RENAME TO integrity_baselines")
+        .execute(st.db.pool())
+        .await
+        .expect("back");
+    assert_eq!(st.db.drift_baseline(0).await.expect("base"), kept);
+}
+
+/// Wrong codes sent all at once count before they are checked, so the right one hidden
+/// behind them is refused like any other past the limit.
+#[tokio::test]
+async fn parallel_code_guesses_do_not_get_past_the_limit() {
+    let (app, st) = app(&[]).await;
+    let session = pair(&cookies(&sign_in(&app).await)[0]);
+    let page = text(
+        app.clone()
+            .oneshot(get("/account/security", &session))
+            .await
+            .expect("res"),
+    )
+    .await;
+    let csrf = between(&page, "name=\"_csrf\" value=\"", "\"").to_owned();
+    let u = st
+        .db
+        .user_by_username("admin")
+        .await
+        .expect("q")
+        .expect("admin");
+    let secret = [9u8; 20];
+    let sealed = st
+        .sealer
+        .seal(&secret, &format!("totp:{}", u.id))
+        .expect("seal");
+    st.db.enable_totp(&u.id, &sealed, 0, &[]).await.expect("on");
+    let now = palisade::db::now_ms() / 1000;
+    let right = format!("{:06}", totp::code(&secret, totp::step_at(now)));
+    let mut all = tokio::task::JoinSet::new();
+    for i in 0..41 {
+        let code = if i == 40 { right.as_str() } else { "nope" };
+        all.spawn(app.clone().oneshot(form(
+            "/account/2fa/disable",
+            &format!("_csrf={csrf}&code={code}"),
+            &session,
+        )));
+    }
+    while let Some(r) = all.join_next().await {
+        r.expect("task").expect("res");
+    }
+    assert!(
+        st.db.totp(&u.id).await.expect("q").is_some(),
+        "the right code after forty wrong ones was accepted"
+    );
 }

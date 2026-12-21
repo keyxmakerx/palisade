@@ -25,6 +25,24 @@ fn digest(b: &[u8]) -> Vec<u8> {
 /// Largest preflight file read.
 const MAX_PREFLIGHT: u64 = 64 * 1024;
 
+/// Why no config came back.
+#[derive(Debug, PartialEq, Eq)]
+enum NoConfig {
+    /// Palisade no longer accepts this decoy's token: stop serving.
+    Revoked,
+    /// Anything else may pass: keep the last config.
+    Other(String),
+}
+
+/// What an answer other than 200 to the config call means.
+fn refused(status: reqwest::StatusCode) -> NoConfig {
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        NoConfig::Revoked
+    } else {
+        NoConfig::Other(format!("Palisade answered {status}"))
+    }
+}
+
 pub struct Link {
     http: reqwest::Client,
     base: reqwest::Url,
@@ -56,7 +74,7 @@ impl Link {
         self.base.join(path).map_err(|e| e.to_string())
     }
 
-    async fn config(&self, shared: &Shared) -> Result<Config, String> {
+    async fn config(&self, shared: &Shared) -> Result<Config, NoConfig> {
         let (kernel, runtime) = super::runtime();
         let status = Status {
             version: env!("CARGO_PKG_VERSION").into(),
@@ -71,18 +89,18 @@ impl Link {
         };
         let r = self
             .http
-            .post(self.url(proto::CONFIG_PATH)?)
+            .post(self.url(proto::CONFIG_PATH).map_err(NoConfig::Other)?)
             .bearer_auth(&self.token)
             .json(&status)
             .send()
             .await
-            .map_err(|e| format!("cannot reach Palisade: {}", e.without_url()))?;
+            .map_err(|e| NoConfig::Other(format!("cannot reach Palisade: {}", e.without_url())))?;
         if !r.status().is_success() {
-            return Err(format!("Palisade answered {}", r.status()));
+            return Err(refused(r.status()));
         }
         r.json::<Config>()
             .await
-            .map_err(|e| format!("bad config: {}", e.without_url()))
+            .map_err(|e| NoConfig::Other(format!("bad config: {}", e.without_url())))
     }
 
     async fn post(&self, path: &str, body: &impl serde::Serialize) -> Result<(), String> {
@@ -150,7 +168,16 @@ impl Link {
                     wait = Duration::from_secs(c.refresh.clamp(15, 600));
                     apply(&shared, &c, &mut current, &mut last_why);
                 }
-                Err(e) => {
+                Err(NoConfig::Revoked) => {
+                    // Nothing it saw could be reported any more.
+                    let stop = Config {
+                        why: "Palisade no longer accepts this decoy's token".into(),
+                        ..Default::default()
+                    };
+                    apply(&shared, &stop, &mut current, &mut last_why);
+                    wait = (wait * 2).min(Duration::from_secs(120));
+                }
+                Err(NoConfig::Other(e)) => {
                     log(
                         "warn",
                         "decoy.link",
@@ -430,5 +457,14 @@ mod tests {
             &mut why,
         );
         assert!(shared.live().is_none());
+    }
+
+    #[test]
+    fn only_a_refused_token_stops_the_decoy() {
+        use reqwest::StatusCode as S;
+        assert_eq!(refused(S::UNAUTHORIZED), NoConfig::Revoked);
+        for s in [S::SERVICE_UNAVAILABLE, S::BAD_GATEWAY, S::FORBIDDEN] {
+            assert!(matches!(refused(s), NoConfig::Other(_)), "{s}");
+        }
     }
 }

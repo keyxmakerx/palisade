@@ -546,12 +546,13 @@ where
         code: crate::hostchecks::FAILED,
         message: format!("cannot write the ban to {}: {e}", dir.display()),
     };
+    let (body, want) = named(body);
     std::fs::write(&tmp, body).map_err(io)?;
     for old in ["ban-status", "ban-set"] {
         let _ = std::fs::remove_file(dir.join(old));
     }
     std::fs::rename(&tmp, &req).map_err(io)?;
-    match ban_answer(dir, &req, &start).await {
+    match ban_answer(dir, &req, &want, &start).await {
         Ok(status) => Ok(BanAnswer {
             status,
             set: read_ban_set(dir),
@@ -573,10 +574,26 @@ fn read_ban_set(dir: &Path) -> std::io::Result<String> {
     Ok(raw)
 }
 
-/// Start the ban unit and wait for its status line.
+/// The request as sent, and the name its answer must carry: a list gets its own
+/// tag, a single ban is answered with its address.
+fn named(body: &str) -> (String, String) {
+    match body.strip_prefix("v2\n") {
+        Some(rest) => {
+            let want = format!("v2 {}", uuid::Uuid::now_v7().simple());
+            (format!("{want}\n{rest}"), want)
+        }
+        None => {
+            let addr = body.split_whitespace().nth(1).unwrap_or_default();
+            (body.to_owned(), addr.to_owned())
+        }
+    }
+}
+
+/// Start the ban unit and wait for the status line that answers `want`; a refusal names nothing.
 async fn ban_answer<F, Fut>(
     dir: &Path,
     req: &Path,
+    want: &str,
     start: &F,
 ) -> Result<String, crate::hostchecks::RunError>
 where
@@ -588,7 +605,12 @@ where
     let mut kicked = began;
     while began.elapsed() < BAN_WAIT {
         if let Ok(s) = std::fs::read_to_string(dir.join("ban-status")) {
-            return Ok(s);
+            let f: Vec<&str> = s.split_whitespace().skip(2).collect();
+            if f.join(" ") == want || matches!(f.as_slice(), [] | ["-"]) {
+                return Ok(s);
+            }
+            // A slow run answering for the request before this one.
+            let _ = std::fs::remove_file(dir.join("ban-status"));
         }
         // Still unread: the start merged into a run that was ending, or systemd held it back.
         if kicked.elapsed() >= BAN_KICK && req.exists() {
@@ -597,12 +619,21 @@ where
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let secs = BAN_WAIT.as_secs();
     Err(crate::hostchecks::RunError {
         code: crate::hostchecks::FAILED,
-        message: format!(
-            "the ban unit did not answer within {} seconds",
-            BAN_WAIT.as_secs()
-        ),
+        message: if req.exists() {
+            format!("the ban unit did not answer within {secs} seconds")
+        } else {
+            let what = if want.starts_with("v2 ") {
+                "the changes may have been made".to_owned()
+            } else {
+                format!("{want} may be blocked until the ban runs out")
+            };
+            format!(
+                "the ban unit took the request but did not answer within {secs} seconds; {what}"
+            )
+        },
     })
 }
 
@@ -1447,5 +1478,84 @@ udp UNCONN 0 0 0.0.0.0:68 0.0.0.0:* users:((\"systemd\",pid=1,fd=9))\n",
             serde_json::from_str::<Op>(r#"{"op":"snapshot"}"#).expect("op"),
             Op::Snapshot
         );
+    }
+
+    #[tokio::test]
+    async fn a_late_answer_for_another_ban_is_not_taken_for_this_one() {
+        let d = ban_dir();
+        let ip = IpAddr::from([203, 0, 113, 9]);
+        // The run before this one is slow: it answers first, then ours is carried out.
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let start = || {
+            let d = d.clone();
+            // Asked again on a slow machine: the first run still answers, once.
+            let again = ran.swap(true, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                if again {
+                    return;
+                }
+                std::fs::write(d.join("ban-status"), "ok 1 203.0.113.8\n").expect("status");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let _ = std::fs::remove_file(d.join("ban"));
+                std::fs::write(d.join("ban-status"), "ok 1 203.0.113.9\n").expect("status");
+            });
+            async { Ok(()) }
+        };
+        let a = ban_with(&d, &ban_line(ip, 60), start)
+            .await
+            .expect("answer");
+        banned(ip, &a.status).expect("banned");
+
+        // Taken but never answered: the message must not claim nothing happened.
+        let e = ban_with(&d, &ban_line(ip, 60), || {
+            let _ = std::fs::remove_file(d.join("ban"));
+            async { Ok(()) }
+        })
+        .await
+        .err()
+        .expect("no answer");
+        assert!(e.message.contains("may be blocked"), "{}", e.message);
+    }
+
+    #[tokio::test]
+    async fn a_late_answer_for_another_list_is_not_taken_for_this_one() {
+        let d = ban_dir();
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let start = || {
+            let d = d.clone();
+            // Asked again on a slow machine: the first run still answers, once.
+            let again = ran.swap(true, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                if again {
+                    return;
+                }
+                let Ok(req) = std::fs::read_to_string(d.join("ban")) else {
+                    return;
+                };
+                let tag = req.lines().next().expect("tag").to_owned();
+                // The earlier list is answered, set and all, before ours is taken.
+                std::fs::write(d.join("ban-set"), "earlier").expect("set");
+                std::fs::write(d.join("ban-status"), "ok 1 v2 0123\n").expect("status");
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let _ = std::fs::remove_file(d.join("ban"));
+                std::fs::write(d.join("ban-set"), "ours").expect("set");
+                std::fs::write(d.join("ban-status"), format!("failed 1 {tag}\n")).expect("status");
+            });
+            async { Ok(()) }
+        };
+        let a = ban_with(&d, "v2\nip 203.0.113.9 0\n", start)
+            .await
+            .expect("answer");
+        assert!(a.status.starts_with("failed"), "{}", a.status);
+        assert_eq!(a.set.expect("set"), "ours");
+
+        let e = ban_with(&d, "v2\n", || {
+            let _ = std::fs::remove_file(d.join("ban"));
+            async { Ok(()) }
+        })
+        .await
+        .err()
+        .expect("no answer");
+        assert!(e.message.contains("may have been made"), "{}", e.message);
     }
 }

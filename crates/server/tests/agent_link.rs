@@ -566,3 +566,66 @@ async fn jobs_wait_for_approval_only_for_agents_that_ask() {
     call(&t.app, post("/agent/v1/poll", &bearer, &ask)).await;
     assert_eq!(t.st.db.agent_signing(agent.id).await.expect("q"), None);
 }
+
+/// A token limited to some folders neither sees nor changes a schedule outside them.
+#[tokio::test]
+async fn a_token_limited_to_folders_reaches_only_their_schedules() {
+    let t = setup().await;
+    let base = std::path::Path::new("/tmp").join(format!("palisade-tr-{}", palisade::db::new_id()));
+    let (mine, other) = (base.join("mine"), base.join("other"));
+    std::fs::create_dir_all(&mine).expect("mine");
+    std::fs::create_dir_all(&other).expect("other");
+    let scopes: Vec<String> = ["schedules:read", "schedules:write"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    let full = token(&t.st, &["schedules:read", "schedules:write"], None).await;
+    let (secret, _) =
+        t.st.db
+            .create_token(NewToken {
+                label: "narrow",
+                scopes: &scopes,
+                endpoint_ids: None,
+                path_roots: Some(&[mine.display().to_string()]),
+                created_by: "admin",
+                expires_at: None,
+            })
+            .await
+            .expect("token");
+    let narrow = format!("Bearer {secret}");
+    let mut ids = Vec::new();
+    for paths in [vec![&mine], vec![&other], vec![&mine, &other]] {
+        let paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+        let (s, b) = call(
+            &t.app,
+            post(
+                "/api/v1/schedules",
+                &full,
+                &json!({"name": format!("n{}", ids.len()), "cron": "0 3 * * *", "paths": paths}),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        ids.push(b["id"].as_str().expect("id").to_owned());
+    }
+    let (_, b) = call(&t.app, get("/api/v1/schedules", &narrow)).await;
+    let seen: Vec<_> = b
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|s| &s["id"])
+        .collect();
+    assert_eq!(seen, [&ids[0]]);
+    for (id, want) in ids.iter().zip([
+        StatusCode::NO_CONTENT,
+        StatusCode::NOT_FOUND,
+        StatusCode::NOT_FOUND,
+    ]) {
+        let del = Request::delete(format!("/api/v1/schedules/{id}"))
+            .header(header::AUTHORIZATION, &narrow)
+            .body(Body::empty())
+            .expect("req");
+        assert_eq!(call(&t.app, del).await.0, want);
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}

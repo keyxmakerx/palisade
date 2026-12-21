@@ -412,6 +412,15 @@ fn stage(src: &Path, target: &Path, e: &Entry, tag: &str) -> anyhow::Result<Swap
     })
 }
 
+fn list_aside(aside: &[PathBuf]) {
+    if !aside.is_empty() {
+        println!("The files it replaced were renamed aside, not deleted:");
+        for a in aside {
+            println!("  {}", a.display());
+        }
+    }
+}
+
 /// Rename `path` aside when it exists; returns the new name.
 fn set_aside(path: &Path, tag: &str) -> std::io::Result<Option<PathBuf>> {
     if std::fs::symlink_metadata(path).is_err() {
@@ -564,40 +573,47 @@ async fn run_restore(cfg: &Config, args: &RestoreArgs) -> anyhow::Result<()> {
     }
 
     // Open it as a start would: migrations, then the key check.
-    let db = Db::open(&url, 1)
-        .await
-        .context("the restored database does not open")?;
+    let db = match Db::open(&url, 1).await {
+        Ok(db) => db,
+        Err(e) => {
+            list_aside(&aside);
+            return Err(e).context("the restored database does not open");
+        }
+    };
     let sealer = crate::auth::sealed::Sealer::new(key.clone());
-    let ready = sealer.prepare(&db, &cfg.data_dir, false).await;
+    let mut ready = sealer.prepare(&db, &cfg.data_dir, false).await;
     if ready.is_ok() {
         // Sessions ended after the backup was made would be valid again.
-        let n = sqlx::query(db.sql("DELETE FROM sessions"))
+        match sqlx::query(db.sql("DELETE FROM sessions"))
             .execute(db.pool())
             .await
-            .map(|r| r.rows_affected())
-            .unwrap_or(0);
-        db.audit(crate::db::audit::AuditEntry {
-            action: "BACKUP_RESTORED",
-            outcome: "OK",
-            details: Some(format!(
-                "backup from {}, schema {schema}; {n} session(s) ended",
-                m.created_at
-            )),
-            transport: Some("SYSTEM"),
-            ..Default::default()
-        })
-        .await;
-    }
-    db.close().await;
-    ready.context("the restored files do not start")?;
-
-    println!("Restored. Every sign-in session was ended.");
-    if !aside.is_empty() {
-        println!("The files it replaced were renamed aside, not deleted:");
-        for a in &aside {
-            println!("  {}", a.display());
+        {
+            Ok(r) => {
+                db.audit(crate::db::audit::AuditEntry {
+                    action: "BACKUP_RESTORED",
+                    outcome: "OK",
+                    details: Some(format!(
+                        "backup from {}, schema {schema}; {} session(s) ended",
+                        m.created_at,
+                        r.rows_affected()
+                    )),
+                    transport: Some("SYSTEM"),
+                    ..Default::default()
+                })
+                .await;
+            }
+            Err(e) => {
+                ready = Err(anyhow::Error::from(e)
+                    .context("sign-in sessions in the backup could not be ended"));
+            }
         }
     }
+    db.close().await;
+    if ready.is_ok() {
+        println!("Restored. Every sign-in session was ended.");
+    }
+    list_aside(&aside);
+    ready.context("the restored files are in place but not ready to start")?;
     println!(
         "API and agent tokens revoked after the backup was made work again: revoke them again. Then start Palisade."
     );

@@ -1406,6 +1406,27 @@ async fn docker_published_ports_say_whether_the_plan_covers_them() {
     assert!(html.contains("ct status dnat meta l4proto tcp ct original proto-dst 8080"));
     let plan = st.db.firewall_plan(None).await.expect("plan");
     assert!(plan.rules[0].docker);
+
+    // A plan that cannot be read is left alone, not saved again with only the new rule.
+    sqlx::query("UPDATE firewall_plans SET rules_json = 'unreadable'")
+        .execute(st.db.pool())
+        .await
+        .expect("break");
+    for (uri, port) in [
+        ("/admin/firewall/rules", 9090),
+        ("/admin/firewall/rules/delete", 8080),
+    ] {
+        let f = format!("_csrf={t}&host=&port={port}&proto=tcp&allow=192.168.1.0%2F24");
+        let res = send(app.clone(), form(uri, &f, Some(&c)))
+            .await
+            .expect("res");
+        assert!(body(res).await.contains("Service unavailable."), "{uri}");
+    }
+    let raw: String = sqlx::query_scalar("SELECT rules_json FROM firewall_plans")
+        .fetch_one(st.db.pool())
+        .await
+        .expect("row");
+    assert_eq!(raw, "unreadable");
 }
 
 #[tokio::test]

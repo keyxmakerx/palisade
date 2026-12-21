@@ -864,9 +864,11 @@ fn plain(status: StatusCode, ctype: &'static str, body: &str) -> Resp {
 }
 
 fn html(status: StatusCode, body: &str) -> Resp {
-    let mut b = body.to_owned();
-    b.truncate(MAX_PAGE);
-    plain(status, "text/html; charset=utf-8", &b)
+    let mut end = body.len().min(MAX_PAGE);
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    plain(status, "text/html; charset=utf-8", &body[..end])
 }
 
 fn json(status: StatusCode, body: &str) -> Resp {
@@ -935,6 +937,12 @@ fn decorate(p: &Persona, r: &mut Resp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_page_is_cut_between_characters() {
+        let r = html(StatusCode::OK, &format!("x{}", "\u{fc}".repeat(MAX_PAGE)));
+        assert_eq!(r.status(), StatusCode::OK);
+    }
 
     #[test]
     fn escaping_and_compare() {

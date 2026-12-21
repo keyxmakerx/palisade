@@ -14,8 +14,9 @@ owner=$(stat -c %u "$dir")
 req=$(head -c 32768 <&3)
 exec 3<&-
 rm -f "$dir/ban"
-# Either "v2" and any number of lines, or one line as older versions of Palisade write it.
-if [ "$(printf '%s\n' "$req" | head -n 1)" = v2 ]; then
+# Either "v2 TAG" and any number of lines, or one line as older versions of Palisade write it. The answer repeats the tag, so a late one is never taken for the next.
+tag=$(printf '%s\n' "$req" | head -n 1)
+if printf '%s\n' "$tag" | grep -Eqx 'v2 [0-9a-f]{32}'; then
   ver=v2
   lines=$(printf '%s\n' "$req" | tail -n +2)
 else
@@ -95,7 +96,7 @@ if [ "$ver" = v2 ]; then
   } | head -c 262144 >"$run/ban-set"
   chmod 0644 "$run/ban-set"
   mv -f "$run/ban-set" "$dir/ban-set"
-  last=v2
+  last=$tag
 fi
 status "$result" "$last"
 [ "$result" = ok ]

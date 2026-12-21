@@ -313,12 +313,17 @@ fn notes(root: &Path) -> Vec<String> {
     v
 }
 
+/// Every timer host-setup installs.
+fn timers() -> Vec<&'static str> {
+    UNIT_FILES
+        .iter()
+        .map(|(n, _)| *n)
+        .filter(|n| n.ends_with(".timer"))
+        .collect()
+}
+
 async fn remove(h: &HostSetup, bus: &str) -> anyhow::Result<()> {
-    imp::stop_timers(
-        bus,
-        &["palisade-aide-check.timer", "palisade-rkhunter-check.timer"],
-    )
-    .await;
+    imp::stop_timers(bus, &timers()).await;
     // Keep the removal unit and its scripts unless it really ran, so it can be run again.
     let firewall = if h.root.join(UNITS).join(FIREWALL_REMOVE).is_file() {
         let res = imp::start_and_wait(bus, FIREWALL_REMOVE).await;
@@ -1165,5 +1170,14 @@ mod tests {
         assert_eq!(passwd(&d, 10001), (None, Some("bob".into())));
         assert_eq!(passwd(&d, 10002), (None, None));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn remove_stops_every_timer_it_installed() {
+        let t = timers();
+        for name in ["aide", "rkhunter", "packages", "drift"] {
+            let unit = format!("palisade-{name}-check.timer");
+            assert!(t.contains(&unit.as_str()), "{unit}");
+        }
     }
 }

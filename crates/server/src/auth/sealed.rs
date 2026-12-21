@@ -76,9 +76,10 @@ pub async fn sealed_values(db: &Db) -> Result<Vec<SealedValue>, crate::db::DbErr
             });
         }
     }
-    for r in sqlx::query(db.sql("SELECT id, seed_sealed FROM decoy_services"))
-        .fetch_all(db.pool())
-        .await?
+    for r in
+        sqlx::query(db.sql("SELECT id, seed_sealed FROM decoy_services WHERE seed_sealed <> ''"))
+            .fetch_all(db.pool())
+            .await?
     {
         let id: String = r.try_get("id")?;
         out.push(SealedValue {
@@ -86,6 +87,18 @@ pub async fn sealed_values(db: &Db) -> Result<Vec<SealedValue>, crate::db::DbErr
             context: Some(crate::decoyd::seed_context(&id)),
             owner: id,
             value: r.try_get("seed_sealed")?,
+        });
+    }
+    for r in sqlx::query(db.sql("SELECT id, bait FROM canaries WHERE bait IS NOT NULL"))
+        .fetch_all(db.pool())
+        .await?
+    {
+        let id: String = r.try_get("id")?;
+        out.push(SealedValue {
+            what: "bait file",
+            context: Some(crate::canary::bait_context(&id)),
+            owner: id,
+            value: r.try_get("bait")?,
         });
     }
     Ok(out)
@@ -187,13 +200,14 @@ impl Sealer {
             Ok(None) if reset => {
                 wipe(db, &values).await?;
                 let k = create_key(&self.path)?;
+                reseed_decoys(db, &k, &values).await?;
                 tracing::error!(
                     event = "secret_key.reset",
                     path = %path,
                     deleted = %summary(&values),
                     "{RESET_ENV} is set and the secret key was missing: made a new key and deleted every sealed value; \
                      affected users must set up their authenticator app again and alert destinations added in the UI \
-                     must be added again. Remove {RESET_ENV} now"
+                     must be added again; each decoy gets a new persona. Remove {RESET_ENV} now"
                 );
                 k
             }
@@ -355,6 +369,13 @@ async fn wipe(db: &Db, values: &[SealedValue]) -> anyhow::Result<()> {
         })
         .await;
     }
+    // An unopenable seed or bait left behind would make the next start refuse the new key.
+    for q in [
+        "UPDATE decoy_services SET seed_sealed = ''",
+        "UPDATE canaries SET bait = NULL WHERE bait IS NOT NULL",
+    ] {
+        sqlx::query(db.sql(q)).execute(db.pool()).await?;
+    }
     sqlx::query(db.sql("DELETE FROM alert_destinations"))
         .execute(db.pool())
         .await?;
@@ -371,6 +392,18 @@ async fn wipe(db: &Db, values: &[SealedValue]) -> anyhow::Result<()> {
         ..Default::default()
     })
     .await;
+    Ok(())
+}
+
+/// Give each decoy whose seed [`wipe`] removed a new one under the new key.
+async fn reseed_decoys(db: &Db, key: &[u8; 32], values: &[SealedValue]) -> anyhow::Result<()> {
+    let key = less_safe(key).map_err(anyhow::Error::msg)?;
+    for v in values.iter().filter(|v| v.what == "decoy seed") {
+        let context = crate::decoyd::seed_context(&v.owner);
+        let sealed =
+            seal_with(&key, &crate::decoyd::new_seed(), &context).map_err(anyhow::Error::msg)?;
+        db.set_decoy_seed(&v.owner, &sealed).await?;
+    }
     Ok(())
 }
 
@@ -672,6 +705,55 @@ mod tests {
             .prepare(&db, Path::new("/data"), false)
             .await
             .expect("normal start");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// Every sealed column, or a lost key is only noticed when that feature breaks; and a
+    /// reset has to clear them all, or the start after it refuses the new key.
+    #[tokio::test]
+    async fn decoy_seeds_and_bait_count_and_a_reset_leaves_a_working_start() {
+        let p = temp_key();
+        let db = db().await;
+        let s = Sealer::new(p.clone());
+        s.prepare(&db, Path::new("/data"), false)
+            .await
+            .expect("fresh");
+        let seed = s
+            .seal(&[7; 32], &crate::decoyd::seed_context("d1"))
+            .expect("seal");
+        db.create_decoy_service("d1", "decoy", None, &seed, "admin")
+            .await
+            .expect("decoy");
+        let bait = s
+            .seal(b"KEY=x", &crate::canary::bait_context("c1"))
+            .expect("seal");
+        db.add_kit_canary("c1", None, "/srv/.env", "k1", &bait, "admin")
+            .await
+            .expect("canary");
+        let mut what: Vec<_> = sealed_values(&db)
+            .await
+            .expect("q")
+            .iter()
+            .map(|v| v.what)
+            .collect();
+        what.sort_unstable();
+        assert_eq!(what, ["bait file", "decoy seed"]);
+
+        std::fs::remove_file(&p).expect("rm");
+        Sealer::new(p.clone())
+            .prepare(&db, Path::new("/data"), true)
+            .await
+            .expect("reset");
+        let next = Sealer::new(p.clone());
+        next.prepare(&db, Path::new("/data"), false)
+            .await
+            .expect("the start after a reset");
+        let left = sealed_values(&db).await.expect("q");
+        assert_eq!(left.len(), 1, "a new decoy seed, no bait");
+        let seed = next
+            .open(&left[0].value, &crate::decoyd::seed_context("d1"))
+            .expect("opens");
+        assert!(seed.len() == 32 && seed != [7; 32]);
         let _ = std::fs::remove_file(&p);
     }
 }

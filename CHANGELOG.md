@@ -35,6 +35,23 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 - Bans made at the same time wait for each other, so none overwrites another; a request the unit missed is started again, and one reported as failed is withdrawn.
 - The ban unit takes 300 starts a minute instead of systemd's 5 in 10 s, and the four firewall units keep `/run/palisade-firewall` when one of them ends, so a snapshot or a ban no longer breaks an apply that is waiting for its confirmation. **Run `host-setup` again on every host that has the firewall units**; the Firewall and Response pages say when a host still has the old ones.
 - Decoy services can reach a server whose `PUBLIC_URL` is another name: `/decoy/v1/` is exempt from the host name check, as `/agent/` is.
+- `SEALED_KEY_RESET=1` works on an installation with decoys: their seeds stayed sealed with the lost key, so every later start refused the new one. Each decoy gets a new persona, and bait contents not yet on a host are dropped. Bait contents now count as sealed values for the start and backup checks too.
+- Drift check: a report over 1 MiB is compared up to that size, with an alert, instead of being skipped; more than 200 changes no longer push a high-risk one off the list; ufw off while its service runs alerts once; and a database error is no longer taken for a first check, which made the current state the baseline.
+- Quarantine: an interrupted move keeps the held copy when a different file has since taken the old name. An agent's "protected", "too big" and "no space" reasons are shown.
+- Firewall plan: a rule added or deleted while the plan can't be read is refused, instead of saving a plan without the other rules.
+- Bans: a late answer for an earlier ban or list is no longer taken for the current one, and one the unit took but did not answer in time says it may be in force. Run `host-setup` again on every host.
+- Response engine: undoing a block that has just gone fleet-wide lifts it in CrowdSec too.
+- `palisade restore` fails when it can't end the backup's sign-in sessions, and lists the files it renamed aside when the restored database doesn't open.
+- `host-setup --remove` also stops the package and drift check timers.
+- A decoy whose token Palisade no longer accepts stops serving.
+
+### Security
+
+- Drift, package, AIDE and rkhunter reports: only whole lines written by the tool mark where a run starts, ends or is clean. Before, a user on the host could put that text in an SSH key comment or a file name and hide the rest of the drift report, or make an AIDE run with changes read as clean.
+- Drift check: a SUID or SGID program with a tab in its name is listed. Run `host-setup` again to update the script.
+- Two-factor codes are counted before they are checked, so guesses sent in parallel can't get past the limit.
+- API tokens limited to folders no longer see, run, pause or delete schedules that scan other folders.
+- CrowdSec bans: an IPv4 address written as IPv6 (`::ffff:192.0.2.1`) is treated as the IPv4 address, so it can't get around the check that you don't ban yourself.
 
 ## [0.1.1] - 2026-12-19
 

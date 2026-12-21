@@ -384,7 +384,11 @@ async fn add_rule(
     let Ok(port) = f.port.trim().parse::<u16>() else {
         return result(&st, &s, &me, host, Err("Port must be 1 to 65535.".into())).await;
     };
-    let mut rules = st.db.firewall_plan(host).await.unwrap_or_default().rules;
+    // Never from an empty plan on a database error: saving that would drop every other rule.
+    let Ok(plan) = st.db.firewall_plan(host).await else {
+        return result(&st, &s, &me, host, Err("Service unavailable.".into())).await;
+    };
+    let mut rules = plan.rules;
     let p = proto(&f.proto);
     rules.retain(|r| !(r.port == port && r.proto == p));
     rules.push(Rule {
@@ -456,7 +460,11 @@ async fn delete_rule(
     };
     let port: u16 = f.port.trim().parse().unwrap_or(0);
     let p = proto(&f.proto);
-    let mut rules = st.db.firewall_plan(host).await.unwrap_or_default().rules;
+    // Never from an empty plan on a database error: saving that would drop every other rule.
+    let Ok(plan) = st.db.firewall_plan(host).await else {
+        return result(&st, &s, &me, host, Err("Service unavailable.".into())).await;
+    };
+    let mut rules = plan.rules;
     rules.retain(|r| !(r.port == port && r.proto == p));
     if st
         .db

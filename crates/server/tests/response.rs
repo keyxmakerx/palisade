@@ -567,6 +567,37 @@ async fn a_failed_undo_leaves_the_block_in_force() {
     assert_eq!((n, problems.len()), (0, 1));
 }
 
+/// The caller read the block before it went fleet-wide; CrowdSec is not set up
+/// here, so a lift that tries it fails.
+#[tokio::test]
+async fn undo_lifts_what_the_block_covers_now() {
+    let st = state().await;
+    let id = st
+        .db
+        .add_decision(palisade::db::response::NewDecision {
+            source: "decoy",
+            ip: "203.0.113.31",
+            tier: 1,
+            planned: "local",
+            action: "local",
+            mode: "live",
+            outcome: "applied",
+            secs: 3600,
+            ..Default::default()
+        })
+        .await
+        .expect("add");
+    let before = st.db.decision(&id).await.expect("q").expect("row");
+    let wide = st.db.widen_decision(&id, Some("crowdsec")).await;
+    assert!(wide.expect("widen"));
+    let e = engine::undo(&st, &before, "admin")
+        .await
+        .expect_err("CrowdSec is part of it");
+    assert!(e.contains("CrowdSec:"), "{e}");
+    let d = st.db.decision(&id).await.expect("q").expect("row");
+    assert!(d.undone_at.is_none());
+}
+
 #[tokio::test]
 async fn many_alerts_do_not_hide_the_blocks_the_caps_count() {
     let st = state().await;
