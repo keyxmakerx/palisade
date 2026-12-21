@@ -404,6 +404,11 @@ pub fn plan(want: &HashMap<Net, u32>, l: &Listing) -> (Vec<Change>, Drift) {
 pub trait Sets: Sync {
     /// Make the changes and return what the sets hold after; with none, only read.
     fn change(&self, changes: &[Change]) -> impl Future<Output = Result<Listing, BanError>> + Send;
+
+    /// Whether an agent with AUTOBLOCK writes these sets as well.
+    fn shared(&self) -> bool {
+        false
+    }
 }
 
 /// This host's sets, through the unit that shares this folder.
@@ -421,6 +426,10 @@ impl Sets for HostSets {
             }));
         }
         run(&self.0, changes).await
+    }
+
+    fn shared(&self) -> bool {
+        self.0.join(crate::agent::autoblock::PLACED).exists()
     }
 }
 
@@ -495,6 +504,18 @@ pub mod tests {
         ] {
             assert!(Net::parse(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_agents_note_in_the_folder_means_the_sets_are_shared() {
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
+        let d = std::env::temp_dir().join(format!("palisade-sets-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&d).expect("dir");
+        let sets = HostSets(d.clone());
+        assert!(!sets.shared());
+        std::fs::write(d.join(crate::agent::autoblock::PLACED), "").expect("note");
+        assert!(sets.shared());
+        std::fs::remove_dir_all(&d).expect("clean");
     }
 
     #[test]

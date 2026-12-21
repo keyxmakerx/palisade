@@ -32,7 +32,7 @@ const CHECK_EVERY: Duration = Duration::from_secs(300);
 /// Sooner after a failure.
 const RETRY: Duration = Duration::from_secs(60);
 /// Nets this agent put in the sets, so turning AUTOBLOCK off lifts exactly those.
-const PLACED: &str = "autoblock-placed";
+pub const PLACED: &str = "autoblock-placed";
 
 /// Which automatic blocks a host accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

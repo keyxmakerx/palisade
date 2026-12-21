@@ -586,9 +586,8 @@ pub async fn confirm_ban(
             .await
             .map_err(|e| format!("Palisade's ban set refused: {}", e.message))?;
     }
-    let _ = st.db.trip_banned(trip, &me.username, via).await;
     let ip_s = ip.to_string();
-    let _ = st
+    let saved = st
         .db
         .add_decision(crate::db::response::NewDecision {
             source: "manual",
@@ -606,7 +605,11 @@ pub async fn confirm_ban(
             ..Default::default()
         })
         .await;
+    if saved.is_err() {
+        return Err(crate::response::unrecorded(st, ip, via).await);
+    }
     drop(op);
+    let _ = st.db.trip_banned(trip, &me.username, via).await;
     tracing::warn!(event = "honeytoken.ban", user = %me.username, ip = %ip, via, "address that used a honeytoken banned for 4h with a passkey");
     audit(
         st,

@@ -53,6 +53,8 @@ pub const PER_DECOY_HOUR: usize = 20;
 pub const BREAKER_MS: i64 = 3_600_000;
 /// The same address is decided again only after this, unless the tier rises.
 const REPEAT: Duration = Duration::from_secs(600);
+/// A local block with less time left than this is not sent out to the fleet.
+const WIDEN_MIN_MS: i64 = 300_000;
 /// A ban taken with the button lasts this long, as on the Decoys page.
 pub const BUTTON_SECS: i64 = 4 * 3600;
 /// How often this server's ban sets are compared with the records.
@@ -418,6 +420,8 @@ pub fn spawn(st: Arc<AppState>) {
 
 // ---- drift ----
 
+const SHARED_SETS: &str = "an agent with AUTOBLOCK manages this host's ban sets too, and each lifts the other's blocks: set AUTOBLOCK=off on that agent and restart it";
+
 /// What this server's sets should hold: decisions in force that were applied here.
 /// The same address blocked twice keeps the longer time.
 fn wanted_here(active: &[Decision], now: i64) -> HashMap<Net, u32> {
@@ -443,6 +447,7 @@ pub async fn check_here(st: &AppState, sets: &impl banset::Sets) -> Option<Drift
     let now = now_ms();
     let want = wanted_here(&st.db.active_decisions(now).await.ok()?, now);
     let r = banset::reconcile(&want, sets).await;
+    let shared = sets.shared().then(|| SHARED_SETS.to_owned());
     let (check, drift) = match r {
         Ok((l, drift)) => {
             let unset = drift.missing.iter().filter(|n| !l.holds(**n)).count();
@@ -450,6 +455,7 @@ pub async fn check_here(st: &AppState, sets: &impl banset::Sets) -> Option<Drift
             let error = (unset + stuck > 0).then(|| {
                 format!("{unset} block(s) could not be set and {stuck} not lifted; trying again")
             });
+            let error = shared.or(error);
             let held = l.held.len();
             (
                 HereCheck {
@@ -949,10 +955,12 @@ pub async fn process(st: &Arc<AppState>, t: Trip) -> Option<String> {
     let Ok(earlier) = st.db.decisions_for(&ip_s, &scope, since).await else {
         return unguarded(st, d, "this address's earlier blocks").await;
     };
-    // Already blocked (or would be): nothing new to do.
-    if earlier.iter().any(|x| counts(x, cfg.mode) && x.active(now)) {
-        return None;
-    }
+    // Already blocked (or would be): at most that block goes fleet-wide too.
+    let widen = match standing(&earlier, cfg.mode, now) {
+        None => None,
+        Some(b) if planned == Act::Fleet && widens(b, now) => Some(b),
+        Some(_) => return None,
+    };
     let sh = match shield(st, cfg.private_ok).await {
         Ok(sh) => sh,
         Err(what) => return unguarded(st, d, what).await,
@@ -970,6 +978,16 @@ pub async fn process(st: &Arc<AppState>, t: Trip) -> Option<String> {
     let Ok(mut hosts) = takers(st, act, t.agent_id).await else {
         return unguarded(st, d, "the agents").await;
     };
+    if widen.is_some() {
+        // The first trip already reached its own host, so only opted-in hosts are new.
+        hosts = match takers(st, act, None).await {
+            Ok(n) => n,
+            Err(_) => return unguarded(st, d, "the agents").await,
+        };
+        if !crowdsec && hosts == 0 {
+            return None;
+        }
+    }
     if act == Act::Fleet
         && !crowdsec
         && hosts == 0
@@ -1005,7 +1023,7 @@ pub async fn process(st: &Arc<AppState>, t: Trip) -> Option<String> {
     };
     let recent: Vec<Decision> = recent
         .into_iter()
-        .filter(|x| counts(x, cfg.mode) && x.mode != "manual")
+        .filter(|x| x.mode != "manual" && (counts(x, cfg.mode) || widened(x, cfg.mode)))
         .collect();
     if let Some(cap) = over_cap(&recent, t.decoy_id.as_deref(), now) {
         d.action = Act::Button.as_str();
@@ -1021,6 +1039,9 @@ pub async fn process(st: &Arc<AppState>, t: Trip) -> Option<String> {
             trip_breaker(st, &cap).await;
         }
         return id;
+    }
+    if let Some(b) = widen {
+        return extend(st, &t, d, &b.id, crowdsec, hosts).await;
     }
     let prior = earlier
         .iter()
@@ -1080,6 +1101,101 @@ pub async fn process(st: &Arc<AppState>, t: Trip) -> Option<String> {
     id
 }
 
+/// The block in force among `earlier`: a fleet-wide one if there is any, else the longest.
+fn standing(earlier: &[Decision], mode: Mode, now: i64) -> Option<&Decision> {
+    earlier
+        .iter()
+        .filter(|x| counts(x, mode) && x.active(now))
+        .max_by_key(|x| (fleet_wide(x), x.expires_at))
+}
+
+fn fleet_wide(d: &Decision) -> bool {
+    d.action == Act::Fleet.as_str() || d.via.as_deref().is_some_and(|v| v.contains("crowdsec"))
+}
+
+/// Whether a block is local only and lasts long enough to be worth sending out.
+fn widens(d: &Decision, now: i64) -> bool {
+    !fleet_wide(d) && d.expires_at.is_some_and(|e| e - now >= WIDEN_MIN_MS)
+}
+
+/// A record that a block went fleet-wide: it counts toward the caps, never toward the ladder.
+fn widened(d: &Decision, mode: Mode) -> bool {
+    d.outcome == "widened" && (d.mode == "simulate") == (mode == Mode::Simulate)
+}
+
+/// Take the local block `id` fleet-wide for the time it has left. It stays one block with
+/// one undo; the trip gets its own record. The guards and caps have passed.
+async fn extend(
+    st: &AppState,
+    t: &Trip,
+    mut d: NewDecision<'_>,
+    id: &str,
+    crowdsec: bool,
+    hosts: usize,
+) -> Option<String> {
+    let live = d.mode == Mode::Live.as_str();
+    // Held until it is recorded, and the block read again: it may have been undone meanwhile.
+    let op = st.response.ops.lock().await;
+    let now = now_ms();
+    let b = st.db.decision(id).await.ok()??;
+    if !b.active(now) || !widens(&b, now) {
+        return None;
+    }
+    let net = b.net()?;
+    let left = b.expires_at.unwrap_or(now).saturating_sub(now) / 1000;
+    let mut errs = Vec::new();
+    let mut pushed = false;
+    if live && crowdsec {
+        match push_crowdsec(st, net, left, &t.label).await {
+            Ok(()) => pushed = true,
+            Err(e) => errs.push(e),
+        }
+    }
+    let mut done = pushed || hosts > 0 || !live;
+    if done {
+        let via = match (b.via.as_deref(), if live { pushed } else { crowdsec }) {
+            (Some(_), true) => Some("nft+crowdsec"),
+            (None, true) => Some("crowdsec"),
+            (v, false) => v,
+        };
+        if !st.db.widen_decision(id, via).await.unwrap_or(false) {
+            done = false;
+            errs.push("That could not be recorded, so the block stays local.".into());
+            if pushed && let Err(e) = lift(st, net, t.ip, "crowdsec").await {
+                errs.push(e);
+            }
+        }
+    }
+    drop(op);
+    let until = crate::timefmt::display(b.expires_at.unwrap_or(now));
+    let mut why = match (done, live) {
+        (true, true) => {
+            format!("The block on {net} now also covers the fleet, still until {until}.")
+        }
+        (true, false) => {
+            format!("The would-be block on {net} would also cover the fleet, still until {until}.")
+        }
+        (false, _) => format!("The block on {net} could not be extended to the fleet."),
+    };
+    for e in &errs {
+        why.push(' ');
+        why.push_str(e);
+    }
+    let why: String = why.chars().take(250).collect();
+    d.outcome = if done { "widened" } else { "failed" };
+    d.via = pushed.then_some("crowdsec");
+    d.reason = Some(&why);
+    d.decided_by = live.then_some("engine");
+    let rec = st.db.add_decision(d).await.ok();
+    if !done {
+        tracing::error!(event = "response.widen_failed", ip = %net, reason = %why, "a local block could not be extended to the fleet");
+    } else if live {
+        st.agents.poke();
+        announce(st, t, net, left, pushed, hosts).await;
+    }
+    rec
+}
+
 /// How many agent hosts take a block with this action from a trip on `origin`.
 async fn takers(st: &AppState, act: Act, origin: Option<i64>) -> anyhow::Result<usize> {
     let list = st.db.list_agents().await?;
@@ -1116,19 +1232,9 @@ async fn apply(
     }
     let mut crowdsec_ok = false;
     if crowdsec {
-        let reason = crate::web::decoys::clean_label(&format!("decoy trip: {label}"));
-        match crate::crowdsec::check_ban(
-            &net.to_string(),
-            "ban",
-            &format!("{}h", secs / 3600),
-            &reason,
-            None,
-        ) {
-            Ok(b) => match st.crowdsec.ban(&b, CROWDSEC_BY).await {
-                Ok(()) => crowdsec_ok = true,
-                Err(e) => errs.push(format!("CrowdSec refused: {e}.")),
-            },
-            Err(m) => errs.push(m),
+        match push_crowdsec(st, net, secs, label).await {
+            Ok(()) => crowdsec_ok = true,
+            Err(e) => errs.push(e),
         }
     }
     let via = match (local.is_ok(), crowdsec_ok) {
@@ -1138,6 +1244,16 @@ async fn apply(
         (false, false) => None,
     };
     (via, errs.join(" "))
+}
+
+async fn push_crowdsec(st: &AppState, net: Net, secs: i64, label: &str) -> Result<(), String> {
+    let reason = crate::web::decoys::clean_label(&format!("decoy trip: {label}"));
+    let span = format!("{}m", (secs / 60).max(1));
+    let b = crate::crowdsec::check_ban(&net.to_string(), "ban", &span, &reason, None)?;
+    st.crowdsec
+        .ban(&b, CROWDSEC_BY)
+        .await
+        .map_err(|e| format!("CrowdSec refused: {e}."))
 }
 
 async fn announce(st: &AppState, t: &Trip, ip: Net, secs: i64, crowdsec: bool, hosts: usize) {
@@ -1287,6 +1403,19 @@ async fn lift(st: &AppState, net: Net, ip: IpAddr, via: &str) -> Result<(), Stri
         Ok(())
     } else {
         Err(errs.join(" "))
+    }
+}
+
+/// A passkey ban that took hold but could not be recorded: lift it, since without a record
+/// it could not be undone and the drift check would drop it. Returns what to tell the admin.
+pub async fn unrecorded(st: &AppState, ip: IpAddr, via: &str) -> String {
+    let left = lift(st, Net::ip(ip), ip, via).await.err();
+    tracing::error!(event = "response.not_recorded", ip = %ip, via, problems = left.as_deref().unwrap_or_default(), "a ban could not be recorded, so it was lifted again");
+    match left {
+        None => format!("The ban on {ip} could not be recorded, so it was lifted. Try again."),
+        Some(e) => format!(
+            "The ban on {ip} could not be recorded, and lifting it failed, so it may last a while. Try again. {e}"
+        ),
     }
 }
 

@@ -582,3 +582,99 @@ async fn many_alerts_do_not_hide_the_blocks_the_caps_count() {
     let l = st.db.blocks_since(now - 60_000).await.expect("list");
     assert_eq!(l.len(), 1);
 }
+
+#[tokio::test]
+async fn a_planted_credential_takes_a_local_block_fleet_wide() {
+    let st = state().await;
+    let fleet = host(&st, "fleet-host").await;
+    let local = host(&st, "local-host").await;
+    let (f, l) = (json!({"mode": "fleet"}), json!({"mode": "local"}));
+    fleet.poll(Some(f.clone())).await;
+    local.poll(Some(l.clone())).await;
+    let mut cfg = engine::config(&st).await;
+    cfg.mode = Mode::Live;
+    (cfg.tier1, cfg.tier2) = (Act::Fleet, Act::Local);
+    engine::save(&st, &cfg, None).await.expect("save");
+
+    // Bait fetched on one host: blocked there only.
+    let mut t = trip("203.0.113.40", 2, None);
+    t.agent_id = Some(local.id);
+    let base = decide(&st, t).await;
+    assert_eq!(
+        (base.outcome.as_str(), base.action.as_str()),
+        ("applied", "local")
+    );
+    assert!(nets(&fleet.poll(Some(f.clone())).await).is_empty());
+
+    // A planted credential from the same address: the same block, now everywhere.
+    let d = decide(&st, trip("203.0.113.40", 1, None)).await;
+    assert_eq!(
+        (d.outcome.as_str(), d.secs),
+        ("widened", 0),
+        "{:?}",
+        d.reason
+    );
+    assert!(!d.active(palisade::db::now_ms()), "the block has one undo");
+    let b = st.db.decision(&base.id).await.expect("q").expect("row");
+    assert_eq!(
+        (b.action.as_str(), b.expires_at),
+        ("fleet", base.expires_at)
+    );
+    assert_eq!(nets(&fleet.poll(Some(f.clone())).await), ["203.0.113.40"]);
+    assert_eq!(nets(&local.poll(Some(l.clone())).await), ["203.0.113.40"]);
+
+    // Undone, it is gone everywhere.
+    engine::undo(&st, &b, "admin").await.expect("undo");
+    assert!(nets(&fleet.poll(Some(f)).await).is_empty());
+    assert!(nets(&local.poll(Some(l)).await).is_empty());
+}
+
+#[tokio::test]
+async fn extending_a_block_keeps_the_guards_caps_and_ladder() {
+    let st = state().await;
+    let fleet = host(&st, "fleet-host").await;
+    fleet.poll(Some(json!({"mode": "fleet"}))).await;
+    let mut cfg = engine::config(&st).await;
+    (cfg.tier1, cfg.tier2) = (Act::Fleet, Act::Local);
+    engine::save(&st, &cfg, None).await.expect("save");
+    let base = decide(&st, trip("203.0.113.41", 2, None)).await;
+    let guarded = decide(&st, trip("203.0.113.42", 2, None)).await;
+
+    // An address protected since then is not sent out.
+    st.db
+        .add_protected("203.0.113.42", "laptop", "admin", None)
+        .await
+        .expect("protect");
+    let d = decide(&st, trip("203.0.113.42", 1, None)).await;
+    assert_eq!(d.outcome, "refused");
+    let g = st.db.decision(&guarded.id).await.expect("q").expect("row");
+    assert_eq!(g.action, "local");
+
+    // Simulate records it the same way.
+    let d = decide(&st, trip("203.0.113.41", 1, None)).await;
+    assert_eq!(
+        (d.outcome.as_str(), d.mode.as_str()),
+        ("widened", "simulate")
+    );
+
+    // Once the block has run out, the next one is a second offence, not a third.
+    sqlx::query("UPDATE response_decisions SET expires_at = 1 WHERE id = ?")
+        .bind(&base.id)
+        .execute(st.db.pool())
+        .await
+        .expect("expire");
+    let next = Arc::new(AppState::new(st.cfg.clone(), st.db.clone()));
+    let d = decide(&next, trip("203.0.113.41", 1, None)).await;
+    assert_eq!(
+        (d.outcome.as_str(), d.secs),
+        ("simulated", engine::LADDER[1])
+    );
+
+    // Two blocks, one extension and one repeat so far: the extension counts toward the cap.
+    for i in 0..engine::PER_MINUTE - 4 {
+        let ip = format!("198.51.100.{}", i + 1);
+        assert_eq!(decide(&next, trip(&ip, 2, None)).await.outcome, "simulated");
+    }
+    let d = decide(&next, trip("198.51.100.1", 1, None)).await;
+    assert_eq!(d.outcome, "capped");
+}

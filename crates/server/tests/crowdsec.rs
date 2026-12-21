@@ -965,3 +965,144 @@ async fn an_undo_is_done_only_when_crowdsec_lifted_it() {
     };
     assert_eq!((n, problems.len()), (1, 0), "{problems:?}");
 }
+
+async fn lapi_app() -> (Arc<AppState>, Shared) {
+    let (url, fake) = fake_lapi().await;
+    let pw = fake.lock().expect("lock").password.clone();
+    let (_, st, _) = app_with(&[
+        "--crowdsec-lapi-url",
+        &url,
+        &format!("--crowdsec-password={pw}"),
+        "--crowdsec-read-only",
+        "false",
+    ])
+    .await;
+    (st, fake)
+}
+
+/// What the fake LAPI was asked to ban and what it still holds of that.
+fn bans(f: &Shared) -> (usize, Vec<i64>) {
+    let g = f.lock().expect("lock");
+    (g.posted.len(), g.deleted.clone())
+}
+
+#[tokio::test]
+async fn a_passkey_ban_that_cannot_be_recorded_is_lifted_and_reported() {
+    let (st, fake) = lapi_app().await;
+    let me = st
+        .db
+        .user_by_username("admin")
+        .await
+        .expect("q")
+        .expect("u");
+    let info = palisade::web::RequestInfo {
+        ip: "192.0.2.77".parse().expect("ip"),
+        user_agent: None,
+    };
+    let trip = st
+        .db
+        .add_trip("t", "203.0.113.50", None, "API_TOKEN")
+        .await
+        .expect("trip");
+    let button = st
+        .db
+        .add_decision(palisade::db::response::NewDecision {
+            source: "decoy",
+            ip: "203.0.113.51",
+            tier: 1,
+            planned: "button",
+            action: "button",
+            mode: "live",
+            outcome: "button",
+            ..Default::default()
+        })
+        .await
+        .expect("add");
+    for q in [
+        "CREATE TRIGGER no_add BEFORE INSERT ON response_decisions BEGIN SELECT RAISE(ABORT, 'full'); END",
+        "CREATE TRIGGER no_set BEFORE UPDATE ON response_decisions BEGIN SELECT RAISE(ABORT, 'full'); END",
+    ] {
+        sqlx::query(q).execute(st.db.pool()).await.expect(q);
+    }
+    let e = palisade::web::decoys::confirm_ban(&st, &me, &info, &trip)
+        .await
+        .expect_err("not recorded");
+    assert!(e.contains("could not be recorded, so it was lifted"), "{e}");
+    assert_eq!(bans(&fake), (1, vec![1100]));
+    let t = st.db.trip(&trip).await.expect("q").expect("trip");
+    assert!(t.ban_via.is_none(), "the page must not call it banned");
+
+    let e = palisade::web::response::confirm(&st, &me, &info, "response.ban", &button)
+        .await
+        .expect_err("not recorded");
+    assert!(e.contains("could not be recorded, so it was lifted"), "{e}");
+    assert_eq!(bans(&fake), (2, vec![1100, 1101]));
+}
+
+#[tokio::test]
+async fn a_local_block_goes_to_crowdsec_for_the_time_it_has_left() {
+    use palisade::response::{self as engine, Act, Mode, Source, Trip};
+    let (st, fake) = lapi_app().await;
+    st.advanced
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut cfg = engine::config(&st).await;
+    (cfg.mode, cfg.tier1) = (Mode::Live, Act::Fleet);
+    engine::save(&st, &cfg, None).await.expect("save");
+    // Held only by the agent host whose decoy tripped.
+    let base = st
+        .db
+        .add_decision(palisade::db::response::NewDecision {
+            source: "decoy",
+            ip: "2001:db8:9:9::5",
+            tier: 2,
+            planned: "local",
+            action: "local",
+            mode: "live",
+            outcome: "applied",
+            secs: 3600,
+            scope: Some("2001:db8:9:9::/64"),
+            agent_id: Some(1),
+            ..Default::default()
+        })
+        .await
+        .expect("add");
+    let trip = || Trip {
+        source: Source::Honeytoken,
+        source_id: palisade::db::new_id(),
+        decoy_id: None,
+        agent_id: None,
+        label: "app token".into(),
+        ip: "2001:db8:9:9::6".parse().expect("ip"),
+        tier: 1,
+    };
+
+    // Not recorded: taken back, and the block stays local.
+    let trigger = "CREATE TRIGGER no_set BEFORE UPDATE ON response_decisions BEGIN SELECT RAISE(ABORT, 'full'); END";
+    sqlx::query(trigger).execute(st.db.pool()).await.expect("t");
+    let id = engine::process(&st, trip()).await.expect("record");
+    let d = st.db.decision(&id).await.expect("q").expect("row");
+    assert_eq!(d.outcome, "failed", "{:?}", d.reason);
+    assert_eq!(bans(&fake), (1, vec![1100]));
+    sqlx::query("DROP TRIGGER no_set")
+        .execute(st.db.pool())
+        .await
+        .expect("drop");
+
+    let st = Arc::new(AppState::new(st.cfg.clone(), st.db.clone()));
+    st.advanced
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let id = engine::process(&st, trip()).await.expect("record");
+    let d = st.db.decision(&id).await.expect("q").expect("row");
+    assert_eq!(d.outcome, "widened", "{:?}", d.reason);
+    let sent = fake.lock().expect("lock").posted[1]["decisions"][0].clone();
+    assert_eq!(sent["value"], "2001:db8:9:9::/64");
+    assert_eq!(sent["duration"], "59m");
+    let b = st.db.decision(&base).await.expect("q").expect("row");
+    assert_eq!(
+        (b.action.as_str(), b.via.as_deref()),
+        ("fleet", Some("crowdsec"))
+    );
+    // One undo lifts it there too.
+    engine::undo(&st, &b, "admin").await.expect("undo");
+    assert_eq!(bans(&fake), (2, vec![1100, 1101]));
+}

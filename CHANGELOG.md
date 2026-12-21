@@ -15,6 +15,7 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 - Response engine on agent hosts: a host that sets `AUTOBLOCK=local` or `fleet` (default off, set only on that host) applies the engine's live blocks through its own ban sets, re-checks each against its own rules and `AUTOBLOCK_PROTECT`, and reports what its kernel holds. The Response page lists every host. Migration 0023.
 - Response engine drift check: every 5 minutes this server and each such agent compare their ban sets with the decisions in force, put back what is missing (a reboot empties them) and lift what has no decision. Audited as `RESPONSE_DRIFT`. Run `host-setup` again on hosts set up earlier; the new ban unit takes lists, lifts at once and reads the sets back.
 - Response engine: an automatic IPv6 block covers the whole /64, and a protected address anywhere in it protects all of it.
+- Response engine: a planted credential used from an address blocked only locally takes that block fleet-wide when tier 1 is `fleet`, within the same guards and caps and without counting as a repeat.
 
 ### Changed
 
@@ -22,6 +23,7 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 ### Fixed
 
+- A passkey ban that could not be recorded is lifted again and reported as failed, instead of being shown as a 4 hour ban.
 - Response engine: undoing a block (one, or the last hour) marks it undone only once every place it blocks was lifted. Before, a failed lift was shown as undone while the block stayed for up to 7 days and could not be tried again. "Undo the last hour" goes on in the background when it takes longer than the page waits.
 - Response engine: when the policy, protected list, agents, decoys, admins' addresses, breaker or earlier blocks can't be read, nothing is blocked and the trip gets the Ban button. Before, a database error could let a protected address be blocked. A block that can't be recorded is lifted again.
 - Bans made at the same time wait for each other, so none overwrites another; a request the unit missed is started again, and one reported as failed is withdrawn.

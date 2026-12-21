@@ -720,10 +720,13 @@ pub async fn confirm(
                     .await
                     .map_err(|e| format!("Palisade's ban set refused: {}", e.message))?;
             }
-            let _ = st
+            let saved = st
                 .db
                 .decision_banned(&d.id, &me.username, via, engine::BUTTON_SECS)
                 .await;
+            if !saved.unwrap_or(false) {
+                return Err(engine::unrecorded(st, ip, via).await);
+            }
             drop(op);
             if d.source == "honeytoken"
                 && let Some(t) = &d.source_id
