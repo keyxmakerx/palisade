@@ -93,6 +93,11 @@ impl Cidr {
             _ => false,
         }
     }
+
+    /// Whether the two ranges share any address.
+    pub fn overlaps(&self, other: &Cidr) -> bool {
+        self.contains(other.net) || other.contains(self.net)
+    }
 }
 
 /// Check one CIDR or address for the settings page.

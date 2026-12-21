@@ -590,7 +590,6 @@
   "None": "Niciunul",
   "None of your passkeys is in this agent's AGENT_TRUSTED_KEYS_FILE. Add its line from Approver keys on the agent host.": "Niciuna dintre cheile tale de acces nu este în AGENT_TRUSTED_KEYS_FILE al acestui agent. Adaugă linia ei din Cheile aprobatorilor pe gazda agentului.",
   "Not a false positive": "Nu este fals pozitiv",
-  "Not available, so fleet means this server only:": "Indisponibil, deci flota înseamnă doar acest server:",
   "Not checked yet": "Neverificat încă",
   "Not configured. Set": "Neconfigurat. Setați",
   "Not fully scanned": "Nescanat complet",
@@ -1512,5 +1511,18 @@
   "14 days": "14 zile",
   "Attacker time burned": "Timp irosit de atacatori",
   "Time crawlers spent in the docs maze, last 14 days:": "Timpul petrecut de crawlere în labirintul de documentație în ultimele 14 zile:",
-  "Crawling the maze is a weak signal: it is never a reason to ban on its own.": "Parcurgerea labirintului este un semnal slab: singur nu este niciodată un motiv de blocare."
+  "Crawling the maze is a weak signal: it is never a reason to ban on its own.": "Parcurgerea labirintului este un semnal slab: singur nu este niciodată un motiv de blocare.",
+  "No host reports yet. An agent host takes part when AUTOBLOCK=local or fleet is set on it; this server cannot turn that on.": "Nicio gazdă nu raportează încă. O gazdă cu agent participă când are setat AUTOBLOCK=local sau fleet; acest server nu poate porni asta.",
+  "still held on agent hosts:": "încă activ pe gazde cu agent:",
+  "refused there:": "refuzat acolo:",
+  "Agent hosts with AUTOBLOCK=fleet:": "Gazde cu agent și AUTOBLOCK=fleet:",
+  "No agent host takes part either, so fleet means this server only.": "Nici nicio gazdă cu agent nu participă, deci flota înseamnă doar acest server.",
+  "What each host's own ban sets hold, read back every 5 minutes and put right when something else changed them.": "Ce conțin listele de blocare ale fiecărei gazde, citite la fiecare 5 minute și corectate când altceva le-a schimbat.",
+  "CrowdSec is not used:": "CrowdSec nu este folosit:",
+  "Blocks held": "Blocări active",
+  "this server": "acest server",
+  "last put right:": "ultima corectare:",
+  "on agent hosts:": "pe gazde cu agent:",
+  "A block covers one IPv4 address or one IPv6 /64. It also reaches the agent host whose decoy tripped, and fleet-wide every opted-in agent host, only where that host sets AUTOBLOCK.": "O blocare acoperă o adresă IPv4 sau un /64 IPv6. Ajunge și la gazda cu agent a cărei momeală s-a declanșat, iar pe toată flota la fiecare gazdă participantă, doar dacă gazda setează AUTOBLOCK.",
+  "not yet": "încă nu"
 }

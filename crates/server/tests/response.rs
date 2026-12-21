@@ -31,6 +31,7 @@ fn trip(ip: &str, tier: u8, decoy: Option<&str>) -> Trip {
         },
         source_id: palisade::db::new_id(),
         decoy_id: decoy.map(str::to_owned),
+        agent_id: None,
         label: "test trip".into(),
         ip: ip.parse::<IpAddr>().expect("ip"),
         tier,
@@ -195,4 +196,280 @@ async fn a_bad_stored_state_falls_back_to_simulate() {
         .expect("set");
     let c = engine::config(&st).await;
     assert_eq!((c.tier2, c.ceiling), (Act::Local, engine::LADDER[2]));
+}
+
+// ---- per-agent blocks, the drift check and /64 ----
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use palisade::agent::autoblock::{Autoblock, BlockList};
+use palisade::banset::{BanError, Change, Held, Listing, Net, Sets};
+use palisade::db::response::NewDecision;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+struct Host {
+    app: axum::Router,
+    id: i64,
+    token: String,
+}
+
+async fn host(st: &Arc<AppState>, name: &str) -> Host {
+    let (a, token) = st.db.create_agent(name, "admin").await.expect("agent");
+    Host {
+        app: palisade::app::router(st.clone(), &st.cfg),
+        id: a.id,
+        token,
+    }
+}
+
+impl Host {
+    /// One poll as an agent whose AUTOBLOCK report is `report`; the list it got, if any.
+    async fn poll(&self, report: Option<Value>) -> Option<BlockList> {
+        let mut body = json!({"protocol": 2, "version": "t", "slots": 1, "free": 0});
+        if let Some(r) = report {
+            body["autoblock"] = r;
+        }
+        let r = self
+            .app
+            .clone()
+            .oneshot(
+                Request::post("/agent/v1/poll")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                        [198, 51, 100, 200],
+                        4000,
+                    ))))
+                    .body(Body::from(body.to_string()))
+                    .expect("req"),
+            )
+            .await
+            .expect("poll");
+        assert_eq!(r.status(), StatusCode::OK);
+        let b = axum::body::to_bytes(r.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let v: Value = serde_json::from_slice(&b).expect("json");
+        v.get("blocks")
+            .map(|l| serde_json::from_value(l.clone()).expect("list"))
+    }
+}
+
+async fn go_live(st: &AppState, tier1: Act) {
+    let mut cfg = engine::config(st).await;
+    cfg.mode = Mode::Live;
+    cfg.tier1 = tier1;
+    engine::save(st, &cfg, None).await.expect("save");
+}
+
+fn nets(l: &Option<BlockList>) -> Vec<String> {
+    l.as_ref()
+        .map(|l| l.blocks.iter().map(|b| b.net.clone()).collect())
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn blocks_reach_only_hosts_that_opted_in() {
+    let st = state().await;
+    let (fleet, local, off) = (
+        host(&st, "fleet-host").await,
+        host(&st, "local-host").await,
+        host(&st, "off-host").await,
+    );
+    let (f, l) = (json!({"mode": "fleet"}), json!({"mode": "local"}));
+    // The first poll says what the host accepts and gets the (empty) list.
+    assert!(fleet.poll(Some(f.clone())).await.is_some());
+    assert!(local.poll(Some(l.clone())).await.is_some());
+    assert!(off.poll(None).await.is_none());
+    let mode = |id| {
+        let st = st.clone();
+        async move { st.db.agent(id).await.expect("q").expect("a").autoblock }
+    };
+    assert_eq!(mode(fleet.id).await, Autoblock::Fleet);
+    assert_eq!(mode(off.id).await, Autoblock::Off);
+
+    // Simulate sends nothing, even with every host opted in.
+    let mut cfg = engine::config(&st).await;
+    cfg.tier1 = Act::Fleet;
+    engine::save(&st, &cfg, None).await.expect("save");
+    let d = decide(&st, trip("203.0.113.70", 1, None)).await;
+    assert_eq!(
+        (d.outcome.as_str(), d.action.as_str()),
+        ("simulated", "fleet")
+    );
+    assert!(nets(&fleet.poll(Some(f.clone())).await).is_empty());
+
+    // Live and fleet-wide: this server has no ban unit here, the opted-in host still gets it.
+    go_live(&st, Act::Fleet).await;
+    let d = decide(&st, trip("2001:db8:7:8::9", 1, None)).await;
+    assert_eq!(d.outcome, "applied", "{:?}", d.reason);
+    assert_eq!(d.scope.as_deref(), Some("2001:db8:7:8::/64"));
+    let got = fleet.poll(Some(f.clone())).await;
+    assert_eq!(nets(&got), ["2001:db8:7:8::/64"]);
+    let secs = got.as_ref().expect("list").blocks[0].secs;
+    assert!((4 * 3600 - 60..=4 * 3600).contains(&secs), "{secs}");
+    assert!(nets(&local.poll(Some(l.clone())).await).is_empty());
+    assert!(off.poll(None).await.is_none());
+
+    // A trip of a decoy on the local host goes to that host too.
+    let mut t = trip("203.0.113.71", 1, None);
+    t.agent_id = Some(local.id);
+    let own = decide(&st, t).await;
+    assert_eq!(nets(&local.poll(Some(l.clone())).await), ["203.0.113.71"]);
+    let got = fleet.poll(Some(f.clone())).await.expect("list");
+    assert_eq!(got.blocks.len(), 2);
+    // A list the agent already has is not sent again.
+    let has = json!({"mode": "fleet", "list": got.id});
+    assert!(fleet.poll(Some(has.clone())).await.is_none());
+
+    // Undone or turned off on the host: it is out of the list.
+    st.db.undo_decision(&own.id, "admin").await.expect("undo");
+    assert_eq!(nets(&fleet.poll(Some(has)).await), ["2001:db8:7:8::/64"]);
+    assert!(fleet.poll(None).await.is_none());
+    assert_eq!(mode(fleet.id).await, Autoblock::Off);
+}
+
+#[tokio::test]
+async fn without_a_taker_a_failed_block_stays_failed() {
+    let st = state().await;
+    let h = host(&st, "quiet").await;
+    h.poll(None).await;
+    go_live(&st, Act::Fleet).await;
+    let d = decide(&st, trip("203.0.113.80", 1, None)).await;
+    assert_eq!((d.outcome.as_str(), d.action.as_str()), ("failed", "local"));
+    assert!(
+        d.reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("AUTOBLOCK=fleet")
+    );
+}
+
+#[tokio::test]
+async fn an_ipv6_block_covers_the_64_and_its_guards() {
+    let st = state().await;
+    let d = decide(&st, trip("2001:db8:5:5::1", 1, None)).await;
+    assert_eq!(d.ip, "2001:db8:5:5::1", "the address seen is kept");
+    assert_eq!(d.scope.as_deref(), Some("2001:db8:5:5::/64"));
+    assert_eq!(d.net().expect("net").to_string(), "2001:db8:5:5::/64");
+    // Another address of the same /64 is the same source.
+    assert!(
+        engine::process(&st, trip("2001:db8:5:5:ffff::2", 1, None))
+            .await
+            .is_none()
+    );
+    // One protected address anywhere in the /64 protects all of it.
+    st.db
+        .add_protected("2001:db8:6:6::1", "laptop", "admin", None)
+        .await
+        .expect("protect");
+    st.db
+        .add_protected("2001:db8:f000::/36", "office", "admin", None)
+        .await
+        .expect("protect");
+    for a in [
+        "2001:db8:6:6:abcd::2",
+        "2001:db8:f123::1",
+        "64:ff9b::cb00:7105",
+    ] {
+        let d = decide(&st, trip(a, 1, None)).await;
+        assert_eq!(d.outcome, "refused", "{a}");
+    }
+    let d = decide(&st, trip("2001:db8:6:7::2", 1, None)).await;
+    assert_eq!(d.outcome, "simulated");
+    // IPv4 stays one address, with no separate scope.
+    assert_eq!(decide(&st, trip("203.0.113.90", 1, None)).await.scope, None);
+}
+
+/// This server's sets, in memory.
+#[derive(Default)]
+struct Kernel(std::sync::Mutex<Vec<Held>>);
+
+impl Sets for Kernel {
+    async fn change(&self, changes: &[Change]) -> Result<Listing, BanError> {
+        let mut g = self.0.lock().expect("lock");
+        for c in changes {
+            g.retain(|h| h.net != c.net);
+            if c.secs > 0 {
+                g.push(Held {
+                    net: c.net,
+                    left: Some(c.secs),
+                });
+            }
+        }
+        Ok(Listing {
+            rules_ok: true,
+            held: g.clone(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn this_servers_sets_follow_the_records() {
+    let st = state().await;
+    let add = |ip: &'static str, mode: &'static str, outcome: &'static str, via: &'static str| {
+        let st = st.clone();
+        async move {
+            st.db
+                .add_decision(NewDecision {
+                    source: "honeytoken",
+                    ip,
+                    tier: 1,
+                    planned: "local",
+                    action: "local",
+                    mode,
+                    outcome,
+                    secs: 3600,
+                    via: Some(via),
+                    ..Default::default()
+                })
+                .await
+                .expect("add")
+        }
+    };
+    let undo = add("203.0.113.1", "live", "applied", "nft").await;
+    add("203.0.113.2", "manual", "applied", "nft+crowdsec").await;
+    add("203.0.113.3", "manual", "applied", "crowdsec").await;
+    add("203.0.113.4", "simulate", "simulated", "nft").await;
+    let k = Kernel::default();
+    let held = |k: &Kernel| {
+        let mut v: Vec<String> =
+            k.0.lock()
+                .expect("lock")
+                .iter()
+                .map(|h| h.net.to_string())
+                .collect();
+        v.sort();
+        v
+    };
+    // As after a reboot: both blocks made here come back, nothing else does.
+    let d = engine::check_here(&st, &k).await.expect("checked");
+    assert_eq!(d.missing.len(), 2);
+    assert_eq!(held(&k), ["203.0.113.1", "203.0.113.2"]);
+    assert!(engine::check_here(&st, &k).await.expect("again").is_empty());
+    // Something with no record is lifted, and so is an undone block.
+    k.0.lock().expect("lock").push(Held {
+        net: Net::parse("203.0.113.66").expect("net"),
+        left: Some(5000),
+    });
+    st.db.undo_decision(&undo, "admin").await.expect("undo");
+    let d = engine::check_here(&st, &k).await.expect("checked");
+    assert_eq!(d.extra.len(), 2);
+    assert_eq!(held(&k), ["203.0.113.2"]);
+    let here = st.response.here().expect("here");
+    assert_eq!((here.held, here.error), (1, None));
+}
+
+#[tokio::test]
+async fn an_unreadable_record_lifts_nothing() {
+    let st = state().await;
+    let k = Kernel::default();
+    k.0.lock().expect("lock").push(Held {
+        net: Net::parse("203.0.113.1").expect("net"),
+        left: Some(5000),
+    });
+    st.db.pool().close().await;
+    assert!(engine::check_here(&st, &k).await.is_none());
+    assert_eq!(k.0.lock().expect("lock").len(), 1);
 }

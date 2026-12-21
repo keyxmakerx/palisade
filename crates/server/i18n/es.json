@@ -590,7 +590,6 @@
   "None": "Ninguno",
   "None of your passkeys is in this agent's AGENT_TRUSTED_KEYS_FILE. Add its line from Approver keys on the agent host.": "Ninguna de tus llaves de acceso está en el AGENT_TRUSTED_KEYS_FILE de este agente. Añade su línea desde Claves de aprobadores en el host del agente.",
   "Not a false positive": "No es un falso positivo",
-  "Not available, so fleet means this server only:": "No disponible, así que flota significa solo este servidor:",
   "Not checked yet": "Aún sin comprobar",
   "Not configured. Set": "Sin configurar. Establezca",
   "Not fully scanned": "No analizado por completo",
@@ -1512,5 +1511,18 @@
   "14 days": "14 días",
   "Attacker time burned": "Tiempo consumido por atacantes",
   "Time crawlers spent in the docs maze, last 14 days:": "Tiempo que los rastreadores pasaron en el laberinto de documentación en los últimos 14 días:",
-  "Crawling the maze is a weak signal: it is never a reason to ban on its own.": "Rastrear el laberinto es una señal débil: por sí sola nunca es motivo para bloquear."
+  "Crawling the maze is a weak signal: it is never a reason to ban on its own.": "Rastrear el laberinto es una señal débil: por sí sola nunca es motivo para bloquear.",
+  "No host reports yet. An agent host takes part when AUTOBLOCK=local or fleet is set on it; this server cannot turn that on.": "Ningún equipo informa todavía. Un equipo con agente participa cuando tiene AUTOBLOCK=local o fleet; este servidor no puede activarlo.",
+  "still held on agent hosts:": "aún activo en equipos con agente:",
+  "refused there:": "rechazado allí:",
+  "Agent hosts with AUTOBLOCK=fleet:": "Equipos con agente y AUTOBLOCK=fleet:",
+  "No agent host takes part either, so fleet means this server only.": "Tampoco participa ningún equipo con agente, así que flota significa solo este servidor.",
+  "What each host's own ban sets hold, read back every 5 minutes and put right when something else changed them.": "Lo que contienen las listas de bloqueo de cada equipo, leídas cada 5 minutos y corregidas si otra cosa las cambió.",
+  "CrowdSec is not used:": "CrowdSec no se usa:",
+  "Blocks held": "Bloqueos activos",
+  "this server": "este servidor",
+  "last put right:": "última corrección:",
+  "on agent hosts:": "en equipos con agente:",
+  "A block covers one IPv4 address or one IPv6 /64. It also reaches the agent host whose decoy tripped, and fleet-wide every opted-in agent host, only where that host sets AUTOBLOCK.": "Un bloqueo cubre una dirección IPv4 o un /64 de IPv6. También llega al equipo con agente cuyo señuelo saltó y, en toda la flota, a cada equipo participante, solo si ese equipo define AUTOBLOCK.",
+  "not yet": "todavía no"
 }

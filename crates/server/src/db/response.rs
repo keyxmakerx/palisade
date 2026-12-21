@@ -4,6 +4,8 @@ use sqlx::Row;
 use sqlx::any::AnyRow;
 
 use super::{Db, DbError, new_id, now_ms};
+use crate::agent::autoblock::Autoblock;
+use crate::banset::Net;
 
 /// Decision rows kept; older ones are pruned.
 pub const MAX_DECISIONS: i64 = 20_000;
@@ -38,9 +40,31 @@ pub struct Decision {
     pub decided_by: Option<String>,
     pub undone_at: Option<i64>,
     pub undone_by: Option<String>,
+    /// What an automatic block covers, when wider than `ip`: an IPv6 /64.
+    pub scope: Option<String>,
+    /// The host whose decoy tripped; None is this server.
+    pub agent_id: Option<i64>,
 }
 
 impl Decision {
+    /// What this decision blocks: its scope, or the address alone.
+    pub fn net(&self) -> Option<Net> {
+        Net::parse(self.scope.as_deref().unwrap_or(&self.ip))
+    }
+
+    /// Whether an agent on `agent_id`, whose own AUTOBLOCK is `accepts`, gets this block.
+    /// Only the engine's live blocks go out: a tier's `local` to the tripped host, `fleet` to all.
+    pub fn for_agent(&self, agent_id: i64, accepts: Autoblock) -> bool {
+        self.mode == "live"
+            && self.outcome == "applied"
+            && match (self.action.as_str(), accepts) {
+                (_, Autoblock::Off) => false,
+                ("fleet", Autoblock::Fleet) => true,
+                ("local" | "fleet", _) => self.agent_id == Some(agent_id),
+                _ => false,
+            }
+    }
+
     /// A block that is (or in simulate would be) in force now.
     pub fn active(&self, now: i64) -> bool {
         matches!(self.outcome.as_str(), "applied" | "simulated")
@@ -66,6 +90,9 @@ pub struct NewDecision<'a> {
     pub secs: i64,
     pub via: Option<&'a str>,
     pub decided_by: Option<&'a str>,
+    /// Set when the block is wider than `ip`.
+    pub scope: Option<&'a str>,
+    pub agent_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,7 +107,7 @@ pub struct Protected {
 
 macro_rules! cols {
     () => {
-        "id, at, source, source_id, decoy_id, label, ip, tier, planned, action, mode, outcome, reason, secs, expires_at, via, decided_by, undone_at, undone_by"
+        "id, at, source, source_id, decoy_id, label, ip, tier, planned, action, mode, outcome, reason, secs, expires_at, via, decided_by, undone_at, undone_by, scope, agent_id"
     };
 }
 
@@ -105,6 +132,8 @@ fn row(r: &AnyRow) -> Result<Decision, DbError> {
         decided_by: r.try_get("decided_by")?,
         undone_at: r.try_get("undone_at")?,
         undone_by: r.try_get("undone_by")?,
+        scope: r.try_get("scope")?,
+        agent_id: r.try_get("agent_id")?,
     })
 }
 
@@ -116,8 +145,8 @@ impl Db {
         let expires = (d.secs > 0 && matches!(d.outcome, "applied" | "simulated"))
             .then(|| now + d.secs * 1000);
         sqlx::query(self.sql(
-            "INSERT INTO response_decisions (id, at, source, source_id, decoy_id, label, ip, tier, planned, action, mode, outcome, reason, secs, expires_at, via, decided_by) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO response_decisions (id, at, source, source_id, decoy_id, label, ip, tier, planned, action, mode, outcome, reason, secs, expires_at, via, decided_by, scope, agent_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         ))
         .bind(&id)
         .bind(now)
@@ -136,6 +165,8 @@ impl Db {
         .bind(expires)
         .bind(d.via)
         .bind(d.decided_by)
+        .bind(d.scope)
+        .bind(d.agent_id)
         .execute(self.pool())
         .await?;
         let n: i64 = sqlx::query(self.sql("SELECT COUNT(*) AS n FROM response_decisions"))
@@ -215,14 +246,20 @@ impl Db {
         rows.iter().map(row).collect()
     }
 
-    /// Earlier blocks on one address since `since`, for the repeat-offender ladder.
-    pub async fn decisions_for_ip(&self, ip: &str, since: i64) -> Result<Vec<Decision>, DbError> {
+    /// Earlier blocks on one address (or its whole `scope`) since `since`, for the repeat-offender ladder.
+    pub async fn decisions_for(
+        &self,
+        ip: &str,
+        scope: &str,
+        since: i64,
+    ) -> Result<Vec<Decision>, DbError> {
         let rows = sqlx::query(self.sql(concat!(
             "SELECT ",
             cols!(),
-            " FROM response_decisions WHERE ip = ? AND at >= ? ORDER BY at DESC LIMIT 200"
+            " FROM response_decisions WHERE (ip = ? OR scope = ?) AND at >= ? ORDER BY at DESC LIMIT 200"
         )))
         .bind(ip)
+        .bind(scope)
         .bind(since)
         .fetch_all(self.pool())
         .await?;
@@ -242,7 +279,7 @@ impl Db {
         Ok(r.rows_affected() > 0)
     }
 
-    /// A button decision that an admin then took with the passkey.
+    /// A button decision that an admin then took with the passkey: one address, on this server.
     pub async fn decision_banned(
         &self,
         id: &str,
@@ -252,7 +289,7 @@ impl Db {
     ) -> Result<(), DbError> {
         let now = now_ms();
         sqlx::query(self.sql(
-            "UPDATE response_decisions SET outcome = 'applied', mode = 'manual', via = ?, decided_by = ?, secs = ?, expires_at = ? WHERE id = ?",
+            "UPDATE response_decisions SET outcome = 'applied', mode = 'manual', via = ?, decided_by = ?, secs = ?, expires_at = ?, scope = NULL WHERE id = ?",
         ))
         .bind(via)
         .bind(by)

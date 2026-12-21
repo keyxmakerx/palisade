@@ -7,6 +7,7 @@
 //! against the roots the agent reported, for a quick answer in the UI.
 
 pub mod approval;
+pub mod autoblock;
 pub mod client;
 pub mod enroll;
 pub mod install;
@@ -441,6 +442,10 @@ async fn poll(
             .map_or(String::new(), |s| s.kinds.join(","));
         tracing::info!(event = "agent.signing", agent = %c.agent.name, kinds = %kinds, "agent changed which jobs it runs only with a signed approval (its AGENT_TRUSTED_KEYS_FILE)");
     }
+    let auto = crate::response::note_agent(&st, &c.agent, req.autoblock.clone()).await;
+    // The list goes out only when the agent does not have it yet.
+    let has = req.autoblock.as_ref().and_then(|r| r.list.clone());
+    let mut blocks = agent_blocks(&st, c.agent.id, auto, has.as_deref()).await;
     // Relay hosts hear whether they may send files; refused relay work fails here with the reason.
     let secure = relay::secure(&st, &headers);
     let (mut grant, mut blocked) = relay_state(&st, &c.agent, req.relay, secure);
@@ -498,7 +503,7 @@ async fn poll(
     let mut jobs = Vec::new();
     if free > 0 {
         jobs = claim(&st, &c.agent, free, &kinds, blocked, signing.as_ref()).await;
-        if jobs.is_empty() && req.wait && current {
+        if jobs.is_empty() && req.wait && current && blocks.is_none() {
             let _ = tokio::time::timeout(POLL_HOLD, rx.changed()).await;
             // An admin may have changed relay while we waited.
             if req.relay
@@ -507,6 +512,7 @@ async fn poll(
                 (grant, blocked) = relay_state(&st, &a, true, secure);
             }
             jobs = claim(&st, &c.agent, free, &kinds, blocked, signing.as_ref()).await;
+            blocks = agent_blocks(&st, c.agent.id, auto, has.as_deref()).await;
             // Canaries may have changed while we waited.
             canaries = st.db.host_canaries(Some(c.agent.id)).await.ok().map(specs);
         }
@@ -525,9 +531,27 @@ async fn poll(
                 proto::FEATURE_SIGNATURES.to_owned(),
             ],
             signatures: st.sigsets.current_hash(),
+            blocks,
         }),
     )
         .into_response()
+}
+
+/// The automatic blocks this agent should hold, when they differ from the list it has.
+/// Unreadable decisions send nothing, so the agent keeps what it holds.
+async fn agent_blocks(
+    st: &AppState,
+    id: i64,
+    accepts: autoblock::Autoblock,
+    has: Option<&str>,
+) -> Option<autoblock::BlockList> {
+    if accepts == autoblock::Autoblock::Off {
+        return None;
+    }
+    let now = now_ms();
+    let active = st.db.active_decisions(now).await.ok()?;
+    let l = autoblock::list_for(&active, id, accepts, now);
+    (has != Some(l.id.as_str())).then_some(l)
 }
 
 /// The relay grant for a relay host, and the reason its clamd work is refused, if it is.

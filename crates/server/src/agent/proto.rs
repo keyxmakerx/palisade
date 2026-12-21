@@ -82,6 +82,14 @@ pub struct PollRequest {
         deserialize_with = "lenient_signatures"
     )]
     pub signatures: Option<crate::sigsets::AgentReport>,
+    /// This host's AUTOBLOCK and what its ban sets hold. Omitted when it is off and by older
+    /// agents; older servers ignore it. One this server cannot read counts as off.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_autoblock"
+    )]
+    pub autoblock: Option<super::autoblock::Report>,
 }
 
 /// What an agent host requires approvals for, and whose keys it trusts. Set on that host only.
@@ -110,6 +118,14 @@ impl SigningInfo {
 }
 
 fn lenient_signatures<'de, D>(d: D) -> Result<Option<crate::sigsets::AgentReport>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+fn lenient_autoblock<'de, D>(d: D) -> Result<Option<super::autoblock::Report>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -192,6 +208,10 @@ pub struct PollResponse {
     /// with AGENT_SIGNATURES_DIR; others ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signatures: Option<String>,
+    /// Every automatic block this host should hold, sent when it differs from the list the
+    /// agent said it has. Only to agents that reported an AUTOBLOCK; others ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<super::autoblock::BlockList>,
 }
 
 /// What the server lets a relay agent send. The server checks every file again.

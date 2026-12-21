@@ -280,6 +280,7 @@ async fn record(st: &AppState, h: Hit) {
             source: crate::response::Source::Honeytoken,
             source_id: trip.clone(),
             decoy_id: h.entry.decoy_id.clone(),
+            agent_id: h.entry.agent_id,
             label: clean_label(&format!("{}: {}", host, h.entry.label)),
             ip: h.ip,
             tier: crate::response::honeytoken_tier(&h.entry.kind),
@@ -565,6 +566,8 @@ pub async fn confirm_ban(
     };
     let reason = clean_label(&format!("used honeytoken: {label}"));
     let via = ban_route(st);
+    // Until the ban is recorded, so the drift check can't take it for a stray one.
+    let op = st.response.ops.lock().await;
     if via == "crowdsec" {
         let ban = crate::crowdsec::check_ban(
             &ip.to_string(),
@@ -603,6 +606,7 @@ pub async fn confirm_ban(
             ..Default::default()
         })
         .await;
+    drop(op);
     tracing::warn!(event = "honeytoken.ban", user = %me.username, ip = %ip, via, "address that used a honeytoken banned for 4h with a passkey");
     audit(
         st,

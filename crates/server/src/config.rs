@@ -962,6 +962,26 @@ pub struct Config {
     #[arg(long, env = "AGENT_ALLOW_FILE", global = true)]
     pub agent_allow_file: Option<std::path::PathBuf>,
 
+    /// Agent mode: automatic blocks from the server's response engine this host applies: off, local (its own decoys' trips) or fleet.
+    #[arg(
+        long,
+        env = "AUTOBLOCK",
+        value_parser = crate::agent::autoblock::parse_mode,
+        default_value = "off",
+        global = true
+    )]
+    pub autoblock: crate::agent::autoblock::Autoblock,
+
+    /// Agent mode: addresses and ranges this host never blocks automatically, whatever the server says.
+    #[arg(
+        long,
+        env = "AUTOBLOCK_PROTECT",
+        value_parser = crate::agent::autoblock::parse_protect,
+        default_value = "",
+        global = true
+    )]
+    pub autoblock_protect: crate::agent::autoblock::Protect,
+
     /// Agent mode: extra PEM CA bundle for the server's certificate.
     #[arg(long, env = "AGENT_CA_FILE", global = true)]
     pub agent_ca_file: Option<std::path::PathBuf>,

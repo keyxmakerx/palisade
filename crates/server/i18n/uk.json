@@ -590,7 +590,6 @@
   "None": "Немає",
   "None of your passkeys is in this agent's AGENT_TRUSTED_KEYS_FILE. Add its line from Approver keys on the agent host.": "Жодного з ваших ключів доступу немає в AGENT_TRUSTED_KEYS_FILE цього агента. Додайте його рядок зі сторінки «Ключі схвалювачів» на хості агента.",
   "Not a false positive": "Не хибне спрацювання",
-  "Not available, so fleet means this server only:": "Недоступно, тож «на всіх» означає лише цей сервер:",
   "Not checked yet": "Ще не перевірено",
   "Not configured. Set": "Не налаштовано. Задайте",
   "Not fully scanned": "Не повністю проскановано",
@@ -1512,5 +1511,18 @@
   "14 days": "14 днів",
   "Attacker time burned": "Час, змарнований нападниками",
   "Time crawlers spent in the docs maze, last 14 days:": "Час, який краулери провели в лабіринті документації за останні 14 днів:",
-  "Crawling the maze is a weak signal: it is never a reason to ban on its own.": "Обхід лабіринту — слабкий сигнал: сам по собі він ніколи не є причиною для блокування."
+  "Crawling the maze is a weak signal: it is never a reason to ban on its own.": "Обхід лабіринту — слабкий сигнал: сам по собі він ніколи не є причиною для блокування.",
+  "No host reports yet. An agent host takes part when AUTOBLOCK=local or fleet is set on it; this server cannot turn that on.": "Жоден хост ще не звітує. Хост з агентом бере участь, коли на ньому задано AUTOBLOCK=local або fleet; цей сервер не може це ввімкнути.",
+  "still held on agent hosts:": "досі діє на хостах з агентом:",
+  "refused there:": "відхилено там:",
+  "Agent hosts with AUTOBLOCK=fleet:": "Хости з агентом і AUTOBLOCK=fleet:",
+  "No agent host takes part either, so fleet means this server only.": "Жоден хост з агентом теж не бере участі, тож «на всіх» означає лише цей сервер.",
+  "What each host's own ban sets hold, read back every 5 minutes and put right when something else changed them.": "Що містять власні списки блокування кожного хоста; їх перечитують кожні 5 хвилин і виправляють, якщо їх змінило щось інше.",
+  "CrowdSec is not used:": "CrowdSec не використовується:",
+  "Blocks held": "Активні блокування",
+  "this server": "цей сервер",
+  "last put right:": "останнє виправлення:",
+  "on agent hosts:": "на хостах з агентом:",
+  "A block covers one IPv4 address or one IPv6 /64. It also reaches the agent host whose decoy tripped, and fleet-wide every opted-in agent host, only where that host sets AUTOBLOCK.": "Блокування охоплює одну адресу IPv4 або один /64 IPv6. Воно доходить і до хоста з агентом, чия пастка спрацювала, а для всіх хостів до кожного учасника, лише якщо на цьому хості задано AUTOBLOCK.",
+  "not yet": "ще ні"
 }

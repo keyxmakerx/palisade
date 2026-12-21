@@ -20,9 +20,12 @@ use serde::Deserialize;
 use super::admin::{admin_post, audit, fmt_ts};
 use super::session::Auth;
 use super::{Nav, RequestInfo, error_page, render};
+use crate::agent::autoblock::Autoblock;
 use crate::app::AppState;
 use crate::auth::Role;
+use crate::db::agents::Agent;
 use crate::db::now_ms;
+use crate::db::response::Decision;
 use crate::db::sessions::Session;
 use crate::db::users::User;
 use crate::response::{self as engine, Act, BAN, LIVE, Mode, RESET_BREAKER};
@@ -61,6 +64,22 @@ struct Row {
     undone: String,
     can_undo: bool,
     can_ban: bool,
+    /// "2/3": agent hosts that hold this block, of those that should.
+    hosts: String,
+    /// Agent hosts that still hold a block that was undone.
+    still: usize,
+}
+
+/// One host's ban sets, for the Hosts table.
+struct HostRow {
+    name: String,
+    mode: &'static str,
+    held: usize,
+    refused: Vec<crate::agent::autoblock::Refusal>,
+    error: String,
+    checked: String,
+    drift: String,
+    online: bool,
 }
 
 struct ProtRow {
@@ -92,6 +111,44 @@ struct ResponsePage {
     refused: usize,
     capped: usize,
     active: usize,
+    hosts: Vec<HostRow>,
+    /// Agents whose AUTOBLOCK is fleet.
+    fleet_hosts: usize,
+}
+
+/// This server's sets, once checked, then every agent whose host turned AUTOBLOCK on.
+fn host_rows(st: &AppState, agents: &[Agent], now: i64) -> Vec<HostRow> {
+    let mut out = Vec::new();
+    if let Some(h) = st.response.here() {
+        out.push(HostRow {
+            name: crate::canary::hostname(),
+            mode: "server",
+            held: h.held,
+            refused: Vec::new(),
+            error: h.error.unwrap_or_default(),
+            checked: fmt_ts(h.at),
+            drift: String::new(),
+            online: true,
+        });
+    }
+    for a in agents.iter().filter(|a| a.autoblock != Autoblock::Off) {
+        let (r, at) = st.response.host_report(a.id).unwrap_or_default();
+        out.push(HostRow {
+            name: a.name.clone(),
+            mode: a.autoblock.as_str(),
+            held: r.held.len(),
+            refused: r.refused,
+            error: r.error.unwrap_or_default(),
+            checked: r
+                .checked
+                .and_then(|s| i64::try_from(s).ok()?.checked_mul(1000))
+                .map(|ago| fmt_ts(at.saturating_sub(ago).max(0)))
+                .unwrap_or_default(),
+            drift: r.drift.unwrap_or_default(),
+            online: crate::agent::is_online(a, now),
+        });
+    }
+    out
 }
 
 async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
@@ -102,9 +159,10 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
     let nav = Nav::new("response", &s, &u);
     let now = now_ms();
     let cfg = engine::config(&st).await;
-    let (Ok(list), Ok(prot)) = (
+    let (Ok(list), Ok(prot), Ok(agents)) = (
         st.db.recent_decisions(200).await,
         st.db.list_protected().await,
+        st.db.list_agents().await,
     ) else {
         return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
     };
@@ -121,12 +179,41 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
         .iter()
         .filter(|d| d.outcome == "applied" && d.active(now))
         .count();
+    // Whether an agent said its kernel holds this net.
+    let holds = |a: &Agent, net: &str| {
+        st.response
+            .host_report(a.id)
+            .is_some_and(|(r, _)| r.held.iter().any(|h| h == net))
+    };
+    let spread = |d: &Decision| {
+        let takes: Vec<&Agent> = agents
+            .iter()
+            .filter(|a| d.for_agent(a.id, a.autoblock))
+            .collect();
+        let net = d.net().map(|n| n.to_string()).unwrap_or_default();
+        let on = takes.iter().filter(|a| holds(a, &net)).count();
+        let wanted = list
+            .iter()
+            .any(|o| o.id != d.id && o.active(now) && o.net() == d.net());
+        if d.active(now) && !takes.is_empty() {
+            (format!("{on}/{}", takes.len()), 0)
+        } else if d.undone_at.is_some() && !wanted && d.expires_at.is_some_and(|e| e > now) {
+            (String::new(), on)
+        } else {
+            (String::new(), 0)
+        }
+    };
     let rows = list
         .iter()
-        .map(|d| Row {
+        .map(|d| (d, spread(d)))
+        .map(|(d, (hosts, still))| Row {
             id: d.id.clone(),
             at: fmt_ts(d.at),
-            ip: d.ip.clone(),
+            // A block shows what it covers; anything else the address seen.
+            ip: match (d.secs > 0, &d.scope) {
+                (true, Some(s)) => s.clone(),
+                _ => d.ip.clone(),
+            },
             tier: d.tier,
             source: d.source.clone(),
             label: d.label.clone().unwrap_or_default(),
@@ -152,6 +239,8 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
             can_ban: matches!(d.outcome.as_str(), "button" | "refused" | "capped")
                 && d.undone_at.is_none()
                 && now - d.at < 86_400_000,
+            hosts,
+            still,
         })
         .collect();
     let protected = prot
@@ -195,6 +284,11 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
             refused,
             capped,
             active,
+            hosts: host_rows(&st, &agents, now),
+            fleet_hosts: agents
+                .iter()
+                .filter(|a| a.enabled && a.autoblock == Autoblock::Fleet)
+                .count(),
         },
     )
 }
@@ -509,11 +603,7 @@ pub async fn check_stepup(
     }
 }
 
-async fn check_ban(
-    st: &AppState,
-    item: &str,
-    me: IpAddr,
-) -> Result<(crate::db::response::Decision, IpAddr), String> {
+async fn check_ban(st: &AppState, item: &str, me: IpAddr) -> Result<(Decision, IpAddr), String> {
     if item.is_empty() || item.len() > 64 {
         return Err("Unknown item.".into());
     }
@@ -570,6 +660,8 @@ pub async fn confirm(
         _ => {
             let (d, ip) = check_ban(st, item, info.ip).await?;
             let via = super::decoys::ban_route(st);
+            // Until the ban is recorded, so the drift check can't take it for a stray one.
+            let op = st.response.ops.lock().await;
             let reason = super::decoys::clean_label(&format!(
                 "decoy trip: {}",
                 d.label.as_deref().unwrap_or("response engine")
@@ -596,6 +688,7 @@ pub async fn confirm(
                 .db
                 .decision_banned(&d.id, &me.username, via, engine::BUTTON_SECS)
                 .await;
+            drop(op);
             if d.source == "honeytoken"
                 && let Some(t) = &d.source_id
             {

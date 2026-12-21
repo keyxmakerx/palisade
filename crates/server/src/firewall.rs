@@ -476,28 +476,51 @@ pub async fn ban(dir: &Path, ip: IpAddr, secs: u32) -> Result<(), crate::hostche
     if !(60..=7 * 86_400).contains(&secs) {
         return Err(fail("a ban lasts one minute to seven days".into()));
     }
-    let line = ban_line(ip, secs);
+    let _one = ban_lock().await;
+    let s = ban_request(dir, &ban_line(ip, secs)).await?;
+    let want = ip.to_string();
+    let f: Vec<&str> = s.split_whitespace().collect();
+    match f.as_slice() {
+        ["ok", _, a, ..] if *a == want => Ok(()),
+        _ => Err(fail(format!(
+            "the ban unit said: {}",
+            s.lines().next().unwrap_or_default()
+        ))),
+    }
+}
+
+/// One request file and one answer file: only one ban request at a time.
+pub(crate) async fn ban_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    ONE.lock().await
+}
+
+/// Hand the ban unit a request and wait for its status line. Hold [`ban_lock`].
+pub(crate) async fn ban_request(
+    dir: &Path,
+    body: &str,
+) -> Result<String, crate::hostchecks::RunError> {
+    let fail = |message: String| crate::hostchecks::RunError {
+        code: crate::hostchecks::FAILED,
+        message,
+    };
     let tmp = dir.join(".ban.tmp");
     let io = |e: std::io::Error| fail(format!("cannot write the ban to {}: {e}", dir.display()));
-    std::fs::write(&tmp, &line).map_err(io)?;
+    std::fs::write(&tmp, body).map_err(io)?;
     let _ = std::fs::remove_file(dir.join("ban-status"));
     std::fs::rename(&tmp, dir.join("ban")).map_err(io)?;
     crate::hostchecks::run(unit("firewall.ban")).await?;
-    let want = ip.to_string();
-    for _ in 0..40 {
+    for i in 1..=80 {
         if let Ok(s) = std::fs::read_to_string(dir.join("ban-status")) {
-            let f: Vec<&str> = s.split_whitespace().collect();
-            return match f.as_slice() {
-                ["ok", _, a, ..] if *a == want => Ok(()),
-                _ => Err(fail(format!(
-                    "the ban unit said: {}",
-                    s.lines().next().unwrap_or_default()
-                ))),
-            };
+            return Ok(s);
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
+        // Started while the last run was still ending, systemd counts it as that run: ask again.
+        if i % 8 == 0 && dir.join("ban").exists() {
+            crate::hostchecks::run(unit("firewall.ban")).await?;
+        }
     }
-    Err(fail("the ban unit did not answer within 10 seconds".into()))
+    Err(fail("the ban unit did not answer within 20 seconds".into()))
 }
 
 /// What the ban unit reads: family, canonical address, seconds.
@@ -1225,9 +1248,9 @@ udp UNCONN 0 0 0.0.0.0:68 0.0.0.0:* users:((\"systemd\",pid=1,fd=9))\n",
         assert_eq!(owner("inet", "palisade_ban", &[]), "palisade");
         // The ban unit's own pattern, kept in step with ban_line.
         let script = include_str!("../../../examples/host-checks/firewall-ban");
-        assert!(
-            script.contains("(ip [0-9]{1,3}(\\.[0-9]{1,3}){3}|ip6 [0-9a-f:]{2,39}) [0-9]{2,6}")
-        );
+        assert!(script.contains(
+            "(ip [0-9]{1,3}(\\.[0-9]{1,3}){3}|ip6 [0-9a-f:]{2,39}(/64)?) (0|[1-9][0-9]{1,5})"
+        ));
     }
 
     #[test]

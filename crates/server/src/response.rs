@@ -6,12 +6,16 @@
 //! address is protected or a rate cap is hit, then record it. In simulate mode
 //! (the default, for at least [`SIMULATE_DAYS`] days) that is all it does; in
 //! live mode it also blocks, with a kernel timeout so a block lapses even if
-//! Palisade dies:
+//! Palisade dies. A block covers one IPv4 address or one IPv6 /64:
 //!
-//! - `local`: Palisade's own `inet palisade_ban` set on this server.
-//! - `fleet`: a CrowdSec decision as well, so every bouncer that pulls this
-//!   LAPI applies it. Needs CrowdSec writes (CROWDSEC_READ_ONLY off) and the
-//!   Advanced switch; otherwise it falls back to `local`.
+//! - `local`: Palisade's own `inet palisade_ban` set on this server, and on the
+//!   agent host whose decoy tripped if that host sets AUTOBLOCK.
+//! - `fleet`: also every agent host with AUTOBLOCK=fleet, and a CrowdSec
+//!   decision when Palisade may write there (CROWDSEC_READ_ONLY off and the
+//!   Advanced switch). With neither it falls back to `local`.
+//!
+//! Every five minutes the sets are compared with the decisions in force and put
+//! right; agents do the same on their own hosts (agent/autoblock.rs).
 //!
 //! Only tier 1 (a planted credential used over a completed connection) may go
 //! fleet-wide. Tier 2 may block this server at most. Tier 3 is never acted on.
@@ -25,7 +29,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+use crate::agent::autoblock::{Autoblock, Report};
 use crate::app::AppState;
+use crate::banset::{self, Drift, Net};
 use crate::db::audit::AuditEntry;
 use crate::db::now_ms;
 use crate::db::response::{Decision, NewDecision};
@@ -49,6 +55,8 @@ pub const BREAKER_MS: i64 = 3_600_000;
 const REPEAT: Duration = Duration::from_secs(600);
 /// A ban taken with the button lasts this long, as on the Decoys page.
 pub const BUTTON_SECS: i64 = 4 * 3600;
+/// How often this server's ban sets are compared with the records.
+const CHECK_EVERY: Duration = Duration::from_secs(300);
 /// Trips waiting for the worker; more are dropped (a flood is capped anyway).
 const QUEUE: usize = 512;
 /// Marker in CrowdSec scenarios, so undo removes only Palisade's own decisions.
@@ -274,6 +282,8 @@ pub struct Trip {
     pub source_id: String,
     /// The decoy service behind it, for the per-decoy cap.
     pub decoy_id: Option<String>,
+    /// The host the decoy was planted on; None is this server.
+    pub agent_id: Option<i64>,
     pub label: String,
     pub ip: IpAddr,
     pub tier: u8,
@@ -303,7 +313,23 @@ pub fn decoy_tier(strength: &str, face: &str) -> u8 {
 pub struct Engine {
     tx: mpsc::Sender<Trip>,
     rx: Mutex<Option<mpsc::Receiver<Trip>>>,
-    recent: Mutex<HashMap<IpAddr, (Instant, u8)>>,
+    recent: Mutex<HashMap<Net, (Instant, u8)>>,
+    /// Held while a block is made or lifted and recorded, so the drift check never sees half of one.
+    pub ops: tokio::sync::Mutex<()>,
+    /// What each agent with AUTOBLOCK last said, and when.
+    hosts: Mutex<HashMap<i64, (Report, i64)>>,
+    /// The last check of this server's own sets.
+    here: Mutex<Option<HereCheck>>,
+    /// Drift entries in the audit log per agent, so a broken or hostile one can't flood it.
+    drift_notes: crate::auth::ratelimit::RateLimit,
+}
+
+/// One comparison of this server's ban sets with the decisions in force.
+#[derive(Debug, Clone, Default)]
+pub struct HereCheck {
+    pub at: i64,
+    pub held: usize,
+    pub error: Option<String>,
 }
 
 impl Default for Engine {
@@ -313,6 +339,10 @@ impl Default for Engine {
             tx,
             rx: Mutex::new(Some(rx)),
             recent: Mutex::default(),
+            ops: tokio::sync::Mutex::default(),
+            hosts: Mutex::default(),
+            here: Mutex::default(),
+            drift_notes: crate::auth::ratelimit::RateLimit::new(4, Duration::from_secs(3600)),
         }
     }
 }
@@ -327,19 +357,28 @@ impl Engine {
     }
 
     /// Whether this address should be decided again now.
-    fn fresh(&self, ip: IpAddr, tier: u8) -> bool {
+    fn fresh(&self, net: Net, tier: u8) -> bool {
         let mut g = self.recent.lock().unwrap_or_else(|p| p.into_inner());
         if g.len() > 10_000 {
             g.retain(|_, (t, _)| t.elapsed() < REPEAT);
         }
-        if let Some((t, was)) = g.get(&ip)
+        if let Some((t, was)) = g.get(&net)
             && t.elapsed() < REPEAT
             && *was <= tier
         {
             return false;
         }
-        g.insert(ip, (Instant::now(), tier));
+        g.insert(net, (Instant::now(), tier));
         true
+    }
+
+    /// What an agent with AUTOBLOCK last reported, and when.
+    pub fn host_report(&self, agent: i64) -> Option<(Report, i64)> {
+        self.hosts.lock().ok()?.get(&agent).cloned()
+    }
+
+    pub fn here(&self) -> Option<HereCheck> {
+        self.here.lock().ok()?.clone()
     }
 }
 
@@ -348,11 +387,146 @@ pub fn spawn(st: Arc<AppState>) {
     let Some(mut rx) = st.response.rx.lock().ok().and_then(|mut g| g.take()) else {
         return;
     };
+    let watch = st.clone();
     tokio::spawn(async move {
         while let Some(t) = rx.recv().await {
             process(&st, t).await;
         }
     });
+    tokio::spawn(async move {
+        // Soon after a start: a reboot empties the sets.
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let sets = banset::HostSets(crate::firewall::dir().to_path_buf());
+        let mut tick = tokio::time::interval(CHECK_EVERY);
+        loop {
+            tick.tick().await;
+            if crate::firewall::dir().is_dir() {
+                check_here(&watch, &sets).await;
+            }
+        }
+    });
+}
+
+// ---- drift ----
+
+/// What this server's sets should hold: decisions in force that were applied here.
+/// The same address blocked twice keeps the longer time.
+fn wanted_here(active: &[Decision], now: i64) -> HashMap<Net, u32> {
+    let mut out: HashMap<Net, u32> = HashMap::new();
+    for d in active.iter().filter(|d| {
+        d.outcome == "applied"
+            && d.active(now)
+            && d.via.as_deref().is_some_and(|v| v.contains("nft"))
+    }) {
+        if let (Some(net), Some(until)) = (d.net(), d.expires_at) {
+            let left = u32::try_from((until - now) / 1000).unwrap_or(0);
+            let e = out.entry(net).or_insert(left);
+            *e = (*e).max(left);
+        }
+    }
+    out
+}
+
+/// Compare this server's sets with the decisions in force and put them right.
+/// If the decisions can't be read nothing is touched.
+pub async fn check_here(st: &AppState, sets: &impl banset::Sets) -> Option<Drift> {
+    let _op = st.response.ops.lock().await;
+    let now = now_ms();
+    let want = wanted_here(&st.db.active_decisions(now).await.ok()?, now);
+    let r = banset::reconcile(&want, sets).await;
+    let (check, drift) = match r {
+        Ok((l, drift)) => {
+            let unset = drift.missing.iter().filter(|n| !l.holds(**n)).count();
+            let stuck = drift.extra.iter().filter(|n| l.holds(**n)).count();
+            let error = (unset + stuck > 0).then(|| {
+                format!("{unset} block(s) could not be set and {stuck} not lifted; trying again")
+            });
+            let held = l.held.len();
+            (
+                HereCheck {
+                    at: now,
+                    held,
+                    error,
+                },
+                Some(drift),
+            )
+        }
+        Err(e) => (
+            HereCheck {
+                at: now,
+                held: 0,
+                error: Some(e.message()),
+            },
+            None,
+        ),
+    };
+    if let Ok(mut g) = st.response.here.lock() {
+        let was = g.as_ref().and_then(|h| h.error.clone());
+        if check.error != was
+            && let Some(e) = &check.error
+        {
+            tracing::warn!(event = "response.check_failed", error = %e, "could not compare this server's ban sets with the records");
+        }
+        *g = Some(check);
+    }
+    if let Some(d) = drift.as_ref().filter(|d| !d.is_empty()) {
+        note_drift(st, "this server", &d.summary()).await;
+    }
+    drift
+}
+
+/// Something other than Palisade (or a reboot) changed a host's ban sets.
+async fn note_drift(st: &AppState, host: &str, what: &str) {
+    tracing::warn!(event = "response.drift", host = %host, found = %what, "ban sets differed from the records; put right");
+    st.db
+        .audit(AuditEntry {
+            username: Some("response engine".into()),
+            action: "RESPONSE_DRIFT",
+            outcome: "OK",
+            details: Some(format!("{host}: {what}; put right")),
+            transport: Some("ENGINE"),
+            ..Default::default()
+        })
+        .await;
+}
+
+/// Keep what an agent said about AUTOBLOCK on a poll. Returns what its host accepts.
+pub async fn note_agent(
+    st: &AppState,
+    a: &crate::db::agents::Agent,
+    r: Option<Report>,
+) -> Autoblock {
+    let r = r.map(Report::cleaned);
+    let accepts = Autoblock::from_report(r.as_ref().map(|r| r.mode.as_str()));
+    if accepts != a.autoblock {
+        // Not stored: say off, so no block counts on a host the page does not show.
+        if st.db.set_agent_autoblock(a.id, accepts).await.is_err() {
+            return Autoblock::Off;
+        }
+        tracing::info!(event = "agent.autoblock", agent = %a.name, mode = accepts.as_str(), "agent changed which automatic blocks it accepts (its AUTOBLOCK)");
+    }
+    let mut drift = None;
+    if let Ok(mut g) = st.response.hosts.lock() {
+        match r.filter(|_| accepts != Autoblock::Off) {
+            Some(r) => {
+                let before = g.get(&a.id).map_or(0, |(o, _)| o.drifts);
+                // The count starts again when the agent does.
+                if r.drifts != before && r.drifts > 0 {
+                    drift = r.drift.clone();
+                }
+                g.insert(a.id, (r, now_ms()));
+            }
+            None => {
+                g.remove(&a.id);
+            }
+        }
+    }
+    if let Some(d) = drift
+        && st.response.drift_notes.allow(&a.id.to_string())
+    {
+        note_drift(st, &a.name, &d).await;
+    }
+    accepts
 }
 
 // ---- guards ----
@@ -385,6 +559,11 @@ pub fn builtin_reason(ip: IpAddr, private_ok: bool) -> Option<&'static str> {
             if a.is_multicast() {
                 return Some("multicast or reserved");
             }
+            let g = a.segments();
+            // Where one /64 stands for far more than one host: ::/64, and NAT64, which carries all of IPv4.
+            if g[..4] == [0; 4] || g[..2] == [0x64, 0xff9b] {
+                return Some("reserved or a NAT64 address");
+            }
             if !private_ok && a.is_unique_local() {
                 return Some("a private (ULA) address");
             }
@@ -409,16 +588,24 @@ pub struct Shield {
 }
 
 impl Shield {
-    pub fn reason(&self, ip: IpAddr) -> Option<String> {
-        let ip = ip.to_canonical();
-        if let Some(r) = builtin_reason(ip, self.private_ok) {
-            return Some(format!("{ip} is {r}."));
+    /// Why `net` may not be blocked. A /64 is protected if anything in it is.
+    pub fn reason(&self, net: Net) -> Option<String> {
+        if let Some(r) = builtin_reason(net.base(), self.private_ok) {
+            return Some(format!("{net} is {r}."));
         }
-        if let Some((_, why)) = self.addrs.iter().find(|(a, _)| a.to_canonical() == ip) {
-            return Some(format!("{ip} is {why}."));
+        let verb = match net {
+            Net::Ip(_) => "is",
+            Net::V6Net(_) => "holds",
+        };
+        if let Some((_, why)) = self.addrs.iter().find(|(a, _)| net.contains(*a)) {
+            return Some(format!("{net} {verb} {why}."));
         }
-        if let Some((_, why)) = self.ranges.iter().find(|(c, _)| c.contains(ip)) {
-            return Some(format!("{ip} is in {why}."));
+        let me = Cidr::parse(&net.to_string()).ok()?;
+        if let Some((_, why)) = self.ranges.iter().find(|(c, _)| c.overlaps(&me)) {
+            return Some(match net {
+                Net::Ip(_) => format!("{net} is in {why}."),
+                Net::V6Net(_) => format!("{net} overlaps {why}."),
+            });
         }
         None
     }
@@ -499,6 +686,31 @@ fn read(path: &str) -> String {
         let _ = f.take(1 << 20).read_to_string(&mut s);
     }
     s
+}
+
+/// This host's own addresses, gateways and DNS resolvers. An error when one of
+/// them can't be read, so the caller blocks nothing new rather than guess.
+pub fn host_addrs() -> Result<Vec<(IpAddr, &'static str)>, String> {
+    let get = |path: &str, needed: bool| match std::fs::read_to_string(path) {
+        Ok(s) => Ok(s),
+        // No IPv6 on this host, or no resolver set up.
+        Err(e) if !needed && e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("cannot read {path}: {e}")),
+    };
+    let own = parse_fib_trie(&get("/proc/net/fib_trie", true)?)
+        .into_iter()
+        .chain(parse_if_inet6(&get("/proc/net/if_inet6", false)?))
+        .map(|a| (a, "one of this host's own addresses"));
+    let gateways = parse_gateways(
+        &get("/proc/net/route", true)?,
+        &get("/proc/net/ipv6_route", false)?,
+    )
+    .into_iter()
+    .map(|a| (a, "this host's default gateway"));
+    let dns = parse_resolv(&get("/etc/resolv.conf", false)?)
+        .into_iter()
+        .map(|a| (a, "one of this host's DNS resolvers"));
+    Ok(own.chain(gateways).chain(dns).collect())
 }
 
 pub async fn shield(st: &AppState, private_ok: bool) -> Shield {
@@ -675,10 +887,12 @@ pub async fn process(st: &Arc<AppState>, t: Trip) -> Option<String> {
         return None;
     }
     let ip = t.ip.to_canonical();
-    if !st.response.fresh(ip, t.tier) {
+    let net = Net::scope(ip);
+    if !st.response.fresh(net, t.tier) {
         return None;
     }
     let ip_s = ip.to_string();
+    let scope = net.to_string();
     let now = now_ms();
     let planned = cfg.planned(t.tier);
     let mode = cfg.mode.as_str();
@@ -693,19 +907,24 @@ pub async fn process(st: &Arc<AppState>, t: Trip) -> Option<String> {
         action: planned.as_str(),
         mode,
         outcome: planned.as_str(),
+        scope: (net != Net::Ip(ip)).then_some(scope.as_str()),
+        agent_id: t.agent_id,
         ..Default::default()
     };
     if !planned.blocks() {
         return st.db.add_decision(d).await.ok();
     }
     // Already blocked (or would be): nothing new to do.
-    if let Ok(list) = st.db.decisions_for_ip(&ip_s, now - LADDER_WINDOW_MS).await
+    if let Ok(list) = st
+        .db
+        .decisions_for(&ip_s, &scope, now - LADDER_WINDOW_MS)
+        .await
         && list.iter().any(|x| counts(x, cfg.mode) && x.active(now))
     {
         return None;
     }
     let sh = shield(st, cfg.private_ok).await;
-    if let Some(why) = sh.reason(ip) {
+    if let Some(why) = sh.reason(net) {
         d.action = Act::Button.as_str();
         d.outcome = "refused";
         let why = format!("Protected: {why}");
@@ -714,11 +933,18 @@ pub async fn process(st: &Arc<AppState>, t: Trip) -> Option<String> {
     }
     let mut act = planned;
     let mut note = String::new();
+    let crowdsec = act == Act::Fleet && fleet_ready(st).is_ok();
+    let mut hosts = takers(st, act, t.agent_id).await;
     if act == Act::Fleet
+        && !crowdsec
+        && hosts == 0
         && let Err(why) = fleet_ready(st)
     {
         act = Act::Local;
-        note = format!("Fleet-wide needs CrowdSec writes ({why}); this server only.");
+        hosts = takers(st, act, t.agent_id).await;
+        note = format!(
+            "Fleet-wide needs an agent with AUTOBLOCK=fleet, or CrowdSec writes ({why}); this server only."
+        );
     }
     d.action = act.as_str();
     if cfg.mode == Mode::Live {
@@ -759,7 +985,7 @@ pub async fn process(st: &Arc<AppState>, t: Trip) -> Option<String> {
     }
     let prior = st
         .db
-        .decisions_for_ip(&ip_s, now - LADDER_WINDOW_MS)
+        .decisions_for(&ip_s, &scope, now - LADDER_WINDOW_MS)
         .await
         .unwrap_or_default()
         .iter()
@@ -772,11 +998,7 @@ pub async fn process(st: &Arc<AppState>, t: Trip) -> Option<String> {
         .count();
     let secs = ladder(prior, cfg.ceiling);
     d.secs = secs;
-    let via = if act == Act::Fleet {
-        "nft+crowdsec"
-    } else {
-        "nft"
-    };
+    let via = if crowdsec { "nft+crowdsec" } else { "nft" };
     d.via = Some(via);
     if cfg.mode == Mode::Simulate {
         d.outcome = "simulated";
@@ -785,7 +1007,9 @@ pub async fn process(st: &Arc<AppState>, t: Trip) -> Option<String> {
         }
         return st.db.add_decision(d).await.ok();
     }
-    let (outcome, why) = apply(st, ip, secs, act, &t.label).await;
+    // Held until the block is recorded, so the drift check can't take it for a stray one.
+    let op = st.response.ops.lock().await;
+    let (outcome, why) = apply(st, net, ip, secs, crowdsec, hosts, &t.label).await;
     let why = match (why.is_empty(), note.is_empty()) {
         (true, _) => note,
         (false, true) => why,
@@ -797,46 +1021,68 @@ pub async fn process(st: &Arc<AppState>, t: Trip) -> Option<String> {
         d.reason = Some(&why);
     }
     let id = st.db.add_decision(d).await.ok();
+    drop(op);
     if outcome == "applied" {
-        announce(st, &t, ip, secs, act).await;
+        st.agents.poke();
+        announce(st, &t, net, secs, crowdsec, hosts).await;
     } else {
-        tracing::error!(event = "response.apply_failed", ip = %ip, reason = %why, "automatic block failed");
+        tracing::error!(event = "response.apply_failed", ip = %net, reason = %why, "automatic block failed");
     }
     id
 }
 
-/// Block `ip` for `secs`. Returns the outcome and what went wrong, if anything.
+/// How many agent hosts take a block with this action from a trip on `origin`.
+async fn takers(st: &AppState, act: Act, origin: Option<i64>) -> usize {
+    let list = st.db.list_agents().await.unwrap_or_default();
+    list.iter()
+        .filter(|a| a.enabled)
+        .filter(|a| match a.autoblock {
+            Autoblock::Off => false,
+            Autoblock::Fleet if act == Act::Fleet => true,
+            _ => origin == Some(a.id),
+        })
+        .count()
+}
+
+/// Block `net` for `secs` here and, with `crowdsec`, there. The `hosts` agents that
+/// take it get it on their next poll. Returns the outcome and what went wrong, if anything.
 async fn apply(
     st: &AppState,
+    net: Net,
     ip: IpAddr,
     secs: i64,
-    act: Act,
+    crowdsec: bool,
+    hosts: usize,
     label: &str,
 ) -> (&'static str, String) {
     let s = u32::try_from(secs).unwrap_or(BUTTON_SECS as u32);
     let mut errs = Vec::new();
-    let local = crate::firewall::ban(crate::firewall::dir(), ip, s).await;
-    if let Err(e) = &local {
-        errs.push(format!("This server's ban set refused: {}.", e.message));
+    let local = banset::block(crate::firewall::dir(), net, ip, s).await;
+    match &local {
+        Ok(got) if *got != net => errs.push(format!(
+            "This server blocked only {got}: run host-setup again for whole IPv6 networks."
+        )),
+        Ok(_) => {}
+        Err(e) => errs.push(format!("This server's ban set refused: {}.", e.message)),
     }
-    let mut fleet_ok = false;
-    if act == Act::Fleet {
+    let mut crowdsec_ok = false;
+    if crowdsec {
         let reason = crate::web::decoys::clean_label(&format!("decoy trip: {label}"));
         match crate::crowdsec::check_ban(
-            &ip.to_string(),
+            &net.to_string(),
             "ban",
             &format!("{}h", secs / 3600),
             &reason,
             None,
         ) {
             Ok(b) => match st.crowdsec.ban(&b, CROWDSEC_BY).await {
-                Ok(()) => fleet_ok = true,
+                Ok(()) => crowdsec_ok = true,
                 Err(e) => errs.push(format!("CrowdSec refused: {e}.")),
             },
             Err(m) => errs.push(m),
         }
     }
-    let outcome = if local.is_ok() || fleet_ok {
+    let outcome = if local.is_ok() || crowdsec_ok || hosts > 0 {
         "applied"
     } else {
         "failed"
@@ -844,14 +1090,16 @@ async fn apply(
     (outcome, errs.join(" "))
 }
 
-async fn announce(st: &AppState, t: &Trip, ip: IpAddr, secs: i64, act: Act) {
-    let how = if act == Act::Fleet {
-        "on this server and through CrowdSec"
-    } else {
-        "on this server"
-    };
+async fn announce(st: &AppState, t: &Trip, ip: Net, secs: i64, crowdsec: bool, hosts: usize) {
+    let mut how = String::from("on this server");
+    if hosts > 0 {
+        how.push_str(&format!(", {hosts} agent host(s)"));
+    }
+    if crowdsec {
+        how.push_str(" and through CrowdSec");
+    }
     let span = human(secs);
-    tracing::warn!(event = "response.blocked", ip = %ip, secs, tier = t.tier, action = act.as_str(), "address blocked automatically");
+    tracing::warn!(event = "response.blocked", ip = %ip, secs, tier = t.tier, crowdsec, hosts, "address blocked automatically");
     st.db
         .audit(AuditEntry {
             username: Some("response engine".into()),
@@ -940,25 +1188,27 @@ pub async fn undo(st: &AppState, d: &Decision, by: &str) -> Result<String, Strin
     let ip: IpAddr =
         d.ip.parse()
             .map_err(|_| "That decision has no address.".to_owned())?;
+    let net = d.net().unwrap_or(Net::ip(ip));
     let via = d.via.as_deref().unwrap_or_default();
+    let _op = st.response.ops.lock().await;
     let mut notes = Vec::new();
     if d.outcome == "applied" {
-        if via.contains("nft") {
-            // The ban unit replaces the element, so a one-minute ban lifts it.
-            if let Err(e) = crate::firewall::ban(crate::firewall::dir(), ip, 60).await {
-                notes.push(format!(
-                    "This server's set: {} (it still lapses on its own).",
-                    e.message
-                ));
-            }
+        if via.contains("nft")
+            && let Err(e) = banset::lift(crate::firewall::dir(), net, ip).await
+        {
+            notes.push(format!(
+                "This server's set: {} (it still lapses on its own).",
+                e.message
+            ));
         }
         if via.contains("crowdsec") {
-            notes.extend(lift_crowdsec(st, ip).await);
+            notes.extend(lift_crowdsec(st, net).await);
         }
     }
     if !st.db.undo_decision(&d.id, by).await.unwrap_or(false) {
         return Err("That block was already undone.".into());
     }
+    st.agents.poke();
     let msg = if d.outcome == "simulated" {
         format!("Marked the would-be block on {ip} as undone.")
     } else if notes.is_empty() {
@@ -973,7 +1223,7 @@ pub async fn undo(st: &AppState, d: &Decision, by: &str) -> Result<String, Strin
 }
 
 /// Remove the engine's and Palisade's own CrowdSec decisions on `ip`.
-async fn lift_crowdsec(st: &AppState, ip: IpAddr) -> Vec<String> {
+async fn lift_crowdsec(st: &AppState, ip: Net) -> Vec<String> {
     if st.crowdsec.configured() {
         let _ = st.crowdsec.refresh(false).await;
     }
@@ -1038,6 +1288,8 @@ mod tests {
             decided_by: None,
             undone_at: None,
             undone_by: None,
+            scope: None,
+            agent_id: None,
         }
     }
 
@@ -1127,18 +1379,18 @@ mod tests {
             )],
         };
         assert!(
-            sh.reason(ip("198.51.100.7"))
+            sh.reason(Net::scope(ip("198.51.100.7")))
                 .expect("agent")
                 .contains("agents")
         );
-        assert!(sh.reason(ip("::ffff:198.51.100.7")).is_some());
+        assert!(sh.reason(Net::scope(ip("::ffff:198.51.100.7"))).is_some());
         assert!(
-            sh.reason(ip("203.0.113.200"))
+            sh.reason(Net::scope(ip("203.0.113.200")))
                 .expect("proxy")
                 .contains("TRUSTED_PROXIES")
         );
-        assert!(sh.reason(ip("192.0.2.1")).is_none());
-        assert!(sh.reason(ip("10.0.0.1")).is_some());
+        assert!(sh.reason(Net::scope(ip("192.0.2.1"))).is_none());
+        assert!(sh.reason(Net::scope(ip("10.0.0.1"))).is_some());
     }
 
     #[test]
