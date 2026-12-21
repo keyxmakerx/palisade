@@ -121,6 +121,24 @@ async fn decoy_link_end_to_end() {
     // Hidden sources (a proxy in front) are counted for the page's finding.
     assert_eq!(svc.hidden, 3);
 
+    // The puzzle is on and the context bomb off until an admin says otherwise.
+    assert_eq!(c["puzzle"], true);
+    assert_eq!(c["bomb"], "");
+    st.db.set_decoy_puzzle(&id, false).await.expect("puzzle");
+    st.db.set_decoy_bomb(&id, "stop", None).await.expect("bomb");
+    let (_, c) = call(&app, "/decoy/v1/config", &token, json!({})).await;
+    assert_eq!(c["puzzle"], false);
+    assert!(c["bomb"].as_str().expect("text").contains("AI"));
+    st.db
+        .set_decoy_bomb(&id, "custom", Some("go away"))
+        .await
+        .expect("bomb");
+    let (_, c) = call(&app, "/decoy/v1/config", &token, json!({})).await;
+    assert_eq!(c["bomb"], "go away");
+    st.db.set_decoy_bomb(&id, "off", None).await.expect("bomb");
+    let (_, c) = call(&app, "/decoy/v1/config", &token, json!({})).await;
+    assert_eq!(c["bomb"], "");
+
     // A Not advised preflight stops it again until an override.
     let mut bad = good_facts();
     bad["facts"]["runsc"] = json!("runsc version release-20261101.0");
@@ -226,4 +244,79 @@ async fn decoy_link_end_to_end() {
     assert!(tokens.iter().all(|t| t.revoked_at.is_some()));
     let (s, _) = call(&app, "/decoy/v1/config", &token, json!({})).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn an_older_decoy_gets_the_puzzle_key_registered_once() {
+    let (_, st) = setup().await;
+    let id = palisade::db::new_id();
+    let seed = palisade::decoyd::new_seed();
+    let sealed = palisade::decoyd::seal_seed(&st, &id, &seed).expect("seal");
+    st.db
+        .create_decoy_service(&id, "old", None, &sealed, "admin")
+        .await
+        .expect("create");
+    let svc = st.db.decoy_service(&id).await.expect("q").expect("svc");
+    palisade::decoyd::plant(&st, &svc, "admin")
+        .await
+        .expect("plant");
+    assert_eq!(palisade::decoyd::plant_missing(&st).await, Ok(0));
+    // A decoy made before the puzzle has every credential but its key.
+    let persona = Persona::derive(&palisade_decoy::persona::Seed::new(seed));
+    let key = persona.cred("panel", CredKind::Key).expect("key");
+    let lookup = palisade::auth::token::hash_secret(&key.secret);
+    sqlx::query("DELETE FROM honeytokens WHERE lookup = ?")
+        .bind(&lookup)
+        .execute(st.db.pool())
+        .await
+        .expect("delete");
+    assert_eq!(palisade::decoyd::plant_missing(&st).await, Ok(1));
+    let tokens = st.db.list_honeytokens().await.expect("list");
+    let t = tokens.iter().find(|t| t.lookup == lookup).expect("token");
+    assert!(t.label.contains(persona.panel_root));
+    // Retired ones stay retired.
+    st.db.retire_decoy_honeytokens(&id).await.expect("retire");
+    assert_eq!(palisade::decoyd::plant_missing(&st).await, Ok(0));
+}
+
+#[tokio::test]
+async fn shared_user_names_never_leave_a_decoy_without_its_alarm() {
+    let (_, st) = setup().await;
+    let covered = |tokens: &[palisade::db::honeytokens::Honeytoken], seed: [u8; 32]| {
+        let p = Persona::derive(&palisade_decoy::persona::Seed::new(seed));
+        p.creds.iter().all(|c| {
+            let l = match c.kind {
+                CredKind::Login => palisade::web::decoys::login_lookup(&c.user),
+                CredKind::Key => palisade::auth::token::hash_secret(&c.secret),
+            };
+            tokens
+                .iter()
+                .any(|t| t.lookup == l && t.revoked_at.is_none())
+        })
+    };
+    // The same seed twice shares every name: the worst case.
+    let (a, b) = (palisade::db::new_id(), palisade::db::new_id());
+    let shared = [7u8; 32];
+    for id in [&a, &b] {
+        let sealed = palisade::decoyd::seal_seed(&st, id, &shared).expect("seal");
+        st.db
+            .create_decoy_service(id, id, None, &sealed, "admin")
+            .await
+            .expect("create");
+        let svc = st.db.decoy_service(id).await.expect("q").expect("svc");
+        palisade::decoyd::plant(&st, &svc, "admin")
+            .await
+            .expect("plant");
+    }
+    // Rerolling the first, back and forth, keeps both covered every time.
+    for seed in [[8u8; 32], shared, [9; 32], [8; 32]] {
+        let sealed = palisade::decoyd::seal_seed(&st, &a, &seed).expect("seal");
+        st.db.set_decoy_seed(&a, &sealed).await.expect("seed");
+        let svc = st.db.decoy_service(&a).await.expect("q").expect("svc");
+        palisade::decoyd::plant(&st, &svc, "admin")
+            .await
+            .expect("reroll");
+        let tokens = st.db.list_honeytokens().await.expect("list");
+        assert!(covered(&tokens, seed) && covered(&tokens, shared));
+    }
 }

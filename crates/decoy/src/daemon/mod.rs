@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, RwLock};
 
 use crate::maze::Maze;
+use crate::panel::Panel;
 use crate::persona::{CredKind, Persona, Seed};
 
 /// One JSON line on stderr. Never given a secret, a seed or a visitor's password.
@@ -40,12 +41,24 @@ pub fn today() -> i64 {
     now_ms().div_euclid(86_400_000)
 }
 
+/// What Palisade switched on for this decoy, besides its seed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Options {
+    pub internet: bool,
+    pub puzzle: bool,
+    /// The context bomb's text; empty is off.
+    pub bomb: String,
+}
+
 /// The persona in force, with lookups built once.
 pub struct Live {
     pub persona: Persona,
     pub maze: Maze,
     pub seed: Seed,
     pub internet: bool,
+    /// The puzzle, when it is on.
+    pub panel: Option<Panel>,
+    pub bomb: String,
     /// Lowercased user name to (password, bait id).
     pub logins: HashMap<String, (String, &'static str)>,
     /// Planted key (or AWS key id) to bait id.
@@ -55,7 +68,7 @@ pub struct Live {
 }
 
 impl Live {
-    pub fn new(seed: Seed, internet: bool) -> Self {
+    pub fn new(seed: Seed, o: Options) -> Self {
         let persona = Persona::derive(&seed);
         let mut logins = HashMap::new();
         let mut keys = HashMap::new();
@@ -76,9 +89,11 @@ impl Live {
         }
         Self {
             maze: Maze::new(&persona, &seed),
+            panel: o.puzzle.then(|| Panel::new(&persona, &seed)),
+            bomb: o.bomb,
             persona,
             seed,
-            internet,
+            internet: o.internet,
             logins,
             keys,
             sessions,
@@ -111,6 +126,8 @@ pub struct Shared {
     pub hidden: AtomicU64,
     /// Time spent in the maze, per address.
     pub trail: burn::Trail,
+    /// Time spent on the puzzle, per address; reported with the maze's.
+    pub panel_trail: burn::Trail,
     /// The "no default route in LAN mode" warning was logged.
     pub warned_no_gateway: AtomicBool,
 }
@@ -125,6 +142,7 @@ impl Default for Shared {
             gateways: Vec::new(),
             hidden: AtomicU64::new(0),
             trail: burn::Trail::default(),
+            panel_trail: burn::Trail::default(),
             warned_no_gateway: AtomicBool::new(false),
         }
     }

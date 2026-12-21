@@ -24,7 +24,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use base64::Engine;
-use palisade_decoy::persona::{CredKind, Persona, Seed};
+use palisade_decoy::content;
+use palisade_decoy::persona::{Cred, CredKind, Persona, Seed};
 use palisade_decoy::proto::{self, Batch, Config, Facts, Preflight, Signal, Status, clean};
 use rand::RngCore;
 
@@ -104,6 +105,9 @@ pub fn source_label(p: &Persona, source: &str) -> String {
     if source == "dashboard" {
         return format!("{}/keys", p.home);
     }
+    if source == "panel" {
+        return format!("{}/", p.panel_root);
+    }
     p.bait
         .iter()
         .find(|b| b.id.id() == source)
@@ -121,38 +125,110 @@ pub async fn plant(st: &AppState, svc: &DecoyService, by: &str) -> Result<usize,
         .map_err(|e| e.to_string())?;
     let mut n = 0;
     for c in &p.creds {
-        let label = crate::web::decoys::clean_label(&format!(
-            "Decoy {}: {}",
-            svc.name,
-            source_label(&p, c.source)
-        ));
-        let (kind, lookup, hint) = match c.kind {
-            CredKind::Login => (LOGIN, login_lookup(&c.user), c.user.clone()),
-            CredKind::Key => (
-                API_TOKEN,
-                hash_secret(&c.secret),
-                c.secret.chars().take(10).collect(),
-            ),
-        };
-        st.db
-            .add_decoy_honeytoken(
-                NewHoneytoken {
-                    agent_id: svc.agent_id,
-                    kind,
-                    label: &label,
-                    lookup: &lookup,
-                    hint: &hint,
-                    by,
-                    kit_id: None,
-                },
-                &svc.id,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        n += 1;
+        n += usize::from(add_token(st, svc, &p, c, by).await?);
     }
+    // Retiring the old ones may have uncovered a name another decoy shares.
+    plant_missing(st).await?;
     crate::web::decoys::load(st).await;
     Ok(n)
+}
+
+/// The honeytoken kind, lookup and hint for one planted credential.
+fn token_of(c: &Cred) -> (&'static str, String, String) {
+    match c.kind {
+        CredKind::Login => (LOGIN, login_lookup(&c.user), c.user.clone()),
+        CredKind::Key => (
+            API_TOKEN,
+            hash_secret(&c.secret),
+            c.secret.chars().take(10).collect(),
+        ),
+    }
+}
+
+async fn add_token(
+    st: &AppState,
+    svc: &DecoyService,
+    p: &Persona,
+    c: &Cred,
+    by: &str,
+) -> Result<bool, String> {
+    let label = crate::web::decoys::clean_label(&format!(
+        "Decoy {}: {}",
+        svc.name,
+        source_label(p, c.source)
+    ));
+    let (kind, lookup, hint) = token_of(c);
+    st.db
+        .add_decoy_honeytoken(
+            NewHoneytoken {
+                agent_id: svc.agent_id,
+                kind,
+                label: &label,
+                lookup: &lookup,
+                hint: &hint,
+                by,
+                kit_id: None,
+            },
+            &svc.id,
+        )
+        .await
+        .map(|id| id.is_some())
+        .map_err(|e| e.to_string())
+}
+
+/// Register credentials of existing decoys that no live honeytoken covers:
+/// ones a newer Palisade adds (such as the puzzle's key), and user names that
+/// were covered by another decoy until it was rerolled or removed. Runs at
+/// start and after those. Ones an admin retired stay retired.
+pub async fn plant_missing(st: &AppState) -> Result<usize, String> {
+    let list = st
+        .db
+        .list_decoy_services()
+        .await
+        .map_err(|e| e.to_string())?;
+    if list.is_empty() {
+        return Ok(0);
+    }
+    let known = st.db.list_honeytokens().await.map_err(|e| e.to_string())?;
+    let mut n = 0;
+    for svc in &list {
+        let seed = match open_seed(st, svc) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!(event = "decoy.seed", decoy = %svc.name, error = %e, "cannot open a decoy's seed");
+                continue;
+            }
+        };
+        let p = Persona::derive(&seed);
+        for c in &p.creds {
+            let (_, lookup, _) = token_of(c);
+            if known.iter().any(|t| {
+                t.lookup == lookup
+                    && (t.revoked_at.is_none() || t.decoy_id.as_deref() == Some(svc.id.as_str()))
+            }) {
+                continue;
+            }
+            n += usize::from(add_token(st, svc, &p, c, "palisade").await?);
+        }
+    }
+    if n > 0 {
+        crate::web::decoys::load(st).await;
+        tracing::info!(
+            event = "decoy.planted",
+            added = n,
+            "registered new decoy credentials"
+        );
+    }
+    Ok(n)
+}
+
+/// The context bomb's text for a decoy, or "" when it is off.
+pub fn bomb_text(svc: &DecoyService, seed: &Seed) -> String {
+    match svc.bomb.as_str() {
+        "stop" => content::stop_notice(seed),
+        "custom" => content::clean_bomb(svc.bomb_text.as_deref().unwrap_or("")),
+        _ => String::new(),
+    }
 }
 
 // ---- preflight ----
@@ -471,6 +547,8 @@ async fn config(State(st): State<Arc<AppState>>, c: Caller, Json(s): Json<Status
         None => match open_seed(&st, &c.svc) {
             Ok(seed) => {
                 cfg.run = true;
+                cfg.puzzle = c.svc.puzzle;
+                cfg.bomb = bomb_text(&c.svc, &seed);
                 cfg.seed = base64::engine::general_purpose::STANDARD.encode(seed.as_bytes());
             }
             Err(e) => {
@@ -629,7 +707,7 @@ async fn events(State(st): State<Arc<AppState>>, c: Caller, Json(b): Json<Batch>
             }
         }
         let face = match e.face.as_str() {
-            f @ ("bait" | "login" | "dashboard" | "api" | "maze" | "scan") => f,
+            f @ ("bait" | "login" | "dashboard" | "api" | "maze" | "panel" | "scan") => f,
             _ => "other",
         };
         let tags: Vec<String> = e.tags.iter().take(8).map(|t| clean(t, 16)).collect();
@@ -897,6 +975,9 @@ mod tests {
             verdict: None,
             override_by: None,
             override_at: None,
+            puzzle: true,
+            bomb: "off".into(),
+            bomb_text: None,
         };
         assert!(refusal(&s).is_some_and(|w| w.contains("off")));
         s.enabled = true;
