@@ -60,7 +60,10 @@ fn fix_for(i: usize, c: &Cell, agent: Option<i64>, realtime: bool) -> String {
         3 if c.text == "no EICAR check scheduled" => protect,
         3 => "/admin/schedules".into(),
         4 if offline => "/admin/agents".into(),
-        8 if c.state == "warn" => "/admin/firewall".into(),
+        8 if c.state == "warn" => agent.map_or_else(
+            || "/admin/firewall".into(),
+            |id| format!("/admin/firewall?host={id}"),
+        ),
         // Updates are installed on the host itself; nothing here fixes them.
         9 => String::new(),
         _ => format!("/admin/setup#{}", SETUP[i]),
@@ -97,6 +100,8 @@ const SETUP: [&str; 9] = [
 
 pub struct Host {
     pub name: String,
+    /// The host's own page.
+    pub href: String,
     pub role: &'static str,
     pub online: bool,
     pub seen: String,
@@ -382,6 +387,7 @@ fn host(
     let counted: Vec<&Cell> = cells.iter().filter(|c| c.state != "quiet").collect();
     Host {
         name,
+        href: String::new(),
         role,
         online,
         seen,
@@ -444,12 +450,27 @@ fn crowdsec(
     }
 }
 
-async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
-    let (s, u) = match auth.require(Role::Viewer) {
-        Ok(x) => x,
-        Err(r) => return r,
-    };
-    let now = now_ms();
+/// What every host's cells are worked out from, read once per page.
+pub(super) struct Facts {
+    now: i64,
+    act: Vec<HostActivity>,
+    controls: Vec<(Option<i64>, String, i64)>,
+    all_canaries: Vec<crate::db::canaries::Canary>,
+    watches: Vec<crate::db::watch::Watch>,
+    reports: Vec<crate::db::integrity::StoredReport>,
+    falco30: Vec<(Option<i64>, i64, i64)>,
+    falco7: Vec<(Option<i64>, i64, i64)>,
+    falco_ever: Vec<(Option<i64>, i64, i64)>,
+    falco_here: bool,
+    realtime: bool,
+    updates: Vec<crate::db::updates::Stored>,
+    warn_days: u32,
+    /// Package names and versions tell an attacker what is unpatched: not for viewers.
+    show_packages: bool,
+    cs_hosts: std::collections::HashMap<String, usize>,
+}
+
+pub(super) async fn facts(st: &AppState, now: i64, role: Role) -> Facts {
     let act = st
         .db
         .host_activity(now - 30 * DAY)
@@ -461,7 +482,6 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
         .await
         .unwrap_or_default();
     let all_canaries = st.db.list_canaries().await.unwrap_or_default();
-    let agents = st.db.list_agents().await.unwrap_or_default();
     let watches = st.db.list_watches().await.unwrap_or_default();
     let reports = st.db.latest_integrity().await.unwrap_or_default();
     let falco30 = st
@@ -476,16 +496,39 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
     let realtime = st.cfg.watch_realtime;
     let updates = st.db.list_updates().await.unwrap_or_default();
     let warn_days = st.cfg.updates_security_warn_days;
-    let upd = |agent: Option<i64>| updates.iter().find(|u| u.agent_id == agent);
-    // Package names and versions tell an attacker what is unpatched: not for viewers.
-    let show_packages = u.role >= Role::Operator;
     let mut cs_hosts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for a in st.crowdsec.alerts(now - WEEK, |_| true) {
         *cs_hosts.entry(a.machine.to_lowercase()).or_default() += 1;
     }
+    Facts {
+        now,
+        act,
+        controls,
+        all_canaries,
+        watches,
+        reports,
+        falco30,
+        falco7,
+        falco_ever,
+        falco_here,
+        realtime,
+        updates,
+        warn_days,
+        show_packages: role >= Role::Operator,
+        cs_hosts,
+    }
+}
 
-    // This server: its own clamd endpoints, folders and canaries.
-    let eps = endpoints::probe_all(&st, st.db.list_endpoints().await.unwrap_or_default()).await;
+impl Facts {
+    fn upd(&self, agent: Option<i64>) -> Option<&crate::db::updates::Stored> {
+        self.updates.iter().find(|u| u.agent_id == agent)
+    }
+}
+
+/// This server: its own clamd endpoints, folders and canaries.
+pub(super) async fn this_server(st: &Arc<AppState>, f: &Facts) -> Host {
+    let now = f.now;
+    let eps = endpoints::probe_all(st, st.db.list_endpoints().await.unwrap_or_default()).await;
     let up: Vec<&str> = eps
         .iter()
         .filter(|e| e.enabled)
@@ -495,7 +538,7 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
         })
         .collect();
     let scanned = last(
-        &act,
+        &f.act,
         None,
         &[
             crate::scan::KIND_PATH,
@@ -509,7 +552,7 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
         (false, Some(t)) => cell("warn", format!("last scan {}", ago(now, t))),
         (false, None) => cell("warn", "no scans in 30 days"),
     };
-    let live_watches = watches.iter().filter(|w| w.enabled).count();
+    let live_watches = f.watches.iter().filter(|w| w.enabled).count();
     let arrive = if !st.cfg.watch_realtime {
         cell("off", "WATCH_REALTIME is off")
     } else if live_watches == 0 && st.cfg.realtime_paths.is_empty() {
@@ -532,7 +575,7 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
         .map(|p| p.display().to_string())
         .collect();
     central_paths.extend(
-        all_canaries
+        f.all_canaries
             .iter()
             .filter(|c| c.agent_id.is_none())
             .map(|c| c.path.clone()),
@@ -547,7 +590,7 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
         stored,
         arrive,
         canaries(armed, missing),
-        control(&controls, None, now),
+        control(&f.controls, None, now),
         up.iter()
             .map(|v| signatures(Some(v), now))
             .max_by_key(|c| match c.state {
@@ -557,19 +600,19 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
             })
             .unwrap_or_else(|| cell("off", "no clamd endpoint answers")),
     ];
-    cells.push(integrity(&reports, None, now));
+    cells.push(integrity(&f.reports, None, now));
     cells.push(falco(
-        &falco30,
-        &falco7,
+        &f.falco30,
+        &f.falco7,
         None,
         now,
-        falco_here || falco_ever.iter().any(|h| h.0.is_none()),
+        f.falco_here || f.falco_ever.iter().any(|h| h.0.is_none()),
     ));
-    cells.push(crowdsec(&st, &crate::canary::hostname(), &cs_hosts));
-    cells.push(firewall(&st, None).await);
-    cells.push(updates_cell(upd(None), warn_days, now));
-    with_fixes(&mut cells, None, realtime);
-    let mut hosts = vec![host(
+    cells.push(crowdsec(st, &crate::canary::hostname(), &f.cs_hosts));
+    cells.push(firewall(st, None).await);
+    cells.push(updates_cell(f.upd(None), f.warn_days, now));
+    with_fixes(&mut cells, None, f.realtime);
+    let mut h = host(
         crate::canary::hostname(),
         "this server",
         true,
@@ -584,64 +627,83 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
             .collect::<Vec<_>>()
             .join(", "),
         cells,
-    )];
-    hosts[0].updates = upd(None).map(|u| upd_view(u, now, show_packages));
+    );
+    h.href = super::hosts::href(None);
+    h.updates = f.upd(None).map(|u| upd_view(u, now, f.show_packages));
+    h
+}
 
-    // Every agent, from what it last reported.
-    for a in &agents {
-        let online = crate::agent::is_online(a, now);
-        let id = Some(a.id);
-        let scanned = last(&act, id, &[crate::scan::KIND_PATH, crate::scan::KIND_WATCH]);
-        let stored = match (a.enabled, online, scanned) {
-            (false, _, _) => cell("off", "agent disabled"),
-            (_, false, _) => cell("off", "agent offline"),
-            (_, true, Some(t)) if now - t <= WEEK => cell("ok", format!("scanned {}", ago(now, t))),
-            (_, true, Some(t)) => cell("warn", format!("last scan {}", ago(now, t))),
-            (_, true, None) => cell("warn", "no scans in 30 days"),
-        };
-        let arrive = match last(&act, id, &[crate::scan::KIND_WATCH]) {
-            Some(t) if now - t <= WEEK => cell("ok", format!("last file {}", ago(now, t))),
-            Some(t) => cell("warn", format!("last file {}", ago(now, t))),
-            None => cell("off", "no real-time results"),
-        };
-        let mine: Vec<_> = all_canaries.iter().filter(|c| c.agent_id == id).collect();
-        let armed = mine.iter().filter(|c| c.armed == Some(true)).count();
-        let mut cells = vec![
-            stored,
-            arrive,
-            canaries(armed, mine.len() - armed),
-            control(&controls, id, now),
-            if online {
-                signatures(a.clamd_version.as_deref(), now)
-            } else {
-                cell("off", "agent offline")
-            },
-        ];
-        cells.push(integrity(&reports, id, now));
-        cells.push(falco(
-            &falco30,
-            &falco7,
-            id,
-            now,
-            falco_ever.iter().any(|h| h.0 == id),
-        ));
-        cells.push(crowdsec(&st, &a.name, &cs_hosts));
-        cells.push(firewall(&st, id).await);
-        cells.push(updates_cell(upd(id), warn_days, now));
-        with_fixes(&mut cells, id, realtime);
-        hosts.push(host(
-            a.name.clone(),
-            "agent",
-            online && a.enabled,
-            a.last_seen_at
-                .map_or_else(|| "never".into(), |t| ago(now, t)),
-            a.version.clone().unwrap_or_default(),
-            a.roots.join(", "),
-            cells,
-        ));
-        if let Some(h) = hosts.last_mut() {
-            h.updates = upd(id).map(|u| upd_view(u, now, show_packages));
-        }
+/// An agent's host, from what it last reported.
+pub(super) async fn agent_host(st: &AppState, f: &Facts, a: &crate::db::agents::Agent) -> Host {
+    let now = f.now;
+    let online = crate::agent::is_online(a, now);
+    let id = Some(a.id);
+    let scanned = last(
+        &f.act,
+        id,
+        &[crate::scan::KIND_PATH, crate::scan::KIND_WATCH],
+    );
+    let stored = match (a.enabled, online, scanned) {
+        (false, _, _) => cell("off", "agent disabled"),
+        (_, false, _) => cell("off", "agent offline"),
+        (_, true, Some(t)) if now - t <= WEEK => cell("ok", format!("scanned {}", ago(now, t))),
+        (_, true, Some(t)) => cell("warn", format!("last scan {}", ago(now, t))),
+        (_, true, None) => cell("warn", "no scans in 30 days"),
+    };
+    let arrive = match last(&f.act, id, &[crate::scan::KIND_WATCH]) {
+        Some(t) if now - t <= WEEK => cell("ok", format!("last file {}", ago(now, t))),
+        Some(t) => cell("warn", format!("last file {}", ago(now, t))),
+        None => cell("off", "no real-time results"),
+    };
+    let mine: Vec<_> = f.all_canaries.iter().filter(|c| c.agent_id == id).collect();
+    let armed = mine.iter().filter(|c| c.armed == Some(true)).count();
+    let mut cells = vec![
+        stored,
+        arrive,
+        canaries(armed, mine.len() - armed),
+        control(&f.controls, id, now),
+        if online {
+            signatures(a.clamd_version.as_deref(), now)
+        } else {
+            cell("off", "agent offline")
+        },
+    ];
+    cells.push(integrity(&f.reports, id, now));
+    cells.push(falco(
+        &f.falco30,
+        &f.falco7,
+        id,
+        now,
+        f.falco_ever.iter().any(|h| h.0 == id),
+    ));
+    cells.push(crowdsec(st, &a.name, &f.cs_hosts));
+    cells.push(firewall(st, id).await);
+    cells.push(updates_cell(f.upd(id), f.warn_days, now));
+    with_fixes(&mut cells, id, f.realtime);
+    let mut h = host(
+        a.name.clone(),
+        "agent",
+        online && a.enabled,
+        a.last_seen_at
+            .map_or_else(|| "never".into(), |t| ago(now, t)),
+        a.version.clone().unwrap_or_default(),
+        a.roots.join(", "),
+        cells,
+    );
+    h.href = super::hosts::href(id);
+    h.updates = f.upd(id).map(|u| upd_view(u, now, f.show_packages));
+    h
+}
+
+async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
+    let (s, u) = match auth.require(Role::Viewer) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let f = facts(&st, now_ms(), u.role).await;
+    let mut hosts = vec![this_server(&st, &f).await];
+    for a in &st.db.list_agents().await.unwrap_or_default() {
+        hosts.push(agent_host(&st, &f, a).await);
     }
 
     let threats = THREATS

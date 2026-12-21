@@ -16,6 +16,7 @@ pub mod decoys;
 pub mod detections;
 pub mod endpoints;
 pub mod firewall;
+pub mod hosts;
 pub mod install;
 pub mod integrations;
 pub mod integrity;
@@ -98,6 +99,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(decoyd::routes())
         .merge(response::routes())
         .merge(coverage::routes())
+        .merge(hosts::routes())
         .merge(integrity::routes())
         .merge(timeline::routes())
         .merge(crowdsec::routes())

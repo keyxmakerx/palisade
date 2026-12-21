@@ -356,7 +356,7 @@ struct PinForm {
 }
 
 /// A path on this site that is safe to redirect to, or None.
-fn local_path(p: &str) -> Option<&str> {
+pub(super) fn local_path(p: &str) -> Option<&str> {
     let ok = p.starts_with('/')
         && !p.starts_with("//")
         && p.len() <= 512

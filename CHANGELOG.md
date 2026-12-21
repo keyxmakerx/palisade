@@ -12,10 +12,15 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 - Decoy service: a crawler maze. decoyd now also serves an internal docs site (`/docs/`, `/kb/` or similar, per persona) of a few thousand pages that robots.txt disallows: sections, years, paged listings and items, each a pure function of the persona seed and path, with text from a Markov chain over a bundled corpus (no LLM, no disk). Wrong slugs, future items and paths off the URL grammar are 404s; the site grows as the year goes on. After 3 pages an address gets a weak event and slower, long-tailed answers. Traps > Decoy service shows the maze, its newest page and an "attacker time burned" chart (14 days). Crawling is a weak signal and never bans. Migration 0020.
 - Decoy service: a LAN-only decoy that sees no default route in its container logs a warning once and the page says so, since it then can't spot a proxy hiding client addresses.
 - Response engine (Traps > Response): every decoy trip becomes one recorded decision. Trips are graded (tier 1: a planted credential used; tier 2: bait fetched, maze crawled, wrong password; tier 3: alert only), checked against a protected list (this server, its gateway and DNS, agents, decoys, `TRUSTED_PROXIES`, `PUBLIC_URL`, admins' addresses from the last 24 h, private ranges by default, and your own entries) and rate caps (10 a minute, 200 in force, 20 an hour per decoy; past a cap it pauses for an hour). It starts in simulate mode and blocks nothing; live mode needs 14 days of simulate and a passkey. Live blocks use the kernel-timed `inet palisade_ban` set (4 h, then 24 h, then 7 days within 30 days), and tier 1 can also go to CrowdSec when it is writable and Advanced is on. Undo one block or the last hour without a passkey. Notifications `response.blocked` and `response.breaker`. Migration 0021. See docs/RESPONSE-ENGINE.md.
+- One page per host (`/hosts/<id>`, `/hosts/server` for this server): its protections, pending updates, AIDE, rkhunter, package and drift runs with the managed checks and timers, canaries, exposed ports with Palisade's plan, and the last 7 days of events. Open it from a host's name on Coverage, Agents, Host Checks or Firewall. Each part needs the role of the page it comes from, and a check started there returns there.
 
 ### Changed
 
 - The menu has 10 entries instead of 27: Dashboard, Activity (Timeline, Jobs, Audit Log), Scan (Scan, Schedules, Watched Folders), Detections (Detections, Quarantine), Hosts (Agents, Coverage, Host Checks, Firewall), CrowdSec, Traps (Canaries, Decoys), Scanners (clamd Status, Endpoints, Config, Extra signatures, Apps), Users (Users, API Tokens) and Settings (Setup, Settings, Integrations). A section's other pages show as tabs above the page, and Ctrl K still finds every page. Every page keeps its address. CrowdSec is hidden from non-admins until `CROWDSEC_LAPI_URL` is set. Messages and docs that said "Admin > …" now name the new place.
+
+### Fixed
+
+- Coverage: the "Exposed services" fix link opens the firewall of that agent's host, not this server's.
 
 ## [0.1.1] - 2026-12-19
 

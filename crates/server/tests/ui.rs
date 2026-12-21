@@ -328,6 +328,7 @@ async fn route_table_by_role() {
         ("/dashboard", Role::Viewer),
         ("/clamd", Role::Viewer),
         ("/coverage", Role::Viewer),
+        ("/hosts/server", Role::Viewer),
         ("/integrity", Role::Operator),
         ("/timeline", Role::Operator),
         ("/crowdsec", Role::Operator),
@@ -2633,4 +2634,142 @@ async fn menu_sections_tabs_and_pins() {
         .await
         .expect("res");
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}
+
+/// One host's page holds its checks, drift, canaries, firewall and events, and
+/// nothing of another host; each part needs the role of the page it comes from.
+#[tokio::test]
+async fn a_host_page_gathers_one_hosts_state_by_role() {
+    use palisade::auth::Role;
+    use palisade::db::now_ms;
+    let (app, st) = app().await;
+    let (nas, _) = st.db.create_agent("nas", "admin").await.expect("agent");
+    let (edge, _) = st.db.create_agent("edge", "admin").await.expect("agent");
+    let report = |tool: &str, at: i64, ok: bool, summary: &str| palisade::integrity::Report {
+        tool: tool.into(),
+        ran_at: at,
+        ok,
+        summary: summary.into(),
+        findings: Vec::new(),
+        baseline: None,
+    };
+    let now = now_ms();
+    for (id, r) in [
+        (
+            nas.id,
+            report("drift", now - 9_000, true, "nas drift older"),
+        ),
+        (
+            nas.id,
+            report("drift", now - 1_000, false, "nas drift newest"),
+        ),
+        (nas.id, report("aide", now - 5_000, true, "nas aide run")),
+        (edge.id, report("aide", now - 2_000, false, "edge aide run")),
+    ] {
+        assert!(st.db.add_integrity_report(Some(id), &r).await.expect("q"));
+    }
+    for (id, path) in [(nas.id, "/srv/nas-bait"), (edge.id, "/srv/edge-bait")] {
+        st.db
+            .add_canary(Some(id), path, false, "admin")
+            .await
+            .expect("canary");
+    }
+    st.firewalls.set(
+        Some(nas.id),
+        "### nft\ntable inet filter {\n}\n### listening\n\
+         tcp LISTEN 0 4096 0.0.0.0:2222 0.0.0.0:* users:((\"nas-sshd\",pid=1,fd=3))\n\
+         tcp LISTEN 0 4096 127.0.0.1:9999 0.0.0.0:* users:((\"nas-local\",pid=2,fd=4))\n"
+            .into(),
+    );
+    let show = |uri: String, c: String| {
+        let app = app.clone();
+        async move {
+            let res = app.oneshot(get(&uri, Some(&c))).await.expect("res");
+            (res.status(), body(res).await)
+        }
+    };
+    let url = format!("/hosts/{}", nas.id);
+    let (admin, t) = session_as(&st, Role::Admin).await;
+    let (s, html) = show(url.clone(), admin.clone()).await;
+    assert_eq!(s, StatusCode::OK);
+    let bait = "<wbr>nas-bait";
+    for want in [
+        "nas drift newest",
+        "nas aide run",
+        bait,
+        "nas-sshd",
+        "open to all",
+    ] {
+        assert!(html.contains(want), "{want} missing");
+    }
+    // The newest run of each check is up front, the older drift run under Earlier runs.
+    let split = html.find("Earlier runs (1)").expect("earlier runs");
+    assert!(html.find("nas drift newest").expect("newest") < split);
+    assert!(html.find("nas drift older").expect("older") > split);
+    for other in ["edge aide run", "edge-bait", "nas-local"] {
+        assert!(!html.contains(other), "{other} shown");
+    }
+    assert!(html.contains(&format!("href=\"/admin/firewall?host={}\"", nas.id)));
+
+    let (oper, _) = session_as(&st, Role::Operator).await;
+    let (s, html) = show(url.clone(), oper).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(html.contains("nas drift newest"));
+    for hidden in [
+        bait,
+        "nas-sshd",
+        "action=\"/integrity/run\"",
+        "/admin/agents",
+    ] {
+        assert!(!html.contains(hidden), "operator sees {hidden}");
+    }
+    let (viewer, _) = session_as(&st, Role::Viewer).await;
+    let (s, html) = show(url.clone(), viewer.clone()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(html.contains("protections on"));
+    for hidden in ["nas aide run", "id=\"host-events\"", bait, "nas-sshd"] {
+        assert!(!html.contains(hidden), "viewer sees {hidden}");
+    }
+
+    // Hosts that are not there, or written another way, are a plain 404.
+    for bad in ["999", "x", "-1", &format!("0{}", nas.id)] {
+        let (s, _) = show(format!("/hosts/{bad}"), admin.clone()).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{bad}");
+    }
+
+    // A check started here comes back here; any other address falls back to Host Checks.
+    let go = |back: &str| {
+        let req = form(
+            "/integrity/run",
+            &format!(
+                "_csrf={t}&host={}&action=aide.check&back={}",
+                nas.id,
+                urlencode(back)
+            ),
+            Some(&admin),
+        );
+        let app = app.clone();
+        async move {
+            let res = app.oneshot(req).await.expect("res");
+            res.headers()["location"].to_str().expect("utf8").to_owned()
+        }
+    };
+    assert_eq!(go(&url).await, url);
+    for bad in [
+        "https://evil.example/hosts/1",
+        "//evil.example",
+        "/logout",
+        "",
+    ] {
+        assert_eq!(go(bad).await, "/integrity", "{bad:?}");
+    }
+
+    // Disabled: still shown, but nothing can be started on it.
+    st.db.set_agent_enabled(nas.id, false).await.expect("q");
+    let (s, html) = show(url, admin).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(html.contains("This agent is disabled"));
+    assert!(!html.contains("action=\"/integrity/run\""));
+    // The Firewall page falls back to this server for a disabled agent: no link there.
+    assert!(!html.contains("Rules, plan and apply"));
 }

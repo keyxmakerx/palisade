@@ -46,14 +46,14 @@ pub struct TableRow {
 }
 
 pub struct PortRow {
-    proto: String,
-    addr: String,
-    port: u16,
-    process: String,
-    exposed: bool,
-    plan: String,
+    pub proto: String,
+    pub addr: String,
+    pub port: u16,
+    pub process: String,
+    pub exposed: bool,
+    pub plan: String,
     /// Docker's proxy for a published port: None when not Docker, else whether the plan covers it.
-    docker: Option<bool>,
+    pub docker: Option<bool>,
 }
 
 pub struct RuleRow {
@@ -170,6 +170,57 @@ fn clear_pending(st: &Arc<AppState>) {
     });
 }
 
+/// What listens on a host, with what Palisade's plan does about each port.
+pub(super) fn port_rows(s: &crate::firewall::Snapshot, rules: &[Rule]) -> Vec<PortRow> {
+    let plan_for = |port: u16, proto: &str| {
+        rules
+            .iter()
+            .find(|r| r.port == port && r.proto.as_str() == proto)
+            .map_or_else(
+                || "open to all".to_owned(),
+                |r| {
+                    if r.allow.is_empty() {
+                        "closed".to_owned()
+                    } else {
+                        format!("only {}", r.allow.join(", "))
+                    }
+                },
+            )
+    };
+    s.listening
+        .iter()
+        .map(|l| PortRow {
+            plan: if crate::firewall::exposed(l) {
+                plan_for(l.port, &l.proto)
+            } else {
+                "local only".into()
+            },
+            exposed: crate::firewall::exposed(l),
+            docker: crate::firewall::is_docker(l).then(|| {
+                rules
+                    .iter()
+                    .any(|r| r.docker && r.port == l.port && r.proto.as_str() == l.proto)
+            }),
+            proto: l.proto.clone(),
+            addr: l.addr.clone(),
+            port: l.port,
+            process: l.process.clone(),
+        })
+        .collect()
+}
+
+/// The last apply's state, when it was, and whether it went through; empty when there was none.
+pub(super) fn last_apply(s: &crate::firewall::Snapshot) -> (String, String, bool) {
+    match &s.status {
+        Some(a) => (
+            a.state.replace('_', " "),
+            fmt_ts(a.at),
+            matches!(a.state.as_str(), "applied" | "removed"),
+        ),
+        None => (String::new(), String::new(), true),
+    }
+}
+
 async fn show(st: &AppState, mut nav: Nav, host: Option<i64>) -> Response {
     let confirmed = nav.success.as_deref() == Some(CONFIRMED);
     if confirmed {
@@ -198,50 +249,8 @@ async fn show(st: &AppState, mut nav: Nav, host: Option<i64>) -> Response {
         .collect();
     owners.sort_unstable();
     owners.dedup();
-    let plan_for = |port: u16, proto: &str| {
-        plan.rules
-            .iter()
-            .find(|r| r.port == port && r.proto.as_str() == proto)
-            .map_or_else(
-                || "open to all".to_owned(),
-                |r| {
-                    if r.allow.is_empty() {
-                        "closed".to_owned()
-                    } else {
-                        format!("only {}", r.allow.join(", "))
-                    }
-                },
-            )
-    };
-    let ports = s
-        .listening
-        .iter()
-        .map(|l| PortRow {
-            plan: if crate::firewall::exposed(l) {
-                plan_for(l.port, &l.proto)
-            } else {
-                "local only".into()
-            },
-            exposed: crate::firewall::exposed(l),
-            docker: crate::firewall::is_docker(l).then(|| {
-                plan.rules
-                    .iter()
-                    .any(|r| r.docker && r.port == l.port && r.proto.as_str() == l.proto)
-            }),
-            proto: l.proto.clone(),
-            addr: l.addr.clone(),
-            port: l.port,
-            process: l.process.clone(),
-        })
-        .collect();
-    let (status, status_at, status_ok) = match &s.status {
-        Some(a) => (
-            a.state.replace('_', " "),
-            fmt_ts(a.at),
-            matches!(a.state.as_str(), "applied" | "removed"),
-        ),
-        None => (String::new(), String::new(), true),
-    };
+    let ports = port_rows(&s, &plan.rules);
+    let (status, status_at, status_ok) = last_apply(&s);
     let pending = host.is_none()
         && st
             .firewalls
