@@ -4,6 +4,7 @@ use sqlx::Row;
 use sqlx::any::AnyRow;
 
 use super::{Db, DbError, now_ms};
+use crate::agent::autoblock::Autoblock;
 use crate::auth::token::{hash_secret, random_secret};
 
 /// Agent secrets start with this, so they are easy to spot in a leak scan.
@@ -31,6 +32,8 @@ pub struct Agent {
     pub relay_allowed: bool,
     /// The next server key this agent said it would accept (64 hex digits).
     pub next_pin: Option<String>,
+    /// Automatic blocks this host accepts (its own AUTOBLOCK).
+    pub autoblock: Autoblock,
 }
 
 /// How an agent last enrolled (all empty for agents made by hand or before 0008).
@@ -71,6 +74,7 @@ fn from_row(r: &AnyRow) -> Result<Agent, DbError> {
         relay_mode: r.try_get::<i64, _>("relay_mode")? != 0,
         relay_allowed: r.try_get::<i64, _>("relay_allowed")? != 0,
         next_pin: r.try_get("next_pin")?,
+        autoblock: Autoblock::from_report(r.try_get::<Option<String>, _>("autoblock")?.as_deref()),
     })
 }
 
@@ -78,7 +82,7 @@ macro_rules! select {
     ($tail:literal) => {
         concat!(
             "SELECT id, name, prefix, enabled, created_at, created_by, last_seen_at, last_ip, version, ",
-            "clamd_version, roots_json, slots, online, relay_mode, relay_allowed, next_pin FROM agents ",
+            "clamd_version, roots_json, slots, online, relay_mode, relay_allowed, next_pin, autoblock FROM agents ",
             $tail
         )
     };
@@ -335,6 +339,16 @@ impl Db {
             .execute(self.pool())
             .await?;
         Ok(r.rows_affected() == 1)
+    }
+
+    /// Store which automatic blocks the host accepts (its AUTOBLOCK).
+    pub async fn set_agent_autoblock(&self, id: i64, m: Autoblock) -> Result<(), DbError> {
+        sqlx::query(self.sql("UPDATE agents SET autoblock = ? WHERE id = ?"))
+            .bind((m != Autoblock::Off).then(|| m.as_str()))
+            .bind(id)
+            .execute(self.pool())
+            .await?;
+        Ok(())
     }
 
     /// The stored hash of an agent's token, from which its approval binding is worked out.

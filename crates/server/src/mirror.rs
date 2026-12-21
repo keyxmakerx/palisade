@@ -60,15 +60,9 @@ fn token(s: &str) -> bool {
 }
 
 pub fn parse(raw: &str) -> Option<Facts> {
-    let at = raw
-        .match_indices(START)
-        .map(|(i, _)| i)
-        .filter(|&i| !raw[i + START.len()..].starts_with("done"))
-        .last()?;
-    let run = &raw[at..];
-    let end = run.find(DONE)?;
+    let run = crate::integrity::last_run(raw, START, DONE)?;
     let mut f = Facts::default();
-    for line in run[..end].lines().skip(1) {
+    for line in run.lines() {
         if let Some(rest) = line.strip_prefix("os ") {
             let mut w = rest.split_whitespace();
             f.os = w.next().unwrap_or_default().to_ascii_lowercase();

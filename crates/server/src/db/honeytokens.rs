@@ -142,11 +142,31 @@ impl Db {
     }
 
     /// A honeytoken a decoy service planted (one of its sign-ins or keys).
+    ///
+    /// Personas share common user names such as `svc-backup`, and a lookup is
+    /// unique. A retired row gives its lookup up (its id takes the place, which
+    /// matches nothing). None when a live honeytoken already covers it: a use
+    /// still raises the alarm, under that one's label.
     pub async fn add_decoy_honeytoken(
         &self,
         t: NewHoneytoken<'_>,
         decoy_id: &str,
-    ) -> Result<String, DbError> {
+    ) -> Result<Option<String>, DbError> {
+        sqlx::query(
+            self.sql(
+                "UPDATE honeytokens SET lookup = id WHERE lookup = ? AND revoked_at IS NOT NULL",
+            ),
+        )
+        .bind(t.lookup)
+        .execute(self.pool())
+        .await?;
+        let live = sqlx::query(self.sql("SELECT id FROM honeytokens WHERE lookup = ?"))
+            .bind(t.lookup)
+            .fetch_optional(self.pool())
+            .await?;
+        if live.is_some() {
+            return Ok(None);
+        }
         let id = new_id();
         sqlx::query(self.sql(
             "INSERT INTO honeytokens (id, agent_id, kind, label, lookup, hint, created_at, created_by, trips, decoy_id) \
@@ -163,7 +183,7 @@ impl Db {
         .bind(decoy_id)
         .execute(self.pool())
         .await?;
-        Ok(id)
+        Ok(Some(id))
     }
 
     /// Retire every live honeytoken a decoy planted (on reroll or removal).

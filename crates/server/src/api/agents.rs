@@ -31,6 +31,33 @@ fn reaches_agents(p: &Principal) -> bool {
     }
 }
 
+/// The folders a token is limited to, resolved; None when this caller has no such limit.
+async fn token_roots(st: &AppState, p: &Principal) -> Option<Vec<std::path::PathBuf>> {
+    let Who::Token(t) = &p.who else { return None };
+    let mut out = Vec::new();
+    for r in t.path_roots.as_ref()? {
+        if let Ok(r) = scan::resolve_path(&st.cfg.scan_roots, r).await {
+            out.push(r);
+        }
+    }
+    Some(out)
+}
+
+/// Whether this caller may see and change `s`: its agent or endpoint, and every folder it scans.
+fn reaches_schedule(p: &Principal, roots: Option<&[std::path::PathBuf]>, s: &Schedule) -> bool {
+    match s.agent_id {
+        Some(_) => reaches_agents(p),
+        None => {
+            p.endpoint_ok(s.endpoint_id)
+                && roots.is_none_or(|roots| {
+                    s.paths
+                        .iter()
+                        .all(|x| roots.iter().any(|r| std::path::Path::new(x).starts_with(r)))
+                })
+        }
+    }
+}
+
 fn agent_json(st: &AppState, a: &Agent, now: i64) -> Value {
     json!({
         "id": a.id,
@@ -222,12 +249,10 @@ pub async fn list_schedules(State(st): State<Arc<AppState>>, p: Principal) -> Re
     let (Ok(list), Ok(agents)) = (st.db.list_schedules().await, st.db.list_agents().await) else {
         return unavailable();
     };
+    let roots = token_roots(&st, &p).await;
     let items: Vec<Value> = list
         .iter()
-        .filter(|s| match s.agent_id {
-            Some(_) => reaches_agents(&p),
-            None => p.endpoint_ok(s.endpoint_id),
-        })
+        .filter(|s| reaches_schedule(&p, roots.as_deref(), s))
         .map(|s| schedule_json(&st.cfg, s, &agents))
         .collect();
     ok(StatusCode::OK, Value::Array(items))
@@ -333,6 +358,7 @@ pub async fn create_schedule(
             return bad("Set SCAN_ROOTS before adding schedules.");
         }
     }
+    let roots = token_roots(&st, &p).await;
     let mut paths: Vec<String> = Vec::new();
     for line in b.paths.iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
         let path = match &agent {
@@ -351,20 +377,13 @@ pub async fn create_schedule(
                 Err(m) => return bad(&format!("{line}: {m}")),
             },
         };
-        if let (None, Who::Token(t)) = (&agent, &p.who)
-            && let Some(roots) = &t.path_roots
+        if agent.is_none()
+            && let Some(roots) = &roots
+            && !roots
+                .iter()
+                .any(|r| std::path::Path::new(&path).starts_with(r))
         {
-            let mut inside = false;
-            for r in roots {
-                if let Ok(rr) = scan::resolve_path(&st.cfg.scan_roots, r).await
-                    && std::path::Path::new(&path).starts_with(&rr)
-                {
-                    inside = true;
-                }
-            }
-            if !inside {
-                return forbidden();
-            }
+            return forbidden();
         }
         if !paths.contains(&path) {
             paths.push(path);
@@ -454,14 +473,7 @@ async fn visible_schedule(st: &AppState, p: &Principal, id: &str) -> Result<Sche
         return Err(missing());
     }
     match st.db.schedule(id).await {
-        Ok(Some(s))
-            if match s.agent_id {
-                Some(_) => reaches_agents(p),
-                None => p.endpoint_ok(s.endpoint_id),
-            } =>
-        {
-            Ok(s)
-        }
+        Ok(Some(s)) if reaches_schedule(p, token_roots(st, p).await.as_deref(), &s) => Ok(s),
         Ok(_) => Err(missing()),
         Err(_) => Err(unavailable()),
     }

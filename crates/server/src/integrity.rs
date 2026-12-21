@@ -61,6 +61,35 @@ pub fn is_sha256(h: &str) -> bool {
     h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// The newest finished run in a report: the lines between its start and done lines. Both
+/// count only as whole lines, since names inside a report are chosen by the host's users.
+pub(crate) fn last_run<'a>(text: &'a str, start: &str, done: &str) -> Option<&'a str> {
+    let (mut pos, mut begin, mut end) = (0, None, None);
+    for l in text.split_inclusive('\n') {
+        let t = l.trim_end();
+        if t == done {
+            end = end.or(Some(pos));
+        } else if t.starts_with(start) {
+            (begin, end) = (Some(pos + l.len()), None);
+        }
+        pos += l.len();
+    }
+    text.get(begin?..end?)
+}
+
+/// Where the last line that satisfies `f` starts.
+fn last_line(text: &str, f: impl Fn(&str) -> bool) -> Option<usize> {
+    let mut pos = 0;
+    let mut found = None;
+    for l in text.split_inclusive('\n') {
+        if f(l.trim()) {
+            found = Some(pos);
+        }
+        pos += l.len();
+    }
+    found
+}
+
 /// The baseline hash the check unit named for this run, if it named one.
 fn baseline_line(run: &str) -> Option<String> {
     let at = run.rfind(BASELINE_MARK)?;
@@ -117,12 +146,16 @@ pub fn accept_tool(action: &str) -> Option<&'static str> {
 
 /// The last run in an AIDE `--check` log.
 pub fn parse_aide(text: &str, ran_at: i64) -> Option<Report> {
-    let start = text
-        .rfind("Start timestamp:")
-        .or_else(|| text.rfind("AIDE found"))
-        .or_else(|| text.rfind("AIDE, version"))?;
+    // AIDE's own lines only: a file name in the report may hold any of these texts.
+    let start = last_line(text, |l| l.starts_with("Start timestamp:"))
+        .or_else(|| last_line(text, |l| l.starts_with("AIDE found")))
+        .or_else(|| last_line(text, |l| l.starts_with("AIDE, version")))?;
     let run = &text[start..];
-    if run.contains("found NO differences") {
+    let verdict = run.lines().map(str::trim).find(|l| {
+        l.starts_with("AIDE")
+            && (l.contains("found NO differences") || l.contains("found differences"))
+    })?;
+    if verdict.contains("found NO differences") {
         return Some(Report {
             tool: AIDE.into(),
             ran_at,
@@ -131,9 +164,6 @@ pub fn parse_aide(text: &str, ran_at: i64) -> Option<Report> {
             findings: Vec::new(),
             baseline: baseline_line(run),
         });
-    }
-    if !run.contains("found differences") {
-        return None;
     }
     let count = |label: &str| -> u64 {
         run.lines()
@@ -185,7 +215,18 @@ pub fn parse_aide(text: &str, ran_at: i64) -> Option<Report> {
 
 /// The last run in an rkhunter log.
 pub fn parse_rkhunter(text: &str, ran_at: i64) -> Option<Report> {
-    let start = text.rfind("Rootkit Hunter version").unwrap_or(0);
+    // Its own banner only: a file name in a warning may hold the same text.
+    let start = last_line(text, |l| {
+        let l = match l.split_once("] ") {
+            Some((time, rest)) if time.starts_with('[') => rest.trim_start(),
+            _ => l,
+        };
+        ["[ ", "Running ", ""].iter().any(|p| {
+            l.strip_prefix(p)
+                .is_some_and(|r| r.starts_with("Rootkit Hunter version"))
+        })
+    })
+    .unwrap_or(0);
     let run = &text[start..];
     if !run.contains("Rootkit Hunter") && !run.contains("rkhunter") {
         return None;
@@ -238,17 +279,12 @@ pub fn parse_rkhunter(text: &str, ran_at: i64) -> Option<Report> {
 /// start and a done line. A program whose bytes differ from its package's hash is
 /// a finding; changed config files are left to AIDE, which knows what you edited.
 pub fn parse_packages(text: &str, ran_at: i64) -> Option<Report> {
-    const START: &str = "Palisade package check ";
-    let at = text
-        .match_indices(START)
-        .map(|(i, _)| i)
-        .filter(|&i| !text[i + START.len()..].starts_with("done"))
-        .last()?;
-    let run = &text[at..];
     // A run still writing (or cut short) is read again once it is done.
-    if !run.contains("Palisade package check done") {
-        return None;
-    }
+    let run = last_run(
+        text,
+        "Palisade package check ",
+        "Palisade package check done",
+    )?;
     let manager = run
         .lines()
         .find_map(|l| l.strip_prefix("manager: "))
@@ -380,14 +416,14 @@ pub async fn record(st: &AppState, agent: Option<i64>, host: &str, r: Report) {
 /// [`record`], with `notify` false to store and log a run without alerting again.
 pub async fn record_as(st: &AppState, agent: Option<i64>, host: &str, mut r: Report, notify: bool) {
     let key = agent.unwrap_or(0);
-    let pin = match st.db.integrity_pin(key, &r.tool).await {
-        Ok(p) => p,
+    let check = match st.db.integrity_pin(key, &r.tool).await {
+        Ok(pin) => check_pin(pin.as_ref(), r.baseline.as_deref(), crate::db::now_ms()),
         Err(e) => {
+            // Not "nothing pinned yet": that would let this run's hash replace the pin.
             tracing::warn!(error = %e, "could not read the integrity baseline pin");
-            None
+            PinCheck::Unnamed
         }
     };
-    let check = check_pin(pin.as_ref(), r.baseline.as_deref(), crate::db::now_ms());
     if let PinCheck::Replaced { was } = &check {
         let now = r.baseline.as_deref().unwrap_or_default();
         r.ok = false;
@@ -697,5 +733,33 @@ missing     /usr/share/doc/x/README\nmissing     /usr/bin/sudo\n\
             .is_none()
         );
         assert!(parse_packages("unrelated", 1).is_none());
+    }
+
+    /// File names are the host's users' to choose, so none may pass for a tool's own line.
+    #[test]
+    fn a_file_name_cannot_pass_for_a_line_of_the_report() {
+        let aide = AIDE_017.replace(
+            "/etc/cron.d/backdoor",
+            "/srv/AIDE found NO differences between database and filesystem",
+        );
+        let r = parse_aide(&aide, 1).expect("report");
+        assert_eq!(
+            (r.ok, r.summary.as_str()),
+            (false, "1 added, 0 removed, 2 changed")
+        );
+        let aide = AIDE_017.replace("/etc/cron.d/backdoor", "/srv/Start timestamp: x");
+        assert_eq!(parse_aide(&aide, 1).expect("report").findings.len(), 3);
+
+        let rk = "[03:00:00] Running Rootkit Hunter version 1.4.6 on host\n\
+[03:00:12] Warning: Hidden file found: /dev/.blk\n\
+[03:00:13] Warning: Hidden file found: /dev/.Rootkit Hunter version\n";
+        assert_eq!(parse_rkhunter(rk, 1).expect("report").findings.len(), 2);
+        let old = format!("{rk}[03:00:00] Running Rootkit Hunter version 1.4.6 on host\n");
+        assert!(parse_rkhunter(&old, 1).expect("report").ok, "newest run");
+
+        let run = "x\nS old\na\nS done\nS new\nk S done\nk S x\nb\nS done\n";
+        assert_eq!(last_run(run, "S ", "S done"), Some("k S done\nk S x\nb\n"));
+        assert_eq!(last_run("S new\na\n", "S ", "S done"), None, "unfinished");
+        assert_eq!(last_run("a\nS done\n", "S ", "S done"), None);
     }
 }

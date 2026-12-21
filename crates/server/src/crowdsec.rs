@@ -304,11 +304,16 @@ pub fn check_ban(
     me: Option<IpAddr>,
 ) -> Result<Ban, String> {
     let value = value.trim();
+    let me = me.map(|m| m.to_canonical());
     let (scope, net, bits) = if value.contains('/') {
         let c = crate::webhook::Cidr::parse(value)?;
         let (ip, bits) = value.split_once('/').unwrap_or((value, ""));
         let ip: IpAddr = ip.parse().map_err(|_| format!("bad range {value:?}"))?;
         let bits: u8 = bits.parse().map_err(|_| format!("bad range {value:?}"))?;
+        // An IPv4 address written as IPv6 is the same address: it must not slip past the checks below.
+        if ip.is_ipv6() && ip.to_canonical().is_ipv4() {
+            return Err(format!("Write {value} as an IPv4 range."));
+        }
         let min = if ip.is_ipv4() { 8 } else { 32 };
         if bits < min {
             return Err(format!(
@@ -325,6 +330,7 @@ pub fn check_ban(
         let ip: IpAddr = value
             .parse()
             .map_err(|_| format!("{value:?} is not an IP address or range."))?;
+        let ip = ip.to_canonical();
         if me == Some(ip) {
             return Err("That is your own address; you would lock yourself out.".into());
         }
@@ -785,13 +791,14 @@ impl Console {
         Ok(deleted(&v))
     }
 
-    /// Remove the active decisions Palisade itself put on `ip`, asking the LAPI rather than
+    /// Remove the active decisions Palisade itself put on `net`, asking the LAPI rather than
     /// the last snapshot. None left is fine; an error means some may still be in force.
-    pub async fn unban_own(&self, ip: IpAddr) -> anyhow::Result<()> {
+    pub async fn unban_own(&self, net: crate::banset::Net) -> anyhow::Result<()> {
         self.writable()?;
-        let want = ip.to_string();
+        let want = net.to_string();
+        let key = if want.contains('/') { "range" } else { "ip" };
         let found = self
-            .fetch_alerts(&[("ip", want.clone()), ("has_active_decision", "true".into())])
+            .fetch_alerts(&[(key, want.clone()), ("has_active_decision", "true".into())])
             .await?;
         let now = crate::db::now_ms();
         for d in found.iter().flat_map(|a| a.decisions.iter()) {
@@ -950,6 +957,9 @@ mod tests {
         for (v, d, r) in [
             ("100.82.0.9", "4h", "x"),
             ("100.82.0.0/16", "4h", "x"),
+            ("::ffff:100.82.0.9", "4h", "x"),
+            ("::ffff:127.0.0.1", "4h", "x"),
+            ("::ffff:100.82.0.0/112", "4h", "x"),
             ("127.0.0.1", "4h", "x"),
             ("0.0.0.0/0", "4h", "x"),
             ("1.0.0.0/4", "4h", "x"),
@@ -963,6 +973,12 @@ mod tests {
                 "{v} {d} {r:?}"
             );
         }
+        assert_eq!(
+            check_ban("::ffff:1.2.3.4", "ban", "4h", "x", Some(me))
+                .expect("ok")
+                .value,
+            "1.2.3.4"
+        );
         assert!(check_ban("1.2.3.4", "drop", "4h", "x", None).is_err());
     }
 }

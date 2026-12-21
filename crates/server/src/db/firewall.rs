@@ -30,7 +30,7 @@ impl Db {
         };
         let raw: String = r.try_get("rules_json")?;
         Ok(Plan {
-            rules: serde_json::from_str(&raw).unwrap_or_default(),
+            rules: serde_json::from_str(&raw).map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
             updated_by: r.try_get("updated_by")?,
             updated_at: Some(r.try_get("updated_at")?),
         })

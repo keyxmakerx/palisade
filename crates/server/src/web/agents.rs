@@ -226,6 +226,40 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth, headers: HeaderMap) -
     .await
 }
 
+/// An agent's state in one word or two; `hint` is its version problem, if any.
+pub(super) fn state(a: &crate::db::agents::Agent, hint: &str, now: i64) -> &'static str {
+    if !a.enabled {
+        "disabled"
+    } else if !hint.is_empty() {
+        "version mismatch"
+    } else if a.last_seen_at.is_none() {
+        "never connected"
+    } else if crate::agent::is_online(a, now) {
+        "online"
+    } else {
+        "offline"
+    }
+}
+
+/// The latest problem seen with an agent (when: what to do), or empty.
+pub(super) fn problem(st: &AppState, a: &crate::db::agents::Agent) -> String {
+    // A refusal from the address this agent last used is most likely about it; the newer one wins.
+    let refused = st
+        .agents
+        .rejections()
+        .into_iter()
+        .find(|r| {
+            a.last_ip.as_deref() == Some(r.ip.as_str()) && a.last_seen_at.is_none_or(|t| r.at > t)
+        })
+        .map(|r| (r.at, r.what));
+    let p = match (st.agents.last_problem(a.id), refused) {
+        (Some(p), Some(r)) => Some(if r.0 > p.0 { r } else { p }),
+        (p, r) => p.or(r),
+    };
+    p.map(|(at, what)| format!("{}: {what}", fmt_ts(at)))
+        .unwrap_or_default()
+}
+
 async fn show(
     st: &AppState,
     h: &HeaderMap,
@@ -261,29 +295,8 @@ async fn show(
             .map_or(0, |l| l.len());
         let hint = st.agents.version_hint(a.id).unwrap_or_default();
         let (signed, waiting) = super::approvals::summary(st, a.id).await;
-        let state = if !a.enabled {
-            "disabled"
-        } else if !hint.is_empty() {
-            "version mismatch"
-        } else if a.last_seen_at.is_none() {
-            "never connected"
-        } else if crate::agent::is_online(&a, now) {
-            "online"
-        } else {
-            "offline"
-        };
-        // A refusal from the address this agent last used is most likely about it; the newer one wins.
-        let refused = rejections
-            .iter()
-            .find(|r| {
-                a.last_ip.as_deref() == Some(r.ip.as_str())
-                    && a.last_seen_at.is_none_or(|t| r.at > t)
-            })
-            .map(|r| (r.at, r.what.clone()));
-        let problem = match (st.agents.last_problem(a.id), refused) {
-            (Some(p), Some(r)) => Some(if r.0 > p.0 { r } else { p }),
-            (p, r) => p.or(r),
-        };
+        let state = state(&a, &hint, now);
+        let problem = problem(st, &a);
         rows.push(AgentRow {
             id: a.id,
             name: a.name,
@@ -291,9 +304,7 @@ async fn show(
             enabled: a.enabled,
             state,
             last_seen: a.last_seen_at.map_or_else(|| "never".into(), fmt_ts),
-            problem: problem
-                .map(|(at, what)| format!("{}: {what}", fmt_ts(at)))
-                .unwrap_or_default(),
+            problem,
             ip: a.last_ip.unwrap_or_default(),
             version: a.version.unwrap_or_default(),
             clamd: a.clamd_version.unwrap_or_else(|| "unknown".into()),

@@ -123,6 +123,15 @@ struct RunForm {
     host: String,
     #[serde(default)]
     action: String,
+    #[serde(default)]
+    back: String,
+}
+
+/// The page a check form came from: a host's own page, else Host Checks.
+fn back_to(raw: &str) -> &str {
+    super::menu::local_path(raw)
+        .filter(|p| p.starts_with("/hosts/"))
+        .unwrap_or("/integrity")
 }
 
 async fn run(
@@ -143,7 +152,7 @@ async fn run(
         (_, Err(m)) => Err(m),
         (Some(act), Ok(host)) => dispatch(&st, &me, &info, host, act, false).await,
     };
-    super::ux::back_with(&s, "/integrity", r)
+    super::ux::back_with(&s, back_to(&f.back), r)
 }
 
 #[derive(Deserialize)]
@@ -156,6 +165,8 @@ struct TimerForm {
     tool: String,
     #[serde(default)]
     time: String,
+    #[serde(default)]
+    back: String,
 }
 
 /// Set when a host's daily AIDE or rkhunter timer fires; empty means systemd's random daily time.
@@ -231,37 +242,51 @@ async fn timer(
     if let Err(m) = r {
         nav.error = Some(m);
     }
-    super::ux::back(&s, "/integrity", nav.error, nav.success)
+    super::ux::back(&s, back_to(&f.back), nav.error, nav.success)
 }
 
 pub struct Managed {
-    host: String,
-    value: String,
-    known: bool,
-    read: String,
-    aide: bool,
-    rkhunter: bool,
-    packages: bool,
-    drift: bool,
-    mirror: bool,
-    aide_timer: Option<bool>,
-    rkhunter_timer: Option<bool>,
-    packages_timer: Option<bool>,
-    drift_timer: Option<bool>,
+    pub host: String,
+    /// The host's own page, and whether its name links there.
+    pub href: String,
+    pub linked: bool,
+    /// Where its forms return to.
+    pub back: String,
+    pub value: String,
+    pub known: bool,
+    pub read: String,
+    pub aide: bool,
+    pub rkhunter: bool,
+    pub packages: bool,
+    pub drift: bool,
+    pub mirror: bool,
+    pub aide_timer: Option<bool>,
+    pub rkhunter_timer: Option<bool>,
+    pub packages_timer: Option<bool>,
+    pub drift_timer: Option<bool>,
     /// The daily time, or "" for systemd's randomised daily run.
-    aide_at: String,
-    rkhunter_at: String,
-    error: String,
+    pub aide_at: String,
+    pub rkhunter_at: String,
+    pub error: String,
     /// The baseline hashes this server keeps for the host, as short text.
-    pins: Vec<PinRow>,
+    pub pins: Vec<PinRow>,
+}
+
+impl Managed {
+    /// The same row on the host's own page: its forms come back there.
+    pub(super) fn on_host_page(mut self) -> Self {
+        self.linked = false;
+        self.back = self.href.clone();
+        self
+    }
 }
 
 pub struct PinRow {
-    tool: String,
-    short: String,
-    since: String,
+    pub tool: String,
+    pub short: String,
+    pub since: String,
     /// An accept from Palisade is open: the next new hash becomes the pin.
-    accepting: bool,
+    pub accepting: bool,
 }
 
 fn pin_rows(
@@ -281,7 +306,7 @@ fn pin_rows(
         .collect()
 }
 
-fn managed(
+pub(super) fn managed(
     st: &AppState,
     pins: &[(i64, String, crate::db::integrity::Pin)],
     host: Option<i64>,
@@ -292,6 +317,9 @@ fn managed(
     let (u, at) = got.clone().unwrap_or_default();
     Managed {
         host: name,
+        href: super::hosts::href(host),
+        linked: true,
+        back: "/integrity".into(),
         value: host.map(|h| h.to_string()).unwrap_or_default(),
         known: got.is_some(),
         read: if at > 0 {
@@ -327,6 +355,7 @@ pub struct FalcoRow {
 
 pub struct Run {
     host: String,
+    href: String,
     tool: String,
     ran: String,
     ok: bool,
@@ -366,6 +395,7 @@ async fn show(st: &AppState, nav: Nav) -> Response {
         .unwrap_or_default()
         .into_iter()
         .map(|r| Run {
+            href: super::hosts::href(r.agent_id),
             host: r.agent_id.map_or_else(
                 || server.clone(),
                 |id| {

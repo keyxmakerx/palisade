@@ -93,7 +93,7 @@ Threat: whoever controls the Palisade server or its database can queue any job f
 - **Passkey approvals** stop a stolen or edited database, a stolen admin session or API token, and server bugs: none of them can produce a signature. They do not stop an attacker who runs code on the server while an admin uses a passkey there, since a passkey cannot show what it signs and any sign-in challenge could hide a job. **When the server itself is the threat, trust only offline keys on that host.**
 - **Offline keys** sign on the approver's own machine, after `palisade sign-job` shows the jobs and the agent binding. Compare that binding with the host's `agent.signing binding=` log line, so a payload made for another agent is not signed by mistake. A compromised server can then only ask; it cannot approve. Keep the private key off the server.
 - Approver keys show public keys only. Approving needs an admin session and the form token, is audited (`JOB_APPROVE`) and logged by the agent (`agent.approval_accepted`, `agent.approval_refused`). Each approval is checked here the way the agent will check it, but the agent decides.
-- Not covered: plain scans (unless `scan` is added), canary specs, which only touch `CANARY_DIRS`, and jobs the server runs on itself.
+- Not covered: automatic blocks on a host that sets `AUTOBLOCK` (nobody is there to sign them; a compromised server could then block up to 200 public addresses for at most 7 days there, never the ones that host protects), plain scans (unless `scan` is added), canary specs, which only touch `CANARY_DIRS`, and jobs the server runs on itself.
 
 ## Relay mode
 
@@ -154,7 +154,7 @@ Extra signature sets change what clamd reports, so ([how it works](SIGNATURES.md
 - The check is read-only. It runs the host's package manager from a fixed path with fixed arguments, no shell, a cleared environment (`LANG=C`), a 2-minute timeout and an 8 MiB output cap. It never refreshes the index or changes a package.
 - Running as root it starts no package manager; it reads the apt files itself or reports nothing.
 - On Linux the package manager gets none of the agent's ambient capabilities (a relay unit's `CAP_DAC_READ_SEARCH`), runs from `/` in its own process group, and is the first process killed when memory runs short; its whole group is killed on a timeout. The agent unit has `OOMPolicy=continue`, so that kill never stops the agent.
-- The package list (names and versions) shows on Coverage to operators and admins; viewers see the counts only.
+- The package list (names and versions) shows on Coverage to operators and admins; viewers see the counts only. The same holds on a host's own page, where viewers get only what Coverage shows, operators add check runs and events, and admins add canaries, ports and the agent's details.
 - An agent sends the result only to a server that asks for it. The server clips every field and drops a result it cannot read without failing the heartbeat.
 - `agent install --refresh-updates` is off by default. It adds a daily root job that runs one fixed index-refresh command and installs nothing.
 
@@ -211,4 +211,4 @@ After a reported break, keep the output and compare the rows with a forwarded co
 ### Lost secret key
 
 1. Restore `secret.key` from the backup of `DATA_DIR` (or point `SECRET_KEY_FILE` at it) and start again. Nothing is lost. `palisade restore` checks that a backup's key opens its database before it changes anything ([backup and restore](CONFIGURATION.md#backup-and-restore)).
-2. Only if the key is gone for good: move any wrong key file away, start once with `SEALED_KEY_RESET=1`, then remove the variable. Palisade makes a new key and deletes every sealed value: users with an authenticator app lose it (passkeys stay) and must set it up again, and alert destinations added in the UI must be added again. Each affected user and the reset are logged and audited. The variable does nothing while a key file is present.
+2. Only if the key is gone for good: move any wrong key file away, start once with `SEALED_KEY_RESET=1`, then remove the variable. Palisade makes a new key and deletes every sealed value: users with an authenticator app lose it (passkeys stay) and must set it up again, alert destinations added in the UI must be added again, each decoy gets a new persona, and bait files not yet written to a host stay unwritten (replace that kit). Each affected user and the reset are logged and audited. The variable does nothing while a key file is present.

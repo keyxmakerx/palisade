@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use base64::Engine;
 
-use super::{Live, Settings, Shared, log};
+use super::{Live, Options, Settings, Shared, log};
 use crate::persona::Seed;
 use crate::proto::{self, Batch, Config, Status};
 
@@ -24,6 +24,24 @@ fn digest(b: &[u8]) -> Vec<u8> {
 
 /// Largest preflight file read.
 const MAX_PREFLIGHT: u64 = 64 * 1024;
+
+/// Why no config came back.
+#[derive(Debug, PartialEq, Eq)]
+enum NoConfig {
+    /// Palisade no longer accepts this decoy's token: stop serving.
+    Revoked,
+    /// Anything else may pass: keep the last config.
+    Other(String),
+}
+
+/// What an answer other than 200 to the config call means.
+fn refused(status: reqwest::StatusCode) -> NoConfig {
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        NoConfig::Revoked
+    } else {
+        NoConfig::Other(format!("Palisade answered {status}"))
+    }
+}
 
 pub struct Link {
     http: reqwest::Client,
@@ -56,7 +74,7 @@ impl Link {
         self.base.join(path).map_err(|e| e.to_string())
     }
 
-    async fn config(&self, shared: &Shared) -> Result<Config, String> {
+    async fn config(&self, shared: &Shared) -> Result<Config, NoConfig> {
         let (kernel, runtime) = super::runtime();
         let status = Status {
             version: env!("CARGO_PKG_VERSION").into(),
@@ -71,18 +89,18 @@ impl Link {
         };
         let r = self
             .http
-            .post(self.url(proto::CONFIG_PATH)?)
+            .post(self.url(proto::CONFIG_PATH).map_err(NoConfig::Other)?)
             .bearer_auth(&self.token)
             .json(&status)
             .send()
             .await
-            .map_err(|e| format!("cannot reach Palisade: {}", e.without_url()))?;
+            .map_err(|e| NoConfig::Other(format!("cannot reach Palisade: {}", e.without_url())))?;
         if !r.status().is_success() {
-            return Err(format!("Palisade answered {}", r.status()));
+            return Err(refused(r.status()));
         }
         r.json::<Config>()
             .await
-            .map_err(|e| format!("bad config: {}", e.without_url()))
+            .map_err(|e| NoConfig::Other(format!("bad config: {}", e.without_url())))
     }
 
     async fn post(&self, path: &str, body: &impl serde::Serialize) -> Result<(), String> {
@@ -116,7 +134,7 @@ impl Link {
         let mut sent_preflight: Option<Vec<u8>> = None;
         let mut wait = Duration::from_secs(5);
         let mut last_why = String::new();
-        let mut current: Option<(Vec<u8>, bool)> = None;
+        let mut current: Option<(Vec<u8>, Options)> = None;
         loop {
             if let Some(bytes) = read_preflight(&preflight)
                 && sent_preflight.as_deref() != Some(&digest(&bytes)[..])
@@ -150,7 +168,16 @@ impl Link {
                     wait = Duration::from_secs(c.refresh.clamp(15, 600));
                     apply(&shared, &c, &mut current, &mut last_why);
                 }
-                Err(e) => {
+                Err(NoConfig::Revoked) => {
+                    // Nothing it saw could be reported any more.
+                    let stop = Config {
+                        why: "Palisade no longer accepts this decoy's token".into(),
+                        ..Default::default()
+                    };
+                    apply(&shared, &stop, &mut current, &mut last_why);
+                    wait = (wait * 2).min(Duration::from_secs(120));
+                }
+                Err(NoConfig::Other(e)) => {
                     log(
                         "warn",
                         "decoy.link",
@@ -165,7 +192,11 @@ impl Link {
 
     async fn flush(&self, shared: &Shared) {
         shared.trail.sweep_at(std::time::Instant::now(), false);
-        let mut maze = shared.trail.take(proto::MAX_BURNS);
+        shared
+            .panel_trail
+            .sweep_at(std::time::Instant::now(), false);
+        let mut maze = shared.trail.take(proto::MAX_BURNS / 2);
+        maze.extend(shared.panel_trail.take(proto::MAX_BURNS / 2));
         loop {
             let (events, dropped) = shared.spool.peek(proto::MAX_BATCH);
             if events.is_empty() && dropped == 0 && maze.is_empty() {
@@ -203,26 +234,33 @@ fn read_preflight(p: &std::path::Path) -> Option<Vec<u8>> {
 fn apply(
     shared: &Shared,
     c: &Config,
-    current: &mut Option<(Vec<u8>, bool)>,
+    current: &mut Option<(Vec<u8>, Options)>,
     last_why: &mut String,
 ) {
     let seed = base64::engine::general_purpose::STANDARD
         .decode(c.seed.trim())
         .ok()
         .and_then(|b| Seed::from_slice(&b));
-    let internet = c.exposure == "internet";
+    let options = Options {
+        internet: c.exposure == "internet",
+        puzzle: c.puzzle,
+        bomb: crate::content::clean_bomb(&c.bomb),
+    };
     match (c.run, seed) {
         (true, Some(seed)) => {
-            let key = (seed.as_bytes().to_vec(), internet);
+            let internet = options.internet;
+            let key = (seed.as_bytes().to_vec(), options.clone());
             if current.as_ref() != Some(&key) {
-                let live = Live::new(seed, internet);
+                let live = Live::new(seed, options);
                 shared.check_gateway(internet);
                 log(
                     "info",
                     "decoy.serving",
                     &format!(
-                        "serving the persona; exposure {}",
-                        if internet { "internet" } else { "LAN only" }
+                        "serving the persona; exposure {}, puzzle {}, context bomb {}",
+                        if internet { "internet" } else { "LAN only" },
+                        if key.1.puzzle { "on" } else { "off" },
+                        if key.1.bomb.is_empty() { "off" } else { "on" },
                     ),
                 );
                 *shared.live.write().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(live));
@@ -396,6 +434,18 @@ mod tests {
         assert!(shared.check_gateway(false) && !shared.check_gateway(true));
         apply(&shared, &c, &mut cur, &mut why);
         assert!(Arc::ptr_eq(&a, &shared.live().expect("live")));
+        assert!(
+            a.panel.is_none() && a.bomb.is_empty(),
+            "both off unless sent"
+        );
+        let more = Config {
+            puzzle: true,
+            bomb: "stop\u{1b}".into(),
+            ..c.clone()
+        };
+        apply(&shared, &more, &mut cur, &mut why);
+        let b = shared.live().expect("live");
+        assert!(b.panel.is_some() && b.bomb == "stop");
         apply(
             &shared,
             &Config {
@@ -407,5 +457,14 @@ mod tests {
             &mut why,
         );
         assert!(shared.live().is_none());
+    }
+
+    #[test]
+    fn only_a_refused_token_stops_the_decoy() {
+        use reqwest::StatusCode as S;
+        assert_eq!(refused(S::UNAUTHORIZED), NoConfig::Revoked);
+        for s in [S::SERVICE_UNAVAILABLE, S::BAD_GATEWAY, S::FORBIDDEN] {
+            assert!(matches!(refused(s), NoConfig::Other(_)), "{s}");
+        }
     }
 }

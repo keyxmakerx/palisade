@@ -70,6 +70,8 @@ struct Agent {
     pins: Option<Arc<super::pins::Pins>>,
     /// The server moved to another key: the next poll ends its connection, so a new one uses it.
     reconnect: std::sync::atomic::AtomicBool,
+    /// AUTOBLOCK: the response engine's blocks on this host.
+    blocks: Arc<super::autoblock::Keeper>,
 }
 
 /// Check the agent settings and build the HTTP client, without connecting.
@@ -218,6 +220,10 @@ fn build(cfg: Config) -> anyhow::Result<Agent> {
         None => None,
     };
     Ok(Agent {
+        blocks: Arc::new(super::autoblock::Keeper::new(
+            cfg.autoblock,
+            cfg.autoblock_protect.clone(),
+        )),
         sigs,
         server_takes_signatures: std::sync::atomic::AtomicBool::new(false),
         http,
@@ -279,6 +285,13 @@ pub async fn run(mut cfg: Config) -> anyhow::Result<()> {
         tokio::spawn(s.run());
     }
     spawn_firewall(a.clone());
+    let server = a.base.host_str().map(|h| {
+        (
+            h.trim_matches(['[', ']']).to_owned(),
+            a.base.port_or_known_default().unwrap_or(443),
+        )
+    });
+    tokio::spawn(a.blocks.clone().run(server));
     spawn_sender(a.clone());
     tokio::select! {
         () = poll_loop(a) => {}
@@ -353,6 +366,7 @@ async fn poll_loop(a: Arc<Agent>) {
                 .filter(|_| a.server_takes_signatures.load(Ordering::Relaxed))
                 .map(|s| s.report()),
             next_pin: a.pins.as_ref().and_then(|p| p.kept_next()),
+            autoblock: a.blocks.report(),
         };
         let (mut req, sending) = (req, updates_to_send(&a));
         req.updates = sending.as_ref().map(|(_, s)| s.clone());
@@ -391,6 +405,7 @@ async fn poll_loop(a: Arc<Agent>) {
                         "the server is too old to hold jobs for approvals: jobs that need one are refused here; update the server"
                     );
                 }
+                a.blocks.take(resp.blocks);
                 for id in &resp.cancel {
                     stop_job(&a, id);
                 }
@@ -681,6 +696,7 @@ pub async fn check(cfg: Config) -> Result<(), String> {
         signing: signing_info(&a),
         signatures: None,
         next_pin: a.pins.as_ref().and_then(|p| p.kept_next()),
+        autoblock: a.blocks.report(),
     };
     match poll_once(&a, &req).await {
         Ok(_) => Ok(()),
