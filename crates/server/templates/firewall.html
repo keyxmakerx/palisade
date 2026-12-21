@@ -8,6 +8,7 @@
 {% if chips.len() > 1 %}<nav class="filter-chips host-chips mb-3" aria-label="{{ nav.t("Host") }}">{% for c in chips %}<a class="chip{% if c.active %} active{% endif %}" href="/admin/firewall{% if !c.value.is_empty() %}?host={{ c.value }}{% endif %}"{% if c.active %} aria-current="page"{% endif %}>{{ c.label }}</a>{% endfor %}</nav>{% endif %}
 <div id="passkey-error" class="alert alert-danger d-none" role="alert"></div>
 <div id="stepup-ok" class="alert alert-success d-none" role="status"></div>
+{% if old_units %}<div class="callout callout-warn mb-3" role="status"><i class="fas fa-exclamation-triangle callout-icon" aria-hidden="true"></i><div class="callout-body">{{ nav.t("This host's firewall units are from an older release: bans and undos can fail when many come at once. Run host-setup on it again.") }}</div></div>{% endif %}
 <div id="r-fw" data-refresh-region{% if pending %} data-refresh="5" data-refresh-hidden{% endif %}>
 {% if confirmed %}<div class="callout callout-ok mb-3" role="status"><i class="fas fa-check-circle callout-icon" aria-hidden="true"></i><div class="callout-body">{{ nav.t("Plan confirmed: you can still reach this server.") }}</div></div>{% endif %}
 {% if pending %}<div class="callout callout-warn mb-3" role="status"><i class="fas fa-hourglass-half callout-icon" aria-hidden="true"></i><div class="callout-body">{{ nav.t("Waiting for this server to load the plan; this part of the page updates every 5 s to confirm you still reach it.") }}</div></div>{% endif %}

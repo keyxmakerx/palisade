@@ -8,6 +8,7 @@ Type=oneshot
 ExecStart=/usr/local/libexec/palisade/firewall-remove
 ProtectSystem=strict
 RuntimeDirectory=palisade-firewall
+RuntimeDirectoryPreserve=yes
 RuntimeDirectoryMode=0700
 StateDirectory=palisade-firewall
 StateDirectoryMode=0700

@@ -233,7 +233,7 @@ pub async fn resolve_client(
 }
 
 /// With PUBLIC_URL set, refuse requests for any other host name, which shuts
-/// out DNS rebinding (sa4). Health, metrics and agent routes are exempt, as are
+/// out DNS rebinding (sa4). Health, metrics, agent and decoy service routes are exempt, as are
 /// loopback names and ALLOWED_HOSTS.
 pub async fn check_host(
     axum::extract::State(st): axum::extract::State<Arc<AppState>>,
@@ -248,6 +248,7 @@ pub async fn check_host(
         path,
         "/healthz" | "/readyz" | "/metrics" | "/actuator/prometheus"
     ) || path.starts_with("/agent/")
+        || path.starts_with("/decoy/v1/")
         || path.starts_with("/install/")
     {
         return next.run(req).await;

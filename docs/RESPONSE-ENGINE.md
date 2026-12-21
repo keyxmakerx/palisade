@@ -31,7 +31,11 @@ One address at a time, never a range. 4 hours, then 24 hours, then 7 days for an
 - **Live**: needs 14 days of simulate (once) and a passkey. The policy can't be changed while live; switch to simulate first.
 - **Off**: records nothing. The Decoys page Ban button still works.
 
-Turning the engine down, undoing one block and **Undo the last hour** need only a normal admin sign-in, because lifting a block is the safe direction. Undo lifts a local block within a minute; CrowdSec decisions that Palisade added for that address are deleted.
+Turning the engine down, undoing one block and **Undo the last hour** need only a normal admin sign-in, because lifting a block is the safe direction. Undo lifts a local block within a minute; CrowdSec decisions that Palisade added for that address are deleted. A block counts as undone only when every place it blocks was lifted; until then it stays listed as in force and undo can be tried again.
+
+If anything the guards need can't be read (the policy, protected list, agents, decoys, admins' addresses, breaker or earlier blocks), nothing is blocked: the decision says what was missing and offers the Ban button.
+
+Hosts set up before this release have a ban unit that systemd limits to 5 starts in 10 seconds, so undoing many blocks is slow there. Run `host-setup` again; the page says when it is needed.
 
 ## Fleet-wide
 
