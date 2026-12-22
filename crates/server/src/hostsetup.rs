@@ -15,6 +15,9 @@ const SYSUSERS: &str = "etc/sysusers.d/palisade.conf";
 const FIREWALL_DIR: &str = "var/lib/palisade/firewall";
 const TIMER_DIR: &str = "var/lib/palisade/timers";
 const REPORT_DIR: &str = "var/log/palisade";
+/// The shared folders belong to palisade, group root. The units run as root without
+/// CAP_DAC_OVERRIDE, so root can answer there only through the group's write bit.
+pub const SHARED_DIR_MODE: u32 = 0o770;
 
 macro_rules! ex {
     ($name:literal) => {
@@ -192,8 +195,8 @@ pub async fn run(h: &HostSetup) -> anyhow::Result<()> {
         let p = h.root.join(d);
         std::fs::create_dir_all(&p)?;
         std::os::unix::fs::chown(&p, Some(h.uid), Some(0))?;
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o750))?;
-        println!("  /{d} (owned by palisade, 0750)");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(SHARED_DIR_MODE))?;
+        println!("  /{d} (owned by palisade, {SHARED_DIR_MODE:04o})");
     }
     for t in ["aide", "rkhunter"] {
         std::fs::create_dir_all(
@@ -853,6 +856,23 @@ mod tests {
             f.iter()
                 .any(|(p, b, _)| p.ends_with("palisade.conf") && b.contains("u palisade 10001 "))
         );
+    }
+
+    #[test]
+    fn root_can_answer_in_the_shared_folders_without_dac_override() {
+        for (name, unit) in UNIT_FILES {
+            let shared = [FIREWALL_DIR, TIMER_DIR]
+                .iter()
+                .any(|d| unit.contains(&format!("ReadWritePaths=/{d}")));
+            if shared && !unit.contains("CAP_DAC_OVERRIDE") {
+                assert_eq!(SHARED_DIR_MODE & 0o070, 0o070, "{name} could not write");
+            }
+        }
+        assert_eq!(SHARED_DIR_MODE & 0o007, 0, "nobody else may look in");
+        let script = include_str!("../../../examples/host-checks/install.sh");
+        assert!(script.contains(&format!(
+            "install -d -m {SHARED_DIR_MODE:04o} -o palisade -g root /{FIREWALL_DIR} /{TIMER_DIR}\n"
+        )));
     }
 
     #[test]

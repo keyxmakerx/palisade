@@ -301,6 +301,13 @@ fn ban_unit_old(burst: Option<u32>, preserve: Option<&str>) -> bool {
     burst.is_some_and(|b| b < BAN_BURST) || preserve.is_some_and(|p| p != "yes")
 }
 
+/// Whether the shared folder is still closed to the host's root units, as host-setup made it
+/// before beta 1: they run without CAP_DAC_OVERRIDE, so none of them could answer.
+fn folder_closed(dir: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(dir).is_ok_and(|m| m.permissions().mode() & 0o020 == 0)
+}
+
 impl UnitStates {
     pub fn installed(&self) -> bool {
         self.aide || self.rkhunter || self.packages || self.drift
@@ -444,7 +451,7 @@ mod imp {
         )
         .await
         .and_then(|v| String::try_from(v).ok());
-        super::ban_unit_old(burst, keep.as_deref())
+        super::ban_unit_old(burst, keep.as_deref()) || super::folder_closed(crate::firewall::dir())
     }
 
     pub async fn probe() -> UnitStates {
@@ -591,6 +598,21 @@ mod tests {
         assert!(ban_unit_old(Some(5), Some("no")));
         assert!(ban_unit_old(Some(BAN_BURST), Some("no")));
         assert!(!ban_unit_old(None, None), "unreadable is not old");
+    }
+
+    #[test]
+    fn a_folder_the_units_cannot_write_is_recognised() {
+        use std::os::unix::fs::PermissionsExt;
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
+        let d = std::env::temp_dir().join(format!("palisade-shared-{}", crate::db::new_id()));
+        assert!(!folder_closed(&d), "not mounted is not old");
+        std::fs::create_dir_all(&d).expect("dir");
+        let mode = |m| std::fs::set_permissions(&d, std::fs::Permissions::from_mode(m));
+        mode(0o750).expect("mode");
+        assert!(folder_closed(&d));
+        mode(crate::hostsetup::SHARED_DIR_MODE).expect("mode");
+        assert!(!folder_closed(&d));
+        std::fs::remove_dir_all(&d).expect("clean");
     }
 
     #[test]

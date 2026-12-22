@@ -1,0 +1,903 @@
+//! Palisade against a real host: systemd, polkit, nftables, Docker, gVisor and CrowdSec.
+//!
+//! These change the machine they run on, so they are ignored by default and run only on the
+//! throwaway VM of .github/workflows/host-checks.yml, as the `palisade` user, one at a time.
+//! That workflow runs host-setup, adds the `visitor` network namespace, lets `palisade` use
+//! sudo and builds the two images named below. Every credential is made here and never printed.
+#![cfg(target_os = "linux")]
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use clap::Parser;
+use palisade::app::AppState;
+use palisade::banset::{self, Change, HostSets, Listing, Net};
+use palisade::config::Cli;
+use palisade::db::Db;
+use palisade::db::honeytokens::NewHoneytoken;
+use palisade::firewall::{self, Proto, Rule};
+use palisade::response::{self as engine, Act, Mode, Source, Trip};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// This host as the visitor reaches it, over a veth pair.
+const HOST4: &str = "10.99.0.1";
+const HOST6: &str = "[fd00:99::1]";
+/// The visitor's address on that link, a private one.
+const LAN: &str = "10.99.0.2";
+const V4: &str = "203.0.113.9";
+const V4_OTHER: &str = "203.0.113.10";
+const V6: &str = "2001:db8:7:8::9";
+const V6_SAME_64: &str = "2001:db8:7:8::a";
+const V6_OTHER_64: &str = "2001:db8:7:9::9";
+const V6_NET: &str = "2001:db8:7:8::/64";
+
+/// Answered by this process (input hook) and by a container's published port (forward hook).
+const HOST_PORT: u16 = 18480;
+const DOCKER_PORT: u16 = 18481;
+const SERVER_PORT: u16 = 18443;
+const DECOY_PORT: u16 = 8081;
+
+const SERVER_IMAGE: &str = "ghcr.io/keyxmakerx/palisade:latest";
+const DECOY_IMAGE: &str = "ghcr.io/keyxmakerx/palisade-decoy:latest";
+
+// ---- the host ----
+
+fn run(cmd: &str, args: &[&str]) -> (bool, String) {
+    let o = Command::new(cmd).args(args).output().expect(cmd);
+    let mut out = String::from_utf8_lossy(&o.stdout).into_owned();
+    if !o.status.success() {
+        out.push_str(&String::from_utf8_lossy(&o.stderr));
+    }
+    (o.status.success(), out)
+}
+
+fn sudo(args: &[&str]) -> (bool, String) {
+    let mut a = vec!["-n"];
+    a.extend_from_slice(args);
+    run("sudo", &a)
+}
+
+fn must(args: &[&str]) -> String {
+    let (ok, out) = sudo(args);
+    assert!(ok, "{} {}: {out}", args[0], args.get(1).unwrap_or(&""));
+    out
+}
+
+fn table(name: &str) -> bool {
+    sudo(&["nft", "list", "table", "inet", name]).0
+}
+
+/// Whether the visitor gets an HTTP answer from `url` when it comes from `from`.
+fn reaches(from: &str, url: &str) -> bool {
+    let (ok, _) = sudo(&[
+        "ip",
+        "netns",
+        "exec",
+        "visitor",
+        "curl",
+        "-gsk",
+        "-o",
+        "/dev/null",
+        "-m",
+        "3",
+        "--interface",
+        from,
+        url,
+    ]);
+    ok
+}
+
+fn urls(from: &str) -> [String; 2] {
+    let host = if from.contains(':') { HOST6 } else { HOST4 };
+    [HOST_PORT, DOCKER_PORT].map(|p| format!("http://{host}:{p}/"))
+}
+
+/// `from` is let through to, or kept from, both the host's own port and the Docker one.
+#[track_caller]
+fn expect(from: &str, open: bool, why: &str) {
+    for u in urls(from) {
+        assert_eq!(reaches(from, &u), open, "{from} to {u}: {why}");
+    }
+}
+
+async fn until<F: Future<Output = bool>>(what: &str, secs: u64, mut f: impl FnMut() -> F) {
+    let began = Instant::now();
+    while !f().await {
+        assert!(
+            began.elapsed() < Duration::from_secs(secs),
+            "waited {secs} s: {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Something that answers on the host itself, and the same behind a published port.
+async fn listeners() {
+    let l = tokio::net::TcpListener::bind(("::", HOST_PORT))
+        .await
+        .expect("listen");
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut b = [0u8; 1024];
+                let _ = s.read(&mut b).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+    sudo(&["docker", "rm", "-f", "hc-web"]);
+    let publish = format!("{DOCKER_PORT}:80");
+    must(&[
+        "docker",
+        "run",
+        "-d",
+        "--name",
+        "hc-web",
+        "--network",
+        "hostcheck",
+        "-p",
+        &publish,
+        "busybox:latest",
+        "httpd",
+        "-f",
+        "-p",
+        "80",
+    ]);
+    until("the published port answers", 20, || async {
+        urls(V4)
+            .iter()
+            .chain(&urls(V6))
+            .all(|u| reaches(if u.contains('[') { V6 } else { V4 }, u))
+    })
+    .await;
+}
+
+/// No blocks and no plan, whatever an earlier check left.
+fn clean() {
+    for t in ["palisade", "palisade_ban"] {
+        sudo(&["nft", "delete", "table", "inet", t]);
+    }
+    assert_eq!(run("id", &["-un"]).1.trim(), "palisade", "run as palisade");
+}
+
+fn dir() -> &'static Path {
+    firewall::dir()
+}
+
+fn net(s: &str) -> Net {
+    Net::parse(s).expect("net")
+}
+
+async fn change(changes: &[(&str, u32)]) -> Listing {
+    let c: Vec<Change> = changes
+        .iter()
+        .map(|(n, secs)| Change {
+            net: net(n),
+            secs: *secs,
+        })
+        .collect();
+    banset::run(dir(), &c)
+        .await
+        .unwrap_or_else(|e| panic!("the ban unit: {}", e.message()))
+}
+
+// ---- Palisade ----
+
+async fn state(extra: &[&str]) -> Arc<AppState> {
+    let mut args = vec![
+        "palisade",
+        "--clamd-endpoint",
+        "tcp://127.0.0.1:1",
+        "--scan-roots",
+        "/tmp",
+    ];
+    args.extend_from_slice(extra);
+    let cli = Cli::parse_from(args);
+    let db = Db::open("sqlite::memory:", 1).await.expect("db");
+    Arc::new(AppState::new(cli.config, db))
+}
+
+/// What 14 days of simulate and a passkey lead to.
+async fn go_live(st: &AppState, tier1: Act) {
+    let mut cfg = engine::config(st).await;
+    cfg.mode = Mode::Live;
+    cfg.tier1 = tier1;
+    engine::save(st, &cfg, None).await.expect("save");
+}
+
+fn trip(ip: &str) -> Trip {
+    Trip {
+        source: Source::Honeytoken,
+        source_id: palisade::db::new_id(),
+        decoy_id: None,
+        agent_id: None,
+        label: "host check".into(),
+        ip: ip.parse::<IpAddr>().expect("ip"),
+        tier: 1,
+    }
+}
+
+async fn block(st: &Arc<AppState>, ip: &str, via: &str) -> palisade::db::response::Decision {
+    let id = engine::process(st, trip(ip)).await.expect("a decision");
+    let d = st.db.decision(&id).await.expect("q").expect("row");
+    assert_eq!(d.outcome, "applied", "{ip}: {:?}", d.reason);
+    assert_eq!(d.via.as_deref(), Some(via), "{ip}: {:?}", d.reason);
+    d
+}
+
+fn secret_file(path: &Path, body: &str) {
+    use std::io::Write;
+    let _ = std::fs::remove_file(path);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut f| f.write_all(body.as_bytes()))
+        .expect("secret file");
+}
+
+/// A container's log for a failed check, without any line that could hold a secret.
+fn log_of(name: &str) -> String {
+    let (_, out) = sudo(&["sh", "-c", &format!("docker logs --tail 80 {name} 2>&1")]);
+    out.lines()
+        .filter(|l| {
+            let l = l.to_lowercase();
+            !["password", "token", "secret"]
+                .iter()
+                .any(|w| l.contains(w))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The real server image on this host's network, with a database prepared first. It gets no
+/// firewall folder, like a server on another machine.
+struct Server {
+    st: Arc<AppState>,
+    data: PathBuf,
+}
+
+impl Server {
+    async fn prepare(name: &str) -> Self {
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
+        let data = std::env::temp_dir().join(format!("hc-{name}-{}", palisade::db::new_id()));
+        std::fs::create_dir(&data).expect("data");
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).expect("mode");
+        let cli = Cli::parse_from([
+            "palisade",
+            "--clamd-endpoint",
+            "tcp://127.0.0.1:1",
+            "--scan-roots",
+            "/tmp",
+            "--data-dir",
+            data.to_str().expect("path"),
+        ]);
+        let db = Db::open(&cli.config.database_url().expect("url"), 2)
+            .await
+            .expect("db");
+        let st = Arc::new(AppState::new(cli.config, db));
+        st.sealer.prepare(&st.db, &data, false).await.expect("key");
+        Self { st, data }
+    }
+
+    /// Start it and return its certificate's fingerprint.
+    async fn start(&self) -> String {
+        sudo(&["docker", "rm", "-f", "hc-server"]);
+        let mount = format!("{}:/app/data", self.data.display());
+        let listen = format!("LISTEN_ADDR=[::]:{SERVER_PORT}");
+        must(&[
+            "docker",
+            "run",
+            "-d",
+            "--name",
+            "hc-server",
+            "--network",
+            "host",
+            "--read-only",
+            "--tmpfs",
+            "/tmp",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges:true",
+            "-v",
+            &mount,
+            "-e",
+            &listen,
+            "-e",
+            "HEALTH_PORT=18444",
+            "-e",
+            "TLS_SELF_SIGNED=true",
+            "-e",
+            "SCAN_ROOTS=/tmp",
+            "-e",
+            "CLAMD_ENDPOINT=tcp://127.0.0.1:1",
+            "-e",
+            "UPDATE_CHECK=false",
+            SERVER_IMAGE,
+        ]);
+        let url = format!("https://{HOST4}:{SERVER_PORT}/healthz");
+        let began = Instant::now();
+        while !reaches(LAN, &url) {
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "the server did not start:\n{}",
+                log_of("hc-server")
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        palisade::tls::fingerprint(&self.data.join("tls/cert.pem")).expect("fingerprint")
+    }
+}
+
+// ---- the checks ----
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "changes the host; see host-checks.yml"]
+async fn a1_the_ban_unit_blocks_lists_and_lifts() {
+    clean();
+    listeners().await;
+    for a in [V4, V4_OTHER, V6, V6_SAME_64, V6_OTHER_64] {
+        expect(a, true, "before any block");
+    }
+
+    // One IPv4 address, and only that.
+    let l = change(&[(V4, 3600)]).await;
+    assert!(l.holds(net(V4)), "{l:?}");
+    let left = l.held[0].left.expect("a time");
+    assert!((3590..=3600).contains(&left), "{left}");
+    expect(V4, false, "blocked");
+    expect(V4_OTHER, true, "not the blocked address");
+    assert!(change(&[(V4, 0)]).await.held.is_empty());
+    expect(V4, true, "lifted");
+
+    // One IPv6 address, then its whole /64.
+    assert!(change(&[(V6, 3600)]).await.holds(net(V6)));
+    expect(V6, false, "blocked");
+    expect(V6_SAME_64, true, "only one address is blocked");
+    let l = change(&[(V6, 0), (V6_NET, 3600)]).await;
+    assert_eq!(l.held.len(), 1, "{l:?}");
+    assert!(l.holds(net(V6_NET)) && l.rules_ok, "{l:?}");
+    expect(V6, false, "its /64 is blocked");
+    expect(V6_SAME_64, false, "its /64 is blocked");
+    expect(V6_OTHER_64, true, "another /64");
+
+    // A list only reads, and names everything.
+    let l = change(&[(V4, 600)]).await;
+    assert_eq!(change(&[]).await.held.len(), l.held.len());
+    assert!(change(&[(V4, 0), (V6_NET, 0)]).await.held.is_empty());
+    for a in [V4, V6, V6_SAME_64] {
+        expect(a, true, "all lifted");
+    }
+
+    // The kernel lets go by itself.
+    change(&[(V4, 60)]).await;
+    expect(V4, false, "blocked for a minute");
+    tokio::time::sleep(Duration::from_secs(62)).await;
+    expect(V4, true, "the minute is over");
+    assert!(change(&[]).await.held.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "changes the host; see host-checks.yml"]
+async fn a2_many_starts_in_a_row_are_not_held_back() {
+    clean();
+    let began = Instant::now();
+    for i in 0..engine::MAX_ACTIVE {
+        let a = format!("198.51.100.{i}");
+        assert!(change(&[(&a, 3600)]).await.holds(net(&a)), "start {i}");
+    }
+    let took = began.elapsed();
+    println!("{} starts in {took:?}", engine::MAX_ACTIVE);
+    assert_eq!(change(&[]).await.held.len(), engine::MAX_ACTIVE);
+    assert!(
+        took < Duration::from_secs(60),
+        "systemd held the starts back"
+    );
+    clean();
+}
+
+fn fw_status() -> String {
+    std::fs::read_to_string(dir().join("status")).unwrap_or_default()
+}
+
+fn plan(allow: &str) -> Vec<Rule> {
+    [(HOST_PORT, false), (DOCKER_PORT, true)]
+        .map(|(port, docker)| Rule {
+            port,
+            proto: Proto::Tcp,
+            allow: vec![allow.to_owned()],
+            docker,
+        })
+        .to_vec()
+}
+
+async fn load(rules: Vec<Rule>) -> String {
+    let hash = firewall::apply(dir(), rules)
+        .await
+        .unwrap_or_else(|e| panic!("apply: {}", e.message));
+    let h = &hash;
+    until("the plan is loaded", 20, || async move {
+        firewall::waiting(dir(), h)
+    })
+    .await;
+    hash
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "changes the host; see host-checks.yml"]
+async fn a3_a_plan_applies_and_rolls_back_unconfirmed() {
+    clean();
+    listeners().await;
+    let raw = firewall::snapshot(dir())
+        .await
+        .unwrap_or_else(|e| panic!("snapshot: {}", e.message));
+    let s = firewall::parse(&raw);
+    assert_eq!(s.backend(), "nftables", "{:?}", s.backend());
+    assert!(s.listening.iter().any(|l| l.port == HOST_PORT));
+    assert!(
+        s.listening
+            .iter()
+            .any(|l| l.port == DOCKER_PORT && firewall::is_docker(l))
+    );
+
+    // Not confirmed: in force while it waits, then gone.
+    load(plan(V4_OTHER)).await;
+    expect(V4, false, "not in the plan's list");
+    expect(V6, false, "not in the plan's list");
+    expect(V4_OTHER, true, "in the plan's list");
+    until("the plan is rolled back", 120, || async {
+        fw_status().starts_with("rolled_back ")
+    })
+    .await;
+    assert!(!table("palisade"), "nothing was there before the plan");
+    expect(V4, true, "rolled back");
+
+    // Confirmed: it stays.
+    let hash = load(plan(V4_OTHER)).await;
+    firewall::confirm(dir(), &hash);
+    until("the plan is confirmed", 20, || async {
+        fw_status().starts_with("applied ")
+    })
+    .await;
+    expect(V4, false, "confirmed plan");
+
+    // The next one is not, so the confirmed one comes back.
+    load(plan(V4)).await;
+    expect(V4, true, "the second plan lets it in");
+    until("the second plan is rolled back", 120, || async {
+        fw_status().starts_with("rolled_back ")
+    })
+    .await;
+    expect(V4, false, "back to the confirmed plan");
+    expect(V4_OTHER, true, "back to the confirmed plan");
+
+    firewall::remove()
+        .await
+        .unwrap_or_else(|e| panic!("remove: {}", e.message));
+    until("the plan is removed", 20, || async { !table("palisade") }).await;
+    expect(V4, true, "removed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "changes the host; see host-checks.yml"]
+async fn a4_the_drift_check_puts_a_removed_block_back() {
+    clean();
+    listeners().await;
+    let st = state(&[]).await;
+    go_live(&st, Act::Local).await;
+    let d4 = block(&st, V4, "nft").await;
+    let d6 = block(&st, V6, "nft").await;
+    assert_eq!(d6.scope.as_deref(), Some(V6_NET));
+    expect(V4, false, "blocked by the engine");
+    expect(V6_SAME_64, false, "its /64 is blocked by the engine");
+    let sets = HostSets(dir().to_path_buf());
+    let none = engine::check_here(&st, &sets).await.expect("check");
+    assert!(none.is_empty(), "{}", none.summary());
+
+    // Someone removes one block, then the rules, then the whole table (as a reboot does).
+    must(&[
+        "nft",
+        "delete",
+        "element",
+        "inet",
+        "palisade_ban",
+        "v4",
+        "{",
+        V4,
+        "}",
+    ]);
+    expect(V4, true, "removed by hand");
+    let d = engine::check_here(&st, &sets).await.expect("check");
+    assert_eq!(d.missing, vec![net(V4)]);
+    expect(V4, false, "put back");
+
+    must(&["nft", "flush", "chain", "inet", "palisade_ban", "input"]);
+    must(&["nft", "flush", "chain", "inet", "palisade_ban", "forward"]);
+    expect(V4, true, "the rules are gone");
+    assert!(engine::check_here(&st, &sets).await.expect("check").rules);
+    expect(V4, false, "the rules are back");
+
+    must(&["nft", "delete", "table", "inet", "palisade_ban"]);
+    expect(V6, true, "the table is gone");
+    let d = engine::check_here(&st, &sets).await.expect("check");
+    assert_eq!(d.missing.len(), 2, "{}", d.summary());
+    expect(V4, false, "the table is back");
+    expect(V6, false, "the table is back");
+
+    // An entry nobody decided goes, and undo lifts for good.
+    change(&[(V4_OTHER, 3600)]).await;
+    let d = engine::check_here(&st, &sets).await.expect("check");
+    assert_eq!(d.extra, vec![net(V4_OTHER)]);
+    for d in [&d4, &d6] {
+        engine::undo(&st, d, "admin").await.expect("undo");
+    }
+    let d = engine::check_here(&st, &sets).await.expect("check");
+    assert!(d.is_empty(), "{}", d.summary());
+    for a in [V4, V4_OTHER, V6] {
+        expect(a, true, "undone");
+    }
+    clean();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "changes the host; see host-checks.yml"]
+async fn a5_the_decoy_runs_under_gvisor() {
+    clean();
+    let srv = Server::prepare("decoy").await;
+    let id = palisade::db::new_id();
+    let sealed = palisade::decoyd::seal_seed(&srv.st, &id, &palisade::decoyd::new_seed());
+    let token = srv
+        .st
+        .db
+        .create_decoy_service(&id, "host-check", None, &sealed.expect("seal"), "admin")
+        .await
+        .expect("decoy");
+    srv.st.db.set_decoy_enabled(&id, true).await.expect("on");
+    let fp = srv.start().await;
+
+    // As docs/DECOY-SERVICE.md says, with the compose file it gives.
+    let w = srv.data.join("compose");
+    std::fs::create_dir(&w).expect("dir");
+    let script = must(&["docker", "run", "--rm", DECOY_IMAGE, "preflight-script"]);
+    std::fs::write(w.join("decoy-preflight.sh"), script).expect("script");
+    let path = w.join("decoy-preflight.sh");
+    let facts = must(&["sh", path.to_str().expect("path")]);
+    println!("preflight: {facts}");
+    let v: serde_json::Value = serde_json::from_str(&facts).expect("preflight is JSON");
+    assert_eq!(v["facts"]["runsc_runtime"], true);
+    assert_eq!(v["facts"]["directfs_off"], true);
+    assert_eq!(v["facts"]["sandbox_ok"], true, "the probes did not run");
+    for k in ["idle_pct", "req_ms", "file_us"] {
+        assert!(v["facts"][k].is_number(), "{k} was not measured");
+    }
+    std::fs::write(w.join("preflight.json"), &facts).expect("facts");
+    secret_file(&w.join("decoy_token"), &token);
+    let compose = include_str!("../../../docker-compose.decoy.yml")
+        .replace(
+            "https://100.82.0.5:8080",
+            &format!("https://{HOST4}:{SERVER_PORT}"),
+        )
+        .replace("AB:CD:EF:...", &fp);
+    assert!(compose.contains(&fp) && compose.contains("runtime: runsc"));
+    let file = w.join("docker-compose.decoy.yml");
+    std::fs::write(&file, compose).expect("compose");
+    let file = file.to_str().expect("path");
+    must(&["docker", "compose", "-f", file, "up", "-d"]);
+
+    // What gVisor shows of the routes: decoyd reads its gateway there.
+    for net in ["bridge", "hostcheck"] {
+        let route = must(&[
+            "docker",
+            "run",
+            "--rm",
+            "--runtime",
+            "runsc",
+            "--network",
+            net,
+            "busybox:latest",
+            "sh",
+            "-c",
+            "for f in route ipv6_route; do echo \"/proc/net/$f:\"; cat /proc/net/$f 2>&1; done; echo 'ip route:'; ip route 2>&1; true",
+        ]);
+        println!("under runsc, network {net}:\n{route}");
+    }
+
+    let url = format!("http://{HOST4}:{DECOY_PORT}/");
+    let began = Instant::now();
+    while !reaches(LAN, &url) {
+        assert!(
+            began.elapsed() < Duration::from_secs(120),
+            "the decoy does not answer:\n{}",
+            log_of("palisade-decoy")
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(!reaches(V4, &url), "LAN only");
+    must(&[
+        "docker",
+        "exec",
+        "palisade-decoy",
+        "/app/decoyd",
+        "healthcheck",
+    ]);
+    let (st, url) = (&srv.st, format!("{url}.env"));
+    assert!(reaches(LAN, &url), "bait");
+    until("Palisade hears who took the bait", 60, || async {
+        let ev = st.db.recent_decoy_events(50).await.expect("events");
+        ev.iter()
+            .any(|e| e.ip == LAN && e.path.as_deref() == Some("/.env"))
+    })
+    .await;
+    let svc = st.db.decoy_service(&id).await.expect("q").expect("svc");
+    println!(
+        "verdict {:?}, runtime {:?}, kernel {:?}, no_gateway {}, hidden {}",
+        svc.verdict, svc.runtime, svc.kernel, svc.no_gateway, svc.hidden
+    );
+    println!("decoyd's log:\n{}", log_of("palisade-decoy"));
+    assert_eq!(svc.runtime.as_deref(), Some("gvisor"));
+    must(&["docker", "compose", "-f", file, "down"]);
+    must(&["docker", "rm", "-f", "hc-server"]);
+}
+
+/// Values with an active decision, as CrowdSec's own tool lists them.
+fn cscli() -> Vec<String> {
+    let raw = must(&[
+        "docker",
+        "exec",
+        "hc-crowdsec",
+        "cscli",
+        "decisions",
+        "list",
+        "-o",
+        "json",
+    ]);
+    let v: serde_json::Value = serde_json::from_str(&raw).expect("cscli prints JSON");
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|a| a["decisions"].as_array().into_iter().flatten())
+        .filter_map(|d| d["value"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "changes the host; see host-checks.yml"]
+async fn a6_crowdsec_takes_and_drops_bans() {
+    clean();
+    // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
+    let w = std::env::temp_dir().join(format!("hc-crowdsec-{}", palisade::db::new_id()));
+    std::fs::create_dir(&w).expect("dir");
+    let pass: String = palisade::decoyd::new_seed()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let (env, file) = (w.join("env"), w.join("password"));
+    secret_file(
+        &env,
+        &format!("AGENT_USERNAME=palisade\nAGENT_PASSWORD={pass}\n"),
+    );
+    secret_file(&file, &pass);
+    sudo(&["docker", "rm", "-f", "hc-crowdsec"]);
+    must(&[
+        "docker",
+        "run",
+        "-d",
+        "--name",
+        "hc-crowdsec",
+        "-p",
+        "127.0.0.1:18482:8080",
+        "-e",
+        "DISABLE_ONLINE_API=true",
+        "--env-file",
+        env.to_str().expect("path"),
+        "crowdsecurity/crowdsec:latest",
+    ]);
+    let st = state(&[
+        "--crowdsec-lapi-url",
+        "http://127.0.0.1:18482",
+        "--crowdsec-password-file",
+        file.to_str().expect("path"),
+        "--crowdsec-read-only",
+        "false",
+        "--advanced-features",
+    ])
+    .await;
+    until("CrowdSec lets Palisade in", 180, || async {
+        st.crowdsec.refresh(true).await;
+        st.crowdsec.status().up
+    })
+    .await;
+
+    // By hand, as the CrowdSec page does.
+    for v in ["198.51.100.7", "2001:db8:5:6::/64"] {
+        let b = palisade::crowdsec::check_ban(v, "ban", "4h", "host check", None).expect("ban");
+        st.crowdsec.ban(&b, "admin").await.expect("ban");
+        assert_eq!(cscli(), [v]);
+        st.crowdsec.refresh(false).await;
+        assert!(st.crowdsec.active().iter().any(|d| d.value == v), "{v}");
+        assert_eq!(st.crowdsec.unban_value(v).await.expect("unban"), 1, "{v}");
+        assert!(cscli().is_empty(), "{v}");
+    }
+
+    // By the engine, fleet-wide, and undone.
+    go_live(&st, Act::Fleet).await;
+    let mut made = Vec::new();
+    for a in [V4, V6] {
+        made.push(block(&st, a, "nft+crowdsec").await);
+    }
+    let mut have = cscli();
+    have.sort();
+    assert_eq!(have, [V6_NET, V4]);
+    for d in &made {
+        engine::undo(&st, d, "admin").await.expect("undo");
+    }
+    assert!(cscli().is_empty());
+    assert!(change(&[]).await.held.is_empty());
+    must(&["docker", "rm", "-f", "hc-crowdsec"]);
+    clean();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "changes the host; see host-checks.yml"]
+async fn a7_an_agent_blocks_end_to_end() {
+    clean();
+    listeners().await;
+    let srv = Server::prepare("agent").await;
+    let db = &srv.st.db;
+    let (agent, token) = db.create_agent("host-check", "admin").await.expect("agent");
+    go_live(&srv.st, Act::Fleet).await;
+    // The credential a thief finds.
+    let bait = palisade::web::decoys::mint(palisade::web::decoys::AGENT_TOKEN, "").expect("bait");
+    db.add_honeytoken(NewHoneytoken {
+        agent_id: None,
+        kind: bait.kind,
+        label: "host check",
+        lookup: bait.lookup(),
+        hint: "",
+        by: "admin",
+        kit_id: None,
+    })
+    .await
+    .expect("honeytoken");
+    let fp = srv.start().await;
+
+    let token_file = srv.data.join("agent_token");
+    secret_file(&token_file, &token);
+    let start_agent = |mode: &str| {
+        sudo(&["docker", "rm", "-f", "hc-agent"]);
+        let env = [
+            format!("AGENT_SERVER_URL=https://{HOST4}:{SERVER_PORT}"),
+            format!("AGENT_SERVER_FINGERPRINT={fp}"),
+            "AGENT_TOKEN_FILE=/run/secrets/agent_token".to_owned(),
+            "CLAMD_ENDPOINT=tcp://127.0.0.1:1".to_owned(),
+            "SCAN_ROOTS=/tmp".to_owned(),
+            format!("AUTOBLOCK={mode}"),
+            format!("AUTOBLOCK_PROTECT={V4_OTHER}"),
+        ];
+        let mounts = [
+            format!("{}:/run/secrets/agent_token:ro", token_file.display()),
+            "/run/dbus/system_bus_socket:/run/dbus/system_bus_socket:ro".to_owned(),
+            format!("{0}:{0}", dir().display()),
+        ];
+        // As docker-compose.agent.yml runs it, on the host's network.
+        let mut args = vec![
+            "docker",
+            "run",
+            "-d",
+            "--name",
+            "hc-agent",
+            "--network",
+            "host",
+            "--read-only",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges:true",
+        ];
+        env.iter().for_each(|e| args.extend(["-e", e]));
+        mounts.iter().for_each(|m| args.extend(["-v", m]));
+        args.extend([SERVER_IMAGE, "agent"]);
+        must(&args);
+    };
+    start_agent("fleet");
+    until("the agent says it takes fleet blocks", 60, || async {
+        let a = db.agent(agent.id).await.expect("q").expect("agent");
+        a.autoblock == palisade::agent::autoblock::Autoblock::Fleet
+    })
+    .await;
+
+    // The header comes from a file, so the credential is in no command line.
+    let header = srv.data.join("header");
+    secret_file(&header, &format!("Authorization: Bearer {}", bait.secret));
+    let steal = |from: &str| {
+        let host = if from.contains(':') { HOST6 } else { HOST4 };
+        let h = format!("@{}", header.display());
+        let url = format!("https://{host}:{SERVER_PORT}/agent/v1/poll");
+        let out = must(&[
+            "ip",
+            "netns",
+            "exec",
+            "visitor",
+            "curl",
+            "-gsk",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "-m",
+            "10",
+            "--interface",
+            from,
+            "-H",
+            &h,
+            "-X",
+            "POST",
+            &url,
+        ]);
+        assert_eq!(out, "401", "{from}");
+    };
+    let gone = |a: &'static str, blocked: bool| async move {
+        urls(a).iter().all(|u| reaches(a, u) != blocked)
+    };
+    let mut took = HashMap::new();
+    for a in [V4, V6] {
+        steal(a);
+        let began = Instant::now();
+        while !gone(a, true).await {
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "{a} still gets in.\nagent:\n{}\nserver:\n{}",
+                log_of("hc-agent"),
+                log_of("hc-server")
+            );
+        }
+        took.insert(a, began.elapsed());
+    }
+    println!("from the stolen credential to the block: {took:?}");
+    expect(V6_SAME_64, false, "the /64 is blocked");
+    let active = db
+        .active_decisions(palisade::db::now_ms())
+        .await
+        .expect("q");
+    assert_eq!(active.len(), 2, "{active:?}");
+
+    // What the host protects is never blocked, whatever the server says.
+    steal(V4_OTHER);
+    until(
+        "the server decides on the protected address",
+        30,
+        || async {
+            let all = db
+                .active_decisions(palisade::db::now_ms())
+                .await
+                .expect("q");
+            all.iter().any(|d| d.ip == V4_OTHER)
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    expect(V4_OTHER, true, "AUTOBLOCK_PROTECT");
+
+    // Undone on the server, lifted on the host.
+    let d = active.iter().find(|d| d.ip == V4).expect("the block");
+    assert!(db.undo_decision(&d.id, "admin").await.expect("undo"));
+    until("the undone block is lifted", 90, || gone(V4, false)).await;
+    expect(V6, false, "the other block stays");
+
+    // Turned off on the host: the agent takes back what it did.
+    start_agent("off");
+    until("AUTOBLOCK=off lifts the rest", 30, || gone(V6, false)).await;
+    must(&["docker", "rm", "-f", "hc-agent", "hc-server"]);
+    clean();
+}
