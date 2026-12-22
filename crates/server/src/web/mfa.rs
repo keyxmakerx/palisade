@@ -322,15 +322,20 @@ async fn checked_code(
     info: &RequestInfo,
     input: &str,
 ) -> Option<&'static str> {
-    let key = format!("2fa:{}", u.id);
-    if st.mfa_lockout.check(&key, info.ip).is_err() {
-        tracing::warn!(event = "auth.locked", user = %u.username, ip = %info.ip, transport = "2FA", "code refused while locked");
+    if input.trim().is_empty() {
         return None;
     }
+    let key = format!("2fa:{}", u.id);
+    // Counted before the check, so parallel guesses cannot all get past the limit.
+    let Ok(reservation) = st.mfa_lockout.reserve(&key, info.ip) else {
+        tracing::warn!(event = "auth.locked", user = %u.username, ip = %info.ip, transport = "2FA", "code refused while locked");
+        return None;
+    };
     let how = check_code(st, &u.id, input).await;
-    if how.is_none() && !input.trim().is_empty() {
+    if how.is_some() {
+        st.mfa_lockout.release(&key, info.ip, reservation);
+    } else {
         tracing::warn!(event = "auth.second_factor_failed", user = %u.username, ip = %info.ip, reason = "wrong code on the account page", "second factor rejected");
-        let _ = st.mfa_lockout.fail(&key, info.ip);
     }
     how
 }
@@ -355,7 +360,7 @@ async fn second_submit(
     // Signing in again starts a fresh pending step, so wrong codes are also
     // counted per account; a correct password does not reset this counter.
     let lock_key = format!("2fa:{}", u.id);
-    if st.mfa_lockout.check(&lock_key, info.ip).is_err() {
+    let Ok(reservation) = st.mfa_lockout.reserve(&lock_key, info.ip) else {
         let _ = st.db.delete_mfa_pending(&p.id_hash).await;
         tracing::warn!(event = "auth.locked", user = %u.username, ip = %info.ip, transport = "2FA", "second factor refused while locked");
         return (
@@ -370,8 +375,9 @@ async fn second_submit(
             ),
         )
             .into_response();
-    }
+    };
     if !st.db.count_mfa_attempt(&p.id_hash).await.unwrap_or(false) {
+        st.mfa_lockout.refund(&lock_key, info.ip, reservation);
         let _ = st.db.delete_mfa_pending(&p.id_hash).await;
         fail_audit(&st, &u, &info, "too many codes").await;
         return (
@@ -388,9 +394,12 @@ async fn second_submit(
             .into_response();
     }
     match check_code(&st, &u.id, &f.code).await {
-        Some(how) => finish(&st, auth, &u, &info, &p, how).await,
+        Some(how) => {
+            st.mfa_lockout.release(&lock_key, info.ip, reservation);
+            finish(&st, auth, &u, &info, &p, how).await
+        }
         None => {
-            if let Some(scope) = st.mfa_lockout.fail(&lock_key, info.ip) {
+            if let Some(scope) = reservation.scope() {
                 tracing::warn!(event = "auth.locked", user = %u.username, ip = %info.ip, scope = ?scope, transport = "2FA", "second factor locked");
             }
             fail_audit(&st, &u, &info, "wrong code").await;

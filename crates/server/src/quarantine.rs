@@ -289,6 +289,40 @@ async fn copy_into(
     })
 }
 
+/// Whether the file at `path` begins with all of `copy`: a move cut off part way, or
+/// before the original was removed. False when it is gone or something else has its name;
+/// an error when that can't be told. `copy` is rewound afterwards.
+async fn starts_with_copy(path: &Path, copy: &mut tokio::fs::File) -> std::io::Result<bool> {
+    use std::io::ErrorKind::{InvalidInput, NotFound, UnexpectedEof};
+    use tokio::io::AsyncSeekExt;
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(InvalidInput.into());
+    };
+    let (mut orig, _) = open_held(&open_dir(parent)?, name)?;
+    let mut a = vec![0u8; 256 * 1024];
+    let mut b = vec![0u8; 256 * 1024];
+    let same = loop {
+        let n = copy.read(&mut a).await?;
+        if n == 0 {
+            break true;
+        }
+        match orig.read_exact(&mut b[..n]).await {
+            Ok(_) if a[..n] == b[..n] => {}
+            Ok(_) => break false,
+            Err(e) if e.kind() == UnexpectedEof => break false,
+            Err(e) => return Err(e),
+        }
+    };
+    copy.rewind().await?;
+    Ok(same)
+}
+
 /// sha256 and size of an open file.
 async fn hash_file(mut f: tokio::fs::File) -> std::io::Result<Held> {
     let mut h = Sha256::new();
@@ -717,6 +751,9 @@ fn clean_code(c: &str) -> &'static str {
         READ_ONLY,
         EXISTS,
         REJECTED,
+        PROTECTED,
+        TOO_BIG,
+        NO_SPACE,
         crate::agent::policy::REFUSED,
         crate::agent::policy::RATE_LIMITED,
     ]
@@ -780,21 +817,27 @@ pub async fn settle(st: &AppState, at_startup: bool) {
 }
 
 /// After a restart: a local move either finished (copy there, original gone)
-/// or did not (any copy is removed and the original stays).
+/// or did not (a copy of what is still there is removed and the original stays). A copy
+/// that differs from the file there now is the only one left, so it is kept. When the
+/// original can't be read, both files stay and the move does not count as finished.
 async fn local_leftover(st: &AppState, item: &q::Item) -> Result<Held, &'static str> {
     let (Some(dir), Some(dest)) = (st.cfg.quarantine_dir.as_deref(), stored(&item.id)) else {
         return Err(FAILED);
     };
     let qdir = open_qdir(dir).map_err(|_| FAILED)?;
-    let Ok((f, _)) = open_held(&qdir, OsStr::new(&dest)) else {
+    let Ok((mut f, _)) = open_held(&qdir, OsStr::new(&dest)) else {
         return Err(FAILED);
     };
-    if tokio::fs::symlink_metadata(&item.original_path)
-        .await
-        .is_ok()
-    {
-        let _ = unlink(&qdir, OsStr::new(&dest));
-        return Err(FAILED);
+    match starts_with_copy(Path::new(&item.original_path), &mut f).await {
+        Ok(false) => {}
+        Ok(true) => {
+            let _ = unlink(&qdir, OsStr::new(&dest));
+            return Err(FAILED);
+        }
+        Err(e) => {
+            tracing::warn!(event = "quarantine.leftover_kept", path = %item.original_path, copy = %dest, error = %e, "cannot compare an interrupted move with the original; both files are kept");
+            return Err(FAILED);
+        }
     }
     hash_file(f).await.map_err(|_| FAILED)
 }
@@ -1237,5 +1280,13 @@ mod tests {
         assert_eq!(delete(Some(&qlink), "bb").await, Ok(()));
         assert!(!real_q.join("bb.quarantined").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_agents_reason_is_kept() {
+        for c in [PROTECTED, TOO_BIG, NO_SPACE, READ_ONLY] {
+            assert_eq!(clean_code(c), c);
+        }
+        assert_eq!(clean_code("made up"), FAILED);
     }
 }

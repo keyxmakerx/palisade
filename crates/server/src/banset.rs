@@ -151,7 +151,7 @@ fn failed(message: impl Into<String>) -> BanError {
     })
 }
 
-/// What the unit reads: `v2`, then one line per change.
+/// What the unit reads: `v2` (tagged when it is sent), then one line per change.
 pub fn request(changes: &[Change]) -> Result<String, String> {
     if changes.len() > MAX_CHANGES {
         return Err(format!("at most {MAX_CHANGES} changes at once"));
@@ -553,6 +553,7 @@ pub mod tests {
         let script = include_str!("../../../examples/host-checks/firewall-ban");
         assert!(script.contains("head -c 32768") && script.contains("(/64)?"));
         assert!(script.contains("604800") && script.contains("= 6 ]"));
+        assert!(script.contains("'v2 [0-9a-f]{32}'") && script.contains("last=$tag"));
     }
 
     /// As the unit wrote it on nftables 1.x, with one address wrapped to its own line.

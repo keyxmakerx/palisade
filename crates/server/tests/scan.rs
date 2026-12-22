@@ -437,7 +437,35 @@ async fn quarantine_leftovers_are_settled_at_start() {
         .expect("item");
     std::fs::write(qdir.join(format!("{}.quarantined", b.id)), b"X5").expect("partial");
 
+    // Finished too, but a new file has the old name: the held copy is the only one of its kind.
+    let again = root.join("again.exe");
+    std::fs::write(&again, b"new").expect("new");
+    let c = st
+        .db
+        .create_quarantine(None, again.to_str().expect("utf8"), "Eicar", "admin")
+        .await
+        .expect("q")
+        .expect("item");
+    std::fs::write(qdir.join(format!("{}.quarantined", c.id)), b"X5O").expect("held");
+
+    // The original is there but can't be opened (its folder is reached over a link): no verdict.
+    std::os::unix::fs::symlink(&root, base.join("link")).expect("link");
+    let far = base.join("link/half.exe");
+    let d = st
+        .db
+        .create_quarantine(None, far.to_str().expect("utf8"), "Eicar", "admin")
+        .await
+        .expect("q")
+        .expect("item");
+    std::fs::write(qdir.join(format!("{}.quarantined", d.id)), b"X5").expect("partial");
+
     palisade::quarantine::settle(&st, true).await;
+    let d = st.db.quarantine_item(&d.id).await.expect("q").expect("d");
+    assert_eq!(d.state, q::FAILED, "a partial copy is not a finished move");
+    assert!(qdir.join(format!("{}.quarantined", d.id)).exists());
+    let c = st.db.quarantine_item(&c.id).await.expect("q").expect("c");
+    assert_eq!((c.state.as_str(), c.size_bytes), (q::HELD, Some(3)));
+    assert!(qdir.join(format!("{}.quarantined", c.id)).exists());
     let a = st.db.quarantine_item(&a.id).await.expect("q").expect("a");
     assert_eq!(a.state, q::HELD);
     assert_eq!(a.size_bytes, Some(3));
