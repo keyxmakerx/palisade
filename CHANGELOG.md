@@ -4,6 +4,14 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
+The first beta. To upgrade:
+
+1. On every host that has Palisade's units, run `docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host ghcr.io/keyxmakerx/palisade:latest host-setup` again. The firewall, ban and timer units do not work until then.
+2. Add `apparmor=unconfined` to `security_opt` of each container that mounts `/run/dbus/system_bus_socket`.
+3. Update agents along with the server. The database is migrated at start and can't go back to 0.1.1, so make a backup first.
+
 ### Added
 
 - Honeytokens (Traps > Decoys): fake API tokens, agent tokens, sign-ins and links minted per host and checked in Palisade's own auth path. A use is answered like any wrong credential, then alerted (severity 5, Timeline, audit `HONEYTOKEN_TRIPPED`). Each use has a passkey "Ban 4h" that bans through CrowdSec when writable, otherwise through the new `palisade-firewall-ban` unit and its own `inet palisade_ban` nftables set (run `host-setup` again). Migration 0016. See docs/decisions/0001-honeytokens.md.
