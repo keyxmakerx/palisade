@@ -1334,6 +1334,7 @@
   "read": "gelesen",
   "read-only": "schreibgeschützt",
   "read-only into the Palisade or agent container.": "schreibgeschützt in den Palisade- oder Agent-Container ein.",
+  "On Ubuntu, AppArmor keeps containers off that socket; add this under security_opt:": "Unter Ubuntu hält AppArmor Container von diesem Socket fern; füge dies unter security_opt hinzu:",
   "read-only into the container:": "schreibgeschützt in den Container ein:",
   "recoveries": "Erholungen",
   "recovery code(s) left": "Wiederherstellungscode(s) übrig",

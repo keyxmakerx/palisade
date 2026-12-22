@@ -1334,6 +1334,7 @@
   "read": "прочитано",
   "read-only": "лише читання",
   "read-only into the Palisade or agent container.": "лише для читання в контейнер Palisade або агента.",
+  "On Ubuntu, AppArmor keeps containers off that socket; add this under security_opt:": "В Ubuntu AppArmor не пускає контейнери до цього сокета; додайте це в security_opt:",
   "read-only into the container:": "лише для читання в контейнер:",
   "recoveries": "відновлень",
   "recovery code(s) left": "кодів відновлення лишилося",

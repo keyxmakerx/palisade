@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::app::AppState;
 
 pub const KIND: &str = "HOSTCHECK";
+/// The compose line a container that mounts the system bus needs under security_opt.
+pub const APPARMOR_OPT: &str =
+    "- apparmor=unconfined  # Ubuntu's AppArmor keeps confined containers off the system bus";
 pub const NO_BUS: &str = "HOSTCHECK_NO_BUS";
 pub const DENIED: &str = "HOSTCHECK_DENIED";
 pub const NOT_INSTALLED: &str = "HOSTCHECK_NOT_INSTALLED";
@@ -347,7 +350,9 @@ pub struct RunError {
 
 pub fn message(code: &str) -> &'static str {
     match code {
-        NO_BUS => "No system D-Bus here; mount /run/dbus/system_bus_socket into the container.",
+        NO_BUS => {
+            "No system D-Bus here; mount /run/dbus/system_bus_socket into the container and, on Ubuntu, add apparmor=unconfined to its security_opt."
+        }
         DENIED => {
             "systemd refused; run host-setup on the host and run Palisade as the palisade user (uid 10001)."
         }

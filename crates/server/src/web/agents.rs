@@ -569,7 +569,8 @@ fn compose(c: &Choices, cred: Cred, fingerprint: Option<&str>, plaintext: bool) 
                 .to_owned(),
         );
     }
-    if c.allows("timers") || c.allows("baseline") || c.allows("firewall") {
+    let bus = c.allows("timers") || c.allows("baseline") || c.allows("firewall");
+    if bus {
         vols.push(
             "      - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket:ro  # run host-setup on this host first"
                 .to_owned(),
@@ -614,7 +615,7 @@ fn compose(c: &Choices, cred: Cred, fingerprint: Option<&str>, plaintext: bool) 
     cap_drop:
       - ALL
     security_opt:
-      - no-new-privileges:true
+      - no-new-privileges:true{apparmor}
     volumes:
 {vols}
 
@@ -641,6 +642,11 @@ volumes:
 ",
         env = env.join("\n"),
         vols = vols.join("\n"),
+        apparmor = if bus {
+            format!("\n      {}", crate::hostchecks::APPARMOR_OPT)
+        } else {
+            String::new()
+        },
     )
 }
 
@@ -1419,6 +1425,7 @@ mod tests {
         assert!(y.contains("- /data:/data:ro"));
         assert!(!y.contains("AGENT_ALLOW_PLAINTEXT") && !y.contains("QUARANTINE_DIR"));
         assert!(!y.contains("sshd_config"), "only when firewall is allowed");
+        assert!(!y.contains("apparmor"), "only with the system bus");
         assert!(
             !y.contains("pal_agent_"),
             "the token never goes in the compose"
@@ -1431,6 +1438,7 @@ mod tests {
         assert!(y.contains("QUARANTINE_DIR: /quarantine"));
         assert!(y.contains("- /srv/media:/srv/media  # read-write"));
         assert!(y.contains("system_bus_socket") && y.contains("/var/lib/palisade/firewall"));
+        assert!(y.contains("- no-new-privileges:true\n      - apparmor=unconfined  #"));
         assert!(
             y.contains("- /etc/ssh/sshd_config:/etc/ssh/sshd_config:ro"),
             "{y}"

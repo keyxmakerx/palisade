@@ -128,7 +128,9 @@ fn check_root(h: &HostSetup) -> anyhow::Result<()> {
         .unwrap_or(u32::MAX)
         != 0
     {
-        bail!("run as root: docker run --rm --user 0 -v /:/host … host-setup");
+        bail!(
+            "run as root: docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host … host-setup"
+        );
     }
     if !h.root.join("etc/os-release").is_file() || !h.root.join("run/systemd/system").is_dir() {
         bail!(
@@ -143,12 +145,28 @@ fn check_root(h: &HostSetup) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Why the system bus did not answer, with what to do on a host whose AppArmor refused.
+fn bus_refused(e: &str) -> anyhow::Error {
+    if e.contains("AppArmor") {
+        anyhow::anyhow!(
+            "this host's AppArmor keeps the container off the system bus, so nothing was changed; \
+             add --security-opt apparmor=unconfined after docker run"
+        )
+    } else {
+        anyhow::anyhow!(
+            "cannot reach systemd over the host's system bus, so nothing was changed: {e}"
+        )
+    }
+}
+
 pub async fn run(h: &HostSetup) -> anyhow::Result<()> {
     check_root(h)?;
     let bus = format!(
         "unix:path={}",
         h.root.join("run/dbus/system_bus_socket").display()
     );
+    // Before anything is written or removed, so a host is never left half done.
+    imp::reach(&bus).await?;
     legacy::clean(&h.root, &bus, h.remove_legacy_firewall).await?;
     if h.remove {
         return remove(h, &bus).await;
@@ -213,7 +231,7 @@ pub async fn run(h: &HostSetup) -> anyhow::Result<()> {
         );
     }
     println!(
-        "Done. Mount /run/dbus/system_bus_socket (read-only), /{FIREWALL_DIR} and /{TIMER_DIR} (read-write) into Palisade and its agents (the commented volume lines in the compose files), then recreate the container."
+        "Done. Mount /run/dbus/system_bus_socket (read-only), /{FIREWALL_DIR} and /{TIMER_DIR} (read-write) into Palisade and its agents, with apparmor=unconfined under security_opt (the commented lines in the compose files), then recreate the container."
     );
     for n in notes(&h.root) {
         println!("Note: {n}");
@@ -680,6 +698,14 @@ mod imp {
         Ok(zbus::connection::Builder::address(bus).build().await?)
     }
 
+    /// Whether the host's bus lets this container in.
+    pub async fn reach(bus: &str) -> anyhow::Result<()> {
+        match connect(bus).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(super::bus_refused(&format!("{e:#}"))),
+        }
+    }
+
     /// Call a Manager method that queues a job and wait for its result
     /// (done, failed, timeout, canceled, dependency, skipped).
     async fn job<B>(c: &zbus::Connection, method: &str, body: &B) -> anyhow::Result<String>
@@ -823,6 +849,10 @@ mod imp {
 
 #[cfg(not(target_os = "linux"))]
 mod imp {
+    pub async fn reach(_: &str) -> anyhow::Result<()> {
+        anyhow::bail!("host-setup is Linux only")
+    }
+
     pub async fn reload(_: &str, _: bool) -> anyhow::Result<()> {
         anyhow::bail!("host-setup is Linux only")
     }
@@ -873,6 +903,16 @@ mod tests {
         assert!(script.contains(&format!(
             "install -d -m {SHARED_DIR_MODE:04o} -o palisade -g root /{FIREWALL_DIR} /{TIMER_DIR}\n"
         )));
+    }
+
+    #[test]
+    fn a_bus_closed_by_apparmor_says_what_to_add() {
+        // As dbus-daemon answers a container under docker-default on Ubuntu 24.04.
+        let e = bus_refused(
+            "org.freedesktop.DBus.Error.AccessDenied: An AppArmor policy prevents this sender from sending this message to this recipient",
+        );
+        assert!(e.to_string().contains("--security-opt apparmor=unconfined"));
+        assert!(!bus_refused("no such file").to_string().contains("apparmor"));
     }
 
     #[test]

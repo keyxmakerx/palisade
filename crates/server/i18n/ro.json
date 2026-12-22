@@ -1334,6 +1334,7 @@
   "read": "citit",
   "read-only": "doar citire",
   "read-only into the Palisade or agent container.": "doar în citire în containerul Palisade sau al agentului.",
+  "On Ubuntu, AppArmor keeps containers off that socket; add this under security_opt:": "Pe Ubuntu, AppArmor nu lasă containerele să ajungă la acel socket; adaugă asta sub security_opt:",
   "read-only into the container:": "doar în citire în container:",
   "recoveries": "reveniri",
   "recovery code(s) left": "cod(uri) de recuperare rămase",

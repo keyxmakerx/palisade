@@ -804,6 +804,8 @@ async fn a7_an_agent_blocks_end_to_end() {
             "ALL",
             "--security-opt",
             "no-new-privileges:true",
+            "--security-opt",
+            "apparmor=unconfined",
         ];
         env.iter().for_each(|e| args.extend(["-e", e]));
         mounts.iter().for_each(|m| args.extend(["-v", m]));

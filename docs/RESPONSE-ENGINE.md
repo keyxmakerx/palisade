@@ -51,7 +51,7 @@ An agent host takes part only if its own settings say so. The server cannot turn
 | `AUTOBLOCK=fleet` | Those, and every fleet-wide (tier 1) block |
 | `AUTOBLOCK_PROTECT` | Addresses and ranges this host never blocks, whatever the server says |
 
-The host needs the firewall units (`host-setup`) and `/var/lib/palisade/firewall` and the system bus mounted into the agent, as for the Firewall page. `AGENT_ALLOW` does not need `firewall`.
+The host needs the firewall units (`host-setup`) and `/var/lib/palisade/firewall` and the system bus mounted into the agent, with `apparmor=unconfined` in its `security_opt`, as for the Firewall page. `AGENT_ALLOW` does not need `firewall`.
 
 Before it blocks anything the agent checks it again: one IPv4 address or one IPv6 /64, at most 7 days, at most 200 blocks, never its own addresses, gateway, DNS resolvers or the Palisade server, never private, CGNAT or ULA addresses (even if the server allows them) and never `AUTOBLOCK_PROTECT`. If any of these can't be read, it adds nothing new and says why. In a container without host networking the agent sees the container's addresses, so put the host's own public addresses in `AUTOBLOCK_PROTECT`.
 
