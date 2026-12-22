@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "clamd"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "thiserror",
  "tokio",
@@ -1770,7 +1770,7 @@ dependencies = [
 
 [[package]]
 name = "palisade"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1823,7 +1823,7 @@ dependencies = [
 
 [[package]]
 name = "palisade-decoy"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",

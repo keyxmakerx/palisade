@@ -5,6 +5,11 @@ on:
   pull_request:
     paths:
       - examples/host-checks/**
+      - Dockerfile*
+      - crates/server/src/agent/autoblock.rs
+      - crates/server/src/banset.rs
+      - crates/server/src/firewall.rs
+      - crates/server/src/hostchecks.rs
       - crates/server/src/hostsetup.rs
       - crates/server/tests/host.rs
       - crates/decoy/**
