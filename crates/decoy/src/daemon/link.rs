@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use base64::Engine;
 
-use super::{Live, Settings, Shared, log};
+use super::{Live, Options, Settings, Shared, log};
 use crate::persona::Seed;
 use crate::proto::{self, Batch, Config, Status};
 
@@ -116,7 +116,7 @@ impl Link {
         let mut sent_preflight: Option<Vec<u8>> = None;
         let mut wait = Duration::from_secs(5);
         let mut last_why = String::new();
-        let mut current: Option<(Vec<u8>, bool)> = None;
+        let mut current: Option<(Vec<u8>, Options)> = None;
         loop {
             if let Some(bytes) = read_preflight(&preflight)
                 && sent_preflight.as_deref() != Some(&digest(&bytes)[..])
@@ -165,7 +165,11 @@ impl Link {
 
     async fn flush(&self, shared: &Shared) {
         shared.trail.sweep_at(std::time::Instant::now(), false);
-        let mut maze = shared.trail.take(proto::MAX_BURNS);
+        shared
+            .panel_trail
+            .sweep_at(std::time::Instant::now(), false);
+        let mut maze = shared.trail.take(proto::MAX_BURNS / 2);
+        maze.extend(shared.panel_trail.take(proto::MAX_BURNS / 2));
         loop {
             let (events, dropped) = shared.spool.peek(proto::MAX_BATCH);
             if events.is_empty() && dropped == 0 && maze.is_empty() {
@@ -203,26 +207,33 @@ fn read_preflight(p: &std::path::Path) -> Option<Vec<u8>> {
 fn apply(
     shared: &Shared,
     c: &Config,
-    current: &mut Option<(Vec<u8>, bool)>,
+    current: &mut Option<(Vec<u8>, Options)>,
     last_why: &mut String,
 ) {
     let seed = base64::engine::general_purpose::STANDARD
         .decode(c.seed.trim())
         .ok()
         .and_then(|b| Seed::from_slice(&b));
-    let internet = c.exposure == "internet";
+    let options = Options {
+        internet: c.exposure == "internet",
+        puzzle: c.puzzle,
+        bomb: crate::content::clean_bomb(&c.bomb),
+    };
     match (c.run, seed) {
         (true, Some(seed)) => {
-            let key = (seed.as_bytes().to_vec(), internet);
+            let internet = options.internet;
+            let key = (seed.as_bytes().to_vec(), options.clone());
             if current.as_ref() != Some(&key) {
-                let live = Live::new(seed, internet);
+                let live = Live::new(seed, options);
                 shared.check_gateway(internet);
                 log(
                     "info",
                     "decoy.serving",
                     &format!(
-                        "serving the persona; exposure {}",
-                        if internet { "internet" } else { "LAN only" }
+                        "serving the persona; exposure {}, puzzle {}, context bomb {}",
+                        if internet { "internet" } else { "LAN only" },
+                        if key.1.puzzle { "on" } else { "off" },
+                        if key.1.bomb.is_empty() { "off" } else { "on" },
                     ),
                 );
                 *shared.live.write().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(live));
@@ -396,6 +407,18 @@ mod tests {
         assert!(shared.check_gateway(false) && !shared.check_gateway(true));
         apply(&shared, &c, &mut cur, &mut why);
         assert!(Arc::ptr_eq(&a, &shared.live().expect("live")));
+        assert!(
+            a.panel.is_none() && a.bomb.is_empty(),
+            "both off unless sent"
+        );
+        let more = Config {
+            puzzle: true,
+            bomb: "stop\u{1b}".into(),
+            ..c.clone()
+        };
+        apply(&shared, &more, &mut cur, &mut why);
+        let b = shared.live().expect("live");
+        assert!(b.panel.is_some() && b.bomb == "stop");
         apply(
             &shared,
             &Config {

@@ -47,6 +47,10 @@ pub struct Config {
     pub seed: String,
     /// "lan" (default) or "internet".
     pub exposure: String,
+    /// Serve the puzzle. Older servers leave it out: no puzzle.
+    pub puzzle: bool,
+    /// Text for AI agents, added to bait and the puzzle's key ("context bomb"); empty is off.
+    pub bomb: String,
     /// Seconds until the next config request.
     pub refresh: u64,
 }
@@ -77,7 +81,7 @@ impl Signal {
 pub struct Event {
     pub at: i64,
     pub ip: String,
-    /// "bait", "login", "dashboard", "api", "maze" or "scan".
+    /// "bait", "login", "dashboard", "api", "maze", "panel" or "scan".
     pub face: String,
     pub signal: Signal,
     #[serde(default)]
@@ -89,7 +93,8 @@ pub struct Event {
     /// A short line for the page, e.g. "fetched /.env".
     #[serde(default)]
     pub detail: String,
-    /// Strong events: the bait id or "dashboard" the credential came from.
+    /// Strong events: the bait id, "dashboard" or "panel" the credential came from.
+    /// Puzzle events: how far it got, so each step is reported.
     #[serde(default)]
     pub source: String,
     /// Strong login: the user name. Failed logins: the name tried (capped).
@@ -102,7 +107,7 @@ pub struct Event {
     /// The password itself is never kept or sent.
     #[serde(default)]
     pub pw: String,
-    /// "fast", "script", "ai-agent", "no-sec-fetch": labels, never a ban reason alone.
+    /// "fast", "script", "ai-agent", "no-sec-fetch", "context-bomb": labels, never a ban reason alone.
     #[serde(default)]
     pub tags: Vec<String>,
 }

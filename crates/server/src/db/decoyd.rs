@@ -63,6 +63,11 @@ pub struct DecoyService {
     pub verdict: Option<String>,
     pub override_by: Option<String>,
     pub override_at: Option<i64>,
+    /// Serve the puzzle (migration 0022).
+    pub puzzle: bool,
+    /// Context bomb: "off", "stop" (the built-in notice) or "custom" (`bomb_text`).
+    pub bomb: String,
+    pub bomb_text: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -84,7 +89,7 @@ macro_rules! cols {
     () => {
         "id, name, agent_id, prefix, seed_sealed, enabled, exposure, internet_by, created_at, created_by, \
          last_seen_at, last_ip, version, kernel, runtime, served, hidden, preflight_json, preflight_at, verdict, \
-         override_by, override_at, no_gateway"
+         override_by, override_at, no_gateway, puzzle, bomb, bomb_text"
     };
 }
 macro_rules! event_cols {
@@ -118,6 +123,9 @@ fn from_row(r: &AnyRow) -> Result<DecoyService, DbError> {
         verdict: r.try_get("verdict")?,
         override_by: r.try_get("override_by")?,
         override_at: r.try_get("override_at")?,
+        puzzle: r.try_get::<i64, _>("puzzle")? != 0,
+        bomb: r.try_get("bomb")?,
+        bomb_text: r.try_get("bomb_text")?,
     })
 }
 
@@ -253,6 +261,31 @@ impl Db {
         .bind(id)
         .execute(self.pool())
         .await?;
+        Ok(())
+    }
+
+    pub async fn set_decoy_puzzle(&self, id: &str, on: bool) -> Result<(), DbError> {
+        sqlx::query(self.sql("UPDATE decoy_services SET puzzle = ? WHERE id = ?"))
+            .bind(i64::from(on))
+            .bind(id)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    /// The context bomb: "off", "stop" or "custom" with its text.
+    pub async fn set_decoy_bomb(
+        &self,
+        id: &str,
+        mode: &str,
+        text: Option<&str>,
+    ) -> Result<(), DbError> {
+        sqlx::query(self.sql("UPDATE decoy_services SET bomb = ?, bomb_text = ? WHERE id = ?"))
+            .bind(mode)
+            .bind(text)
+            .bind(id)
+            .execute(self.pool())
+            .await?;
         Ok(())
     }
 

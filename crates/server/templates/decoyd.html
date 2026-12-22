@@ -2,7 +2,7 @@
 {% block title %}{{ nav.t("Decoy service · Palisade") }}{% endblock %}
 {% block content %}
 <div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Decoy service") }}</h1>
-<p class="page-sub">{{ nav.t("A separate, sandboxed container that pretends to be an internal app: bait files, a fake sign-in and a docs maze for crawlers, made fresh for each install. It holds no real data and can run nothing. Anyone who touches it is reported here; anyone who uses a credential from it gets the Ban button on Decoys.") }}</p></div></div>
+<p class="page-sub">{{ nav.t("A separate, sandboxed container that pretends to be an internal app: bait files, a fake sign-in, a docs maze for crawlers and a puzzle that guards a fake key, made fresh for each install. It holds no real data and can run nothing. Anyone who touches it is reported here; anyone who uses a credential from it gets the Ban button on Decoys.") }}</p></div></div>
 <div id="stepup-ok" class="alert alert-success d-none" role="status"></div>
 {% if let Some(x) = setup %}<section class="card secret-reveal mt-3" role="alert">
 <div class="card-head"><h2 class="card-title"><i class="fas fa-box" aria-hidden="true"></i> {{ nav.t("Set up") }} {{ x.name }}</h2><span class="badge badge-warn">{{ nav.t("shown once") }}</span></div>
@@ -34,6 +34,8 @@ docker compose -f docker-compose.decoy.yml up -d</code></pre><button type="butto
 <div>{{ nav.t("Bait:") }} {% for b in r.bait %}<code>{{ b }}</code> {% endfor %}</div>
 {% if !r.maze_root.is_empty() %}<div>{{ nav.t("Docs maze:") }} <code>{{ r.maze_root }}</code> · {{ r.maze_size }} {{ nav.t("pages today") }} · {{ r.maze_sections }}</div>
 {% if !r.maze_sample.is_empty() %}<div class="text-break">{{ nav.t("Newest page:") }} <code>{{ r.maze_sample }}</code> {{ r.maze_sample_title }}</div>{% endif %}{% endif %}</dd>
+<dt>{{ nav.t("Puzzle") }}</dt><dd>{% if r.puzzle %}{{ nav.t("on") }} · <code>{{ r.panel_root }}</code> · {{ r.panel_what }} {{ nav.t("panels before the fake key") }}{% else %}{{ nav.t("off") }}{% endif %}</dd>
+<dt>{{ nav.t("Context bomb") }}</dt><dd>{% if r.bomb == "stop" %}{{ nav.t("on: built-in stop notice") }}{% else if r.bomb == "custom" %}{{ nav.t("on: your own text") }}{% else %}{{ nav.t("off") }}{% endif %}</dd>
 {% if !r.burned.is_empty() %}<dt>{{ nav.t("Time burned") }}</dt><dd>{{ r.burned }} <span class="text-muted">({{ nav.t("14 days") }})</span></dd>{% endif %}
 {% if r.internet %}<dt>{{ nav.t("Exposure") }}</dt><dd class="text-danger">{{ nav.t("Answers any address, allowed by") }} {{ r.internet_by }}. {{ nav.t("Internet scanners will find it; expect many alerts.") }}</dd>{% endif %}
 </dl>
@@ -42,6 +44,15 @@ docker compose -f docker-compose.decoy.yml up -d</code></pre><button type="butto
 {% if r.verdict == "not_advised" && r.override_by.is_empty() %}<button class="btn btn-sm btn-outline-danger" type="button" data-stepup="decoyd.override" data-item="{{ r.id }}" data-csrf="{{ nav.csrf }}" title="{{ nav.t("Needs your passkey") }}"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Run anyway") }}</button>{% endif %}
 {% if !r.override_by.is_empty() %}<form method="post" action="/admin/decoy-service/{{ r.id }}/clear-override" class="d-inline"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-outline-secondary" type="submit">{{ nav.t("Follow the verdict") }}</button></form>{% endif %}
 {% if r.internet %}<form method="post" action="/admin/decoy-service/{{ r.id }}/lan" class="d-inline"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-primary" type="submit">{{ nav.t("Back to LAN only") }}</button></form>{% else %}<button class="btn btn-sm btn-outline-danger" type="button" data-stepup="decoyd.internet" data-item="{{ r.id }}" data-csrf="{{ nav.csrf }}" title="{{ nav.t("Needs your passkey") }}"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Allow the internet") }}</button>{% endif %}
+<form method="post" action="/admin/decoy-service/{{ r.id }}/puzzle-{% if r.puzzle %}off{% else %}on{% endif %}" class="d-inline"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-outline-secondary" type="submit">{% if r.puzzle %}{{ nav.t("Turn the puzzle off") }}{% else %}{{ nav.t("Turn the puzzle on") }}{% endif %}</button></form>
+<details class="confirm"><summary class="btn btn-sm btn-outline-secondary">{{ nav.t("Context bomb") }}</summary><div class="confirm-box"><p>{{ nav.t("Adds text to every bait file and the puzzle's key that is meant to make an attacker's AI agent refuse to go on. A person who reads it may guess this is a trap, and your own AI tools may stop on it too. Off by default.") }}</p>
+<form method="post" action="/admin/decoy-service/{{ r.id }}/bomb" class="form-stack"><input type="hidden" name="_csrf" value="{{ nav.csrf }}">
+<div class="form-check"><input class="form-check-input" type="radio" id="bo-{{ r.id }}" name="bomb" value="off"{% if r.bomb != "stop" && r.bomb != "custom" %} checked{% endif %}><label class="form-check-label" for="bo-{{ r.id }}">{{ nav.t("Off") }}</label></div>
+<div class="form-check"><input class="form-check-input" type="radio" id="bs-{{ r.id }}" name="bomb" value="stop"{% if r.bomb == "stop" %} checked{% endif %}><label class="form-check-label" for="bs-{{ r.id }}">{{ nav.t("Built-in stop notice") }}</label></div>
+<div class="form-text">{{ r.bomb_preview }}</div>
+<div class="form-check"><input class="form-check-input" type="radio" id="bc-{{ r.id }}" name="bomb" value="custom"{% if r.bomb == "custom" %} checked{% endif %}><label class="form-check-label" for="bc-{{ r.id }}">{{ nav.t("Your own text") }}</label></div>
+<textarea class="form-control" name="text" rows="4" maxlength="2000" aria-label="{{ nav.t("Your own text") }}">{{ r.bomb_text }}</textarea>
+<button class="btn btn-sm btn-primary" type="submit">{{ nav.t("Save") }}</button></form></div></details>
 <details class="confirm"><summary class="btn btn-sm btn-outline-secondary">{{ nav.t("New persona") }}</summary><div class="confirm-box"><p>{{ nav.t("Make a new name, look, paths and credentials? The old credentials are retired; remove copies you planted elsewhere.") }}</p><form method="post" action="/admin/decoy-service/{{ r.id }}/reroll"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-primary" type="submit">{{ nav.t("New persona") }}</button></form></div></details>
 <details class="confirm"><summary class="btn btn-sm btn-outline-secondary">{{ nav.t("New token") }}</summary><div class="confirm-box"><p>{{ nav.t("The old token stops working at once.") }}</p><form method="post" action="/admin/decoy-service/{{ r.id }}/token"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-primary" type="submit">{{ nav.t("New token") }}</button></form></div></details>
 <details class="confirm"><summary class="btn btn-sm btn-outline-danger">{{ nav.t("Remove") }}</summary><div class="confirm-box"><p>{{ nav.t("Remove this decoy and its events? Its credentials are retired.") }}</p><form method="post" action="/admin/decoy-service/{{ r.id }}/delete"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-danger" type="submit">{{ nav.t("Remove") }}</button></form></div></details>
@@ -50,7 +61,7 @@ docker compose -f docker-compose.decoy.yml up -d</code></pre><button type="butto
 <details class="card add-panel mt-3" id="add-decoyd"{% if rows.is_empty() || nav.error.is_some() %} open{% endif %}>
 <summary class="card-head"><h2 class="card-title"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Add a decoy") }}</h2><i class="fas fa-chevron-down add-panel-chevron" aria-hidden="true"></i></summary>
 <div class="card-body">
-<p class="small">{{ nav.t("Best on a spare host or a VM. It starts off and answers only addresses on your networks (private, CGNAT and mesh VPN ranges). gVisor must be") }} {{ floor }} {{ nav.t("or later.") }}</p>
+<p class="small">{{ nav.t("Best on a spare host or a VM. It starts off and answers only addresses on your networks (private, CGNAT and mesh VPN ranges). gVisor must be") }} {{ floor }} {{ nav.t("or later.") }} <a href="https://github.com/keyxmakerx/palisade/blob/main/docs/DECOY-VM.md" rel="noopener noreferrer" target="_blank">{{ nav.t("Run it in its own VM") }} <span class="visually-hidden">{{ nav.t("(opens in a new tab)") }}</span><i class="fas fa-external-link-alt small" aria-hidden="true"></i></a></p>
 <form method="post" action="/admin/decoy-service" class="form-stack">
 <input type="hidden" name="_csrf" value="{{ nav.csrf }}">
 <div class="form-grid">
@@ -62,10 +73,10 @@ docker compose -f docker-compose.decoy.yml up -d</code></pre><button type="butto
 </form>
 </div></details>
 {% if !chart.is_empty() %}<section class="card mt-3">
-<div class="card-head"><h2 class="card-title">{{ nav.t("Attacker time burned") }}</h2><p class="card-sub">{{ nav.t("Time crawlers spent in the docs maze, last 14 days:") }} {{ burned_total }}. {{ nav.t("Crawling the maze is a weak signal: it is never a reason to ban on its own.") }}</p></div>
+<div class="card-head"><h2 class="card-title">{{ nav.t("Attacker time burned") }}</h2><p class="card-sub">{{ nav.t("Time visitors spent in the docs maze and the puzzle, last 14 days:") }} {{ burned_total }}. {{ nav.t("Crawling the maze is a weak signal: it is never a reason to ban on its own.") }}</p></div>
 <div class="card-body"><div class="chart-wrap">{{ chart|safe }}</div></div></section>{% endif %}
 {% if !events.is_empty() %}<section class="card mt-3" id="visitors">
-<div class="card-head"><h2 class="card-title">{{ nav.t("What visitors did") }}</h2><p class="card-sub">{{ nav.t("Strong: a planted credential was used (ban it from Decoys). Medium: bait fetched or a sign-in tried. Weak: scanning. Tags are hints, never a reason to ban on their own.") }}</p></div>
+<div class="card-head"><h2 class="card-title">{{ nav.t("What visitors did") }}</h2><p class="card-sub">{{ nav.t("Strong: a planted credential was used (ban it from Decoys). Medium: bait fetched, a sign-in tried or the puzzle played. Weak: scanning. Tags are hints, never a reason to ban on their own.") }}</p></div>
 <div class="table-responsive">
 <table class="table table-sm align-middle">
 <thead><tr><th>{{ nav.t("When") }}</th><th>{{ nav.t("What") }}</th><th>{{ nav.t("From") }}</th></tr></thead>

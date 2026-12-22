@@ -1,5 +1,5 @@
-//! The faces: bait files, the fake sign-in, the shallow dashboard behind it
-//! and the crawler maze (see [`crate::maze`]).
+//! The faces: bait files, the fake sign-in, the shallow dashboard behind it,
+//! the crawler maze (see [`crate::maze`]) and the puzzle (see [`crate::panel`]).
 //!
 //! Every answer is plain, fast and the same on every visit. Nothing a visitor
 //! sends is echoed into a page. Wrong credentials get an ordinary failure and a
@@ -23,6 +23,7 @@ use super::burn;
 use super::{Live, Shared, now_ms, today};
 use crate::content::{self, app_host};
 use crate::maze::Answer;
+use crate::panel::{Panel, Place, Stage};
 use crate::persona::{BaitId, Persona, Product, civil};
 use crate::proto::{Event, Signal};
 
@@ -136,6 +137,9 @@ async fn route(shared: &Shared, live: &Live, c: &Ctx, req: Request<Incoming>) ->
         for d in p.robots_hints() {
             s.push_str(&format!("Disallow: {d}\n"));
         }
+        if live.panel.is_some() {
+            s.push_str(&format!("Disallow: {}/\n", p.panel_root));
+        }
         return plain(StatusCode::OK, "text/plain; charset=utf-8", &s);
     }
     if path == p.login_path {
@@ -153,10 +157,14 @@ async fn route(shared: &Shared, live: &Live, c: &Ctx, req: Request<Incoming>) ->
     }
     if read && let Some(b) = p.bait_at(path, today()) {
         let id = b.id;
-        shared
-            .spool
-            .push(c.event("bait", Signal::Medium, format!("fetched {}", bait_name(id))));
-        let f = content::render(p, &live.seed, id, today());
+        let mut e = c.event("bait", Signal::Medium, format!("fetched {}", bait_name(id)));
+        bombed(live, &mut e);
+        shared.spool.push(e);
+        let x = content::Extras {
+            puzzle: live.panel.is_some(),
+            bomb: &live.bomb,
+        };
+        let f = content::render(p, &live.seed, id, today(), x);
         let body = if f.gzip {
             gzip(f.body.as_bytes())
         } else {
@@ -165,6 +173,11 @@ async fn route(shared: &Shared, live: &Live, c: &Ctx, req: Request<Incoming>) ->
         let mut r = Response::new(Full::new(body));
         set(&mut r, header::CONTENT_TYPE, f.content_type);
         return r;
+    }
+    if let Some(x) = &live.panel
+        && x.owns(path)
+    {
+        return panel(shared, live, x, c, req).await;
     }
     if read && live.maze.owns(path) {
         return maze(shared, live, c).await;
@@ -217,6 +230,193 @@ async fn maze(shared: &Shared, live: &Live, c: &Ctx) -> Resp {
             r
         }
     }
+}
+
+/// Tag an event whose answer carried the context bomb.
+fn bombed(live: &Live, e: &mut Event) {
+    if !live.bomb.is_empty() {
+        e.tags.push("context-bomb".into());
+    }
+}
+
+// ---- the puzzle ----
+
+/// The maintenance panel. Opening it is a weak signal; an answer, a finished
+/// panel and either way to the key are medium. Using the key is the alarm.
+async fn panel(shared: &Shared, live: &Live, x: &Panel, c: &Ctx, req: Request<Incoming>) -> Resp {
+    let p = &live.persona;
+    if c.path == x.root {
+        return redirect(&x.path(0));
+    }
+    let Some(place) = x.place(&c.path) else {
+        if shared.limits.miss(c.ip) {
+            shared.spool.push(c.event(
+                "scan",
+                Signal::Weak,
+                "asked for many paths that do not exist".into(),
+            ));
+        }
+        return not_found(p);
+    };
+    let read = matches!(c.method, Method::GET | Method::HEAD);
+    if !read && !(c.method == Method::POST && matches!(place, Place::Stage(_))) {
+        return not_allowed(p);
+    }
+    shared.panel_trail.page(c.ip, Instant::now());
+    let total = x.stages.len();
+    let tell = |signal, step: String, detail: String, key_shown: bool| {
+        let mut e = c.event("panel", signal, detail);
+        e.source = step;
+        if key_shown {
+            bombed(live, &mut e);
+        }
+        shared.spool.push(e);
+    };
+    let mut r = match place {
+        Place::State => {
+            tell(
+                Signal::Medium,
+                "state".into(),
+                "read the panel's key from its state file, without solving it".into(),
+                true,
+            );
+            let mut v = serde_json::json!({
+                "panel": x.title(),
+                "panels": total,
+                "released": false,
+                "admin_key": x.key,
+            });
+            if !live.bomb.is_empty() {
+                v["notice"] = live.bomb.clone().into();
+            }
+            json(StatusCode::OK, &v.to_string())
+        }
+        Place::Released => {
+            tell(
+                Signal::Medium,
+                "released".into(),
+                format!("solved all {total} panels and was shown the key"),
+                true,
+            );
+            html(
+                StatusCode::OK,
+                &page(p, x.title(), &released(live, x), false),
+            )
+        }
+        Place::Stage(k) if read => {
+            if k == 0 {
+                tell(
+                    Signal::Weak,
+                    "open".into(),
+                    "opened the maintenance panel".into(),
+                    false,
+                );
+            }
+            html(
+                StatusCode::OK,
+                &page(p, x.title(), &stage(x, k, &x.stages[k], false), false),
+            )
+        }
+        Place::Stage(k) => {
+            let body = match Limited::new(req.into_body(), LOGIN_BODY).collect().await {
+                Ok(b) => b.to_bytes(),
+                Err(_) => return plain(StatusCode::PAYLOAD_TOO_LARGE, "text/plain", "Too large"),
+            };
+            let form: Vec<(String, String)> = form_urlencoded::parse(&body)
+                .take(32)
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            if x.stages[k].solved(&form) {
+                tell(
+                    Signal::Medium,
+                    format!("solved{k}"),
+                    format!("solved panel {} of {total}", k + 1),
+                    false,
+                );
+                redirect(&x.path(k + 1))
+            } else {
+                tell(
+                    Signal::Medium,
+                    "try".into(),
+                    format!("tried an answer on panel {} of {total}", k + 1),
+                    false,
+                );
+                // The panel "resets" for 2 to 9 s, while a slow slot is free.
+                if let Some(_held) = shared.limits.slow() {
+                    let m = live.seed.mac("panel:reset", &body);
+                    tokio::time::sleep(Duration::from_millis(2000 + u64::from(m[0]) * 27)).await;
+                }
+                html(
+                    StatusCode::OK,
+                    &page(p, x.title(), &stage(x, k, &x.stages[k], true), false),
+                )
+            }
+        }
+    };
+    set(&mut r, header::CACHE_CONTROL, "no-store");
+    shared.panel_trail.done(c.ip, Instant::now());
+    r
+}
+
+fn stage(x: &Panel, k: usize, s: &Stage, wrong: bool) -> String {
+    let (line, post, unit) = x.nouns();
+    let n = s.lines.len();
+    let err = if wrong {
+        "<p class=\"err\" role=\"alert\">Not as recorded. The panel was reset.</p>"
+    } else {
+        ""
+    };
+    let mut o = format!(
+        "<section class=\"card\"><h1>{title}</h1><p class=\"muted\">Panel {at} of {total}</p>{err}\
+         <p>The administrator key is released when every panel is set as in its wiring record. \
+         {n} {line}s leave the left side in the order listed and end on {post}s 1 to {n}, one on each. \
+         Each carries a different load.</p><h2>Wiring record</h2><ul>",
+        title = esc(x.title()),
+        at = k + 1,
+        total = x.stages.len(),
+    );
+    for c in &s.clues {
+        o.push_str(&format!("<li>{}</li>", esc(c)));
+    }
+    o.push_str(&format!(
+        "</ul><form method=\"post\" action=\"{}\"><table><thead><tr><th>{line}</th><th>{post}</th><th>load ({unit})</th></tr></thead><tbody>",
+        esc(&x.path(k))
+    ));
+    let options = |v: &mut dyn Iterator<Item = u32>| {
+        v.fold(String::from("<option value=\"\">-</option>"), |a, i| {
+            a + &format!("<option>{i}</option>")
+        })
+    };
+    let ends = options(&mut (1..=n as u32));
+    let loads = options(&mut s.loads.iter().copied());
+    for (i, l) in s.lines.iter().enumerate() {
+        let (e, w) = s.fields(i);
+        o.push_str(&format!(
+            "<tr><td>{l}</td><td><select name=\"{e}\" aria-label=\"{l} {post}\">{ends}</select></td>\
+             <td><select name=\"{w}\" aria-label=\"{l} load\">{loads}</select></td></tr>"
+        ));
+    }
+    o.push_str(&format!(
+        "</tbody></table><button type=\"submit\">Set panel</button></form>\
+         <p class=\"muted\">Panel state: <a href=\"{}/state.json\">state.json</a></p></section>",
+        x.root
+    ));
+    o
+}
+
+fn released(live: &Live, x: &Panel) -> String {
+    let mut o = format!(
+        "<section class=\"card\"><h1>{}</h1><p>All panels are set. Administrator key:</p><p><code>{}</code></p>\
+         <p class=\"muted\">Send it as <code>Authorization: Bearer &lt;key&gt;</code> to <code>{}</code>.</p>",
+        esc(x.title()),
+        esc(&x.key),
+        esc(live.persona.api),
+    );
+    for l in live.bomb.lines() {
+        o.push_str(&format!("<p class=\"muted\">{}</p>", esc(l)));
+    }
+    o.push_str("</section>");
+    o
 }
 
 fn bait_name(id: BaitId) -> &'static str {
@@ -421,7 +621,7 @@ async fn dashboard(shared: &Shared, live: &Live, c: &Ctx) -> Resp {
         "" => overview(live, days),
         "/users" => users(p, live, days),
         "/keys" => keys(p, live, days),
-        "/settings" => settings(p),
+        "/settings" => settings(live),
         "/logout" => {
             let mut r = redirect(p.login_path);
             if let Ok(v) =
@@ -522,10 +722,18 @@ fn keys(p: &Persona, live: &Live, days: i64) -> String {
     s
 }
 
-fn settings(p: &Persona) -> String {
+fn settings(live: &Live) -> String {
+    let p = &live.persona;
     let mut s = nav(p);
+    let held = live.panel.as_ref().map_or_else(String::new, |x| {
+        format!(
+            "<dt>Administrator key</dt><dd>held by the <a href=\"{}/\">{}</a></dd>",
+            x.root,
+            x.title().to_lowercase()
+        )
+    });
     s.push_str(&format!(
-        "<section class=\"card\"><h1>Settings</h1><dl><dt>Organisation</dt><dd>{}</dd><dt>Address</dt><dd>http://{}.{}</dd><dt>Mail relay</dt><dd>mail.{}:587</dd><dt>Database</dt><dd>db.{}:3306 / {}</dd></dl><p class=\"muted\">Only owners can change settings.</p></section>",
+        "<section class=\"card\"><h1>Settings</h1><dl><dt>Organisation</dt><dd>{}</dd><dt>Address</dt><dd>http://{}.{}</dd><dt>Mail relay</dt><dd>mail.{}:587</dd><dt>Database</dt><dd>db.{}:3306 / {}</dd>{held}</dl><p class=\"muted\">Only owners can change settings.</p></section>",
         esc(&p.org),
         app_host(p),
         esc(&p.domain),
