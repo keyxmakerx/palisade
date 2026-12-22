@@ -28,7 +28,7 @@ Problems that do not stop Palisade are logged once at start as `config.warning`,
 
 - `palisade.db`: a consistent snapshot taken with SQLite's `VACUUM INTO`, so the server can keep running.
 - `secret.key`: the key that opens 2FA seeds and alert destinations. The backup checks first that it opens them.
-- `tls/cert.pem`, `tls/key.pem`, `tls/names`: the self-signed certificate agents pin, when there is one.
+- `tls/cert.pem`, `tls/key.pem`, `tls/names`, `tls/next-key.pem`: the self-signed certificate agents pin and the key after it, when there is one. Make a new backup after changing the server key: agents refuse the replaced one (see [AGENTS.md](AGENTS.md#changing-the-servers-key)).
 - `manifest.json`: version, schema version and the SHA-256 of every file.
 
 Files are mode 0600 and nothing secret is printed. `--without-keys` leaves out `secret.key` and the TLS files, for a copy kept somewhere less trusted; restoring it then needs the current `secret.key`. The quarantine folder, signature files and `bootstrap-admin-password` are not included.
@@ -110,7 +110,7 @@ To have alerts name who touched a canary, add the auditd rule the page shows (`-
 | `API_BASIC_HTTPS_ONLY` | `false` | Refuse HTTP Basic on the API over plain HTTP (tokens still work) |
 | `REQUEST_TIMEOUT_SECS` | `60` | Per-request timeout for UI and API calls |
 | `TLS_CERT_FILE` / `TLS_KEY_FILE` | unset | Serve HTTPS with your certificate |
-| `TLS_SELF_SIGNED` / `TLS_SELF_SIGNED_NAMES` | `false` / unset | Generate a certificate in `DATA_DIR/tls` for the listed names or IPs |
+| `TLS_SELF_SIGNED` / `TLS_SELF_SIGNED_NAMES` | `false` / unset | Generate a certificate in `DATA_DIR/tls` for the listed names or IPs. Changing the names makes a new certificate with the same key, so agents that learned the key stay connected |
 | `TRUSTED_PROXIES` | empty | Reverse proxies (CIDRs) whose `X-Forwarded-For`/`-Proto` are believed; see [REVERSE_PROXY.md](REVERSE_PROXY.md) |
 | `PUBLIC_URL` | unset | The address users open, e.g. `https://clamav.example.com`; passkeys are tied to its host name, and other host names are refused |
 | `ALLOWED_HOSTS` | empty | Extra host names accepted when `PUBLIC_URL` is set (localhost always is) |
@@ -238,7 +238,7 @@ Set these on the agent host. Setup steps, including enrollment codes and hosts w
 |---|---|
 | `AGENT_SERVER_URL` | The server, as the agent host reaches it; must be `https://` |
 | `AGENT_TOKEN(_FILE)` | The agent's token |
-| `AGENT_SERVER_FINGERPRINT` | SHA-256 of the server certificate (logged at server start); trust exactly that certificate |
+| `AGENT_SERVER_FINGERPRINT` | SHA-256 of the server certificate (logged at server start); trust exactly that certificate, plus the keys the server names over a connection it checked (kept in `DATA_DIR/server_pins.json`; see [AGENTS.md](AGENTS.md#changing-the-servers-key)) |
 | `AGENT_SERVER_FINGERPRINT_FILE` | A file holding that SHA-256 instead; wins over `AGENT_SERVER_FINGERPRINT`. Enrollment writes it. A missing file counts as unset |
 | `AGENT_CA_FILE` | Or: a PEM CA bundle for the server certificate |
 | `AGENT_ENROLL_CODE_FILE` | A file with an enrollment code. When `AGENT_TOKEN_FILE` is missing or empty, the agent enrolls on start, writes its token there (mode 0600), then deletes the code file if it can |

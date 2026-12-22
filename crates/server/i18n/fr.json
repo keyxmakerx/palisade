@@ -136,7 +136,6 @@
   "Agents install the same sets only when their host sets AGENT_SIGNATURES_DIR.": "Les agents n'installent les mêmes jeux que si leur hôte définit AGENT_SIGNATURES_DIR.",
   "Agents keep their own": "Les agents ont leur propre",
   "Agents need HTTPS.": "Agents need HTTPS.",
-  "Agents pinned to the old one cannot connect until their": "Les agents liés à l'ancien ne peuvent pas se connecter tant que leur",
   "Agents · Palisade": "Agents · Palisade",
   "Alert only": "Alerte seulement",
   "Alert with the Ban button": "Alerte avec le bouton Bannir",
@@ -1558,5 +1557,14 @@
   "Built-in stop notice": "Avis d'arrêt intégré",
   "Your own text": "Votre propre texte",
   "Run it in its own VM": "L'exécuter dans sa propre VM",
-  "Time visitors spent in the docs maze and the puzzle, last 14 days:": "Temps passé par les visiteurs dans le labyrinthe de documentation et l'énigme, 14 derniers jours :"
+  "Time visitors spent in the docs maze and the puzzle, last 14 days:": "Temps passé par les visiteurs dans le labyrinthe de documentation et l'énigme, 14 derniers jours :",
+  "Agents that learned its key keep working. Any other agent pinned to the old certificate cannot connect until its": "Les agents qui ont appris sa clé continuent de fonctionner. Tout autre agent épinglé à l'ancien certificat ne peut pas se connecter tant que son",
+  "Server key": "Clé du serveur",
+  "Agents that know the next key:": "Agents qui connaissent la prochaine clé :",
+  "Agents learn this server's next key over the connection they already trust, so the key can change without enrolling them again.": "Les agents apprennent la prochaine clé de ce serveur par la connexion à laquelle ils font déjà confiance : la clé peut donc changer sans les réinscrire.",
+  "These agents do not know it yet and would be cut off:": "Ces agents ne la connaissent pas encore et seraient déconnectés :",
+  "Browsers, clamctl, decoy services, and unused enrollment codes and install commands that pin the old certificate need the new one. Take a new backup afterwards.": "Les navigateurs, clamctl, les services leurres ainsi que les codes d'inscription et commandes d'installation non utilisés qui épinglent l'ancien certificat ont besoin du nouveau. Faites ensuite une nouvelle sauvegarde.",
+  "Change it anyway and cut those agents off": "La changer quand même et déconnecter ces agents",
+  "Change the server key": "Changer la clé du serveur",
+  "Confirm it's you above first, then change the key here.": "Confirmez d'abord votre identité ci-dessus, puis changez la clé ici."
 }

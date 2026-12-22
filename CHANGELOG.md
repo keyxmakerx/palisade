@@ -21,8 +21,11 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 - Response engine: a planted credential used from an address blocked only locally takes that block fleet-wide when tier 1 is `fleet`, within the same guards and caps and without counting as a repeat.
 - One page per host (`/hosts/<id>`, `/hosts/server` for this server): its protections, pending updates, AIDE, rkhunter, package and drift runs with the managed checks and timers, canaries, exposed ports with Palisade's plan, and the last 7 days of events. Open it from a host's name on Coverage, Agents, Host Checks or Firewall. Each part needs the role of the page it comes from, and a check started there returns there.
 
+- Change the server's TLS key without enrolling agents again (Hosts > Agents > Server key, with `TLS_SELF_SIGNED=true`). Agents that pin the server learn its next key over the connection they already trust, never over an unpinned one, and drop the old certificate once they have seen the new key. The page counts the agents that know the next key and names those a change would cut off. Update agents first: older ones do not learn keys. Migration 0025. See docs/AGENTS.md.
+
 ### Changed
 
+- Changing `TLS_SELF_SIGNED_NAMES`, or the self-signed certificate ending, now makes a new certificate with the same key, so agents that learned the key stay connected.
 - The menu has 10 entries instead of 27: Dashboard, Activity (Timeline, Jobs, Audit Log), Scan (Scan, Schedules, Watched Folders), Detections (Detections, Quarantine), Hosts (Agents, Coverage, Host Checks, Firewall), CrowdSec, Traps (Canaries, Decoys), Scanners (clamd Status, Endpoints, Config, Extra signatures, Apps), Users (Users, API Tokens) and Settings (Setup, Settings, Integrations). A section's other pages show as tabs above the page, and Ctrl K still finds every page. Every page keeps its address. CrowdSec is hidden from non-admins until `CROWDSEC_LAPI_URL` is set. Messages and docs that said "Admin > …" now name the new place.
 
 ### Fixed

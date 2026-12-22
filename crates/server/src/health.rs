@@ -1859,6 +1859,7 @@ mod tests {
                 online: seen.is_some(),
                 relay_mode: false,
                 relay_allowed: false,
+                next_pin: None,
                 autoblock: Default::default(),
             },
             version_hint: None,

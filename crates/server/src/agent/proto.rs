@@ -82,6 +82,10 @@ pub struct PollRequest {
         deserialize_with = "lenient_signatures"
     )]
     pub signatures: Option<crate::sigsets::AgentReport>,
+    /// The next server key this agent keeps and would accept ([`ServerPins::next`]).
+    /// Agents that do not pin the server's certificate, and older ones, omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_pin: Option<String>,
     /// This host's AUTOBLOCK and what its ban sets hold. Omitted when it is off and by older
     /// agents; older servers ignore it. One this server cannot read counts as off.
     #[serde(
@@ -208,10 +212,24 @@ pub struct PollResponse {
     /// with AGENT_SIGNATURES_DIR; others ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signatures: Option<String>,
+    /// The server's own TLS keys, when it serves HTTPS itself. An agent takes them only
+    /// over a connection its pin already checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_pins: Option<ServerPins>,
     /// Every automatic block this host should hold, sent when it differs from the list the
     /// agent said it has. Only to agents that reported an AUTOBLOCK; others ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocks: Option<super::autoblock::BlockList>,
+}
+
+/// SHA-256 of the server's TLS public keys (SubjectPublicKeyInfo), 64 lowercase hex digits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerPins {
+    /// The key the server uses now.
+    pub current: String,
+    /// The key it changes to next, when it has one ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 /// What the server lets a relay agent send. The server checks every file again.

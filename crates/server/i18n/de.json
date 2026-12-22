@@ -136,7 +136,6 @@
   "Agents install the same sets only when their host sets AGENT_SIGNATURES_DIR.": "Agents installieren dieselben Sets nur, wenn ihr Host AGENT_SIGNATURES_DIR setzt.",
   "Agents keep their own": "Agents haben ihr eigenes",
   "Agents need HTTPS.": "Agents need HTTPS.",
-  "Agents pinned to the old one cannot connect until their": "Agenten, die an das alte gebunden sind, können sich erst verbinden, wenn ihr",
   "Agents · Palisade": "Agenten · Palisade",
   "Alert only": "Nur Alarm",
   "Alert with the Ban button": "Alarm mit Sperr-Knopf",
@@ -1558,5 +1557,14 @@
   "Built-in stop notice": "Eingebauter Stopp-Hinweis",
   "Your own text": "Eigener Text",
   "Run it in its own VM": "In einer eigenen VM betreiben",
-  "Time visitors spent in the docs maze and the puzzle, last 14 days:": "Zeit, die Besucher in den letzten 14 Tagen im Doku-Labyrinth und mit dem Rätsel verbracht haben:"
+  "Time visitors spent in the docs maze and the puzzle, last 14 days:": "Zeit, die Besucher in den letzten 14 Tagen im Doku-Labyrinth und mit dem Rätsel verbracht haben:",
+  "Agents that learned its key keep working. Any other agent pinned to the old certificate cannot connect until its": "Agenten, die den Schlüssel gelernt haben, arbeiten weiter. Jeder andere Agent, der das alte Zertifikat festgelegt hat, kann sich erst wieder verbinden, wenn sein",
+  "Server key": "Serverschlüssel",
+  "Agents that know the next key:": "Agenten, die den nächsten Schlüssel kennen:",
+  "Agents learn this server's next key over the connection they already trust, so the key can change without enrolling them again.": "Agenten lernen den nächsten Schlüssel dieses Servers über die Verbindung, der sie bereits vertrauen. So kann der Schlüssel wechseln, ohne sie neu anzumelden.",
+  "These agents do not know it yet and would be cut off:": "Diese Agenten kennen ihn noch nicht und würden getrennt:",
+  "Browsers, clamctl, decoy services, and unused enrollment codes and install commands that pin the old certificate need the new one. Take a new backup afterwards.": "Browser, clamctl, Köderdienste sowie unbenutzte Anmeldecodes und Installationsbefehle, die das alte Zertifikat festlegen, brauchen das neue. Machen Sie danach eine neue Sicherung.",
+  "Change it anyway and cut those agents off": "Trotzdem wechseln und diese Agenten trennen",
+  "Change the server key": "Serverschlüssel wechseln",
+  "Confirm it's you above first, then change the key here.": "Bestätigen Sie zuerst oben, dass Sie es sind, und wechseln Sie dann hier den Schlüssel."
 }

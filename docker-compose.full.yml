@@ -18,7 +18,7 @@ services:
     environment:
       SCAN_ROOTS: /scan  # path scans, schedules and watched folders stay inside these folders
       TLS_SELF_SIGNED: "true"  # HTTPS with a certificate kept in the data volume; agents pin its fingerprint (Admin > Agents)
-      # TLS_SELF_SIGNED_NAMES: nas.lan,192.168.1.10  # names and IPs you open Palisade at; changing it later means new agent fingerprints
+      # TLS_SELF_SIGNED_NAMES: nas.lan,192.168.1.10  # names and IPs you open Palisade at; changing it makes a new certificate with the same key
       # PUBLIC_URL: https://nas.lan:8080  # the address you open; passkeys are tied to its host name and other host names are refused
       # ALLOWED_HOSTS: 192.168.1.10  # more host names accepted when PUBLIC_URL is set
       QUARANTINE_DIR: /app/data/quarantine  # infected files can be moved here; needs the read-write ./scan mount below

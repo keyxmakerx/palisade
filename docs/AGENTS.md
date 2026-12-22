@@ -302,6 +302,18 @@ Each agent remembers a host id: a hash of `/etc/machine-id` on a normal host, or
 
 `POST /agent/v1/enroll` takes JSON: `code` (the part before the dot), `host_id` (16 to 64 letters, digits, `-` or `_`), and optionally `name`, `version`, `protocol`, `force` and `host_secret` (32 to 128 characters from the code's alphabet: letters, digits, `-` and `_`). It answers 201 with `agent_id`, `name`, `token` and `allow`; 401 for a wrong, expired, used-up or revoked code; 409 when the host is already enrolled or its agent is still connected; 403 when a forced re-enrollment is refused (wrong or missing host secret, disabled agent), with a `message` that says what to do.
 
+## Changing the server's key
+
+An agent that pins the server (`AGENT_SERVER_FINGERPRINT` or its file) also learns the server's keys: the one in use and the next one, which a server with `TLS_SELF_SIGNED=true` keeps ready in `DATA_DIR/tls/next-key.pem`. It takes them only from a poll answer that came over HTTPS with a certificate its pin already accepts. Agents on plain HTTP, or that use `AGENT_CA_FILE` or public CAs, never learn a key.
+
+To change the key, open **Hosts > Agents > Server key**. It shows how many agents know the next key and names the ones that would be cut off; it refuses while there are any, unless you tick the box. The new key is used at once, without a restart, and a new next key is made. An agent drops the old certificate for good the first time it connects with the new key. `AGENT_SERVER_FINGERPRINT` on the hosts can stay as it is.
+
+- Agents keep the keys in `DATA_DIR/server_pins.json`, so that folder must survive a restart (the ready-made compose files and services do this). An agent that cannot write there is counted as not knowing the key.
+- Agents older than this feature, and new ones that have not connected yet, need the new fingerprint by hand after a change. So does everything else that pins the certificate: decoy services, clamctl, and enrollment codes and install commands made before the change.
+- If a copy of the server's `DATA_DIR` or a backup leaked, change the key twice, because the copy also holds the next key. Wait until the agents know the new next key before the second change. An agent that may have talked to an impostor should be enrolled again.
+- If you restore a backup from before a key change, agents refuse the old key and say so in their log. With that backup's next key still in place, changing the key once brings them back when it is the key they use now. Otherwise delete `server_pins.json` on each agent whose `AGENT_SERVER_FINGERPRINT` matches the restored certificate, or enroll it again.
+- With your own certificate (`TLS_CERT_FILE`), agents learn its key, so a renewal that keeps the key does not cut them off. There is no next key to announce, so a renewal with a new key still does.
+
 ## When an agent does not show up
 
 - The agent's own log says what is wrong and what to do (`docker compose logs palisade-agent`, `journalctl -u palisade-agent`).

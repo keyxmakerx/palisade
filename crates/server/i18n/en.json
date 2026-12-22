@@ -136,7 +136,6 @@
   "Agents install the same sets only when their host sets AGENT_SIGNATURES_DIR.": "Agents install the same sets only when their host sets AGENT_SIGNATURES_DIR.",
   "Agents keep their own": "Agents keep their own",
   "Agents need HTTPS.": "Agents need HTTPS.",
-  "Agents pinned to the old one cannot connect until their": "Agents pinned to the old one cannot connect until their",
   "Agents · Palisade": "Agents · Palisade",
   "Alert only": "Alert only",
   "Alert with the Ban button": "Alert with the Ban button",
@@ -1558,5 +1557,14 @@
   "Built-in stop notice": "Built-in stop notice",
   "Your own text": "Your own text",
   "Run it in its own VM": "Run it in its own VM",
-  "Time visitors spent in the docs maze and the puzzle, last 14 days:": "Time visitors spent in the docs maze and the puzzle, last 14 days:"
+  "Time visitors spent in the docs maze and the puzzle, last 14 days:": "Time visitors spent in the docs maze and the puzzle, last 14 days:",
+  "Agents that learned its key keep working. Any other agent pinned to the old certificate cannot connect until its": "Agents that learned its key keep working. Any other agent pinned to the old certificate cannot connect until its",
+  "Server key": "Server key",
+  "Agents that know the next key:": "Agents that know the next key:",
+  "Agents learn this server's next key over the connection they already trust, so the key can change without enrolling them again.": "Agents learn this server's next key over the connection they already trust, so the key can change without enrolling them again.",
+  "These agents do not know it yet and would be cut off:": "These agents do not know it yet and would be cut off:",
+  "Browsers, clamctl, decoy services, and unused enrollment codes and install commands that pin the old certificate need the new one. Take a new backup afterwards.": "Browsers, clamctl, decoy services, and unused enrollment codes and install commands that pin the old certificate need the new one. Take a new backup afterwards.",
+  "Change it anyway and cut those agents off": "Change it anyway and cut those agents off",
+  "Change the server key": "Change the server key",
+  "Confirm it's you above first, then change the key here.": "Confirm it's you above first, then change the key here."
 }

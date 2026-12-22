@@ -12,6 +12,7 @@ pub mod client;
 pub mod enroll;
 pub mod install;
 pub mod outbox;
+pub mod pins;
 pub mod policy;
 pub mod proto;
 pub mod relay;
@@ -442,6 +443,13 @@ async fn poll(
             .map_or(String::new(), |s| s.kinds.join(","));
         tracing::info!(event = "agent.signing", agent = %c.agent.name, kinds = %kinds, "agent changed which jobs it runs only with a signed approval (its AGENT_TRUSTED_KEYS_FILE)");
     }
+    // Which next server key this agent would accept, so a key change can say whom it cuts off.
+    let next_pin = req.next_pin.as_deref().filter(|p| pins::valid(p));
+    if c.agent.next_pin.as_deref() != next_pin
+        && let Err(e) = st.db.set_agent_next_pin(c.agent.id, next_pin).await
+    {
+        tracing::warn!(error = %e, agent = %c.agent.name, "could not store which server key the agent knows");
+    }
     let auto = crate::response::note_agent(&st, &c.agent, req.autoblock.clone()).await;
     // The list goes out only when the agent does not have it yet.
     let has = req.autoblock.as_ref().and_then(|r| r.list.clone());
@@ -531,6 +539,7 @@ async fn poll(
                 proto::FEATURE_SIGNATURES.to_owned(),
             ],
             signatures: st.sigsets.current_hash(),
+            server_pins: st.tls.pins(),
             blocks,
         }),
     )

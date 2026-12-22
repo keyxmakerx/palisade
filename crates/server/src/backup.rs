@@ -23,8 +23,8 @@ const FORMAT: u32 = 1;
 const MANIFEST: &str = "manifest.json";
 const DB_NAME: &str = "palisade.db";
 const KEY_NAME: &str = "secret.key";
-/// TLS files kept in DATA_DIR/tls: agents pin this certificate.
-const TLS_FILES: [&str; 3] = ["cert.pem", "key.pem", "names"];
+/// TLS files kept in DATA_DIR/tls: agents pin this certificate, and learn the next key.
+const TLS_FILES: [&str; 4] = ["cert.pem", "key.pem", "names", crate::tls::NEXT_KEY];
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Manifest {
