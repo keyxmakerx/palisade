@@ -92,7 +92,7 @@ Threat: whoever controls the Palisade server or its database can queue any job f
 - **Passkey approvals** stop a stolen or edited database, a stolen admin session or API token, and server bugs: none of them can produce a signature. They do not stop an attacker who runs code on the server while an admin uses a passkey there, since a passkey cannot show what it signs and any sign-in challenge could hide a job. **When the server itself is the threat, trust only offline keys on that host.**
 - **Offline keys** sign on the approver's own machine, after `palisade sign-job` shows the jobs and the agent binding. Compare that binding with the host's `agent.signing binding=` log line, so a payload made for another agent is not signed by mistake. A compromised server can then only ask; it cannot approve. Keep the private key off the server.
 - Approver keys show public keys only. Approving needs an admin session and the form token, is audited (`JOB_APPROVE`) and logged by the agent (`agent.approval_accepted`, `agent.approval_refused`). Each approval is checked here the way the agent will check it, but the agent decides.
-- Not covered: plain scans (unless `scan` is added), canary specs, which only touch `CANARY_DIRS`, and jobs the server runs on itself.
+- Not covered: automatic blocks on a host that sets `AUTOBLOCK` (nobody is there to sign them; a compromised server could then block up to 200 public addresses for at most 7 days there, never the ones that host protects), plain scans (unless `scan` is added), canary specs, which only touch `CANARY_DIRS`, and jobs the server runs on itself.
 
 ## Relay mode
 

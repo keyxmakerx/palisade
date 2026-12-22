@@ -732,6 +732,7 @@ async fn events(State(st): State<Arc<AppState>>, c: Caller, Json(b): Json<Batch>
                 source: crate::response::Source::Decoy,
                 source_id: ev.clone(),
                 decoy_id: Some(c.svc.id.clone()),
+                agent_id: c.svc.agent_id,
                 label: clean(&format!("{}: {detail}", c.svc.name), 200),
                 ip,
                 tier: crate::response::decoy_tier(strength.as_str(), face),

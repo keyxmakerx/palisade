@@ -785,13 +785,14 @@ impl Console {
         Ok(deleted(&v))
     }
 
-    /// Remove the active decisions Palisade itself put on `ip`, asking the LAPI rather than
+    /// Remove the active decisions Palisade itself put on `net`, asking the LAPI rather than
     /// the last snapshot. None left is fine; an error means some may still be in force.
-    pub async fn unban_own(&self, ip: IpAddr) -> anyhow::Result<()> {
+    pub async fn unban_own(&self, net: crate::banset::Net) -> anyhow::Result<()> {
         self.writable()?;
-        let want = ip.to_string();
+        let want = net.to_string();
+        let key = if want.contains('/') { "range" } else { "ip" };
         let found = self
-            .fetch_alerts(&[("ip", want.clone()), ("has_active_decision", "true".into())])
+            .fetch_alerts(&[(key, want.clone()), ("has_active_decision", "true".into())])
             .await?;
         let now = crate::db::now_ms();
         for d in found.iter().flat_map(|a| a.decisions.iter()) {

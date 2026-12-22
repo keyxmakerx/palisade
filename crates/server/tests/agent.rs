@@ -1353,3 +1353,69 @@ async fn signed_jobs_wait_for_an_approval_the_agent_checks() {
     handle.abort();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A host with AUTOBLOCK gets the engine's blocks, applies its own rules to them
+/// and says what happened; this machine has no ban unit, so that is an error, not a success.
+#[tokio::test]
+async fn autoblock_is_the_hosts_choice_and_reported_back() {
+    use palisade::agent::autoblock::Autoblock;
+    use palisade::db::response::NewDecision;
+    let srv = server().await;
+    let clamd = fake_clamd().await;
+    let (agent, token) = srv
+        .st
+        .db
+        .create_agent("edge", "admin")
+        .await
+        .expect("agent");
+    for ip in ["203.0.113.5", "192.0.2.9"] {
+        srv.st
+            .db
+            .add_decision(NewDecision {
+                source: "honeytoken",
+                ip,
+                tier: 1,
+                planned: "fleet",
+                action: "fleet",
+                mode: "live",
+                outcome: "applied",
+                secs: 3600,
+                via: Some("nft"),
+                ..Default::default()
+            })
+            .await
+            .expect("decision");
+    }
+    let cli = agent_cli_with(
+        &srv.url,
+        &token,
+        clamd,
+        "/tmp",
+        &[
+            "--autoblock",
+            "fleet",
+            "--autoblock-protect",
+            "192.0.2.0/24",
+        ],
+    );
+    let h = tokio::spawn(palisade::agent::client::run(cli.config.clone()));
+    let mut got = None;
+    for _ in 0..200 {
+        // Each new decision wakes the waiting poll, so the next report comes at once.
+        srv.st.agents.poke();
+        if let Some((r, _)) = srv.st.response.host_report(agent.id)
+            && r.error.is_some()
+        {
+            got = Some(r);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    h.abort();
+    let r = got.expect("a report");
+    let a = srv.st.db.agent(agent.id).await.expect("q").expect("agent");
+    assert_eq!(a.autoblock, Autoblock::Fleet);
+    assert!(r.list.is_some() && r.held.is_empty(), "{r:?}");
+    assert_eq!(r.refused.len(), 1, "{r:?}");
+    assert!(r.refused[0].why.contains("AUTOBLOCK_PROTECT"));
+}

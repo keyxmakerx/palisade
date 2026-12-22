@@ -12,7 +12,7 @@
 <div class="card-body">
 <dl class="kv small">
 <dt>{{ nav.t("Last 14 days") }}</dt><dd>{{ would_block }} {{ nav.t("would-be blocks") }} · {{ refused }} {{ nav.t("protected") }} · {{ capped }} {{ nav.t("capped") }} · {{ active }} {{ nav.t("blocks in force") }}</dd>
-<dt>{{ nav.t("Fleet-wide") }}</dt><dd>{% if fleet.is_empty() %}{{ nav.t("Tier 1 blocks also go to CrowdSec, so every bouncer applies them.") }}{% else %}{{ nav.t("Not available, so fleet means this server only:") }} {{ fleet }}.{% endif %}</dd>
+<dt>{{ nav.t("Fleet-wide") }}</dt><dd>{% if fleet_hosts > 0 %}{{ nav.t("Agent hosts with AUTOBLOCK=fleet:") }} {{ fleet_hosts }}. {% endif %}{% if fleet.is_empty() %}{{ nav.t("Tier 1 blocks also go to CrowdSec, so every bouncer applies them.") }}{% else %}{{ nav.t("CrowdSec is not used:") }} {{ fleet }}.{% if fleet_hosts == 0 %} {{ nav.t("No agent host takes part either, so fleet means this server only.") }}{% endif %}{% endif %}</dd>
 </dl>
 {% if mode != "live" && !live_ready %}<p class="small text-muted">{{ live_why }}</p>{% endif %}
 <div class="form-actions">
@@ -46,6 +46,7 @@
 </div>
 <div class="form-check small mt-2"><input class="form-check-input" type="checkbox" id="priv" name="private_ok" value="1"{% if private_ok %} checked{% endif %}><label class="form-check-label" for="priv">{{ nav.t("Also block private, CGNAT and ULA addresses automatically (off: they get the Ban button)") }}</label></div>
 <p class="small text-muted mt-2 mb-0">{{ nav.t("Tier 3 (port and banner hits) is only ever an alert. At most 10 new blocks a minute, 200 in force and 20 an hour from one decoy; past a cap the engine pauses for an hour.") }}</p>
+<p class="small text-muted mt-2 mb-0">{{ nav.t("A block covers one IPv4 address or one IPv6 /64. It also reaches the agent host whose decoy tripped, and fleet-wide every opted-in agent host, only where that host sets AUTOBLOCK.") }}</p>
 <div class="form-actions"><button class="btn btn-primary" type="submit">{{ nav.t("Save") }}</button></div>
 </fieldset>
 </form>
@@ -67,6 +68,22 @@
 <td class="text-end"><form method="post" action="/admin/response/protect/{{ p.id }}/remove"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-outline-secondary" type="submit">{{ nav.t("Remove") }}</button></form></td></tr>{% endfor %}</tbody>
 </table></div>{% endif %}
 </div></section>
+<section class="card mt-3" id="hosts">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-server" aria-hidden="true"></i> {{ nav.t("Hosts") }}</h2><p class="card-sub">{{ nav.t("What each host's own ban sets hold, read back every 5 minutes and put right when something else changed them.") }}</p></div>
+{% if hosts.is_empty() %}<div class="card-body"><p class="small text-muted mb-0">{{ nav.t("No host reports yet. An agent host takes part when AUTOBLOCK=local or fleet is set on it; this server cannot turn that on.") }}</p></div>{% else %}
+<div class="table-responsive">
+<table class="table table-sm align-middle">
+<thead><tr><th>{{ nav.t("Host") }}</th><th>AUTOBLOCK</th><th>{{ nav.t("Blocks held") }}</th><th>{{ nav.t("Last check") }}</th></tr></thead>
+<tbody>
+{% for h in hosts %}<tr>
+<td>{{ h.name }}{% if !h.online %} <span class="badge badge-warn">{{ nav.t("offline") }}</span>{% endif %}</td>
+<td>{% if h.mode == "server" %}<span class="small text-muted">{{ nav.t("this server") }}</span>{% else %}<code>{{ h.mode }}</code>{% endif %}</td>
+<td class="tabular">{{ h.held }}{% for r in h.refused %}<div class="small text-muted">{{ nav.t("refused there:") }} <code>{{ r.net }}</code> {{ r.why }}</div>{% endfor %}</td>
+<td class="small">{% if h.checked.is_empty() %}{{ nav.t("not yet") }}{% else %}{{ h.checked }}{% endif %}{% if !h.error.is_empty() %}<div><span class="badge badge-danger">{{ nav.t("failed") }}</span> {{ h.error }}</div>{% endif %}{% if !h.drift.is_empty() %}<div class="text-muted">{{ nav.t("last put right:") }} {{ h.drift }}</div>{% endif %}</td>
+</tr>{% endfor %}
+</tbody></table>
+</div>{% endif %}
+</section>
 <section class="card mt-3">
 <div class="card-head"><h2 class="card-title"><i class="fas fa-list" aria-hidden="true"></i> {{ nav.t("Decisions") }}</h2></div>
 {% if rows.is_empty() %}<div class="card-body"><p class="small text-muted mb-0">{{ nav.t("No trips yet. Plant decoys, bait kits or a decoy service under Traps.") }}</p></div>{% else %}
@@ -78,10 +95,11 @@
 <td class="small text-nowrap tabular">{{ r.at }}</td>
 <td><code>{{ r.ip }}</code></td>
 <td><span class="badge badge-muted">{{ nav.t("tier") }} {{ r.tier }}</span> {{ r.label }}<div class="small text-muted">{{ r.source }}</div></td>
-<td>{% if r.outcome == "applied" %}<span class="badge badge-danger">{{ nav.t("blocked") }}</span>{% else if r.outcome == "simulated" %}<span class="badge badge-info">{{ nav.t("would block") }}</span>{% else if r.outcome == "refused" %}<span class="badge badge-ok">{{ nav.t("protected") }}</span>{% else if r.outcome == "capped" %}<span class="badge badge-warn">{{ nav.t("capped") }}</span>{% else if r.outcome == "failed" %}<span class="badge badge-danger">{{ nav.t("failed") }}</span>{% else if r.outcome == "button" %}<span class="badge badge-muted">{{ nav.t("button") }}</span>{% else %}<span class="badge badge-muted">{{ nav.t("alert") }}</span>{% endif %}
+<td>{% if r.outcome == "applied" %}<span class="badge badge-danger">{{ nav.t("blocked") }}</span>{% else if r.outcome == "widened" %}<span class="badge badge-danger">{{ nav.t("extended to the fleet") }}</span>{% else if r.outcome == "simulated" %}<span class="badge badge-info">{{ nav.t("would block") }}</span>{% else if r.outcome == "refused" %}<span class="badge badge-ok">{{ nav.t("protected") }}</span>{% else if r.outcome == "capped" %}<span class="badge badge-warn">{{ nav.t("capped") }}</span>{% else if r.outcome == "failed" %}<span class="badge badge-danger">{{ nav.t("failed") }}</span>{% else if r.outcome == "button" %}<span class="badge badge-muted">{{ nav.t("button") }}</span>{% else %}<span class="badge badge-muted">{{ nav.t("alert") }}</span>{% endif %}
 {% if !r.span.is_empty() %} {{ r.span }}{% endif %} <span class="small text-muted">{{ r.action }}{% if r.planned != r.action %} ({{ nav.t("asked") }} {{ r.planned }}){% endif %} · {{ r.mode }}</span>
 {% if !r.reason.is_empty() %}<div class="small text-muted">{{ r.reason }}</div>{% endif %}
-{% if !r.undone.is_empty() %}<div class="small">{{ nav.t("undone") }} {{ r.undone }}</div>{% else if !r.expires.is_empty() %}<div class="small text-muted">{{ nav.t("until") }} {{ r.expires }}</div>{% endif %}</td>
+{% if !r.undone.is_empty() %}<div class="small">{{ nav.t("undone") }} {{ r.undone }}</div>{% else if !r.expires.is_empty() %}<div class="small text-muted">{{ nav.t("until") }} {{ r.expires }}</div>{% endif %}
+{% if !r.hosts.is_empty() %}<div class="small text-muted">{{ nav.t("on agent hosts:") }} {{ r.hosts }}</div>{% endif %}{% if r.still > 0 %}<div class="small"><span class="badge badge-warn">{{ nav.t("still held on agent hosts:") }} {{ r.still }}</span></div>{% endif %}</td>
 <td class="text-nowrap text-end">{% if r.can_undo %}<form method="post" action="/admin/response/{{ r.id }}/undo" class="d-inline"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-outline-secondary" type="submit">{{ nav.t("Undo") }}</button></form>{% else if r.can_ban %}<button class="btn btn-sm btn-danger" type="button" data-stepup="response.ban" data-item="{{ r.id }}" data-csrf="{{ nav.csrf }}" title="{{ nav.t("Needs your passkey") }}"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Ban 4h") }}</button>{% endif %}</td>
 </tr>{% endfor %}
 </tbody></table>
