@@ -95,6 +95,7 @@ jobs:
           sudo systemd-analyze verify /etc/systemd/system/palisade-*.service /etc/systemd/system/palisade-*.timer
           sudo stat -c '%n %a %U:%G' /var/lib/palisade/firewall /var/lib/palisade/timers
       - name: 1. The units run, and only those, when palisade asks
+        if: ${{ !cancelled() }}  # one failure should not hide the rest
         run: |
           as() { sudo -u palisade "$@"; }
           run() { as timeout 600 systemctl start --no-ask-password "$1" || { sudo journalctl -u "$1" --no-pager -n 30; return 1; }; echo "ran $1"; }
@@ -114,6 +115,7 @@ jobs:
           systemctl is-active docker.service
 
       - name: A visitor outside this host
+        if: ${{ !cancelled() }}  # one failure should not hide the rest
         run: |
           # Its own network namespace, with test addresses of IPv4 and of two IPv6 /64s, routed over a veth pair.
           sudo ip netns add visitor
@@ -137,6 +139,7 @@ jobs:
           echo 'palisade ALL=(ALL) NOPASSWD: ALL' | sudo tee /etc/sudoers.d/palisade-host-checks >/dev/null
 
       - name: 2 to 7. The checks
+        if: ${{ !cancelled() }}  # one failure should not hide the rest
         run: |
           cd / && sudo -u palisade env HOME=/tmp RUST_BACKTRACE=0 \
             /usr/local/bin/palisade-host-test --ignored --test-threads=1 --nocapture
@@ -154,7 +157,9 @@ jobs:
           sudo rm -f /etc/sudoers.d/palisade-host-checks
           sudo nft add table inet palisade
           sudo nft add table inet palisade_ban
-          docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host "$SERVER_IMAGE" host-setup --remove
+          set -o pipefail
+          docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host "$SERVER_IMAGE" host-setup --remove | tee "$RUNNER_TEMP/remove"
+          if grep "could not" "$RUNNER_TEMP/remove"; then exit 1; fi
           test -z "$(systemctl list-unit-files 'palisade-*' --no-legend --plain)"
           test -z "$(systemctl list-units --all 'palisade-*' --no-legend --plain | grep -v not-found)"
           test -z "$(sudo find /etc/systemd/system /usr/local/libexec/palisade /etc/polkit-1/rules.d /etc/sysusers.d -name '*palisade*' ! -type d)"

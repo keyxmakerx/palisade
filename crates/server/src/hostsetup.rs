@@ -145,6 +145,20 @@ fn check_root(h: &HostSetup) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// systemd refuses a second Subscribe on one connection; the first still counts.
+fn already_subscribed(e: &str) -> bool {
+    e.contains("org.freedesktop.systemd1.AlreadySubscribed")
+}
+
+/// Adds the palisade user from our own sysusers file. Not systemd-sysusers.service:
+/// its ConditionNeedsUpdate=/etc skips it on a running host, and the job still says done.
+fn add_user() -> Vec<Vec<String>> {
+    vec![vec![
+        "/usr/bin/systemd-sysusers".into(),
+        format!("/{SYSUSERS}"),
+    ]]
+}
+
 /// Why the system bus did not answer, with what to do on a host whose AppArmor refused.
 fn bus_refused(e: &str) -> anyhow::Error {
     if e.contains("AppArmor") {
@@ -172,7 +186,13 @@ pub async fn run(h: &HostSetup) -> anyhow::Result<()> {
         return remove(h, &bus).await;
     }
     if let Some(cmds) = legacy::rename_commands(&h.root, h.uid)? {
-        let res = imp::run_on_host(&bus, "palisade-host-setup-rename", &cmds).await?;
+        let res = imp::run_on_host(
+            &bus,
+            "palisade-host-setup-rename",
+            "Palisade host-setup: rename clamv to palisade",
+            &cmds,
+        )
+        .await?;
         if res != "done" {
             bail!(
                 "could not rename the host user clamv to palisade (usermod/groupmod: {res}); \
@@ -223,12 +243,23 @@ pub async fn run(h: &HostSetup) -> anyhow::Result<()> {
                 .join(format!("palisade-{t}-check.timer.d")),
         )?;
     }
-    imp::reload(&bus, palisade.is_none()).await?;
-    if passwd(&h.root, h.uid).0 != Some(h.uid) {
-        bail!(
-            "systemd-sysusers did not add the palisade user; add it by hand with uid {}",
-            h.uid
-        );
+    imp::reload(&bus).await?;
+    if palisade.is_none() {
+        let res = imp::run_on_host(
+            &bus,
+            "palisade-host-setup-user",
+            "Palisade host-setup: add the palisade user",
+            &add_user(),
+        )
+        .await?;
+        if res != "done" || passwd(&h.root, h.uid).0 != Some(h.uid) {
+            bail!(
+                "systemd-sysusers did not add the palisade user ({res}; journalctl -u palisade-host-setup-user shows why); \
+                 add it by hand with uid {} and run host-setup again",
+                h.uid
+            );
+        }
+        println!("Added the palisade user with systemd-sysusers.");
     }
     println!(
         "Done. Mount /run/dbus/system_bus_socket (read-only), /{FIREWALL_DIR} and /{TIMER_DIR} (read-write) into Palisade and its agents, with apparmor=unconfined under security_opt (the commented lines in the compose files), then recreate the container."
@@ -384,7 +415,7 @@ async fn remove(h: &HostSetup, bus: &str) -> anyhow::Result<()> {
                 .join(format!("palisade-{t}-check.timer.d/palisade-time.conf")),
         );
     }
-    imp::reload(bus, false).await?;
+    imp::reload(bus).await?;
     if !firewall {
         bail!(
             "{FIREWALL_REMOVE} did not succeed, so it and its scripts stay; see journalctl -u {FIREWALL_REMOVE}, fix it and run host-setup --remove again"
@@ -563,7 +594,7 @@ mod legacy {
             None
         };
         let done = finish(root, &found, remove_firewall, result);
-        super::imp::reload(bus, false).await?;
+        super::imp::reload(bus).await?;
         done
     }
 
@@ -721,9 +752,15 @@ mod imp {
             .path(PATH)
             .build()?;
         let mut stream = zbus::MessageStream::for_match_rule(rule, c, None).await?;
-        c.call_method(Some(DEST), PATH, Some(MANAGER), "Subscribe", &())
+        match c
+            .call_method(Some(DEST), PATH, Some(MANAGER), "Subscribe", &())
             .await
-            .context("subscribe to systemd")?;
+        {
+            Err(e) if !super::already_subscribed(&e.to_string()) => {
+                return Err(e).context("subscribe to systemd");
+            }
+            _ => {}
+        }
         let reply = c
             .call_method(Some(DEST), PATH, Some(MANAGER), method, body)
             .await
@@ -762,10 +799,11 @@ mod imp {
     pub async fn run_on_host(
         bus: &str,
         name: &str,
+        what: &str,
         cmds: &[Vec<String>],
     ) -> anyhow::Result<String> {
         let c = connect(bus).await?;
-        job(&c, "StartTransientUnit", &transient(name, cmds)).await
+        job(&c, "StartTransientUnit", &transient(name, what, cmds)).await
     }
 
     type Props<'a> = Vec<(&'static str, Variant<'a>)>;
@@ -773,6 +811,7 @@ mod imp {
     /// StartTransientUnit's arguments: name, mode, properties, aux units.
     pub fn transient(
         name: &str,
+        what: &str,
         cmds: &[Vec<String>],
     ) -> (
         String,
@@ -785,10 +824,7 @@ mod imp {
             .map(|argv| (argv[0].clone(), argv.clone(), false))
             .collect();
         let props = vec![
-            (
-                "Description",
-                Variant::new("Palisade host-setup: rename clamv to palisade"),
-            ),
+            ("Description", Variant::from(what.to_string())),
             ("Type", Variant::new("oneshot")),
             ("ExecStart", Variant::from(exec)),
             ("CollectMode", Variant::new("inactive-or-failed")),
@@ -796,19 +832,12 @@ mod imp {
         (format!("{name}.service"), "fail", props, Vec::new())
     }
 
-    /// Reload systemd; when asked, also run systemd-sysusers and wait for it.
-    pub async fn reload(bus: &str, sysusers: bool) -> anyhow::Result<()> {
+    /// Reload systemd.
+    pub async fn reload(bus: &str) -> anyhow::Result<()> {
         let c = connect(bus).await?;
         c.call_method(Some(DEST), PATH, Some(MANAGER), "Reload", &())
             .await?;
         println!("Reloaded systemd.");
-        if sysusers {
-            let res = job(&c, "RestartUnit", &("systemd-sysusers.service", "replace")).await?;
-            if res != "done" {
-                anyhow::bail!("systemd-sysusers ended with \"{res}\"");
-            }
-            println!("Ran systemd-sysusers.");
-        }
         Ok(())
     }
 
@@ -853,7 +882,7 @@ mod imp {
         anyhow::bail!("host-setup is Linux only")
     }
 
-    pub async fn reload(_: &str, _: bool) -> anyhow::Result<()> {
+    pub async fn reload(_: &str) -> anyhow::Result<()> {
         anyhow::bail!("host-setup is Linux only")
     }
 
@@ -861,7 +890,12 @@ mod imp {
         anyhow::bail!("host-setup is Linux only")
     }
 
-    pub async fn run_on_host(_: &str, _: &str, _: &[Vec<String>]) -> anyhow::Result<String> {
+    pub async fn run_on_host(
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &[Vec<String>],
+    ) -> anyhow::Result<String> {
         anyhow::bail!("host-setup is Linux only")
     }
 
@@ -903,6 +937,25 @@ mod tests {
         assert!(script.contains(&format!(
             "install -d -m {SHARED_DIR_MODE:04o} -o palisade -g root /{FIREWALL_DIR} /{TIMER_DIR}\n"
         )));
+    }
+
+    #[test]
+    fn the_user_is_added_without_the_unit_systemd_skips() {
+        // systemd-sysusers.service has ConditionNeedsUpdate=/etc: "done" without running.
+        assert_eq!(
+            add_user(),
+            [["/usr/bin/systemd-sysusers", "/etc/sysusers.d/palisade.conf"]]
+        );
+    }
+
+    #[test]
+    fn a_second_subscribe_on_one_connection_is_fine() {
+        assert!(already_subscribed(
+            "org.freedesktop.systemd1.AlreadySubscribed: Client is already subscribed."
+        ));
+        assert!(!already_subscribed(
+            "org.freedesktop.DBus.Error.AccessDenied: Permission denied"
+        ));
     }
 
     #[test]
@@ -978,7 +1031,7 @@ mod tests {
             "palisade".into(),
             "clamv".into(),
         ]];
-        let body = imp::transient("x", &cmds);
+        let body = imp::transient("x", "what", &cmds);
         assert_eq!(body.signature().to_string(), "(ssa(sv)a(sa(sv)))");
         let exec = &body
             .2
