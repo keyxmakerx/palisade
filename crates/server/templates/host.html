@@ -1,0 +1,80 @@
+{% extends "shell.html" %}
+{% block title %}{{ h.name }} · Palisade{% endblock %}
+{% block content %}<div class="ops-page">
+<div class="page-head"><div class="page-head-text"><p class="back-link"><a href="/coverage">{{ nav.t("← All hosts") }}</a></p>
+<h1 class="page-title text-break">{{ h.name }}</h1>
+<p class="page-sub"><span class="badge {% if h.online %}badge-ok{% else %}badge-danger{% endif %}">{{ h.role }} · {% if h.online %}{{ nav.t("online") }}{% else %}{{ nav.t("offline") }}{% endif %}</span> {{ nav.t("Seen") }} {{ h.seen }}{% if !h.version.is_empty() %} · {{ h.version }}{% endif %}{% if !h.roots.is_empty() %} · {{ nav.t("Scans") }} <span class="mono">{{ h.roots }}</span>{% endif %}</p></div>
+{% if nav.is_operator %}<nav class="page-actions seg" aria-label="{{ nav.t("On this page") }}"><a class="seg-btn" href="#host-protections">{{ nav.t("Protections") }}</a><a class="seg-btn" href="#host-checks">{{ nav.t("Checks and drift") }}</a>{% if nav.is_admin %}<a class="seg-btn" href="#host-canaries">{{ nav.t("Canaries") }}</a><a class="seg-btn" href="#host-firewall">{{ nav.t("Firewall") }}</a>{% endif %}<a class="seg-btn" href="#host-events">{{ nav.t("Events") }}</a></nav>{% endif %}</div>
+{% if chips.len() > 1 %}<nav class="filter-chips" aria-label="{{ nav.t("Host") }}">{% for c in chips %}<a class="chip{% if c.active %} active{% endif %}" href="{{ c.href }}"{% if c.active %} aria-current="page"{% endif %}>{{ c.label }}</a>{% endfor %}</nav>{% endif %}
+{% if let Some(a) = agent %}<section class="card" id="host-agent">
+<div class="card-head"><h2 class="card-title"><i class="fas fa-network-wired" aria-hidden="true"></i> {{ nav.t("Agent") }}</h2><div class="card-actions">{% if a.protect %}<a class="btn btn-sm btn-primary" href="/admin/protect?agent={{ a.id }}">{{ nav.t("Protect this host") }}</a> {% endif %}<a class="btn btn-sm btn-outline-secondary" href="/admin/agents#agent-{{ a.id }}">{{ nav.t("Manage agent") }}</a></div></div>
+<div class="card-body"><dl class="kv">
+<dt>{{ nav.t("State") }}</dt><dd>{% if a.state == "online" %}<span class="badge badge-ok">{{ nav.t("online") }}</span>{% else if a.state == "offline" %}<span class="badge badge-danger">{{ nav.t("offline") }}</span>{% else if a.state == "version mismatch" %}<span class="badge badge-warn">{{ nav.t("version mismatch") }}</span> <span class="small">{{ a.hint }}</span>{% else if a.state == "never connected" %}<span class="badge badge-muted">{{ nav.t("never connected") }}</span>{% else %}<span class="badge badge-muted">{{ nav.t("disabled") }}</span>{% endif %}</dd>
+{% if !a.problem.is_empty() %}<dt>{{ nav.t("Last problem") }}</dt><dd class="text-danger">{{ a.problem }}</dd>{% endif %}
+{% if !a.ip.is_empty() %}<dt>{{ nav.t("Address") }}</dt><dd><code>{{ a.ip }}</code></dd>{% endif %}
+<dt>clamd</dt><dd>{% if a.relay %}{{ nav.t("relay") }}{% else if a.clamd.is_empty() %}<span class="text-muted">{{ nav.t("unknown") }}</span>{% else %}{{ a.clamd }}{% endif %}</dd>
+<dt>{{ nav.t("Jobs") }}</dt><dd>{{ a.running }}/{{ a.slots }} {{ nav.t("running") }}{% if a.queued > 0 %} · {{ a.queued }} {{ nav.t("queued") }}{% endif %}{% if a.waiting > 0 %} · <a href="/admin/agents/{{ a.id }}/approvals">{{ a.waiting }} {{ nav.t("waiting for approval") }}</a>{% endif %}</dd>
+</dl></div></section>{% endif %}
+<section class="ops-section" id="host-protections" aria-labelledby="host-protections-title">
+<div class="ops-section-head"><h2 class="ops-section-title" id="host-protections-title">{{ nav.t("Protections") }}</h2></div>
+<div id="r-host" class="ops-flow" data-refresh-region data-refresh="120">
+<section class="card host-card{% if h.on == h.of %} is-ok{% else if !h.online %} is-danger{% else %} is-warn{% endif %}"><div class="card-body">
+<p class="host-meta"><span class="host-score">{{ h.on }}<span class="host-score-of">/{{ h.of }}</span></span> {{ nav.t("protections on") }}</p>
+<progress class="host-progress" value="{{ h.on }}" max="{{ h.of }}" aria-label="{{ nav.t("protections on") }}">{{ h.on }}/{{ h.of }}</progress>
+<ul class="host-items host-items-wide">{% for (label, c) in h.items %}<li><span class="label">{{ label }}</span><span><span class="cov cov-{{ c.state }}">{{ c.text }}</span>{% if nav.is_admin && !c.fix.is_empty() %} <a class="small cov-fix" href="{{ c.fix }}">{{ nav.t("Fix") }}</a>{% endif %}</span></li>{% endfor %}</ul>
+{% if let Some(u) = h.updates %}<details class="host-details" id="host-updates"><summary>{{ nav.t("Pending updates") }}</summary>{% include "_updates.html" %}</details>{% endif %}
+</div></section>
+</div></section>
+{% if nav.is_operator %}<section class="ops-section" id="host-checks" aria-labelledby="host-checks-title">
+<div class="ops-section-head"><h2 class="ops-section-title" id="host-checks-title">{{ nav.t("Checks and drift") }}</h2>
+<p class="ops-section-sub">{{ nav.t("AIDE, rkhunter, package and drift checks on this host, newest run of each.") }} <a href="/integrity">{{ nav.t("All hosts and setup") }}</a></p></div>
+<div id="passkey-error" class="alert alert-danger py-2 small d-none" role="alert"></div>
+<div id="stepup-ok" class="alert alert-success py-2 small d-none" role="status"></div>
+<section class="card"><div class="table-responsive">
+<table class="table table-sm align-top ops-table">
+<thead><tr><th>{{ nav.t("Tool") }}</th><th>{{ nav.t("Ran") }}</th><th>{{ nav.t("Result") }}</th></tr></thead>
+<tbody>{% for r in latest %}{% include "_run_row.html" %}{% else %}<tr><td colspan="3" class="text-muted">{{ nav.t("No check has reported from this host yet.") }}</td></tr>{% endfor %}</tbody></table></div>
+{% if !earlier.is_empty() %}<details class="card-foot howto"><summary>{{ nav.t("Earlier runs") }} ({{ earlier.len() }})</summary><div class="table-responsive table-scroll" tabindex="0" role="region" aria-label="{{ nav.t("Earlier runs") }}"><table class="table table-sm align-top ops-table">
+<thead><tr><th>{{ nav.t("Tool") }}</th><th>{{ nav.t("Ran") }}</th><th>{{ nav.t("Result") }}</th></tr></thead>
+<tbody>{% for r in earlier %}{% include "_run_row.html" %}{% endfor %}</tbody></table></div></details>{% endif %}</section>
+{% if enabled %}<section class="card"><div class="card-head"><h3 class="card-title">{{ nav.t("Managed checks") }}</h3></div>{% include "_managed.html" %}</section>
+{% else %}<p class="text-muted small">{{ nav.t("This agent is disabled, so checks can't be started here.") }}</p>{% endif %}
+</section>{% endif %}
+{% if nav.is_admin %}<section class="ops-section" id="host-canaries" aria-labelledby="host-canaries-title">
+<div class="ops-section-head"><h2 class="ops-section-title" id="host-canaries-title">{{ nav.t("Canary files") }}</h2>
+<p class="ops-section-sub"><a href="/admin/canaries">{{ nav.t("Add or change canaries") }}</a> · <a href="/admin/bait-kits">{{ nav.t("Plant a bait kit") }}</a></p></div>
+<section class="card"><div class="table-responsive"><table class="table table-sm align-middle ops-table">
+<thead><tr><th>{{ nav.t("File") }}</th><th>{{ nav.t("State") }}</th><th>{{ nav.t("Last touched") }}</th></tr></thead>
+<tbody>{% for c in canaries %}<tr>
+<td class="path"><strong>{{ crate::web::wbr(c.path)|safe }}</strong>{% if c.fixed %} <span class="badge badge-muted">CANARY_FILES</span>{% endif %}{% if c.kit %} <span class="badge badge-muted">{{ nav.t("bait kit") }}</span>{% endif %}</td>
+<td>{% if c.state == "armed" %}<span class="badge badge-ok">{{ nav.t("armed") }}</span>{% else if c.state == "missing" %}<span class="badge badge-danger">{{ nav.t("missing") }}</span>{% else %}<span class="badge badge-muted">{{ nav.t("waiting for host") }}</span>{% endif %}</td>
+<td class="small text-nowrap tabular">{% if c.tripped.is_empty() %}<span class="text-muted">{{ nav.t("never") }}</span>{% else %}<span class="text-danger"><i class="fas fa-exclamation-triangle" aria-hidden="true"></i> {{ c.tripped }}</span>{% endif %}</td>
+</tr>{% else %}<tr><td colspan="3" class="text-muted">{{ nav.t("No canaries on this host.") }}</td></tr>{% endfor %}</tbody></table></div></section>
+</section>
+<section class="ops-section" id="host-firewall" aria-labelledby="host-firewall-title">
+<div class="ops-section-head"><h2 class="ops-section-title" id="host-firewall-title">{{ nav.t("Firewall") }}</h2>
+{% if enabled %}<p class="ops-section-sub"><a href="{{ firewall_href }}">{{ nav.t("Rules, plan and apply") }}</a></p>{% endif %}</div>
+<section class="card">{% if let Some(w) = firewall %}<div class="card-body"><dl class="kv">
+<dt>{{ nav.t("Read") }}</dt><dd>{{ w.read }} {{ nav.t("ago") }}</dd>
+<dt>{{ nav.t("Palisade writes through") }}</dt><dd>{{ w.backend }}</dd>
+{% if !w.status.is_empty() %}<dt>{{ nav.t("Last apply") }}</dt><dd><span class="badge {% if w.status_ok %}badge-ok{% else %}badge-warn{% endif %}">{{ w.status }}</span> <span class="text-muted tabular">{{ w.status_at }}</span></dd>{% endif %}
+{% if w.local > 0 %}<dt>{{ nav.t("Local only") }}</dt><dd>{{ w.local }}</dd>{% endif %}
+</dl></div>
+<div class="table-responsive"><table class="table table-sm align-middle ops-table">
+<thead><tr><th>{{ nav.t("Exposed port") }}</th><th>{{ nav.t("Address") }}</th><th>{{ nav.t("Process") }}</th><th>{{ nav.t("With Palisade's plan") }}</th></tr></thead>
+<tbody>{% for p in w.ports %}<tr>
+<td class="small text-nowrap tabular"><strong>{{ p.port }}</strong>/{{ p.proto }}</td><td class="small"><code>{{ p.addr }}</code></td><td class="small text-break">{{ p.process }}</td>
+<td class="small">{% if p.docker == Some(false) %}<span class="badge badge-warn">{{ nav.t("not covered (Docker)") }}</span> {% else if p.docker == Some(true) %}<span class="badge badge-ok">{{ nav.t("covered (Docker)") }}</span> {% endif %}{{ p.plan }}</td>
+</tr>{% else %}<tr><td colspan="4" class="text-muted">{{ nav.t("No port is reachable from other hosts.") }}</td></tr>{% endfor %}</tbody></table></div>
+{% else %}<div class="card-body"><p class="text-muted mb-0">{{ nav.t("Nothing read yet.") }}</p></div>{% endif %}</section>
+</section>{% endif %}
+{% if nav.is_operator %}<section class="ops-section" id="host-events" aria-labelledby="host-events-title">
+<div class="ops-section-head"><h2 class="ops-section-title" id="host-events-title">{{ nav.t("Events, last 7 days") }}</h2>
+<p class="ops-section-sub"><a href="{{ timeline_href }}">{{ nav.t("Open in Timeline") }}</a>{% if more_events > 0 %} · {{ more_events }} {{ nav.t("more there") }}{% endif %}</p></div>
+<section class="card"><div class="table-responsive"><table class="table table-sm align-top ops-table">
+<thead><tr><th>{{ nav.t("When") }}</th><th>{{ nav.t("Sensor") }}</th><th>{{ nav.t("What") }}</th></tr></thead>
+<tbody>{% for e in events %}<tr><td class="small text-nowrap">{{ e.at }}</td><td><span class="badge {{ e.class }}">{{ e.sensor }}</span></td><td><a class="small" href="{{ e.href }}">{{ e.title }}</a><div class="small muted text-break">{{ e.detail }}</div></td></tr>
+{% else %}<tr><td colspan="3" class="text-muted">{{ nav.t("Nothing seen in this period.") }}</td></tr>{% endfor %}</tbody></table></div></section>
+</section>{% endif %}
+{% if nav.is_admin %}<script defer src="/js/passkey.js?v={{ crate::web::asset_v() }}"></script>{% endif %}
+</div>{% endblock %}

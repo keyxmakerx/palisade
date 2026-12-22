@@ -55,7 +55,7 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
     show(&st, Nav::new("canaries", &s, &u)).await
 }
 
-fn state(armed: Option<bool>) -> &'static str {
+pub(super) fn state(armed: Option<bool>) -> &'static str {
     match armed {
         Some(true) => "armed",
         Some(false) => "missing",
