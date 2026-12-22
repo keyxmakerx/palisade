@@ -30,6 +30,12 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 ### Fixed
 
+- The firewall, ban and timer units could not write their answers: they run as root without `CAP_DAC_OVERRIDE`, and `/var/lib/palisade/firewall` and `/var/lib/palisade/timers` were closed to everyone but palisade. `host-setup` now makes both writable for group root. **Run `host-setup` again on every host**; the Firewall and Response pages say when a host still needs it.
+- `host-setup`, the managed checks, the Firewall page and AUTOBLOCK did not work in a container on Ubuntu: its AppArmor refuses Docker's default profile on the system bus. The documented command and the compose files Palisade writes now carry `apparmor=unconfined` where the bus is mounted. **Add it to `security_opt` of containers that mount `/run/dbus/system_bus_socket`.** `host-setup` checks the bus first, so a refusal changes nothing.
+- `host-setup` could not add the `palisade` user on a running host: it restarted `systemd-sysusers.service`, which systemd skips outside of updates. It now runs `systemd-sysusers` on its own file.
+- `host-setup --remove` stopped only the first timer and left the others running until the next restart.
+- Managed checks, the Firewall page and AUTOBLOCK could not reach systemd from the Palisade image even with the bus mounted: it looked under `/var/run`, which the image does not have. It now uses `/run/dbus/system_bus_socket`, where the compose files mount it.
+- Decoy service: a decoy under a current gVisor was shown as running without it, because gVisor now reports kernel `4.19.0-gvisor` instead of `4.4.0`.
 - A passkey ban that could not be recorded is lifted again and reported as failed, instead of being shown as a 4 hour ban.
 - Decoy service: **New persona** (or a second decoy) could stop registering credentials halfway when a fake user name such as `svc-backup` had been used before, leaving some or all of the decoy's credentials without an alarm. Names are now reused safely, and Palisade registers any missing ones when it starts. **If you ran an `:edge` build and used New persona there, press it once more after this update**: a user name that the old and new persona share can otherwise stay without an alarm.
 - Coverage: the "Exposed services" fix link opens the firewall of that agent's host, not this server's.

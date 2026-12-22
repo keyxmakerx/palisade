@@ -146,7 +146,8 @@ Decoy service page says so. Publish the port on a LAN address
 preflight warns when Docker is rootless or Podman. A side effect: the host
 itself reaching the decoy through its published port is refused in LAN mode.
 
-If decoyd finds no default route at all (gVisor can hide `/proc/net/route`),
+If decoyd finds no default route at all (release 20261222.0 of gVisor shows it in
+`/proc/net/route` on a Docker bridge network; other setups may not),
 it can't spot such a proxy. It logs `decoy.no_gateway` once and the page shows
 a warning: check that **What visitors did** lists real LAN addresses.
 

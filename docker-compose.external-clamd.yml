@@ -37,6 +37,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+      # - apparmor=unconfined  # with the system_bus_socket mount: Ubuntu's AppArmor keeps confined containers off the bus
     volumes:
       - palisade-data:/app/data  # database, keys and certificates (back this up); upgrading from ./data? keep ./data:/app/data
       - /data:/data:ro

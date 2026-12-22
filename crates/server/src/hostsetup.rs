@@ -15,6 +15,9 @@ const SYSUSERS: &str = "etc/sysusers.d/palisade.conf";
 const FIREWALL_DIR: &str = "var/lib/palisade/firewall";
 const TIMER_DIR: &str = "var/lib/palisade/timers";
 const REPORT_DIR: &str = "var/log/palisade";
+/// The shared folders belong to palisade, group root. The units run as root without
+/// CAP_DAC_OVERRIDE, so root can answer there only through the group's write bit.
+pub const SHARED_DIR_MODE: u32 = 0o770;
 
 macro_rules! ex {
     ($name:literal) => {
@@ -125,7 +128,9 @@ fn check_root(h: &HostSetup) -> anyhow::Result<()> {
         .unwrap_or(u32::MAX)
         != 0
     {
-        bail!("run as root: docker run --rm --user 0 -v /:/host … host-setup");
+        bail!(
+            "run as root: docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host … host-setup"
+        );
     }
     if !h.root.join("etc/os-release").is_file() || !h.root.join("run/systemd/system").is_dir() {
         bail!(
@@ -140,18 +145,54 @@ fn check_root(h: &HostSetup) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// systemd refuses a second Subscribe on one connection; the first still counts.
+fn already_subscribed(e: &str) -> bool {
+    e.contains("org.freedesktop.systemd1.AlreadySubscribed")
+}
+
+/// Adds the palisade user from our own sysusers file. Not systemd-sysusers.service:
+/// its ConditionNeedsUpdate=/etc skips it on a running host, and the job still says done.
+fn add_user() -> Vec<Vec<String>> {
+    vec![vec![
+        "/usr/bin/systemd-sysusers".into(),
+        format!("/{SYSUSERS}"),
+    ]]
+}
+
+/// Why the system bus did not answer, with what to do on a host whose AppArmor refused.
+fn bus_refused(e: &str) -> anyhow::Error {
+    if e.contains("AppArmor") {
+        anyhow::anyhow!(
+            "this host's AppArmor keeps the container off the system bus, so nothing was changed; \
+             add --security-opt apparmor=unconfined after docker run"
+        )
+    } else {
+        anyhow::anyhow!(
+            "cannot reach systemd over the host's system bus, so nothing was changed: {e}"
+        )
+    }
+}
+
 pub async fn run(h: &HostSetup) -> anyhow::Result<()> {
     check_root(h)?;
     let bus = format!(
         "unix:path={}",
         h.root.join("run/dbus/system_bus_socket").display()
     );
+    // Before anything is written or removed, so a host is never left half done.
+    imp::reach(&bus).await?;
     legacy::clean(&h.root, &bus, h.remove_legacy_firewall).await?;
     if h.remove {
         return remove(h, &bus).await;
     }
     if let Some(cmds) = legacy::rename_commands(&h.root, h.uid)? {
-        let res = imp::run_on_host(&bus, "palisade-host-setup-rename", &cmds).await?;
+        let res = imp::run_on_host(
+            &bus,
+            "palisade-host-setup-rename",
+            "Palisade host-setup: rename clamv to palisade",
+            &cmds,
+        )
+        .await?;
         if res != "done" {
             bail!(
                 "could not rename the host user clamv to palisade (usermod/groupmod: {res}); \
@@ -192,8 +233,8 @@ pub async fn run(h: &HostSetup) -> anyhow::Result<()> {
         let p = h.root.join(d);
         std::fs::create_dir_all(&p)?;
         std::os::unix::fs::chown(&p, Some(h.uid), Some(0))?;
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o750))?;
-        println!("  /{d} (owned by palisade, 0750)");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(SHARED_DIR_MODE))?;
+        println!("  /{d} (owned by palisade, {SHARED_DIR_MODE:04o})");
     }
     for t in ["aide", "rkhunter"] {
         std::fs::create_dir_all(
@@ -202,15 +243,26 @@ pub async fn run(h: &HostSetup) -> anyhow::Result<()> {
                 .join(format!("palisade-{t}-check.timer.d")),
         )?;
     }
-    imp::reload(&bus, palisade.is_none()).await?;
-    if passwd(&h.root, h.uid).0 != Some(h.uid) {
-        bail!(
-            "systemd-sysusers did not add the palisade user; add it by hand with uid {}",
-            h.uid
-        );
+    imp::reload(&bus).await?;
+    if palisade.is_none() {
+        let res = imp::run_on_host(
+            &bus,
+            "palisade-host-setup-user",
+            "Palisade host-setup: add the palisade user",
+            &add_user(),
+        )
+        .await?;
+        if res != "done" || passwd(&h.root, h.uid).0 != Some(h.uid) {
+            bail!(
+                "systemd-sysusers did not add the palisade user ({res}; journalctl -u palisade-host-setup-user shows why); \
+                 add it by hand with uid {} and run host-setup again",
+                h.uid
+            );
+        }
+        println!("Added the palisade user with systemd-sysusers.");
     }
     println!(
-        "Done. Mount /run/dbus/system_bus_socket (read-only), /{FIREWALL_DIR} and /{TIMER_DIR} (read-write) into Palisade and its agents (the commented volume lines in the compose files), then recreate the container."
+        "Done. Mount /run/dbus/system_bus_socket (read-only), /{FIREWALL_DIR} and /{TIMER_DIR} (read-write) into Palisade and its agents, with apparmor=unconfined under security_opt (the commented lines in the compose files), then recreate the container."
     );
     for n in notes(&h.root) {
         println!("Note: {n}");
@@ -363,7 +415,7 @@ async fn remove(h: &HostSetup, bus: &str) -> anyhow::Result<()> {
                 .join(format!("palisade-{t}-check.timer.d/palisade-time.conf")),
         );
     }
-    imp::reload(bus, false).await?;
+    imp::reload(bus).await?;
     if !firewall {
         bail!(
             "{FIREWALL_REMOVE} did not succeed, so it and its scripts stay; see journalctl -u {FIREWALL_REMOVE}, fix it and run host-setup --remove again"
@@ -542,7 +594,7 @@ mod legacy {
             None
         };
         let done = finish(root, &found, remove_firewall, result);
-        super::imp::reload(bus, false).await?;
+        super::imp::reload(bus).await?;
         done
     }
 
@@ -677,6 +729,14 @@ mod imp {
         Ok(zbus::connection::Builder::address(bus).build().await?)
     }
 
+    /// Whether the host's bus lets this container in.
+    pub async fn reach(bus: &str) -> anyhow::Result<()> {
+        match connect(bus).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(super::bus_refused(&format!("{e:#}"))),
+        }
+    }
+
     /// Call a Manager method that queues a job and wait for its result
     /// (done, failed, timeout, canceled, dependency, skipped).
     async fn job<B>(c: &zbus::Connection, method: &str, body: &B) -> anyhow::Result<String>
@@ -692,9 +752,15 @@ mod imp {
             .path(PATH)
             .build()?;
         let mut stream = zbus::MessageStream::for_match_rule(rule, c, None).await?;
-        c.call_method(Some(DEST), PATH, Some(MANAGER), "Subscribe", &())
+        match c
+            .call_method(Some(DEST), PATH, Some(MANAGER), "Subscribe", &())
             .await
-            .context("subscribe to systemd")?;
+        {
+            Err(e) if !super::already_subscribed(&e.to_string()) => {
+                return Err(e).context("subscribe to systemd");
+            }
+            _ => {}
+        }
         let reply = c
             .call_method(Some(DEST), PATH, Some(MANAGER), method, body)
             .await
@@ -733,10 +799,11 @@ mod imp {
     pub async fn run_on_host(
         bus: &str,
         name: &str,
+        what: &str,
         cmds: &[Vec<String>],
     ) -> anyhow::Result<String> {
         let c = connect(bus).await?;
-        job(&c, "StartTransientUnit", &transient(name, cmds)).await
+        job(&c, "StartTransientUnit", &transient(name, what, cmds)).await
     }
 
     type Props<'a> = Vec<(&'static str, Variant<'a>)>;
@@ -744,6 +811,7 @@ mod imp {
     /// StartTransientUnit's arguments: name, mode, properties, aux units.
     pub fn transient(
         name: &str,
+        what: &str,
         cmds: &[Vec<String>],
     ) -> (
         String,
@@ -756,10 +824,7 @@ mod imp {
             .map(|argv| (argv[0].clone(), argv.clone(), false))
             .collect();
         let props = vec![
-            (
-                "Description",
-                Variant::new("Palisade host-setup: rename clamv to palisade"),
-            ),
+            ("Description", Variant::from(what.to_string())),
             ("Type", Variant::new("oneshot")),
             ("ExecStart", Variant::from(exec)),
             ("CollectMode", Variant::new("inactive-or-failed")),
@@ -767,19 +832,12 @@ mod imp {
         (format!("{name}.service"), "fail", props, Vec::new())
     }
 
-    /// Reload systemd; when asked, also run systemd-sysusers and wait for it.
-    pub async fn reload(bus: &str, sysusers: bool) -> anyhow::Result<()> {
+    /// Reload systemd.
+    pub async fn reload(bus: &str) -> anyhow::Result<()> {
         let c = connect(bus).await?;
         c.call_method(Some(DEST), PATH, Some(MANAGER), "Reload", &())
             .await?;
         println!("Reloaded systemd.");
-        if sysusers {
-            let res = job(&c, "RestartUnit", &("systemd-sysusers.service", "replace")).await?;
-            if res != "done" {
-                anyhow::bail!("systemd-sysusers ended with \"{res}\"");
-            }
-            println!("Ran systemd-sysusers.");
-        }
         Ok(())
     }
 
@@ -820,7 +878,11 @@ mod imp {
 
 #[cfg(not(target_os = "linux"))]
 mod imp {
-    pub async fn reload(_: &str, _: bool) -> anyhow::Result<()> {
+    pub async fn reach(_: &str) -> anyhow::Result<()> {
+        anyhow::bail!("host-setup is Linux only")
+    }
+
+    pub async fn reload(_: &str) -> anyhow::Result<()> {
         anyhow::bail!("host-setup is Linux only")
     }
 
@@ -828,7 +890,12 @@ mod imp {
         anyhow::bail!("host-setup is Linux only")
     }
 
-    pub async fn run_on_host(_: &str, _: &str, _: &[Vec<String>]) -> anyhow::Result<String> {
+    pub async fn run_on_host(
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &[Vec<String>],
+    ) -> anyhow::Result<String> {
         anyhow::bail!("host-setup is Linux only")
     }
 
@@ -853,6 +920,52 @@ mod tests {
             f.iter()
                 .any(|(p, b, _)| p.ends_with("palisade.conf") && b.contains("u palisade 10001 "))
         );
+    }
+
+    #[test]
+    fn root_can_answer_in_the_shared_folders_without_dac_override() {
+        for (name, unit) in UNIT_FILES {
+            let shared = [FIREWALL_DIR, TIMER_DIR]
+                .iter()
+                .any(|d| unit.contains(&format!("ReadWritePaths=/{d}")));
+            if shared && !unit.contains("CAP_DAC_OVERRIDE") {
+                assert_eq!(SHARED_DIR_MODE & 0o070, 0o070, "{name} could not write");
+            }
+        }
+        assert_eq!(SHARED_DIR_MODE & 0o007, 0, "nobody else may look in");
+        let script = include_str!("../../../examples/host-checks/install.sh");
+        assert!(script.contains(&format!(
+            "install -d -m {SHARED_DIR_MODE:04o} -o palisade -g root /{FIREWALL_DIR} /{TIMER_DIR}\n"
+        )));
+    }
+
+    #[test]
+    fn the_user_is_added_without_the_unit_systemd_skips() {
+        // systemd-sysusers.service has ConditionNeedsUpdate=/etc: "done" without running.
+        assert_eq!(
+            add_user(),
+            [["/usr/bin/systemd-sysusers", "/etc/sysusers.d/palisade.conf"]]
+        );
+    }
+
+    #[test]
+    fn a_second_subscribe_on_one_connection_is_fine() {
+        assert!(already_subscribed(
+            "org.freedesktop.systemd1.AlreadySubscribed: Client is already subscribed."
+        ));
+        assert!(!already_subscribed(
+            "org.freedesktop.DBus.Error.AccessDenied: Permission denied"
+        ));
+    }
+
+    #[test]
+    fn a_bus_closed_by_apparmor_says_what_to_add() {
+        // As dbus-daemon answers a container under docker-default on Ubuntu 24.04.
+        let e = bus_refused(
+            "org.freedesktop.DBus.Error.AccessDenied: An AppArmor policy prevents this sender from sending this message to this recipient",
+        );
+        assert!(e.to_string().contains("--security-opt apparmor=unconfined"));
+        assert!(!bus_refused("no such file").to_string().contains("apparmor"));
     }
 
     #[test]
@@ -918,7 +1031,7 @@ mod tests {
             "palisade".into(),
             "clamv".into(),
         ]];
-        let body = imp::transient("x", &cmds);
+        let body = imp::transient("x", "what", &cmds);
         assert_eq!(body.signature().to_string(), "(ssa(sv)a(sa(sv)))");
         let exec = &body
             .2

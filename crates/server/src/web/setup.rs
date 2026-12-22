@@ -431,10 +431,16 @@ pub const GUIDES: &[Guide] = &[
             "/var/lib/palisade/timers:/var/lib/palisade/timers  # daily check times",
             "/var/log/palisade:/var/log/palisade:ro  # package and drift check reports",
         ],
-        steps: &[(
-            "Once, on the host, install the units and the polkit rule:",
-            "docker run --rm --user 0 -v /:/host ghcr.io/keyxmakerx/palisade:latest host-setup",
-        )],
+        steps: &[
+            (
+                "Once, on the host, install the units and the polkit rule:",
+                "docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host ghcr.io/keyxmakerx/palisade:latest host-setup",
+            ),
+            (
+                "On Ubuntu, AppArmor keeps containers off that socket; add this under security_opt:",
+                "- apparmor=unconfined",
+            ),
+        ],
         page: Some(("/admin/firewall", "Firewall")),
         docs: "CONFIGURATION.md#managed-host-checks-and-firewall",
     },

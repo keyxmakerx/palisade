@@ -296,6 +296,9 @@ impl Plan {
         l("      - ALL");
         l("    security_opt:");
         l("      - no-new-privileges:true");
+        if self.managed() {
+            l(&format!("      {}", crate::hostchecks::APPARMOR_OPT));
+        }
         l("    volumes:");
         let mode = if self.quarantine { "rw" } else { "ro" };
         for p in &self.scan_roots {
@@ -915,7 +918,7 @@ else warn "could not install a firewall bouncer"
 fi
 "#;
 
-const HOST_SETUP: &str = r#"if docker run --rm --user 0 -v /:/host ghcr.io/keyxmakerx/palisade:latest host-setup; then ok "units installed"
+const HOST_SETUP: &str = r#"if docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host ghcr.io/keyxmakerx/palisade:latest host-setup; then ok "units installed"
 else warn "host-setup failed; Palisade still reads the reports, but cannot run checks or the firewall from the UI"
 fi
 "#;
@@ -977,6 +980,7 @@ mod tests {
         assert!(c.contains("clamav/clamav:latest") && c.contains("\"/data:/data:ro\""));
         assert!(c.contains("condition: service_healthy"));
         assert!(!c.contains("system_bus_socket") && !c.contains("secrets:"));
+        assert!(!c.contains("apparmor"), "only with the system bus");
     }
 
     #[test]
@@ -1115,6 +1119,7 @@ mod tests {
         );
         let c = p.compose();
         assert!(c.contains("\"/data:/data:rw\"") && c.contains("/var/lib/palisade/firewall"));
+        assert!(c.contains("- no-new-privileges:true\n      - apparmor=unconfined  #"));
         assert!(!c.contains("clamav/clamav"));
         let s = p.script(&Cred::Preview);
         assert!(c.contains("/etc/ssh/sshd_config:/etc/ssh/sshd_config:ro"));

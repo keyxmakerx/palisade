@@ -12,6 +12,16 @@ use serde::{Deserialize, Serialize};
 use crate::app::AppState;
 
 pub const KIND: &str = "HOSTCHECK";
+/// Where the system bus is mounted. zbus looks under /var/run, which the
+/// distroless image does not link to /run.
+fn bus_address(own: Option<&str>) -> &str {
+    own.filter(|a| !a.is_empty())
+        .unwrap_or("unix:path=/run/dbus/system_bus_socket")
+}
+
+/// The compose line a container that mounts the system bus needs under security_opt.
+pub const APPARMOR_OPT: &str =
+    "- apparmor=unconfined  # Ubuntu's AppArmor keeps confined containers off the system bus";
 pub const NO_BUS: &str = "HOSTCHECK_NO_BUS";
 pub const DENIED: &str = "HOSTCHECK_DENIED";
 pub const NOT_INSTALLED: &str = "HOSTCHECK_NOT_INSTALLED";
@@ -301,6 +311,13 @@ fn ban_unit_old(burst: Option<u32>, preserve: Option<&str>) -> bool {
     burst.is_some_and(|b| b < BAN_BURST) || preserve.is_some_and(|p| p != "yes")
 }
 
+/// Whether the shared folder is still closed to the host's root units, as host-setup made it
+/// before beta 1: they run without CAP_DAC_OVERRIDE, so none of them could answer.
+fn folder_closed(dir: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(dir).is_ok_and(|m| m.permissions().mode() & 0o020 == 0)
+}
+
 impl UnitStates {
     pub fn installed(&self) -> bool {
         self.aide || self.rkhunter || self.packages || self.drift
@@ -340,7 +357,9 @@ pub struct RunError {
 
 pub fn message(code: &str) -> &'static str {
     match code {
-        NO_BUS => "No system D-Bus here; mount /run/dbus/system_bus_socket into the container.",
+        NO_BUS => {
+            "No system D-Bus here; mount /run/dbus/system_bus_socket into the container and, on Ubuntu, add apparmor=unconfined to its security_opt."
+        }
         DENIED => {
             "systemd refused; run host-setup on the host and run Palisade as the palisade user (uid 10001)."
         }
@@ -378,10 +397,14 @@ mod imp {
     }
 
     async fn bus() -> Result<zbus::Connection, RunError> {
-        zbus::Connection::system().await.map_err(|e| RunError {
-            code: NO_BUS,
-            message: crate::agent::proto::clean(&e.to_string(), 200),
-        })
+        let own = std::env::var("DBUS_SYSTEM_BUS_ADDRESS").ok();
+        zbus::connection::Builder::address(super::bus_address(own.as_deref()))
+            .build()
+            .await
+            .map_err(|e| RunError {
+                code: NO_BUS,
+                message: crate::agent::proto::clean(&e.to_string(), 200),
+            })
     }
 
     pub async fn run(a: &Action) -> Result<(), RunError> {
@@ -444,7 +467,7 @@ mod imp {
         )
         .await
         .and_then(|v| String::try_from(v).ok());
-        super::ban_unit_old(burst, keep.as_deref())
+        super::ban_unit_old(burst, keep.as_deref()) || super::folder_closed(crate::firewall::dir())
     }
 
     pub async fn probe() -> UnitStates {
@@ -591,6 +614,29 @@ mod tests {
         assert!(ban_unit_old(Some(5), Some("no")));
         assert!(ban_unit_old(Some(BAN_BURST), Some("no")));
         assert!(!ban_unit_old(None, None), "unreadable is not old");
+    }
+
+    #[test]
+    fn the_bus_is_where_the_compose_files_mount_it() {
+        for own in [None, Some("")] {
+            assert_eq!(bus_address(own), "unix:path=/run/dbus/system_bus_socket");
+        }
+        assert_eq!(bus_address(Some("unix:path=/x")), "unix:path=/x");
+    }
+
+    #[test]
+    fn a_folder_the_units_cannot_write_is_recognised() {
+        use std::os::unix::fs::PermissionsExt;
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
+        let d = std::env::temp_dir().join(format!("palisade-shared-{}", crate::db::new_id()));
+        assert!(!folder_closed(&d), "not mounted is not old");
+        std::fs::create_dir_all(&d).expect("dir");
+        let mode = |m| std::fs::set_permissions(&d, std::fs::Permissions::from_mode(m));
+        mode(0o750).expect("mode");
+        assert!(folder_closed(&d));
+        mode(crate::hostsetup::SHARED_DIR_MODE).expect("mode");
+        assert!(!folder_closed(&d));
+        std::fs::remove_dir_all(&d).expect("clean");
     }
 
     #[test]

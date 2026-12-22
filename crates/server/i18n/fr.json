@@ -1334,6 +1334,7 @@
   "read": "lu",
   "read-only": "lecture seule",
   "read-only into the Palisade or agent container.": "en lecture seule dans le conteneur Palisade ou agent.",
+  "On Ubuntu, AppArmor keeps containers off that socket; add this under security_opt:": "Sous Ubuntu, AppArmor empêche les conteneurs d'accéder à ce socket ; ajoutez ceci sous security_opt :",
   "read-only into the container:": "en lecture seule dans le conteneur :",
   "recoveries": "rétablissements",
   "recovery code(s) left": "code(s) de récupération restant(s)",

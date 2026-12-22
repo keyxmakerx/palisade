@@ -227,15 +227,25 @@ impl Settings {
     }
 }
 
-/// gVisor's Sentry reports this fixed kernel; anything else is the host's kernel.
+/// The build line gVisor's Sentry reports in /proc/version. Its release number
+/// moves (4.4.0, now 4.19.0-gvisor); no real kernel has this line.
+fn is_gvisor(version: &str) -> bool {
+    version.contains("#1 SMP Sun Jan 10 15:06:54 PST 2016")
+}
+
+/// The kernel release, and whether it is gVisor's or the host's.
 pub fn runtime() -> (String, &'static str) {
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
         .unwrap_or_default()
         .trim()
         .to_owned();
     let version = std::fs::read_to_string("/proc/version").unwrap_or_default();
-    let gvisor = release == "4.4.0" && version.contains("#1 SMP Sun Jan 10 15:06:54 PST 2016");
-    (release, if gvisor { "gvisor" } else { "runc" })
+    let runtime = if is_gvisor(&version) {
+        "gvisor"
+    } else {
+        "runc"
+    };
+    (release, runtime)
 }
 
 /// Run the service until the process is stopped.
@@ -262,4 +272,19 @@ pub async fn run() -> Result<(), String> {
     tokio::spawn(link.run(shared.clone(), s.preflight.clone()));
     server::serve(listener, shared).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn gvisor_is_known_by_its_build_line_not_its_release() {
+        for release in ["4.4.0", "4.19.0-gvisor", "5.15.0-gvisor"] {
+            assert!(super::is_gvisor(&format!(
+                "Linux version {release} #1 SMP Sun Jan 10 15:06:54 PST 2016"
+            )));
+        }
+        assert!(!super::is_gvisor(
+            "Linux version 6.8.0-generic (gcc 13.3.0) #1 SMP PREEMPT_DYNAMIC Mon Jan 1 00:00:00 UTC 2026"
+        ));
+    }
 }
