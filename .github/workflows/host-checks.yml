@@ -92,7 +92,10 @@ jobs:
           sums | diff "$RUNNER_TEMP/first" -
           ls examples/host-checks | grep -E '^palisade-.*\.(service|timer)$' | sort | diff - <(units)
           test "$(id -u palisade)" = 10001
-          sudo systemd-analyze verify /etc/systemd/system/palisade-*.service /etc/systemd/system/palisade-*.timer
+          # aide and rkhunter are not installed here, so only their missing programs may be named.
+          sudo systemd-analyze verify /etc/systemd/system/palisade-*.service /etc/systemd/system/palisade-*.timer > "$RUNNER_TEMP/verify" 2>&1 || true
+          cat "$RUNNER_TEMP/verify"
+          if grep palisade- "$RUNNER_TEMP/verify" | grep -vE 'Command /usr/bin/(aide|rkhunter) is not executable'; then exit 1; fi
           sudo stat -c '%n %a %U:%G' /var/lib/palisade/firewall /var/lib/palisade/timers
       - name: 1. The units run, and only those, when palisade asks
         if: ${{ !cancelled() }}  # one failure should not hide the rest

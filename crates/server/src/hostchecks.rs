@@ -12,6 +12,13 @@ use serde::{Deserialize, Serialize};
 use crate::app::AppState;
 
 pub const KIND: &str = "HOSTCHECK";
+/// Where the system bus is mounted. zbus looks under /var/run, which the
+/// distroless image does not link to /run.
+fn bus_address(own: Option<&str>) -> &str {
+    own.filter(|a| !a.is_empty())
+        .unwrap_or("unix:path=/run/dbus/system_bus_socket")
+}
+
 /// The compose line a container that mounts the system bus needs under security_opt.
 pub const APPARMOR_OPT: &str =
     "- apparmor=unconfined  # Ubuntu's AppArmor keeps confined containers off the system bus";
@@ -390,10 +397,14 @@ mod imp {
     }
 
     async fn bus() -> Result<zbus::Connection, RunError> {
-        zbus::Connection::system().await.map_err(|e| RunError {
-            code: NO_BUS,
-            message: crate::agent::proto::clean(&e.to_string(), 200),
-        })
+        let own = std::env::var("DBUS_SYSTEM_BUS_ADDRESS").ok();
+        zbus::connection::Builder::address(super::bus_address(own.as_deref()))
+            .build()
+            .await
+            .map_err(|e| RunError {
+                code: NO_BUS,
+                message: crate::agent::proto::clean(&e.to_string(), 200),
+            })
     }
 
     pub async fn run(a: &Action) -> Result<(), RunError> {
@@ -603,6 +614,14 @@ mod tests {
         assert!(ban_unit_old(Some(5), Some("no")));
         assert!(ban_unit_old(Some(BAN_BURST), Some("no")));
         assert!(!ban_unit_old(None, None), "unreadable is not old");
+    }
+
+    #[test]
+    fn the_bus_is_where_the_compose_files_mount_it() {
+        for own in [None, Some("")] {
+            assert_eq!(bus_address(own), "unix:path=/run/dbus/system_bus_socket");
+        }
+        assert_eq!(bus_address(Some("unix:path=/x")), "unix:path=/x");
     }
 
     #[test]

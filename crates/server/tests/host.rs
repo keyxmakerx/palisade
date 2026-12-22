@@ -699,6 +699,8 @@ async fn a6_crowdsec_takes_and_drops_bans() {
         "127.0.0.1:18482:8080",
         "-e",
         "DISABLE_ONLINE_API=true",
+        "-v",
+        "/var/lib/crowdsec/data", // it exits without a volume here
         "--env-file",
         env.to_str().expect("path"),
         "crowdsecurity/crowdsec:latest",
@@ -713,11 +715,21 @@ async fn a6_crowdsec_takes_and_drops_bans() {
         "--advanced-features",
     ])
     .await;
-    until("CrowdSec lets Palisade in", 180, || async {
+    let began = Instant::now();
+    loop {
         st.crowdsec.refresh(true).await;
-        st.crowdsec.status().up
-    })
-    .await;
+        let s = st.crowdsec.status();
+        if s.up {
+            break;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(180),
+            "CrowdSec does not let Palisade in: {:?}\n{}",
+            s.error,
+            log_of("hc-crowdsec")
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 
     // By hand, as the CrowdSec page does.
     for v in ["198.51.100.7", "2001:db8:5:6::/64"] {
