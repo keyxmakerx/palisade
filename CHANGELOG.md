@@ -10,7 +10,9 @@ Run `host-setup` again on every host that has Palisade's units, to get the fixed
 
 - Managed AIDE never ran on Debian and Ubuntu, whose AIDE needs its config named, nor on RPM distros, where it is `/usr/sbin/aide`. Accepting a baseline could not write to Debian's `/var/lib/aide`, which belongs to its `_aide` user.
 - The host installer left Debian and Ubuntu without an AIDE config or baseline, because both come from `aide-common`, which it did not install.
-- AIDE and rkhunter reports from the managed units now also land in `/var/log/palisade`, and Palisade reads the newest of the two. Before, a report stayed unread where the distro keeps the tool's log closed (`/var/log/aide` on RPM distros), rotates it away from a mounted file (`/var/log/rkhunter.log` on Debian) or puts it elsewhere.
+- The package check on RPM distros reported every program as fine without checking any: its sandbox stopped `rpm`. A check that cannot run now says so.
+- AIDE and rkhunter reports from the managed units now land in `/var/log/palisade` (mount it read-only), and Palisade reads the newest report. Before, SELinux stopped AIDE's report on RPM distros, and others stayed unread where the distro keeps the tool's log closed, rotates it away from a mounted file (`/var/log/rkhunter.log` on Debian) or puts it elsewhere.
+- Managed AIDE runs no longer list Palisade's own reports, AIDE's database and systemd's per-service folders as changes, which kept every run from being clean.
 - Updating rkhunter's properties no longer shows up as a clean rkhunter run.
 
 ## [0.2.0] - 2026-12-22

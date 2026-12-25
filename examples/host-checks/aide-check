@@ -1,14 +1,8 @@
 #!/bin/sh
 # Run AIDE's check, then name its database's hash so Palisade can keep the baseline off this host.
-umask 022
-aide=/usr/bin/aide
-[ -x "$aide" ] || aide=/usr/sbin/aide # RPM distros
-# Debian's AIDE has no built-in config path; RPM distros keep theirs in /etc.
-conf=/etc/aide/aide.conf
-[ -f "$conf" ] || conf=/etc/aide.conf
-out=/run/palisade-aide/report
+. /usr/local/libexec/palisade/aide-lib
 rc=0
-"$aide" --check --config "$conf" >"$out" || rc=$?
+run_aide --check || rc=$?
 dbs=
 for f in /var/lib/aide/aide.db.gz /var/lib/aide/aide.db; do
   [ -f "$f" ] && [ ! -L "$f" ] && dbs="$dbs $f"
@@ -16,12 +10,6 @@ done
 if [ -n "$dbs" ]; then
   # shellcheck disable=SC2086 # two fixed paths, no spaces
   sum=$(sha256sum $dbs | sha256sum | cut -c1-64)
-  echo "Palisade baseline: $sum aide.db" >>"$out"
+  echo "Palisade baseline: $sum aide.db"
 fi
-# RPM distros' config has AIDE write this same file itself: start it over, so it holds one report.
-log=/var/log/aide/aide.log
-[ -w "$log" ] && [ ! -L "$log" ] && : >"$log"
-cat "$out"
-# Distros keep /var/log/aide closed to others, so Palisade reads this copy. 8 and up means no check was made.
-[ "$rc" -gt 7 ] || cat "$out" >/var/log/palisade/aide.log
 exit "$rc"

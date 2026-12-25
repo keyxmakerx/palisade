@@ -28,7 +28,8 @@ macro_rules! ex {
     };
 }
 
-const SCRIPTS: [(&str, &str); 12] = [
+const SCRIPTS: [(&str, &str); 13] = [
+    ex!("aide-lib"),
     ex!("mirror-facts"),
     ex!("drift-check"),
     ex!("aide-check"),
@@ -134,7 +135,8 @@ fn check_root(h: &HostSetup) -> anyhow::Result<()> {
     }
     if !h.root.join("etc/os-release").is_file() || !h.root.join("run/systemd/system").is_dir() {
         bail!(
-            "{} is not a systemd host's /; mount it with -v /:{}",
+            "{} is not a systemd host's /, or SELinux keeps this container from it; mount it with -v /:{}, \
+             and where Docker uses SELinux labels add --security-opt label=disable after docker run",
             h.root.display(),
             h.root.display()
         );
@@ -168,7 +170,8 @@ fn bus_refused(e: &str) -> anyhow::Error {
         )
     } else {
         anyhow::anyhow!(
-            "cannot reach systemd over the host's system bus, so nothing was changed: {e}"
+            "cannot reach systemd over the host's system bus, so nothing was changed: {e}. \
+             Where Docker uses SELinux labels, add --security-opt label=disable after docker run"
         )
     }
 }

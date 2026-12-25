@@ -10,13 +10,13 @@ ExecStart=/usr/local/libexec/palisade/aide-accept
 Nice=19
 IOSchedulingClass=idle
 ProtectSystem=strict
-ReadWritePaths=/var/lib/aide /var/log/aide
+ReadWritePaths=/var/lib/aide /var/log/aide /var/log/palisade
 PrivateTmp=yes
 PrivateNetwork=yes
 IPAddressDeny=any
 RestrictAddressFamilies=AF_UNIX
 NoNewPrivileges=yes
-# Debian's /var/lib/aide belongs to its _aide user; ProtectSystem still keeps writes to the two folders above.
+# Debian's /var/lib/aide belongs to its _aide user; ProtectSystem still keeps writes to the folders above.
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
 ProtectKernelTunables=yes
 ProtectKernelLogs=yes
@@ -30,3 +30,4 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM

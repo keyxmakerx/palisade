@@ -969,8 +969,16 @@ async fn b1_the_installer_adds_aide_and_rkhunter() {
     let f = std::env::temp_dir().join(format!("hc-tools-{}.sh", palisade::db::new_id()));
     std::fs::write(&f, palisade::install::tool_steps()).expect("script");
     let (ok, out) = sudo(&["bash", f.to_str().expect("path")]);
-    println!("{out}");
-    assert!(ok, "the installer warned or failed");
+    assert!(ok, "the installer failed:\n{out}");
+    let warnings: Vec<_> = out.lines().filter(|l| l.contains("warning: ")).collect();
+    println!("{warnings:?}");
+    // EPEL 9 has no unhide.
+    assert!(
+        warnings
+            .iter()
+            .all(|w| w.contains("could not install unhide")),
+        "{out}"
+    );
 }
 
 /// A program the checks add to the host.
@@ -995,7 +1003,14 @@ async fn b2_aide_finds_a_new_program_until_it_is_accepted() {
     check("aide.check").await;
     let second = report(integrity::AIDE);
     assert!(second.ran_at > first.ran_at);
-    assert!(!second.findings.iter().any(|f| f.contains(ADDED)));
+    // Nor may a check find itself, or what accepting left behind.
+    let ours = ["palisade", "/var/lib/aide/", "/run/credentials/"];
+    assert!(
+        !second
+            .findings
+            .iter()
+            .any(|f| ours.iter().any(|o| f.contains(o)))
+    );
     assert_ne!(second.baseline.expect("the baseline is named"), was);
     must(&["rm", ADDED]);
 }
@@ -1015,8 +1030,12 @@ fn restore() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "changes the host; see host-checks.yml"]
 async fn b3_rkhunter_finds_a_changed_program() {
-    const CHANGED: &str = "The file properties have changed:";
-    let said = |r: &Report| r.findings.iter().any(|f| f == CHANGED);
+    // By its own hashes, or on RPM distros by asking rpm.
+    let changed = [
+        "The file properties have changed:",
+        "Package manager verification has failed:",
+    ];
+    let said = |r: &Report| r.findings.iter().any(|f| changed.contains(&f.as_str()));
     check("rkhunter.check").await;
     let clean = report(integrity::RKHUNTER);
     assert!(!said(&clean), "nothing was changed yet");

@@ -1,4 +1,4 @@
-# Palisade: AIDE check; read-only system, no network, report to /var/log/aide/aide.log and /var/log/palisade/aide.log.
+# Palisade: AIDE check; read-only system, no network, report to /var/log/palisade/aide.log.
 [Unit]
 Description=Palisade host check: AIDE
 ConditionPathExists=|/usr/bin/aide
@@ -8,7 +8,7 @@ ConditionPathExists=/usr/local/libexec/palisade/aide-check
 [Service]
 Type=oneshot
 ExecStart=/usr/local/libexec/palisade/aide-check
-StandardOutput=truncate:/var/log/aide/aide.log
+StandardOutput=truncate:/var/log/palisade/aide.log
 StandardError=journal
 # 1 to 7 mean differences were found, which is a result, not a failure.
 SuccessExitStatus=1 2 3 4 5 6 7
@@ -16,8 +16,6 @@ Nice=19
 IOSchedulingClass=idle
 ProtectSystem=strict
 ReadWritePaths=/var/lib/aide /var/log/aide /var/log/palisade
-RuntimeDirectory=palisade-aide
-RuntimeDirectoryMode=0700
 PrivateTmp=yes
 PrivateNetwork=yes
 IPAddressDeny=any
@@ -36,3 +34,4 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM

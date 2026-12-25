@@ -81,7 +81,7 @@ install -d -m 0755 /usr/local/libexec/palisade /var/log/aide /var/log/palisade
 # Group root may write: the units run as root without CAP_DAC_OVERRIDE and answer in these folders.
 install -d -m 0770 -o palisade -g root /var/lib/palisade/firewall /var/lib/palisade/timers
 install -d -m 0755 /etc/systemd/system/palisade-aide-check.timer.d /etc/systemd/system/palisade-rkhunter-check.timer.d
-for s in aide-check rkhunter-check packages-check drift-check mirror-facts aide-accept firewall-snapshot firewall-apply firewall-remove firewall-ban firewall-lib timer-set; do
+for s in aide-lib aide-check rkhunter-check packages-check drift-check mirror-facts aide-accept firewall-snapshot firewall-apply firewall-remove firewall-ban firewall-lib timer-set; do
   install -m 0755 "$here/$s" "/usr/local/libexec/palisade/$s"
 done
 for u in palisade-aide-check.service palisade-aide-check.timer palisade-aide-accept.service \

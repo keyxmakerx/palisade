@@ -715,7 +715,7 @@ impl Pending {
 #[cfg(feature = "testkit")]
 pub fn tool_steps() -> String {
     format!(
-        "set -euo pipefail\numask 022\nNEEDS_PACKAGES=1\n{PRELUDE}step AIDE\n{AIDE}step rkhunter\n{RKHUNTER}exit \"$WARNINGS\"\n"
+        "exec 2>&1\nset -euo pipefail\numask 022\nNEEDS_PACKAGES=1\n{PRELUDE}step AIDE\n{AIDE}step rkhunter\n{RKHUNTER}"
     )
 }
 

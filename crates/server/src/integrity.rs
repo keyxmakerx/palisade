@@ -331,6 +331,23 @@ pub fn parse_packages(text: &str, ran_at: i64) -> Option<Report> {
             findings.push(entry);
         }
     }
+    if let Some(cmd) = run.lines().find_map(|l| l.strip_prefix("failed: ")) {
+        findings.insert(
+            0,
+            format!(
+                "{cmd} failed, so files were not checked; see journalctl -u palisade-packages-check"
+            ),
+        );
+        findings.truncate(MAX_FINDINGS);
+        return Some(Report {
+            tool: PACKAGES.into(),
+            ran_at,
+            ok: false,
+            summary: format!("the check could not run: {manager} did not answer"),
+            findings,
+            baseline: None,
+        });
+    }
     let summary = match (manager.as_str(), changed, missing) {
         ("none", _, _) => "no dpkg or rpm on this host".to_owned(),
         (m, 0, 0) => format!("every packaged program matches its {m} hash"),
@@ -559,9 +576,9 @@ pub fn spawn(st: Arc<AppState>) {
     });
 }
 
-/// Where each tool's reports may be; none when its setting is empty. The managed units leave a
-/// copy of AIDE's and rkhunter's next to the package report, since distros keep the tools' own
-/// logs closed to others, rotate them away from a mounted file or put them elsewhere.
+/// Where each tool's reports may be; none when its setting is empty. The managed units write
+/// AIDE's and rkhunter's next to the package report, since distros keep the tools' own logs
+/// closed to others, rotate them away from a mounted file or put them elsewhere.
 pub fn sources(cfg: &crate::config::Config) -> Vec<(&'static str, Vec<PathBuf>)> {
     let packages = &cfg.packages_log;
     let paths = |own: &PathBuf, copy: &str| -> Vec<PathBuf> {
@@ -778,6 +795,9 @@ missing     /usr/share/doc/x/README\nmissing     /usr/bin/sudo\n\
         )
         .expect("r");
         assert!(clean.ok && clean.summary.contains("matches its dpkg hash"));
+        let failed = "Palisade package check x\nmanager: rpm\nfailed: rpm -Va\nPalisade package check done\n";
+        let failed = parse_packages(failed, 1).expect("r");
+        assert!(!failed.ok && failed.findings[0].starts_with("rpm -Va failed"));
         assert!(
             parse_packages(
                 "Palisade package check x\nmanager: dpkg\n??5??????   /usr/bin/a\n",

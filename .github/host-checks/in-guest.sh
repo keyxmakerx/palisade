@@ -29,4 +29,5 @@ part visitor
 part checks --skip a5_ --skip a6_
 [ "$rc" = 0 ] || part words
 part remove
+[ "$ID" != rocky ] || part selinux
 exit "$rc"
