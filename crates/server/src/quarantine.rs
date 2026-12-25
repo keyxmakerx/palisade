@@ -609,6 +609,17 @@ async fn host_name(st: &AppState, agent: Option<i64>) -> String {
     }
 }
 
+/// The file is gone from its path, so what was reported about it is dealt with.
+async fn close_detections(st: &AppState, item: &q::Item, by: &str) {
+    if let Err(e) = st
+        .db
+        .resolve_quarantined(item.agent_id, &item.original_path, by)
+        .await
+    {
+        tracing::warn!(event = "detection.triage_failed", path = %item.original_path, error = %e, "file quarantined, but its detections could not be marked resolved");
+    }
+}
+
 async fn record_move(
     st: &AppState,
     item: &q::Item,
@@ -624,6 +635,7 @@ async fn record_move(
                 .db
                 .set_quarantine_state(&item.id, q::HELD, None, Some((&h.sha256, h.size)), by)
                 .await;
+            close_detections(st, item, by).await;
         }
         Err(code) => {
             tracing::warn!(event = "quarantine.failed", host = %host, path = %item.original_path, code, "file not quarantined");
@@ -806,6 +818,7 @@ pub async fn settle(st: &AppState, at_startup: bool) {
         if done.unwrap_or(false) {
             match outcome {
                 Ok(_) => {
+                    close_detections(st, &item, by).await;
                     tracing::warn!(event = "quarantine.recovered", host = %host, path = %item.original_path, "move finished before a restart; entry marked quarantined")
                 }
                 Err(_) => {

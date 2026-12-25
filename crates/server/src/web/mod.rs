@@ -39,6 +39,7 @@ pub mod signatures;
 pub mod since;
 pub mod timeline;
 pub mod tokens;
+pub mod triage;
 pub mod ux;
 pub mod watch;
 
@@ -95,6 +96,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(passkeys::routes())
         .merge(sessions::routes())
         .merge(detections::routes())
+        .merge(triage::routes())
         .merge(canaries::routes())
         .merge(decoys::routes())
         .merge(baitkits::routes())
@@ -814,6 +816,9 @@ struct DashboardPage {
     setup: Option<setup::Banner>,
     /// Infected files and failed scans in the range, for the status summary.
     hits: i64,
+    /// Of `hits`, those nobody has dealt with; `attention` is the same for all time.
+    hits_open: i64,
+    attention: i64,
     failed: i64,
     /// Agents: online now, enabled, registered.
     agents_online: usize,
@@ -870,7 +875,7 @@ impl DashboardPage {
     }
 
     fn hits_tone(&self) -> &'static str {
-        if self.hits > 0 { "danger" } else { "ok" }
+        if self.hits_open > 0 { "danger" } else { "ok" }
     }
 
     fn failed_tone(&self) -> &'static str {
@@ -1081,6 +1086,18 @@ async fn dashboard(
         })
         .await
         .unwrap_or(0);
+    let open = |since| crate::db::stats::DetectionFilter {
+        since,
+        state: Some(crate::db::triage::OPEN.into()),
+        ..Default::default()
+    };
+    // Unknown counts as all of them: a failing query must not look like "all handled".
+    let hits_open = st
+        .db
+        .count_detections(&open(Some(since)))
+        .await
+        .unwrap_or(hits);
+    let attention = st.db.count_detections(&open(None)).await.unwrap_or(0);
     let active = st.db.count_active_jobs().await.unwrap_or_default();
     let agents = st.db.list_agents().await.unwrap_or_default();
     let online = agents
@@ -1257,6 +1274,8 @@ async fn dashboard(
                 .flatten(),
             setup,
             hits,
+            hits_open,
+            attention,
             failed: cur.2,
             agents_online: online,
             agents_enabled: agents.iter().filter(|a| a.enabled).count(),

@@ -24,8 +24,39 @@ pub struct DetectionRow {
     pub agent_id: Option<i64>,
     /// SHA-256 of the file, when Palisade streamed its bytes (uploads, relay).
     pub sha256: Option<String>,
-    /// `false_positive` when someone marked it so.
+    /// `acknowledged`, `resolved` or `false_positive`; None while open.
     pub triage: Option<String>,
+    pub triage_by: Option<String>,
+    /// When it was triaged. Earlier than `found_at` when it was carried over from an
+    /// earlier detection of the same file.
+    pub triage_at: Option<i64>,
+    pub triage_note: Option<String>,
+}
+
+/// The columns [`detection_row`] reads.
+macro_rules! det_cols {
+    () => {
+        "id, job_id, found_at, path, signature, kind, endpoint_id, agent_id, sha256, triage, triage_by, triage_at, triage_note"
+    };
+}
+pub(super) use det_cols;
+
+pub(super) fn detection_row(r: &sqlx::any::AnyRow) -> Result<DetectionRow, DbError> {
+    Ok(DetectionRow {
+        id: r.try_get("id")?,
+        job_id: r.try_get("job_id")?,
+        found_at: r.try_get("found_at")?,
+        path: r.try_get("path")?,
+        signature: r.try_get("signature")?,
+        kind: r.try_get("kind")?,
+        endpoint_id: r.try_get("endpoint_id")?,
+        agent_id: r.try_get("agent_id")?,
+        sha256: r.try_get("sha256")?,
+        triage: r.try_get("triage")?,
+        triage_by: r.try_get("triage_by")?,
+        triage_at: r.try_get("triage_at")?,
+        triage_note: r.try_get("triage_note")?,
+    })
 }
 
 /// Filters shared by the Detections page and its facet counts.
@@ -43,6 +74,10 @@ pub struct DetectionFilter {
     pub path_prefix: Option<String>,
     /// Substring of the path only.
     pub path_text: Option<String>,
+    /// A triage state, or [`super::triage::OPEN`].
+    pub state: Option<String>,
+    /// Only detections up to this id, so a bulk change leaves out what came in since.
+    pub upto: Option<i64>,
 }
 
 /// Escape LIKE wildcards; `!` is the escape character everywhere.
@@ -66,7 +101,7 @@ fn prefix(s: &str) -> String {
 }
 
 macro_rules! filtered {
-    ($head:literal, $tail:literal) => {
+    ($head:expr, $tail:literal) => {
         concat!(
             $head,
             " WHERE (? IS NULL OR found_at >= ?) AND (? IS NULL OR found_at < ?) \
@@ -74,7 +109,8 @@ macro_rules! filtered {
      AND (? IS NULL OR (path NOT LIKE ? ESCAPE '!' AND signature NOT LIKE ? ESCAPE '!')) \
      AND (? IS NULL OR signature = ?) AND (? IS NULL OR kind = ?) \
      AND (? IS NULL OR endpoint_id = ?) AND (? IS NULL OR agent_id = ?) \
-     AND (? IS NULL OR path LIKE ? ESCAPE '!') AND (? IS NULL OR path LIKE ? ESCAPE '!') ",
+     AND (? IS NULL OR path LIKE ? ESCAPE '!') AND (? IS NULL OR path LIKE ? ESCAPE '!') \
+     AND (? IS NULL OR COALESCE(triage, 'open') = ?) AND (? IS NULL OR id <= ?) ",
             $tail
         )
     };
@@ -109,6 +145,10 @@ macro_rules! bind_filter {
             .bind(pre)
             .bind(pt.clone())
             .bind(pt)
+            .bind(f.state.clone())
+            .bind(f.state.clone())
+            .bind(f.upto)
+            .bind(f.upto)
     }};
 }
 
@@ -200,7 +240,7 @@ impl Db {
         limit: i64,
     ) -> Result<Vec<DetectionRow>, DbError> {
         let q = sqlx::query(self.sql(filtered!(
-            "SELECT id, job_id, found_at, path, signature, kind, endpoint_id, agent_id, sha256, triage FROM detections",
+            concat!("SELECT ", det_cols!(), " FROM detections"),
             "ORDER BY found_at DESC, id DESC LIMIT ? OFFSET ?"
         )));
         let rows = bind_filter!(q, f)
@@ -208,22 +248,7 @@ impl Db {
             .bind(offset)
             .fetch_all(self.pool())
             .await?;
-        rows.iter()
-            .map(|r| {
-                Ok(DetectionRow {
-                    id: r.try_get("id")?,
-                    job_id: r.try_get("job_id")?,
-                    found_at: r.try_get("found_at")?,
-                    path: r.try_get("path")?,
-                    signature: r.try_get("signature")?,
-                    kind: r.try_get("kind")?,
-                    endpoint_id: r.try_get("endpoint_id")?,
-                    agent_id: r.try_get("agent_id")?,
-                    sha256: r.try_get("sha256")?,
-                    triage: r.try_get("triage")?,
-                })
-            })
-            .collect()
+        rows.iter().map(detection_row).collect()
     }
 
     /// Counts per signature under `f`, most first.
@@ -243,6 +268,37 @@ impl Db {
         rows.iter()
             .map(|r| Ok((r.try_get("k")?, r.try_get("n")?)))
             .collect()
+    }
+
+    /// Counts per triage state (`open` for none) under `f`.
+    pub async fn detection_states(
+        &self,
+        f: &DetectionFilter,
+    ) -> Result<Vec<(String, i64)>, DbError> {
+        let q = sqlx::query(self.sql(filtered!(
+            "SELECT COALESCE(triage, 'open') AS k, COUNT(*) AS n FROM detections",
+            "GROUP BY COALESCE(triage, 'open')"
+        )));
+        let rows = bind_filter!(q, f).fetch_all(self.pool()).await?;
+        rows.iter()
+            .map(|r| Ok((r.try_get("k")?, r.try_get("n")?)))
+            .collect()
+    }
+
+    /// Up to `limit` matching ids, newest first.
+    pub async fn detection_ids(
+        &self,
+        f: &DetectionFilter,
+        limit: i64,
+    ) -> Result<Vec<i64>, DbError> {
+        let q = sqlx::query_scalar(self.sql(filtered!(
+            "SELECT id FROM detections",
+            "ORDER BY id DESC LIMIT ?"
+        )));
+        Ok(bind_filter!(q, f)
+            .bind(limit)
+            .fetch_all(self.pool())
+            .await?)
     }
 
     /// Counts per job kind under `f`.
