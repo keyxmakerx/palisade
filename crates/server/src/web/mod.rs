@@ -32,6 +32,7 @@ pub mod scan;
 pub mod schedules;
 pub mod search;
 pub mod session;
+pub mod sessions;
 pub mod settings;
 pub mod setup;
 pub mod signatures;
@@ -92,6 +93,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(oidc::routes())
         .merge(mfa::routes())
         .merge(passkeys::routes())
+        .merge(sessions::routes())
         .merge(detections::routes())
         .merge(canaries::routes())
         .merge(decoys::routes())
@@ -152,6 +154,8 @@ pub struct Nav {
     pub lang: &'static str,
     /// Page keys this user pinned, known pages only.
     pub pins: Vec<&'static str>,
+    /// Detections this user has not seen yet (counted up to 100).
+    pub new_detections: i64,
 }
 
 /// One link in the sidebar, the section tabs or the command palette.
@@ -160,6 +164,8 @@ pub struct MenuItem {
     pub href: &'static str,
     pub icon: &'static str,
     pub current: bool,
+    /// Shows how many detections are new to this user.
+    pub counts_new: bool,
     /// The section's name, for the palette.
     pub group: &'static str,
 }
@@ -168,6 +174,20 @@ impl Nav {
     /// `s` in this user's language.
     pub fn t<'a>(&self, s: &'a str) -> &'a str {
         crate::i18n::t(self.lang, s)
+    }
+
+    /// A count with this language's thousands separator.
+    pub fn n(&self, v: impl std::fmt::Display) -> String {
+        crate::i18n::num(self.lang, v)
+    }
+
+    /// The menu's count of new detections: empty for none, "99+" past the cap.
+    pub fn new_label(&self) -> String {
+        match self.new_detections {
+            i64::MIN..=0 => String::new(),
+            n if n > menu::MAX_NEW => format!("{}+", menu::MAX_NEW),
+            n => n.to_string(),
+        }
     }
 
     /// The current page's name for the top bar, as the menu labels it.
@@ -193,6 +213,7 @@ impl Nav {
             href: p.href,
             icon: p.icon,
             current,
+            counts_new: p.key == "detections",
             group: menu::section_of(p.key).map_or("", |s| self.t(s.label)),
         }
     }
@@ -211,6 +232,7 @@ impl Nav {
                     href: first.href,
                     icon: s.icon,
                     current: here == Some(s.key),
+                    counts_new: first.key == "detections",
                     group: "",
                 })
             })
@@ -284,6 +306,7 @@ impl Nav {
             success,
             lang: s.lang,
             pins: menu::parse_pins(u.nav_pins.as_deref()),
+            new_detections: s.new_detections,
         }
     }
 }
@@ -399,6 +422,7 @@ pub(crate) fn first_run(st: &AppState) -> Option<FirstRun> {
 #[derive(Deserialize)]
 struct LoginQuery {
     logout: Option<String>,
+    everywhere: Option<String>,
     changed: Option<String>,
 }
 
@@ -410,7 +434,9 @@ async fn login_page(
     if auth.0.is_some() {
         return Redirect::to("/dashboard").into_response();
     }
-    let info = if q.logout.is_some() {
+    let info = if q.everywhere.is_some() {
+        Some("You are signed out on every device.")
+    } else if q.logout.is_some() {
         Some("You have signed out.")
     } else if q.changed.is_some() {
         Some("Password changed. Sign in again.")
@@ -607,20 +633,24 @@ async fn logout(State(st): State<Arc<AppState>>, auth: Auth, Form(f): Form<CsrfO
         }
         let _ = st.db.delete_session_by_hash(&s.id_hash).await;
         tracing::info!(event = "auth.logout", user = %u.username, "signed out");
-        if u.is_external()
-            && let Some(o) = &st.oidc
-            && let Some(url) = o.logout_url().await
-        {
-            return (
-                [(header::SET_COOKIE, clear_cookie(st.cfg.cookie_secure))],
-                Redirect::to(&url),
-            )
-                .into_response();
-        }
+        return signed_out(&st, &u, "/login?logout").await;
     }
     (
         [(header::SET_COOKIE, clear_cookie(st.cfg.cookie_secure))],
         Redirect::to("/login?logout"),
+    )
+        .into_response()
+}
+
+/// Clear the cookie and go to `to`, or to the sign-in provider's own sign-out for SSO users.
+async fn signed_out(st: &AppState, u: &User, to: &str) -> Response {
+    let provider = match &st.oidc {
+        Some(o) if u.is_external() => o.logout_url().await,
+        _ => None,
+    };
+    (
+        [(header::SET_COOKIE, clear_cookie(st.cfg.cookie_secure))],
+        Redirect::to(provider.as_deref().unwrap_or(to)),
     )
         .into_response()
 }
@@ -1065,39 +1095,40 @@ async fn dashboard(
             String::new()
         }
     };
+    let num = |n: i64| crate::i18n::num(s.lang, n);
     // Infected files and agents are in the status summary above the trends row.
     let kpis = vec![
         Kpi {
             label: "Scans",
-            value: cur.0.to_string(),
+            value: num(cur.0),
             delta: delta(cur.0, prev.0),
             tone: "",
             href: jl(""),
         },
         Kpi {
             label: "Scans with detections",
-            value: cur.1.to_string(),
+            value: num(cur.1),
             delta: delta(cur.1, prev.1),
             tone: if cur.1 > 0 { "danger" } else { "ok" },
             href: jl("&verdict=VIRUS_FOUND"),
         },
         Kpi {
             label: "Failed scans",
-            value: cur.2.to_string(),
+            value: num(cur.2),
             delta: delta(cur.2, prev.2),
             tone: if cur.2 > 0 { "warn" } else { "" },
             href: jl("&verdict=ERROR"),
         },
         Kpi {
             label: "Files scanned",
-            value: files.to_string(),
+            value: num(files),
             delta: String::new(),
             tone: "",
             href: String::new(),
         },
         Kpi {
             label: "Queued · running",
-            value: format!("{} · {}", active.0, active.1),
+            value: format!("{} · {}", num(active.0), num(active.1)),
             delta: String::new(),
             tone: "",
             href: if is_op {

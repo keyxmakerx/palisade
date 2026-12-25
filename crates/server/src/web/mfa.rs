@@ -500,6 +500,7 @@ struct SecurityPage {
     /// again; "" while a recent confirmation covers it.
     proof: &'static str,
     confirm: ConfirmView,
+    sessions: Vec<super::sessions::Row>,
 }
 
 pub(crate) async fn security(
@@ -512,8 +513,8 @@ pub(crate) async fn security(
     codes: Vec<String>,
 ) -> Response {
     let mut nav = Nav::new("security", s, u);
-    nav.error = error;
-    nav.success = success;
+    nav.error = error.or(nav.error);
+    nav.success = success.or(nav.success);
     let totp = st.db.totp(&u.id).await.ok().flatten();
     let recovery_left = st.db.recovery_codes_left(&u.id).await.unwrap_or(0);
     let passkeys = st
@@ -552,6 +553,7 @@ pub(crate) async fn security(
                 proof_kind(st, u).await
             },
             confirm: confirm_view(st, s, u, "/account/security").await,
+            sessions: super::sessions::rows(st, s).await,
         },
     )
 }
@@ -621,7 +623,7 @@ struct CsrfForm {
     sealed: String,
 }
 
-fn signed_in(auth: Auth, csrf_value: Option<&str>) -> Result<(Session, User), Response> {
+pub(super) fn signed_in(auth: Auth, csrf_value: Option<&str>) -> Result<(Session, User), Response> {
     let (s, u) = auth.require(Role::Viewer)?;
     if !csrf::token_ok(&s.csrf_token, csrf_value) {
         return Err(error_page(

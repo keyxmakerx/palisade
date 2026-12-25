@@ -13,11 +13,24 @@ use crate::webhook::Event;
 
 pub const WINDOW_MS: i64 = 3_600_000;
 
+/// CrowdSec alerts put on the timeline; they are already in memory.
+const MAX_CROWDSEC: usize = 20_000;
+
+/// Every sensor with events here, as shown.
+pub const SENSORS: [&str; 6] = [
+    "ClamAV",
+    "Canary",
+    "Honeytoken",
+    "Integrity",
+    "Falco",
+    "CrowdSec",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     pub at: i64,
     pub host: String,
-    /// ClamAV, Canary, Integrity, Falco or CrowdSec.
+    /// One of [`SENSORS`].
     pub sensor: &'static str,
     pub title: String,
     pub detail: String,
@@ -34,6 +47,12 @@ pub struct Incident {
 }
 
 impl Incident {
+    /// Whether `i` is one of this incident's events: a chain holds every event
+    /// on its host between its first and last.
+    pub fn holds(&self, i: &Item) -> bool {
+        i.host == self.host && (self.first..=self.last).contains(&i.at)
+    }
+
     /// Stable id: host and first event time.
     pub fn key(&self) -> String {
         format!("{}|{}", self.host, self.first)
@@ -55,8 +74,19 @@ impl Incident {
     }
 }
 
+/// Events read per sensor for the background check and the host page.
+const READ: i64 = 2000;
+
 /// Everything every sensor saw since `since`, newest first.
 pub async fn collect(st: &AppState, since: i64) -> Vec<Item> {
+    collect_up_to(st, since, READ).await.0
+}
+
+/// Like `collect`, reading at most `cap` events per sensor. The second value
+/// names the sensors that had more, whose oldest events are left out.
+pub async fn collect_up_to(st: &AppState, since: i64, cap: i64) -> (Vec<Item>, Vec<&'static str>) {
+    let most = usize::try_from(cap).unwrap_or(usize::MAX);
+    let mut cut = Vec::new();
     let agents = st.db.list_agents().await.unwrap_or_default();
     let server = crate::canary::hostname();
     let host = |id: Option<i64>| {
@@ -75,7 +105,11 @@ pub async fn collect(st: &AppState, since: i64) -> Vec<Item> {
         since: Some(since),
         ..Default::default()
     };
-    for d in st.db.list_detections(&f, 0, 2000).await.unwrap_or_default() {
+    let list = st.db.list_detections(&f, 0, cap).await.unwrap_or_default();
+    if list.len() >= most {
+        cut.push("ClamAV");
+    }
+    for d in list {
         out.push(Item {
             at: d.found_at,
             host: host(d.agent_id),
@@ -122,7 +156,16 @@ pub async fn collect(st: &AppState, since: i64) -> Vec<Item> {
             href: "/admin/decoys".into(),
         });
     }
-    for r in st.db.recent_integrity(500).await.unwrap_or_default() {
+    // Reports carry their findings, so fewer of them are read.
+    let reports = (cap / 4).max(500);
+    let list = st.db.recent_integrity(reports).await.unwrap_or_default();
+    // Newest first over all time: cut only if the oldest one read is still in range.
+    if list.len() >= usize::try_from(reports).unwrap_or(usize::MAX)
+        && list.last().is_some_and(|r| r.report.ran_at >= since)
+    {
+        cut.push("Integrity");
+    }
+    for r in list {
         if r.report.ok || r.report.ran_at < since {
             continue;
         }
@@ -135,7 +178,11 @@ pub async fn collect(st: &AppState, since: i64) -> Vec<Item> {
             href: "/integrity".into(),
         });
     }
-    for a in st.db.falco_since(since, 2000).await.unwrap_or_default() {
+    let list = st.db.falco_since(since, cap).await.unwrap_or_default();
+    if list.len() >= most {
+        cut.push("Falco");
+    }
+    for a in list {
         out.push(Item {
             at: a.alert.at,
             host: host(a.agent_id),
@@ -145,7 +192,16 @@ pub async fn collect(st: &AppState, since: i64) -> Vec<Item> {
             href: "/integrity".into(),
         });
     }
-    for a in st.crowdsec.alerts(since, |a| !a.simulated) {
+    for (n, a) in st
+        .crowdsec
+        .alerts(since, |a| !a.simulated)
+        .into_iter()
+        .enumerate()
+    {
+        if n >= MAX_CROWDSEC {
+            cut.push("CrowdSec");
+            break;
+        }
         out.push(Item {
             at: a.created_at,
             host: a.machine.clone(),
@@ -157,12 +213,9 @@ pub async fn collect(st: &AppState, since: i64) -> Vec<Item> {
                 url::form_urlencoded::byte_serialize(a.value.as_bytes()).collect::<String>()
             ),
         });
-        if out.len() > 20_000 {
-            break;
-        }
     }
     out.sort_by_key(|i| std::cmp::Reverse(i.at));
-    out
+    (out, cut)
 }
 
 /// Chains of events on one host, each within WINDOW_MS of the previous,
@@ -295,6 +348,9 @@ mod tests {
         assert_eq!(inc[0].sensors, vec!["ClamAV", "Falco"]);
         assert_eq!(inc[0].items.len(), 3);
         assert_eq!(inc[0].key(), "nas|0");
+        for i in &items {
+            assert_eq!(inc[0].holds(i), inc[0].items.contains(i), "{i:?}");
+        }
     }
 
     #[test]

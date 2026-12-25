@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 
 use crate::app::AppState;
@@ -56,8 +56,15 @@ impl FromRequestParts<Arc<AppState>> for Auth {
                 {
                     super::since::touch(state, u).await;
                 }
+                let new = match &found {
+                    Some((_, u)) if parts.method == Method::GET => {
+                        new_detections(state, u, parts.uri.path()).await
+                    }
+                    _ => 0,
+                };
                 Ok(Auth(found.map(|(mut s, u)| {
                     s.lang = lang;
+                    s.new_detections = new;
                     (s, u)
                 })))
             }
@@ -69,11 +76,30 @@ impl FromRequestParts<Arc<AppState>> for Auth {
     }
 }
 
+/// Detections this user has not seen, for the menu. Opening the Detections
+/// page marks them all seen. Only for roles that may open that page.
+async fn new_detections(st: &AppState, u: &User, path: &str) -> i64 {
+    if !u.role.allows(Role::Operator) || u.must_change_password {
+        return 0;
+    }
+    if path == "/detections" {
+        if let Err(e) = st.db.mark_detections_seen(&u.id).await {
+            tracing::debug!(error = %e, "detections not marked as seen");
+        }
+        return 0;
+    }
+    st.db
+        .new_detections(&u.id, super::menu::MAX_NEW + 1)
+        .await
+        .unwrap_or(0)
+}
+
 /// Pages an admin without a second factor can still reach while REQUIRE_ADMIN_2FA is on.
 fn enrol_allowed(path: &str) -> bool {
     path == "/account/security"
         || path == "/account/password"
         || path == "/account/language"
+        || path.starts_with("/account/sessions/")
         || path == "/logout"
         || path.starts_with("/login")
         || path.starts_with("/account/2fa/")

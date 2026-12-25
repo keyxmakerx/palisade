@@ -736,7 +736,10 @@ async fn schedules_take_zone_window_and_exclusions() {
         .expect("res");
     let html = body(res).await;
     assert!(html.contains("Next runs"), "preview shown");
-    assert!(html.contains(" 23:30</li>"));
+    assert!(
+        html.contains(" 23:30 <span"),
+        "with the user's own time beside it"
+    );
     assert!(st.db.list_schedules().await.expect("q").is_empty());
     // A window that never meets the cron is refused.
     let never = fields("")
@@ -758,6 +761,32 @@ async fn schedules_take_zone_window_and_exclusions() {
     let s = st.db.list_schedules().await.expect("q").remove(0);
     assert_eq!(s.time_zone.as_deref(), Some("Europe/Berlin"));
     assert_eq!(s.window, Some((22 * 60, 6 * 60)));
+    // Editing previews too: the row's form stays open with what was typed, nothing saved.
+    let edit = format!("/admin/schedules/{}/edit", s.id);
+    let later = fields("").replace("30+23", "15+23");
+    let res = app
+        .clone()
+        .oneshot(form(&edit, &format!("{later}&preview=1"), &c))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let html = body(res).await;
+    assert!(html.contains(&format!("id=\"edit-{}\" open", s.id)));
+    assert!(
+        html.contains(" 23:15 <span"),
+        "the user's time is shown too"
+    );
+    assert!(html.contains("15 23 * * *"));
+    // A mistake keeps the form as well.
+    let res = app
+        .clone()
+        .oneshot(form(&edit, &later.replace("Berlin", "Nowhere"), &c))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(body(res).await.contains("Europe/Nowhere"));
+    let same = st.db.list_schedules().await.expect("q").remove(0);
+    assert_eq!(same.cron, "30 23 * * *");
     // A run scans around the exclusion: movies, tv/Shows and tv/notes.txt, not tv/Downloads.
     let n = palisade::schedule::run(&st, &s, "manual")
         .await

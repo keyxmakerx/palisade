@@ -4,6 +4,20 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Added
+
+- Account: where you're signed in (device, address, last activity), with a button to end one session, every other one, or all of them. Audited as `SESSION_END`; API tokens keep working.
+- The menu shows how many detections are new to you: recorded since you last opened Detections and not triaged. Migration 0027 counts everything found so far as seen.
+- Timeline: filter by sensor and by text or date, and page through every event instead of the newest 500. It reads up to 10,000 events per sensor and says when there are more.
+- Schedules: **Preview next runs** also works while editing, and a preview shows your own time next to the schedule's when they differ.
+- A copy button beside each SHA-256.
+
+### Changed
+
+- A new schedule starts in your browser's time zone when neither `SCHEDULE_TZ` nor `TZ` is set, also from **Protect this server**. Saved schedules keep the zone they had.
+- A mistake in a schedule edit keeps the form open with what you typed.
+- Counts have thousands separators in the page's language.
+
 ## [0.2.0] - 2026-12-22
 
 The first beta. To upgrade:
