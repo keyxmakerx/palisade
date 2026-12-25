@@ -1,7 +1,7 @@
-//! Palisade against a real host: systemd, polkit, nftables, Docker, gVisor and CrowdSec.
+//! Palisade against a real host: systemd, polkit, nftables, Docker, gVisor, CrowdSec, AIDE and rkhunter.
 //!
 //! These change the machine they run on, so they are ignored by default and run only on the
-//! throwaway VM of .github/workflows/host-checks.yml, as the `palisade` user, one at a time.
+//! throwaway VMs of .github/workflows/host-checks.yml, as the `palisade` user, one at a time.
 //! That workflow runs host-setup, adds the `visitor` network namespace, lets `palisade` use
 //! sudo and builds the two images named below. Every credential is made here and never printed.
 #![cfg(target_os = "linux")]
@@ -21,6 +21,8 @@ use palisade::config::Cli;
 use palisade::db::Db;
 use palisade::db::honeytokens::NewHoneytoken;
 use palisade::firewall::{self, Proto, Rule};
+use palisade::hostchecks;
+use palisade::integrity::{self, Report};
 use palisade::response::{self as engine, Act, Mode, Source, Trip};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -914,4 +916,129 @@ async fn a7_an_agent_blocks_end_to_end() {
     until("AUTOBLOCK=off lifts the rest", 30, || gone(V6, false)).await;
     must(&["docker", "rm", "-f", "hc-agent", "hc-server"]);
     clean();
+}
+
+// ---- AIDE, rkhunter and the package check, as the installer and host-setup leave them ----
+
+fn unit(name: &str, prop: &str) -> String {
+    run("systemctl", &["show", "-P", prop, name])
+        .1
+        .trim()
+        .to_owned()
+}
+
+/// Start a host check as the Host Checks page does, and wait until its unit has ended well.
+async fn check(action: &str) {
+    let a = hostchecks::check_action(action).expect("a known check");
+    let before = unit(a.unit, "InvocationID");
+    let began = Instant::now();
+    hostchecks::run(a)
+        .await
+        .unwrap_or_else(|e| panic!("{action}: {} {}", e.code, e.message));
+    until(action, 1200, || async {
+        unit(a.unit, "InvocationID") != before
+            && matches!(unit(a.unit, "ActiveState").as_str(), "inactive" | "failed")
+    })
+    .await;
+    let result = unit(a.unit, "Result");
+    println!(
+        "{action}: {result}, exit {}, {:?}",
+        unit(a.unit, "ExecMainStatus"),
+        began.elapsed()
+    );
+    let journal = must(&["journalctl", "-u", a.unit, "--no-pager", "-n", "40"]);
+    assert_eq!(result, "success", "{action}:\n{journal}");
+}
+
+/// The newest report, read as the server or an agent reads it: as uid 10001, at the default places.
+fn report(tool: &str) -> Report {
+    let cfg = Cli::parse_from(["palisade"]).config;
+    let (_, paths) = integrity::sources(&cfg)
+        .into_iter()
+        .find(|(t, _)| *t == tool)
+        .expect("a source");
+    let r = integrity::read_newest(tool, &paths).unwrap_or_else(|| {
+        let ls = must(&["ls", "-la", "/var/log/palisade", "/var/log/aide"]);
+        panic!("no {tool} report this user can read in {paths:?}:\n{ls}")
+    });
+    println!("{tool}: {}", r.summary);
+    for f in r.findings.iter().take(40) {
+        println!("    {f}");
+    }
+    r
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "changes the host; see host-checks.yml"]
+async fn b1_the_installer_adds_aide_and_rkhunter() {
+    // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
+    let f = std::env::temp_dir().join(format!("hc-tools-{}.sh", palisade::db::new_id()));
+    std::fs::write(&f, palisade::install::tool_steps()).expect("script");
+    let (ok, out) = sudo(&["bash", f.to_str().expect("path")]);
+    println!("{out}");
+    assert!(ok, "the installer warned or failed");
+}
+
+/// A program the checks add to the host.
+const ADDED: &str = "/usr/bin/palisade-host-check";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "changes the host; see host-checks.yml"]
+async fn b2_aide_finds_a_new_program_until_it_is_accepted() {
+    must(&["cp", "/bin/true", ADDED]);
+    check("aide.check").await;
+    let first = report(integrity::AIDE);
+    let added = format!("added: {ADDED}");
+    assert!(!first.ok && first.findings.contains(&added));
+    let was = first.baseline.expect("the baseline is named");
+
+    check("aide.accept").await;
+    assert_eq!(
+        report(integrity::AIDE).ran_at,
+        first.ran_at,
+        "accepting is not a check"
+    );
+    check("aide.check").await;
+    let second = report(integrity::AIDE);
+    assert!(second.ran_at > first.ran_at);
+    assert!(!second.findings.iter().any(|f| f.contains(ADDED)));
+    assert_ne!(second.baseline.expect("the baseline is named"), was);
+    must(&["rm", ADDED]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "changes the host; see host-checks.yml"]
+async fn b3_rkhunter_and_the_packages_find_a_changed_program() {
+    const PROGRAM: &str = "/usr/bin/uniq";
+    const CHANGED: &str = "The file properties have changed:";
+    let said = |r: &Report| r.findings.iter().any(|f| f == CHANGED);
+    check("rkhunter.check").await;
+    let clean = report(integrity::RKHUNTER);
+    assert!(!said(&clean), "nothing was changed yet");
+    let was = clean.baseline.clone().expect("the baseline is named");
+
+    must(&["cp", "-p", PROGRAM, "/root/uniq"]);
+    must(&["sh", "-c", &format!("echo >>{PROGRAM}")]);
+    check("packages.check").await;
+    let packages = report(integrity::PACKAGES);
+    assert!(packages.findings.contains(&format!("changed: {PROGRAM}")));
+    check("rkhunter.check").await;
+    let changed = report(integrity::RKHUNTER);
+    assert!(said(&changed) && !changed.ok);
+    assert_eq!(changed.baseline.as_deref(), Some(was.as_str()));
+
+    must(&["cp", "-p", "/root/uniq", PROGRAM]);
+    check("packages.check").await;
+    let packages = report(integrity::PACKAGES);
+    assert!(!packages.findings.contains(&format!("changed: {PROGRAM}")));
+    check("rkhunter.propupd").await;
+    assert_eq!(
+        report(integrity::RKHUNTER).ran_at,
+        changed.ran_at,
+        "updating the properties is not a check"
+    );
+    check("rkhunter.check").await;
+    let after = report(integrity::RKHUNTER);
+    assert!(!said(&after));
+    assert!(after.baseline.is_some());
 }

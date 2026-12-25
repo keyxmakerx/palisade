@@ -1,11 +1,17 @@
 #!/bin/sh
 # Run rkhunter's check, then name its properties file's hash so Palisade can keep the baseline off this host.
+umask 022
 rc=0
-/usr/bin/rkhunter --check --skip-keypress --nocolors --report-warnings-only || rc=$?
+# Its own log's place, mode and rotation differ by distro, so each run gets a fresh one here.
+out=/run/palisade-rkhunter/rkhunter.log
+/usr/bin/rkhunter --check --skip-keypress --nocolors --report-warnings-only --logfile "$out" || rc=$?
+[ -s "$out" ] || { echo "rkhunter made no report ($rc)" >&2; exit 2; }
 dat=/var/lib/rkhunter/db/rkhunter.dat
-log=/var/log/rkhunter.log
-if [ -f "$dat" ] && [ ! -L "$dat" ] && [ -f "$log" ] && [ ! -L "$log" ]; then
+if [ -f "$dat" ] && [ ! -L "$dat" ]; then
   sum=$(sha256sum "$dat" | cut -c1-64)
-  echo "[$(date +%H:%M:%S)] Palisade baseline: $sum rkhunter.dat" >>"$log"
+  echo "[$(date +%H:%M:%S)] Palisade baseline: $sum rkhunter.dat" >>"$out"
 fi
+log=/var/log/rkhunter.log
+[ -L "$log" ] || cat "$out" >"$log"
+cat "$out" >/var/log/palisade/rkhunter.log
 exit "$rc"

@@ -1,8 +1,12 @@
 #!/bin/sh
 # Rebuild AIDE's database and make it the baseline; handles plain and gzipped databases.
 set -eu
+aide=/usr/bin/aide
+[ -x "$aide" ] || aide=/usr/sbin/aide # RPM distros
+conf=/etc/aide/aide.conf
+[ -f "$conf" ] || conf=/etc/aide.conf
 log=/var/log/aide/aide-accept.log
-/usr/bin/aide --update >"$log" 2>&1 || rc=$?
+"$aide" --update --config "$conf" >"$log" 2>&1 || rc=$?
 rc=${rc:-0}
 [ "$rc" -le 7 ] || { echo "aide --update failed ($rc)" >&2; exit "$rc"; }
 for ext in .gz ""; do

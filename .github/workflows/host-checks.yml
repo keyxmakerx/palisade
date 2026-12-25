@@ -1,9 +1,11 @@
 name: host-checks
-# Palisade on a real host: this VM has systemd, polkit, nftables and Docker; gVisor and CrowdSec are added.
+# Palisade on real hosts: this VM has systemd, polkit, nftables and Docker; gVisor, CrowdSec, AIDE and rkhunter are added.
+# Then the same on Debian and on an RPM distro with SELinux, each a VM inside this one (.github/host-checks).
 # The checks are in crates/server/tests/host.rs. Every credential is made in the job and never printed.
 on:
   pull_request:
     paths:
+      - .github/host-checks/**
       - examples/host-checks/**
       - Dockerfile*
       - crates/server/src/agent/autoblock.rs
@@ -11,6 +13,8 @@ on:
       - crates/server/src/firewall.rs
       - crates/server/src/hostchecks.rs
       - crates/server/src/hostsetup.rs
+      - crates/server/src/install.rs
+      - crates/server/src/integrity.rs
       - crates/server/tests/host.rs
       - crates/decoy/**
       - .github/workflows/host-checks.yml
@@ -29,7 +33,7 @@ env:
 jobs:
   host:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -68,7 +72,8 @@ jobs:
           docker build -q --build-arg DECOY_BINARY=prebuilt -f Dockerfile.decoy -t "$DECOY_IMAGE" .
       - name: Build the checks
         run: |
-          cargo test --locked -p palisade --test host --no-run --message-format json \
+          # Static, so the same file runs in the guests.
+          cargo zigbuild --locked --target "$TARGET" -p palisade --test host --message-format json \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "host" and .executable) | .executable' > host-test
           sudo install -m 0755 "$(cat host-test)" /usr/local/bin/palisade-host-test
       - name: Install gVisor as docs/DECOY-SERVICE.md says
@@ -85,90 +90,49 @@ jobs:
           sudo install -m 0644 daemon.json /etc/docker/daemon.json
           sudo systemctl restart docker
 
-      - name: 1. host-setup installs the units, twice in a row
-        run: |
-          units() { systemctl list-unit-files 'palisade-*' --no-legend --plain | awk '{print $1}' | sort; }
-          setup() { docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host "$SERVER_IMAGE" host-setup "$@"; }
-          sums() { sudo find /etc/systemd/system /usr/local/libexec/palisade /etc/polkit-1/rules.d /etc/sysusers.d -name '*palisade*' -type f -exec sha256sum {} + | sort; }
-          test -z "$(units)"
-          setup
-          sums > "$RUNNER_TEMP/first"
-          setup
-          sums | diff "$RUNNER_TEMP/first" -
-          ls examples/host-checks | grep -E '^palisade-.*\.(service|timer)$' | sort | diff - <(units)
-          test "$(id -u palisade)" = 10001
-          # aide and rkhunter are not installed here, so only their missing programs may be named.
-          sudo systemd-analyze verify /etc/systemd/system/palisade-*.service /etc/systemd/system/palisade-*.timer > "$RUNNER_TEMP/verify" 2>&1 || true
-          cat "$RUNNER_TEMP/verify"
-          if grep palisade- "$RUNNER_TEMP/verify" | grep -vE 'Command /usr/bin/(aide|rkhunter) is not executable'; then exit 1; fi
-          sudo stat -c '%n %a %U:%G' /var/lib/palisade/firewall /var/lib/palisade/timers
-      - name: 1. The units run, and only those, when palisade asks
+      - name: 1. host-setup installs the units, and they run when palisade asks
+        run: .github/host-checks/units.sh
+      - name: A visitor outside this host, and the images the checks use
         if: ${{ !cancelled() }}  # one failure should not hide the rest
         run: |
-          as() { sudo -u palisade "$@"; }
-          run() { as timeout 600 systemctl start --no-ask-password "$1" || { sudo journalctl -u "$1" --no-pager -n 30; return 1; }; echo "ran $1"; }
-          run palisade-firewall-snapshot.service
-          sudo test -s /var/lib/palisade/firewall/snapshot.txt
-          run palisade-drift-check.service
-          sudo tail -n 1 /var/log/palisade/drift.txt | grep -qx 'Palisade drift check done'
-          run palisade-mirror-facts.service
-          run palisade-packages-check.service
-          echo 03:30 | as tee /var/lib/palisade/timers/aide.want >/dev/null
-          run palisade-timer-set.service
-          sudo grep -qx 03:30 /var/lib/palisade/timers/aide.applied
-          systemctl show palisade-aide-check.timer -p TimersCalendar | grep -q '03:30:00'
-          run palisade-drift-check.timer
-          systemctl is-active palisade-drift-check.timer
-          if as systemctl stop --no-ask-password docker.service; then echo 'palisade stopped docker' >&2; exit 1; fi
-          systemctl is-active docker.service
-
-      - name: A visitor outside this host
-        if: ${{ !cancelled() }}  # one failure should not hide the rest
-        run: |
-          # Its own network namespace, with test addresses of IPv4 and of two IPv6 /64s, routed over a veth pair.
-          sudo ip netns add visitor
-          sudo ip link add pal0 type veth peer name eth0 netns visitor
-          sudo ip addr add 10.99.0.1/24 dev pal0
-          sudo ip addr add fd00:99::1/64 dev pal0 nodad
-          sudo ip link set pal0 up
-          v() { sudo ip -n visitor "$@"; }
-          v link set lo up; v link set eth0 up
-          v addr add 10.99.0.2/24 dev eth0
-          v addr add fd00:99::2/64 dev eth0 nodad
-          for a in 203.0.113.9/32 203.0.113.10/32 2001:db8:7:8::9/128 2001:db8:7:8::a/128 2001:db8:7:9::9/128; do v addr add "$a" dev lo; done
-          v route add default via 10.99.0.1
-          v -6 route add default via fd00:99::1
-          sudo ip route add 203.0.113.0/24 via 10.99.0.2
-          sudo ip -6 route add 2001:db8:7::/48 via fd00:99::2
-          docker network create --ipv6 --subnet 172.30.77.0/24 --subnet fd00:77::/64 hostcheck
+          .github/host-checks/visitor.sh
           docker pull -q busybox:latest
           docker pull -q crowdsecurity/crowdsec:latest
-          # The checks run as palisade, so polkit decides what they may start; sudo is for the visitor and Docker.
-          echo 'palisade ALL=(ALL) NOPASSWD: ALL' | sudo tee /etc/sudoers.d/palisade-host-checks >/dev/null
-
-      - name: 2 to 7. The checks
-        if: ${{ !cancelled() }}  # one failure should not hide the rest
-        run: |
-          cd / && sudo -u palisade env HOME=/tmp RUST_BACKTRACE=0 \
-            /usr/local/bin/palisade-host-test --ignored --test-threads=1 --nocapture
-
+          # This VM carries tens of GB of build tools; AIDE's checks look at the system only.
+          sudo mkdir -p /etc/aide/aide.conf.d
+          echo '!/(home|mnt|opt|snap|usr/include|usr/lib|usr/local|usr/share|usr/src|var/cache|var/lib)' | sudo tee /etc/aide/aide.conf.d/00_host_checks >/dev/null
+      - name: 2 to 10. The checks
+        if: ${{ !cancelled() }}
+        run: .github/host-checks/checks.sh
       - name: The units' own words
         if: failure()
-        run: |
-          sudo journalctl -u 'palisade-*' --no-pager -n 150 || true
-          sudo journalctl -k --no-pager | grep -i apparmor | grep DENIED | tail -n 20 || true
-          sudo journalctl -t dbus-daemon --no-pager | tail -n 20 || true
-
+        run: .github/host-checks/words.sh
       - name: 1. host-setup --remove takes them away
         if: ${{ !cancelled() }}
+        run: .github/host-checks/remove.sh
+
+      - name: Get ready to start guests
+        id: guests
+        if: ${{ !cancelled() }}
         run: |
-          sudo rm -f /etc/sudoers.d/palisade-host-checks
-          sudo nft add table inet palisade
-          sudo nft add table inet palisade_ban
-          set -o pipefail
-          docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host "$SERVER_IMAGE" host-setup --remove | tee "$RUNNER_TEMP/remove"
-          if grep "could not" "$RUNNER_TEMP/remove"; then exit 1; fi
-          test -z "$(systemctl list-unit-files 'palisade-*' --no-legend --plain)"
-          test -z "$(systemctl list-units --all 'palisade-*' --no-legend --plain | grep -v not-found)"
-          test -z "$(sudo find /etc/systemd/system /usr/local/libexec/palisade /etc/polkit-1/rules.d /etc/sysusers.d -name '*palisade*' ! -type d)"
-          if sudo nft list tables | grep palisade; then echo 'a firewall table stayed' >&2; exit 1; fi
+          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils >/dev/null
+          sudo chmod 0666 /dev/kvm
+          sudo install -d -o "$USER" /mnt/guests
+          docker save -o /mnt/guests/images.tar "$SERVER_IMAGE" busybox:latest
+          df -h / /mnt
+      - name: The same on Debian 13 and on Rocky Linux 9 with SELinux, side by side
+        if: ${{ !cancelled() && steps.guests.outcome == 'success' }}
+        run: |
+          for g in debian:2201 rocky:2202; do
+            .github/host-checks/guest.sh "${g%:*}" "${g#*:}" > "/mnt/guests/${g%:*}.log" 2>&1 &
+            echo "$!" > "/mnt/guests/${g%:*}.job"
+          done
+          rc=0
+          for g in debian rocky; do
+            if wait "$(cat "/mnt/guests/$g.job")"; then r=passed; else r=FAILED rc=1; fi
+            echo "::group::$g: $r"; cat "/mnt/guests/$g.log"; echo "::endgroup::"
+            echo "$g: $r"
+          done
+          exit "$rc"
+        env:
+          GUEST_FILES: /mnt/guests

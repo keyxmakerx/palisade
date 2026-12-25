@@ -1,7 +1,8 @@
-# Palisade: AIDE check; read-only system, no network, report to /var/log/aide/aide.log.
+# Palisade: AIDE check; read-only system, no network, report to /var/log/aide/aide.log and /var/log/palisade/aide.log.
 [Unit]
 Description=Palisade host check: AIDE
-ConditionPathExists=/usr/bin/aide
+ConditionPathExists=|/usr/bin/aide
+ConditionPathExists=|/usr/sbin/aide
 ConditionPathExists=/usr/local/libexec/palisade/aide-check
 
 [Service]
@@ -14,7 +15,9 @@ SuccessExitStatus=1 2 3 4 5 6 7
 Nice=19
 IOSchedulingClass=idle
 ProtectSystem=strict
-ReadWritePaths=/var/lib/aide /var/log/aide
+ReadWritePaths=/var/lib/aide /var/log/aide /var/log/palisade
+RuntimeDirectory=palisade-aide
+RuntimeDirectoryMode=0700
 PrivateTmp=yes
 PrivateNetwork=yes
 IPAddressDeny=any

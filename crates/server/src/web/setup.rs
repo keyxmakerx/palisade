@@ -1379,12 +1379,14 @@ fn integrity(cfg: &Config) -> (Health, String) {
     let mut ok = Vec::new();
     let mut bad = Vec::new();
     let mut paths = Vec::new();
-    for (tool, p) in crate::integrity::sources(cfg) {
-        paths.push(p.display().to_string());
-        match readable_file(&p, tool) {
-            (Health::Ok, _) => ok.push(tool),
-            (Health::Off, _) => {}
-            (_, d) => bad.push(d),
+    for (tool, files) in crate::integrity::sources(cfg) {
+        paths.extend(files.first().map(|p| p.display().to_string()));
+        let found: Vec<_> = files.iter().map(|p| readable_file(p, tool)).collect();
+        if found.iter().any(|(h, _)| *h == Health::Ok) {
+            ok.push(tool);
+        } else {
+            let closed = found.into_iter().filter(|(h, _)| *h != Health::Off);
+            bad.extend(closed.map(|(_, d)| d));
         }
     }
     if !bad.is_empty() {

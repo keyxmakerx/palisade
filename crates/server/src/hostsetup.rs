@@ -335,8 +335,11 @@ fn polkit_version_ok(v: &str) -> bool {
 fn notes(root: &Path) -> Vec<String> {
     let has = |rel: &[&str]| rel.iter().any(|r| root.join(r).symlink_metadata().is_ok());
     let mut v = Vec::new();
-    if !has(&["usr/bin/aide"]) {
-        v.push("/usr/bin/aide is missing; install AIDE and initialise its database to use the AIDE units.".to_owned());
+    if !has(&["usr/bin/aide", "usr/sbin/aide"]) {
+        v.push(
+            "aide is missing; install AIDE and initialise its database to use the AIDE units."
+                .to_owned(),
+        );
     }
     if !has(&["usr/bin/rkhunter"]) {
         v.push(
