@@ -1200,7 +1200,7 @@
   "destination(s) that send service health": "destination(s) qui reçoivent la santé des services",
   "done": "faits",
   "dropped": "abandonnés",
-  "earlier events are in the list below.": "événements antérieurs figurent dans la liste ci-dessous.",
+  "earlier events not shown here.": "événements antérieurs ne sont pas affichés ici.",
   "event(s) verified": "événement(s) vérifié(s)",
   "every": "every",
   "expired": "expiré",

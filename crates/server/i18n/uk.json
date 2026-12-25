@@ -1200,7 +1200,7 @@
   "destination(s) that send service health": "призначень, що отримують стан служб",
   "done": "виконано",
   "dropped": "відкинуто",
-  "earlier events are in the list below.": "раніших подій — у списку нижче.",
+  "earlier events not shown here.": "раніших подій тут не показано.",
   "event(s) verified": "подій перевірено",
   "every": "every",
   "expired": "прострочений",

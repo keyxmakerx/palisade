@@ -42,7 +42,7 @@ pub struct IncidentView {
     span: String,
     sensors: String,
     rows: Vec<Row>,
-    /// Older events of it that are only in the list below.
+    /// How many older events of it are left out.
     more: usize,
 }
 

@@ -1200,7 +1200,7 @@
   "destination(s) that send service health": "destination(s) that send service health",
   "done": "done",
   "dropped": "dropped",
-  "earlier events are in the list below.": "earlier events are in the list below.",
+  "earlier events not shown here.": "earlier events not shown here.",
   "event(s) verified": "event(s) verified",
   "every": "every",
   "expired": "expired",

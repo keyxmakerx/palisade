@@ -1200,7 +1200,7 @@
   "destination(s) that send service health": "Ziel(e), die den Dienstzustand erhalten",
   "done": "erledigt",
   "dropped": "verworfen",
-  "earlier events are in the list below.": "frühere Ereignisse stehen in der Liste unten.",
+  "earlier events not shown here.": "frühere Ereignisse werden hier nicht gezeigt.",
   "event(s) verified": "Ereignis(se) geprüft",
   "every": "every",
   "expired": "abgelaufen",
