@@ -332,7 +332,7 @@ impl Plan {
         }
         if self.managed() {
             l(
-                "      - /var/log/palisade:/var/log/palisade:ro  # Palisade's package and drift checks",
+                "      - /var/log/palisade:/var/log/palisade:ro  # reports of Palisade's AIDE, rkhunter, package and drift checks",
             );
         }
         if self.aide || self.rkhunter {
@@ -711,6 +711,14 @@ impl Pending {
     }
 }
 
+/// The AIDE and rkhunter steps of a script by themselves, for the real-host checks (tests/host.rs).
+#[cfg(feature = "testkit")]
+pub fn tool_steps() -> String {
+    format!(
+        "exec 2>&1\nset -euo pipefail\numask 022\nNEEDS_PACKAGES=1\n{PRELUDE}step AIDE\n{AIDE}step rkhunter\n{RKHUNTER}"
+    )
+}
+
 const HEAD: &str = r#"#!/usr/bin/env bash
 # Palisade host installer: sets up what was ticked in Hosts > Agents > Set up a host, then starts the agent.
 # Safe to run again; it rewrites the agent's files and leaves other settings alone.
@@ -795,10 +803,13 @@ fi
 docker compose version >/dev/null 2>&1 || die "the docker compose plugin is missing (on Debian, docker.io lacks it: install docker-compose-plugin from Docker's repository)"
 "#;
 
-const AIDE: &str = r#"if command -v aide >/dev/null; then ok "already installed"
-else pkg aide || die "could not install aide"; ok "installed"
+const AIDE: &str = r#"if command -v aide >/dev/null && { [ -f /etc/aide/aide.conf ] || [ -f /etc/aide.conf ]; }; then ok "already installed"
+else
+  # On Debian and Ubuntu the config and aideinit are in aide-common, which aide only recommends.
+  case "$PM" in apt) pkg aide aide-common ;; *) pkg aide ;; esac || die "could not install aide"
+  ok "installed"
 fi
-install -d -m 0755 /var/log/aide
+[ -d /var/log/aide ] || install -d -m 0755 /var/log/aide
 if ls /var/lib/aide/aide.db* >/dev/null 2>&1; then
   ok "baseline already exists"
 else
@@ -1133,6 +1144,7 @@ mod tests {
             "copytruncate",
             "NEEDS_PACKAGES=1",
             "pkg unhide",
+            "pkg aide aide-common",
             "APT_AUTOGEN=\"false\"",
         ] {
             assert!(s.contains(want), "{want}");

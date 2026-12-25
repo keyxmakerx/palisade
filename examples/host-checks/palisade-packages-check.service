@@ -30,3 +30,5 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
+# A refused call fails instead of killing the program: rpm's database library tries a chown and carries on.
+SystemCallErrorNumber=EPERM

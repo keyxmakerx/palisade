@@ -1,12 +1,18 @@
 #!/bin/sh
 # Check installed packages' files against the package manager's own hashes; changes nothing.
+# A check that could not be made says so: no output alone would read as "all fine".
+verify() { # verify PROBE CHECK: both are commands without quoting needs
+  $1 >/dev/null || { echo "failed: $1"; return; }
+  out=$($2) || [ -n "$out" ] || { echo "failed: $2"; return; }
+  printf '%s\n' "$out" | head -n 5000
+}
 echo "Palisade package check $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 if command -v dpkg >/dev/null 2>&1; then
   echo "manager: dpkg"
-  dpkg --verify 2>/dev/null | head -n 5000
+  verify "dpkg-query -W dpkg" "dpkg --verify"
 elif command -v rpm >/dev/null 2>&1; then
   echo "manager: rpm"
-  rpm -Va 2>/dev/null | head -n 5000
+  verify "rpm -q rpm" "rpm -Va"
 else
   echo "manager: none"
 fi

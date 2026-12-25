@@ -429,7 +429,7 @@ pub const GUIDES: &[Guide] = &[
             "/run/dbus/system_bus_socket:/run/dbus/system_bus_socket:ro  # lets Palisade start its fixed host units",
             "/var/lib/palisade/firewall:/var/lib/palisade/firewall  # firewall snapshots and plans",
             "/var/lib/palisade/timers:/var/lib/palisade/timers  # daily check times",
-            "/var/log/palisade:/var/log/palisade:ro  # package and drift check reports",
+            "/var/log/palisade:/var/log/palisade:ro  # AIDE, rkhunter, package and drift check reports",
         ],
         steps: &[
             (
@@ -1379,12 +1379,14 @@ fn integrity(cfg: &Config) -> (Health, String) {
     let mut ok = Vec::new();
     let mut bad = Vec::new();
     let mut paths = Vec::new();
-    for (tool, p) in crate::integrity::sources(cfg) {
-        paths.push(p.display().to_string());
-        match readable_file(&p, tool) {
-            (Health::Ok, _) => ok.push(tool),
-            (Health::Off, _) => {}
-            (_, d) => bad.push(d),
+    for (tool, files) in crate::integrity::sources(cfg) {
+        paths.extend(files.first().map(|p| p.display().to_string()));
+        let found: Vec<_> = files.iter().map(|p| readable_file(p, tool)).collect();
+        if found.iter().any(|(h, _)| *h == Health::Ok) {
+            ok.push(tool);
+        } else {
+            let closed = found.into_iter().filter(|(h, _)| *h != Health::Off);
+            bad.extend(closed.map(|(_, d)| d));
         }
     }
     if !bad.is_empty() {

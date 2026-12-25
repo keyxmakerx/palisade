@@ -331,6 +331,23 @@ pub fn parse_packages(text: &str, ran_at: i64) -> Option<Report> {
             findings.push(entry);
         }
     }
+    if let Some(cmd) = run.lines().find_map(|l| l.strip_prefix("failed: ")) {
+        findings.insert(
+            0,
+            format!(
+                "{cmd} failed, so files were not checked; see journalctl -u palisade-packages-check"
+            ),
+        );
+        findings.truncate(MAX_FINDINGS);
+        return Some(Report {
+            tool: PACKAGES.into(),
+            ran_at,
+            ok: false,
+            summary: format!("the check could not run: {manager} did not answer"),
+            findings,
+            baseline: None,
+        });
+    }
     let summary = match (manager.as_str(), changed, missing) {
         ("none", _, _) => "no dpkg or rpm on this host".to_owned(),
         (m, 0, 0) => format!("every packaged program matches its {m} hash"),
@@ -372,19 +389,26 @@ pub fn read(tool: &str, path: &Path) -> Option<Report> {
     }
 }
 
+/// The newest report among the files a tool's runs may be in.
+pub fn read_newest(tool: &str, paths: &[PathBuf]) -> Option<Report> {
+    let mut at: Vec<_> = paths
+        .iter()
+        .filter_map(|p| Some((std::fs::metadata(p).ok()?.modified().ok()?, p)))
+        .collect();
+    at.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+    at.into_iter().find_map(|(_, p)| read(tool, p))
+}
+
 /// Check the report files every few minutes and hand over each new run.
 pub fn watch<F, Fut>(
-    sources: Vec<(&'static str, PathBuf)>,
+    sources: Vec<(&'static str, Vec<PathBuf>)>,
     mut seen: Vec<(String, i64)>,
     mut sink: F,
 ) where
     F: FnMut(Report) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send,
 {
-    let sources: Vec<_> = sources
-        .into_iter()
-        .filter(|(_, p)| !p.as_os_str().is_empty())
-        .collect();
+    let sources: Vec<_> = sources.into_iter().filter(|(_, p)| !p.is_empty()).collect();
     if sources.is_empty() {
         return;
     }
@@ -392,9 +416,10 @@ pub fn watch<F, Fut>(
         let mut tick = tokio::time::interval(Duration::from_secs(300));
         loop {
             tick.tick().await;
-            for (tool, path) in &sources {
-                let (t, p) = (*tool, path.clone());
-                let Ok(Some(r)) = tokio::task::spawn_blocking(move || read(t, &p)).await else {
+            for (tool, paths) in &sources {
+                let (t, p) = (*tool, paths.clone());
+                let Ok(Some(r)) = tokio::task::spawn_blocking(move || read_newest(t, &p)).await
+                else {
                     continue;
                 };
                 if seen.iter().any(|(k, at)| k == tool && *at == r.ran_at) {
@@ -551,11 +576,28 @@ pub fn spawn(st: Arc<AppState>) {
     });
 }
 
-pub fn sources(cfg: &crate::config::Config) -> Vec<(&'static str, PathBuf)> {
+/// Where each tool's reports may be; none when its setting is empty. The managed units write
+/// AIDE's and rkhunter's next to the package report, since distros keep the tools' own logs
+/// closed to others, rotate them away from a mounted file or put them elsewhere.
+pub fn sources(cfg: &crate::config::Config) -> Vec<(&'static str, Vec<PathBuf>)> {
+    let packages = &cfg.packages_log;
+    let paths = |own: &PathBuf, copy: &str| -> Vec<PathBuf> {
+        if own.as_os_str().is_empty() {
+            return Vec::new();
+        }
+        let copy = (!packages.as_os_str().is_empty()).then(|| packages.with_file_name(copy));
+        std::iter::once(own.clone()).chain(copy).collect()
+    };
     vec![
-        (AIDE, cfg.aide_log.clone()),
-        (RKHUNTER, cfg.rkhunter_log.clone()),
-        (PACKAGES, cfg.packages_log.clone()),
+        (AIDE, paths(&cfg.aide_log, "aide.log")),
+        (RKHUNTER, paths(&cfg.rkhunter_log, "rkhunter.log")),
+        (
+            PACKAGES,
+            Some(packages.clone())
+                .filter(|p| !p.as_os_str().is_empty())
+                .into_iter()
+                .collect(),
+        ),
     ]
 }
 
@@ -597,6 +639,34 @@ File: /usr/bin/sshd\n  SHA256    : abc | def\n";
         .expect("r");
         assert_eq!(old.findings, vec!["changed: /etc/hosts"]);
         assert!(parse_aide("nothing here", 1).is_none());
+    }
+
+    #[test]
+    fn the_newest_readable_report_counts() {
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
+        let d = std::env::temp_dir().join(format!("palisade-newest-{}", crate::db::new_id()));
+        std::fs::create_dir(&d).expect("dir");
+        let put = |name: &str, body: &str, secs: u64| {
+            let p = d.join(name);
+            std::fs::write(&p, body).expect("report");
+            let f = std::fs::File::options().write(true).open(&p).expect("open");
+            f.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .expect("mtime");
+            p
+        };
+        let clean = "Start timestamp: x\nAIDE found NO differences between database and filesystem. Looks okay!!\n";
+        let paths = [
+            put("own", clean, 100),
+            put("copy", AIDE_017, 200),
+            d.join("missing"),
+        ];
+        assert!(!read_newest(AIDE, &paths).expect("the copy").ok);
+        // A newer file without a finished run does not hide the older report.
+        put("own", "Start timestamp: x\n", 300);
+        assert_eq!(read_newest(AIDE, &paths).expect("the copy").ran_at, 200_000);
+        put("own", clean, 300);
+        assert!(read_newest(AIDE, &paths).expect("own").ok);
+        std::fs::remove_dir_all(&d).expect("clean");
     }
 
     #[test]
@@ -725,6 +795,9 @@ missing     /usr/share/doc/x/README\nmissing     /usr/bin/sudo\n\
         )
         .expect("r");
         assert!(clean.ok && clean.summary.contains("matches its dpkg hash"));
+        let failed = "Palisade package check x\nmanager: rpm\nfailed: rpm -Va\nPalisade package check done\n";
+        let failed = parse_packages(failed, 1).expect("r");
+        assert!(!failed.ok && failed.findings[0].starts_with("rpm -Va failed"));
         assert!(
             parse_packages(
                 "Palisade package check x\nmanager: dpkg\n??5??????   /usr/bin/a\n",

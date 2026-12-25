@@ -1,7 +1,8 @@
 #!/bin/sh
 # Run AIDE's check, then name its database's hash so Palisade can keep the baseline off this host.
+. /usr/local/libexec/palisade/aide-lib
 rc=0
-/usr/bin/aide --check || rc=$?
+run_aide --check || rc=$?
 dbs=
 for f in /var/lib/aide/aide.db.gz /var/lib/aide/aide.db; do
   [ -f "$f" ] && [ ! -L "$f" ] && dbs="$dbs $f"

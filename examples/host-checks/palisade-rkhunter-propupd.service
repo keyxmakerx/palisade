@@ -5,7 +5,8 @@ ConditionPathExists=/usr/bin/rkhunter
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/rkhunter --propupd --nocolors
+# Its own log, or this run would read as a clean check.
+ExecStart=/usr/bin/rkhunter --propupd --nocolors --logfile /var/log/palisade/rkhunter-propupd.log
 Nice=19
 IOSchedulingClass=idle
 ProtectSystem=strict

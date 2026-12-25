@@ -1,0 +1,12 @@
+# shellcheck shell=sh
+# Shared by the AIDE units: run this host's AIDE with its own config, on any distro.
+aide=/usr/bin/aide
+[ -x "$aide" ] || aide=/usr/sbin/aide # RPM distros
+# Debian's AIDE has no built-in config path; RPM distros keep theirs in /etc.
+conf=/etc/aide/aide.conf
+[ -f "$conf" ] || conf=/etc/aide.conf
+# Left out, or no run could ever be clean: Palisade's own reports and plans, AIDE's database (its
+# hash is kept off this host) and what systemd makes under /run for each service it starts.
+skip='!/(var/log/palisade/[^/]+\.(log|txt)$|var/lib/palisade/(firewall|timers)/|var/lib/aide/aide\.db(\.new)?(\.gz)?$|run/(credentials|systemd/(propagate|journal/streams))/)'
+
+run_aide() { "$aide" --config "$conf" --before "$skip" "$@"; }
