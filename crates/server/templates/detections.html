@@ -2,14 +2,14 @@
 {% block title %}{{ nav.t("Detections · Palisade") }}{% endblock %}
 {% block content %}<div class="ops-page">
 <div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Detections") }}</h1>
-<p class="page-sub">{{ nav.t("Every infected file ClamAV reported, newest first. Filter by signature, host, type or folder.") }} <span class="page-count">{{ total }} {{ nav.t("infected file(s)") }}</span></p></div>
+<p class="page-sub">{{ nav.t("Every infected file ClamAV reported, newest first. Filter by signature, host, type or folder.") }} <span class="page-count">{{ nav.n(total) }} {{ nav.t("infected file(s)") }}</span></p></div>
 <div class="page-actions"><a class="btn btn-outline-secondary" href="/detections.csv?{{ query_string }}"><i class="fas fa-file-csv" aria-hidden="true"></i> {{ nav.t("Export CSV") }}</a></div></div>
 <nav class="seg" aria-label="{{ nav.t("State") }}">
-<a class="seg-btn" href="{{ self.state_link("open") }}"{% if state == "open" %} aria-current="page"{% endif %}>{{ nav.t("Needs attention") }} <span class="badge {% if counts.open > 0 %}badge-danger{% else %}badge-muted{% endif %}">{{ counts.open }}</span></a>
-<a class="seg-btn" href="{{ self.state_link("acknowledged") }}"{% if state == "acknowledged" %} aria-current="page"{% endif %}>{{ nav.t("Acknowledged") }} <span class="badge badge-muted">{{ counts.acknowledged }}</span></a>
-<a class="seg-btn" href="{{ self.state_link("resolved") }}"{% if state == "resolved" %} aria-current="page"{% endif %}>{{ nav.t("Resolved") }} <span class="badge badge-muted">{{ counts.resolved }}</span></a>
-<a class="seg-btn" href="{{ self.state_link("false_positive") }}"{% if state == "false_positive" %} aria-current="page"{% endif %}>{{ nav.t("False positives") }} <span class="badge badge-muted">{{ counts.false_positive }}</span></a>
-<a class="seg-btn" href="{{ self.state_link("all") }}"{% if state.is_empty() %} aria-current="page"{% endif %}>{{ nav.t("All") }} <span class="badge badge-muted">{{ counts.all }}</span></a>
+<a class="seg-btn" href="{{ self.state_link("open") }}"{% if state == "open" %} aria-current="page"{% endif %}>{{ nav.t("Needs attention") }} <span class="badge {% if counts.open > 0 %}badge-danger{% else %}badge-muted{% endif %}">{{ nav.n(counts.open) }}</span></a>
+<a class="seg-btn" href="{{ self.state_link("acknowledged") }}"{% if state == "acknowledged" %} aria-current="page"{% endif %}>{{ nav.t("Acknowledged") }} <span class="badge badge-muted">{{ nav.n(counts.acknowledged) }}</span></a>
+<a class="seg-btn" href="{{ self.state_link("resolved") }}"{% if state == "resolved" %} aria-current="page"{% endif %}>{{ nav.t("Resolved") }} <span class="badge badge-muted">{{ nav.n(counts.resolved) }}</span></a>
+<a class="seg-btn" href="{{ self.state_link("false_positive") }}"{% if state == "false_positive" %} aria-current="page"{% endif %}>{{ nav.t("False positives") }} <span class="badge badge-muted">{{ nav.n(counts.false_positive) }}</span></a>
+<a class="seg-btn" href="{{ self.state_link("all") }}"{% if state.is_empty() %} aria-current="page"{% endif %}>{{ nav.t("All") }} <span class="badge badge-muted">{{ nav.n(counts.all) }}</span></a>
 </nav>
 <form method="get" action="/detections" class="filter-bar" data-remember="detections">
 {% if !state.is_empty() %}<input type="hidden" name="state" value="{{ state }}">{% endif %}
@@ -28,16 +28,16 @@
 <div class="det-layout">
 <aside class="facets" aria-label="{{ nav.t("Quick filters") }}">
 <section class="card facet-card"><h2 class="facet-title">{{ nav.t("Signature") }}</h2><div class="facet-list">
-{% for fa in sig_facets %}<a class="facet{% if fa.active %} active{% endif %}" href="{{ fa.href }}"{% if fa.active %} aria-current="true"{% endif %}><span class="text-break">{{ fa.label }}</span><span class="facet-n">{{ fa.count }}</span></a>{% else %}<p class="facet-none">{{ nav.t("None") }}</p>{% endfor %}
+{% for fa in sig_facets %}<a class="facet{% if fa.active %} active{% endif %}" href="{{ fa.href }}"{% if fa.active %} aria-current="true"{% endif %}><span class="text-break">{{ fa.label }}</span><span class="facet-n">{{ nav.n(fa.count) }}</span></a>{% else %}<p class="facet-none">{{ nav.t("None") }}</p>{% endfor %}
 </div></section>
 <section class="card facet-card"><h2 class="facet-title">{{ nav.t("Host") }}</h2><div class="facet-list">
-{% for fa in host_facets %}<a class="facet{% if fa.active %} active{% endif %}" href="{{ fa.href }}"{% if fa.active %} aria-current="true"{% endif %}><span>{{ fa.label }}</span><span class="facet-n">{{ fa.count }}</span></a>{% else %}<p class="facet-none">{{ nav.t("None") }}</p>{% endfor %}
+{% for fa in host_facets %}<a class="facet{% if fa.active %} active{% endif %}" href="{{ fa.href }}"{% if fa.active %} aria-current="true"{% endif %}><span>{{ fa.label }}</span><span class="facet-n">{{ nav.n(fa.count) }}</span></a>{% else %}<p class="facet-none">{{ nav.t("None") }}</p>{% endfor %}
 </div></section>
 <section class="card facet-card"><h2 class="facet-title">{{ nav.t("Type") }}</h2><div class="facet-list">
-{% for fa in kind_facets %}<a class="facet{% if fa.active %} active{% endif %}" href="{{ fa.href }}"{% if fa.active %} aria-current="true"{% endif %}><span>{{ fa.label }}</span><span class="facet-n">{{ fa.count }}</span></a>{% else %}<p class="facet-none">{{ nav.t("None") }}</p>{% endfor %}
+{% for fa in kind_facets %}<a class="facet{% if fa.active %} active{% endif %}" href="{{ fa.href }}"{% if fa.active %} aria-current="true"{% endif %}><span>{{ fa.label }}</span><span class="facet-n">{{ nav.n(fa.count) }}</span></a>{% else %}<p class="facet-none">{{ nav.t("None") }}</p>{% endfor %}
 </div></section>
 <section class="card facet-card"><h2 class="facet-title">{{ nav.t("Folder") }}</h2><div class="facet-list">
-{% for fa in folder_facets %}<a class="facet" href="{{ fa.href }}"><span class="text-break">{{ fa.label }}</span><span class="facet-n">{{ fa.count }}</span></a>{% else %}<p class="facet-none">{{ nav.t("None") }}</p>{% endfor %}
+{% for fa in folder_facets %}<a class="facet" href="{{ fa.href }}"><span class="text-break">{{ fa.label }}</span><span class="facet-n">{{ nav.n(fa.count) }}</span></a>{% else %}<p class="facet-none">{{ nav.t("None") }}</p>{% endfor %}
 </div></section>
 </aside>
 <section class="card">
@@ -50,7 +50,7 @@
 <button class="btn btn-sm btn-outline-secondary" type="submit" name="state" value="false_positive" title="{{ nav.t("Count this detection as a false positive for its rule; the file is not touched") }}">{{ nav.t("False positive") }}</button>
 <button class="btn btn-sm btn-outline-secondary" type="submit" name="state" value="open">{{ nav.t("Reopen") }}</button>
 {% if nav.is_admin %}<details class="confirm"><summary class="btn btn-sm btn-outline-danger"><i class="fas fa-box" aria-hidden="true"></i> {{ nav.t("Quarantine") }}</summary><div class="confirm-box"><p>{{ nav.t("Move the ticked files into quarantine? clamd checks each one again first. Files it no longer finds infected, protected folders and false positives are left alone.") }}</p><button class="btn btn-sm btn-danger" type="submit" formaction="/detections/quarantine">{{ nav.t("Quarantine ticked files") }}</button></div></details>{% endif %}
-{% if pages > 1 %}<label class="form-check small bulk-all"><input class="form-check-input" type="checkbox" name="all" value="1"> {{ nav.t("Change the state of every match, not only the ticked ones:") }} {{ total }}</label>{% endif %}
+{% if pages > 1 %}<label class="form-check small bulk-all"><input class="form-check-input" type="checkbox" name="all" value="1"> {{ nav.t("Change the state of every match, not only the ticked ones:") }} {{ nav.n(total) }}</label>{% endif %}
 </form>{% endif %}
 <div class="table-responsive">
 <table class="table table-sm align-middle table-sticky ops-table">

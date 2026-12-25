@@ -10,10 +10,10 @@
 </div>
 <div class="sidebar-scroll">
 {% let pinned = nav.pinned() %}{% if !pinned.is_empty() %}<nav class="sidebar-nav nav-pins" aria-label="{{ nav.t("Pinned") }}"><div class="nav-group-title" aria-hidden="true">{{ nav.t("Pinned") }}</div>
-{% for m in pinned %}<a class="nav-item" href="{{ m.href }}"{% if m.current %} aria-current="page"{% endif %}><i class="fas {{ m.icon }} nav-icon" aria-hidden="true"></i><span class="nav-label">{{ m.label }}</span></a>
+{% for m in pinned %}<a class="nav-item" href="{{ m.href }}"{% if m.current %} aria-current="page"{% endif %}><i class="fas {{ m.icon }} nav-icon" aria-hidden="true"></i><span class="nav-label">{{ m.label }}</span>{% if m.counts_new %}{% let cid = "new-pin" %}{% include "_new.html" %}{% endif %}</a>
 {% endfor %}</nav>{% endif %}
 <nav class="sidebar-nav" aria-label="{{ nav.t("Operations") }}"><div class="nav-group-title" aria-hidden="true">{{ nav.t("Operations") }}</div>
-{% for m in nav.menu(false) %}<a class="nav-item" href="{{ m.href }}"{% if m.current %} aria-current="page"{% endif %}><i class="fas {{ m.icon }} nav-icon" aria-hidden="true"></i><span class="nav-label">{{ m.label }}</span></a>
+{% for m in nav.menu(false) %}<a class="nav-item" href="{{ m.href }}"{% if m.current %} aria-current="page"{% endif %}><i class="fas {{ m.icon }} nav-icon" aria-hidden="true"></i><span class="nav-label">{{ m.label }}</span>{% if m.counts_new %}{% let cid = "new-menu" %}{% include "_new.html" %}{% endif %}</a>
 {% endfor %}</nav>
 {% let admin_menu = nav.menu(true) %}{% if !admin_menu.is_empty() %}<nav class="sidebar-nav" aria-label="{{ nav.t("Administration") }}"><div class="nav-group-title" aria-hidden="true">{{ nav.t("Administration") }}</div>
 {% for m in admin_menu %}<a class="nav-item" href="{{ m.href }}"{% if m.current %} aria-current="page"{% endif %}><i class="fas {{ m.icon }} nav-icon" aria-hidden="true"></i><span class="nav-label">{{ m.label }}</span></a>
@@ -46,7 +46,7 @@
 </header>
 <main class="app-content" id="main" tabindex="-1">
 <div class="flash-region">{% if let Some(msg) = nav.error %}<div class="callout callout-danger flash" role="alert"><i class="fas fa-exclamation-circle callout-icon" aria-hidden="true"></i><div class="callout-body">{{ msg }}</div><button type="button" class="icon-btn callout-close" data-dismiss aria-label="{{ nav.t("Dismiss") }}"><i class="fas fa-times" aria-hidden="true"></i></button></div>{% endif %}{% if let Some(msg) = nav.success %}<div class="callout callout-ok flash" role="status"><i class="fas fa-check-circle callout-icon" aria-hidden="true"></i><div class="callout-body">{{ msg }}</div><button type="button" class="icon-btn callout-close" data-dismiss aria-label="{{ nav.t("Dismiss") }}"><i class="fas fa-times" aria-hidden="true"></i></button></div>{% endif %}</div>
-{% let tabs = nav.tabs() %}{% if !tabs.is_empty() %}<nav class="section-tabs" aria-label="{{ nav.section() }}">{% for m in tabs %}<a class="section-tab" href="{{ m.href }}"{% if m.current %} aria-current="page"{% endif %}><i class="fas {{ m.icon }}" aria-hidden="true"></i>{{ m.label }}</a>{% endfor %}</nav>{% endif %}
+{% let tabs = nav.tabs() %}{% if !tabs.is_empty() %}<nav class="section-tabs" aria-label="{{ nav.section() }}">{% for m in tabs %}<a class="section-tab" href="{{ m.href }}"{% if m.current %} aria-current="page"{% endif %}><i class="fas {{ m.icon }}" aria-hidden="true"></i>{{ m.label }}{% if m.counts_new %}{% let cid = "new-tab" %}{% include "_new.html" %}{% endif %}</a>{% endfor %}</nav>{% endif %}
 {% block content %}{% endblock %}
 </main>
 <footer class="app-footer">Palisade {{ crate::VERSION }} · {{ nav.t("Host security console") }}</footer>

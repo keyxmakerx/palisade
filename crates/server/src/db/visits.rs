@@ -58,6 +58,30 @@ impl Db {
         Ok(r.rows_affected() > 0)
     }
 
+    /// Detections recorded since this user last opened the Detections page that
+    /// nobody has triaged, counted up to `cap`. By id, so a late report from an agent counts too.
+    pub async fn new_detections(&self, user_id: &str, cap: i64) -> Result<i64, DbError> {
+        Ok(sqlx::query_scalar(self.sql(
+            "SELECT COUNT(*) FROM (SELECT id FROM detections WHERE triage IS NULL AND id > \
+             (SELECT COALESCE(MAX(detections_seen_id), 0) FROM users WHERE id = ?) LIMIT ?) n",
+        ))
+        .bind(user_id)
+        .bind(cap)
+        .fetch_one(self.pool())
+        .await?)
+    }
+
+    /// Note that this user has opened the Detections page.
+    pub async fn mark_detections_seen(&self, user_id: &str) -> Result<(), DbError> {
+        sqlx::query(self.sql(
+            "UPDATE users SET detections_seen_id = (SELECT COALESCE(MAX(id), 0) FROM detections) WHERE id = ?",
+        ))
+        .bind(user_id)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
     /// Hide the panel until the next visit.
     pub async fn dismiss_visit(&self, user_id: &str) -> Result<(), DbError> {
         sqlx::query(self.sql("UPDATE users SET visit_prev_at = NULL WHERE id = ?"))

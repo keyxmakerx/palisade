@@ -33,7 +33,7 @@
 <td><strong>{{ x.name }}</strong> {% if x.enabled %}<span class="badge badge-ok">{{ nav.t("on") }}</span>{% else %}<span class="badge badge-muted">{{ nav.t("off") }}</span>{% endif %}<div class="small text-muted"><code>{{ x.kind }}</code> · {% if x.host.is_empty() %}{{ nav.t("uploaded") }}{% else %}<span class="text-break" title="{{ x.url }}">{{ x.host }}</span>{% if x.pinned %} · {{ nav.t("pinned") }}{% endif %}{% endif %}</div></td>
 <td class="num">{% if let Some(n) = x.rules %}{{ n }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
 <td class="small">{% if x.updated.is_empty() %}<span class="text-muted">{{ nav.t("never") }}</span>{% else %}<span class="tabular">{{ x.updated }}</span>{% endif %}{% if let Some(e) = x.error %}<div class="text-warning"><i class="fas fa-exclamation-triangle" aria-hidden="true"></i> {{ nav.t("Update failed since") }} <span class="tabular">{{ x.error_since }}</span>: {{ e }} {{ nav.t("The previous copy stays in use.") }}</div>{% endif %}</td>
-<td class="text-end num">{{ x.hits }}</td>
+<td class="text-end num">{{ nav.n(x.hits) }}</td>
 <td class="text-end num">{% if x.fps > 0 %}<span class="badge badge-warn">{{ x.fps }}</span>{% else %}0{% endif %}</td>
 <td class="text-end num">{{ x.rate }}</td>
 <td><div class="row-actions">
@@ -53,7 +53,7 @@
 {% for r in rules %}<tr{% if r.fps > 0 && !r.ignored %} class="row-warn"{% endif %}>
 <td><a class="sig-text text-break" href="{{ r.href }}">{{ r.signature }}</a>{% if r.ignored %} <span class="badge badge-muted">{{ nav.t("switched off") }}</span>{% endif %}</td>
 <td class="small">{% if r.set.is_empty() %}<span class="text-muted">{{ nav.t("not in any set here") }}</span>{% else %}{{ r.set }}{% endif %}</td>
-<td class="text-end num">{{ r.hits }}</td>
+<td class="text-end num">{{ nav.n(r.hits) }}</td>
 <td class="text-end num">{% if r.fps > 0 %}<span class="badge badge-warn">{{ r.fps }}</span>{% else %}0{% endif %}</td>
 <td class="text-end num">{{ r.rate }}</td>
 <td class="small tabular">{{ r.last }}</td>

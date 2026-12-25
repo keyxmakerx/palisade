@@ -24,7 +24,7 @@
 <div class="ops-grid-3 cs-tops">
 {% for (title, list) in self.tops() %}
 <section class="card"><div class="card-head"><h2 class="card-title">{{ title }}</h2></div><div class="card-body">
-{% for t in list %}<a class="toprow" href="{{ t.href }}"><span class="toprow-label text-break">{{ t.label }}</span><span class="toprow-n">{{ t.count }}</span><progress value="{{ t.count }}" max="{{ t.max }}"></progress></a>{% else %}<p class="ops-empty">{{ nav.t("Nothing in this period.") }}</p>{% endfor %}
+{% for t in list %}<a class="toprow" href="{{ t.href }}"><span class="toprow-label text-break">{{ t.label }}</span><span class="toprow-n">{{ nav.n(t.count) }}</span><progress value="{{ t.count }}" max="{{ t.max }}"></progress></a>{% else %}<p class="ops-empty">{{ nav.t("Nothing in this period.") }}</p>{% endfor %}
 </div></section>{% endfor %}
 </div>
 <section class="card"><div class="card-head"><h2 class="card-title">{{ nav.t("Latest alerts") }}</h2><div class="card-actions"><a class="btn btn-sm btn-outline-secondary" href="/crowdsec/alerts?range={{ range }}">{{ nav.t("all alerts") }}</a></div></div>

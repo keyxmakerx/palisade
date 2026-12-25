@@ -118,6 +118,25 @@
     });
   }
 
+  // ---- time zone fields: suggest every zone, and start in the user's own where the server has none ----
+  function initZones() {
+    var list = doc.getElementById("tz-names");
+    if (list && Intl.supportedValuesOf) {
+      ["UTC"].concat(Intl.supportedValuesOf("timeZone")).forEach(function (z) { var o = doc.createElement("option"); o.value = z; list.appendChild(o); });
+    }
+    fillZones(doc);
+  }
+  function fillZones(scope) {
+    var mine = zone(prefs());
+    if (!mine || mine === "UTC" || mine === "Etc/Unknown") return;
+    $$("input[data-user-zone]", scope).forEach(function (i) {
+      if (i.value) return;
+      i.value = mine;
+      var label = i.form && i.form.querySelector("[data-zone-label]");
+      if (label) label.textContent = ", " + mine;
+    });
+  }
+
   // ---- remembered filters ----
   function rememberFilters() {
     var form = $("form[data-remember]");
@@ -326,6 +345,7 @@
       var before = snapshot(old);
       var node = doc.importNode(fresh, true);
       localizeTimes(node);
+      fillZones(node);
       stackTables(node);
       // Keep what the user opened or closed, both ways (Setup rows the server opens stay closed if closed).
       $$("details[id]", node).forEach(function (d) { if (d.id in openById) d.open = openById[d.id]; });
@@ -424,7 +444,7 @@
     });
   }
 
-  // ---- copy buttons: data-copy names the element whose text is copied ----
+  // ---- copy buttons: data-copy names the element whose text is copied; empty means the one before the button ----
   function announce(text) {
     var region = doc.getElementById("toast-region");
     if (!region) return;
@@ -433,7 +453,8 @@
     setTimeout(function () { n.remove(); }, 2000);
   }
   function copyText(btn) {
-    var src = doc.getElementById(btn.getAttribute("data-copy"));
+    var id = btn.getAttribute("data-copy");
+    var src = id ? doc.getElementById(id) : btn.previousElementSibling;
     if (!src || btn.classList.contains("copied")) return;
     // Keep the button's own nodes (icon and label) to put back, and its width so nothing shifts.
     var kept = Array.prototype.slice.call(btn.childNodes);
@@ -928,6 +949,7 @@
     window.addEventListener("hashchange", openHash);
     openHash();
     initPrefs();
+    try { initZones(); } catch (e) { /* the server default applies */ }
     stackTables(doc);
     initSidebar();
     initPopovers();

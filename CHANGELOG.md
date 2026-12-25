@@ -10,10 +10,18 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 - A file reported again by a later scan keeps its acknowledged state; one that was resolved needs attention again. A false positive stays one only when the SHA-256 proves the file is the same, otherwise the repeat comes in as acknowledged. A file moved into quarantine has its detections resolved.
 - Tick several detections and change their state together, or change every match of the current filters. Admins can quarantine the ticked files; each one passes the same checks as before, and false positives are skipped.
 - `state:` in the Detections search (`state=open`), and `state`, `state_by` and `note` columns at the end of the CSV export.
+- Account: where you're signed in (device, address, last activity), with a button to end one session, every other one, or all of them. Audited as `SESSION_END`; API tokens keep working.
+- The menu shows how many detections are new to you: recorded since you last opened Detections and not triaged. Migration 0027 counts everything found so far as seen.
+- Timeline: filter by sensor and by text or date, and page through every event instead of the newest 500. It reads up to 10,000 events per sensor and says when there are more.
+- Schedules: **Preview next runs** also works while editing, and a preview shows your own time next to the schedule's when they differ.
+- A copy button beside each SHA-256.
 
 ### Changed
 
 - The false-positive button in **Detections** is now one of the states. `POST /detections/{id}/false-positive` is replaced by `POST /detections/triage`.
+- A new schedule starts in your browser's time zone when neither `SCHEDULE_TZ` nor `TZ` is set, also from **Protect this server**. Saved schedules keep the zone they had.
+- A mistake in a schedule edit keeps the form open with what you typed.
+- Counts have thousands separators in the page's language.
 
 ### Fixed
 

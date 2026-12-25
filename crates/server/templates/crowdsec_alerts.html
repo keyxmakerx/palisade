@@ -11,7 +11,7 @@
 <select class="form-select form-select-sm" name="range" aria-label="{{ nav.t("Time range") }}">{% let opts = [("1h", nav.t("Last hour")), ("24h", nav.t("Last 24 h")), ("7d", nav.t("Last 7 days")), ("30d", nav.t("Last 30 days"))] %}{% for (v, l) in opts %}<option value="{{ v }}"{% if range == *v %} selected{% endif %}>{{ l }}</option>{% endfor %}</select>
 <button class="btn btn-sm btn-primary" type="submit">{{ nav.t("Apply") }}</button>
 <a class="btn btn-sm btn-outline-secondary" href="/crowdsec/alerts">{{ nav.t("Clear") }}</a>
-<span class="page-count">{{ total }} {{ nav.t("alert(s)") }}</span>
+<span class="page-count">{{ nav.n(total) }} {{ nav.t("alert(s)") }}</span>
 </div>
 <div class="search-help d-none" id="cs-help"><code>word</code> {{ nav.t("matches scenario, source, message, AS, machine or country ·") }} <code>ip:</code> · <code>scenario:</code> · <code>country=</code> · <code>as:</code> · <code>machine:</code> · <code>origin:</code> · <code>type=ban</code> · <code>sim:yes</code> · <code>:</code> {{ nav.t("contains,") }} <code>=</code> {{ nav.t("exact ·") }} <code>-</code> {{ nav.t("negates · quotes group words") }}</div>
 </form>
@@ -19,7 +19,7 @@
 <aside class="facets" aria-label="{{ nav.t("Quick filters") }}">
 {% for (title, list) in self.facet_groups() %}
 <section class="card facet-card"><h2 class="facet-title">{{ title }}</h2><div class="facet-list">
-{% for fa in list %}<a class="facet" href="{{ fa.href }}"><span class="text-break">{{ fa.label }}</span><span class="facet-n">{{ fa.count }}</span></a>{% else %}<p class="facet-none">{{ nav.t("None") }}</p>{% endfor %}
+{% for fa in list %}<a class="facet" href="{{ fa.href }}"><span class="text-break">{{ fa.label }}</span><span class="facet-n">{{ nav.n(fa.count) }}</span></a>{% else %}<p class="facet-none">{{ nav.t("None") }}</p>{% endfor %}
 </div></section>{% endfor %}
 </aside>
 <section class="card"><div class="table-responsive">
@@ -40,7 +40,7 @@
 </tbody></table></div>
 {% if pages > 1 %}<nav aria-label="{{ nav.t("Pages") }}" class="pager">
 {% if page > 0 %}<a class="btn btn-sm btn-outline-secondary" href="{{ self.link(page - 1) }}"><i class="fas fa-chevron-left" aria-hidden="true"></i> {{ nav.t("Newer") }}</a>{% endif %}
-<span class="small muted">{{ nav.t("Page") }} {{ page + 1 }} {{ nav.t("of") }} {{ pages }}</span>
+<span class="small muted">{{ nav.t("Page") }} {{ page + 1 }} {{ nav.t("of") }} {{ nav.n(pages) }}</span>
 {% if page + 1 < pages %}<a class="btn btn-sm btn-outline-secondary" href="{{ self.link(page + 1) }}">{{ nav.t("Older") }} <i class="fas fa-chevron-right" aria-hidden="true"></i></a>{% endif %}
 </nav>{% endif %}
 </section>

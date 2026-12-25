@@ -486,31 +486,31 @@ async fn overview(
     let kpis = vec![
         Kpi {
             label: "Alerts",
-            value: list.len().to_string(),
+            value: crate::i18n::num(s.lang, list.len()),
             tone: if list.is_empty() { "ok" } else { "warn" },
             href: format!("/crowdsec/alerts?range={range}"),
         },
         Kpi {
             label: "Active decisions",
-            value: active.len().to_string(),
+            value: crate::i18n::num(s.lang, active.len()),
             tone: "",
             href: "/crowdsec/decisions".into(),
         },
         Kpi {
             label: "Attacking sources",
-            value: sources.len().to_string(),
+            value: crate::i18n::num(s.lang, sources.len()),
             tone: "",
             href: String::new(),
         },
         Kpi {
             label: "Countries",
-            value: countries.len().to_string(),
+            value: crate::i18n::num(s.lang, countries.len()),
             tone: "",
             href: String::new(),
         },
         Kpi {
             label: "Simulated",
-            value: sim.to_string(),
+            value: crate::i18n::num(s.lang, sim),
             tone: "",
             href: format!("/crowdsec/alerts?range={range}&q=sim%3Ayes"),
         },

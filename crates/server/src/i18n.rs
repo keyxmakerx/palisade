@@ -108,9 +108,51 @@ pub fn t<'a>(lang: &str, s: &'a str) -> &'a str {
         .unwrap_or(s)
 }
 
+/// A whole number with `lang`'s thousands separator; other text is unchanged.
+pub fn num(lang: &str, v: impl std::fmt::Display) -> String {
+    let s = v.to_string();
+    let (sign, digits) = s.strip_prefix('-').map_or(("", s.as_str()), |d| ("-", d));
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return s;
+    }
+    // Spanish leaves four-digit numbers together.
+    let (sep, min) = match lang {
+        "de" | "ro" => (".", 4),
+        "es" => (".", 5),
+        "fr" => ("\u{202f}", 4),
+        "uk" => ("\u{a0}", 4),
+        _ => (",", 4),
+    };
+    if digits.len() < min {
+        return s;
+    }
+    let mut out = sign.to_owned();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push_str(sep);
+        }
+        out.push(c);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_get_thousands_separators() {
+        assert_eq!(num("en", 0), "0");
+        assert_eq!(num("en", 999), "999");
+        assert_eq!(num("en", 1000), "1,000");
+        assert_eq!(num("en", 1_234_567), "1,234,567");
+        assert_eq!(num("en", -12_345), "-12,345");
+        assert_eq!(num("de", 12_345), "12.345");
+        assert_eq!(num("es", 1234), "1234");
+        assert_eq!(num("es", 12_345), "12.345");
+        assert_eq!(num("fr", 1234), "1\u{202f}234");
+        assert_eq!(num("en", "12 of 3000"), "12 of 3000");
+    }
 
     #[test]
     fn cookie_then_browser_then_english() {
