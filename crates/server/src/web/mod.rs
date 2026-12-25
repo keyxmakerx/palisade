@@ -575,9 +575,9 @@ pub(crate) async fn begin_session(
     let ip_s = info.ip.to_string();
     // SSO and LDAP roles are re-read at sign-in, so those sessions are kept short (sa4).
     let ttl = if user.is_external() {
-        st.cfg.external_session_ms()
+        st.live().external_session_ms()
     } else {
-        st.cfg.session_max_ms()
+        st.live().session_max_ms()
     };
     let (raw, _) = match st
         .db
@@ -614,7 +614,7 @@ pub(crate) async fn begin_session(
     } else {
         "/dashboard"
     };
-    Ok((set_cookie(&raw, ttl / 1000, st.cfg.cookie_secure), to))
+    Ok((set_cookie(&raw, ttl / 1000, st.live().cookie_secure), to))
 }
 
 #[derive(Deserialize)]
@@ -636,7 +636,7 @@ async fn logout(State(st): State<Arc<AppState>>, auth: Auth, Form(f): Form<CsrfO
         return signed_out(&st, &u, "/login?logout").await;
     }
     (
-        [(header::SET_COOKIE, clear_cookie(st.cfg.cookie_secure))],
+        [(header::SET_COOKIE, clear_cookie(st.live().cookie_secure))],
         Redirect::to("/login?logout"),
     )
         .into_response()
@@ -649,7 +649,7 @@ async fn signed_out(st: &AppState, u: &User, to: &str) -> Response {
         _ => None,
     };
     (
-        [(header::SET_COOKIE, clear_cookie(st.cfg.cookie_secure))],
+        [(header::SET_COOKIE, clear_cookie(st.live().cookie_secure))],
         Redirect::to(provider.as_deref().unwrap_or(to)),
     )
         .into_response()
@@ -787,7 +787,7 @@ async fn change_password(
         .await;
     tracing::info!(event = "auth.password_changed", user = %u.username, ip = %info.ip, "password changed; sessions ended");
     (
-        [(header::SET_COOKIE, clear_cookie(st.cfg.cookie_secure))],
+        [(header::SET_COOKIE, clear_cookie(st.live().cookie_secure))],
         Redirect::to("/login?changed"),
     )
         .into_response()

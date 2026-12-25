@@ -84,15 +84,19 @@ async fn fetch() -> Result<Option<Release>, String> {
 }
 
 pub fn spawn(st: Arc<crate::app::AppState>) {
-    if !st.cfg.update_check {
-        return;
-    }
     tokio::spawn(async move {
         // Let start-up settle first.
         tokio::time::sleep(Duration::from_secs(60)).await;
         let mut told: Option<String> = None;
         loop {
-            match fetch().await {
+            let from = tokio::time::Instant::now();
+            let on = st.live().update_check;
+            if !on {
+                // Switched off: a notice from an earlier check goes away too.
+                st.updates.set(None);
+                told = None;
+            }
+            match if on { fetch().await } else { Ok(None) } {
                 Ok(r) => {
                     if let Some(rel) = &r
                         && told.as_deref() != Some(rel.version.as_str())
@@ -106,7 +110,14 @@ pub fn spawn(st: Arc<crate::app::AppState>) {
                     tracing::debug!(event = "update.check_failed", error = %e, "update check failed")
                 }
             }
-            tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+            crate::settings::sleep_since(&st, from, move |c| {
+                Some(if c.update_check == on {
+                    Duration::from_secs(24 * 3600)
+                } else {
+                    Duration::ZERO
+                })
+            })
+            .await;
         }
     });
 }

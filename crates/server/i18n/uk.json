@@ -218,7 +218,6 @@
   "Change password": "Змінити пароль",
   "Change password · Palisade": "Зміна пароля · Palisade",
   "Changed": "Змінено",
-  "Changes apply after the container restarts.": "Зміни набудуть чинності після перезапуску контейнера.",
   "Check and add": "Перевірити й додати",
   "Check that the app still points at this server; its files may not be scanned.": "Перевірте, чи застосунок досі вказує на цей сервер; його файли можуть не перевірятися.",
   "Check uploaded files right away, or queue a scan of a folder on this server or an agent.": "Перевірте завантажені файли одразу або поставте в чергу сканування теки на цьому сервері чи агенті.",
@@ -825,7 +824,6 @@
   "Save language": "Зберегти мову",
   "Save the compose below as": "Save the compose below as",
   "Saved in this browser.": "Збережено в цьому браузері.",
-  "Saved values apply after a restart. Environment variables win over values saved here. Leave a field empty to use the default.": "Збережені значення діють після перезапуску. Змінні середовища мають пріоритет над збереженими тут значеннями. Залиште поле порожнім, щоб використати типове.",
   "Saved. Times update on the next page.": "Збережено. Час оновиться на наступній сторінці.",
   "Saving a role or resetting a password signs that user out everywhere.": "Збереження ролі або скидання пароля завершує всі сеанси цього користувача.",
   "Scan": "Сканувати",
@@ -1147,7 +1145,6 @@
   "and restart, then point each app at this server on a private network.": "і перезапустіть, потім спрямуйте кожен застосунок на цей сервер у приватній мережі.",
   "and the configured": "і налаштований",
   "answers 404 until a token is set (see below).": "відповідає 404, доки не задано токен (див. нижче).",
-  "applies after restart": "діє після перезапуску",
   "armed": "активна",
   "as root:": "від root:",
   "asked": "запитано",
@@ -1586,5 +1583,11 @@
   "Browsers, clamctl, decoy services, and unused enrollment codes and install commands that pin the old certificate need the new one. Take a new backup afterwards.": "Браузерам, clamctl, службам-приманкам, а також невикористаним кодам реєстрації та командам встановлення, прив'язаним до старого сертифіката, потрібен новий. Після цього зробіть нову резервну копію.",
   "Change it anyway and cut those agents off": "Усе одно змінити і від'єднати цих агентів",
   "Change the server key": "Змінити ключ сервера",
-  "Confirm it's you above first, then change the key here.": "Спершу підтвердьте вище, що це ви, а потім змініть ключ тут."
+  "Confirm it's you above first, then change the key here.": "Спершу підтвердьте вище, що це ви, а потім змініть ключ тут.",
+  "Saved values apply at once, without a restart. Environment variables win over values saved here. Leave a field empty to use the default.": "Збережені значення діють одразу, без перезапуску. Змінні середовища мають пріоритет над збереженими тут значеннями. Залиште поле порожнім, щоб використати типове.",
+  "Changes apply as soon as you save them.": "Зміни набувають чинності, щойно ви їх збережете.",
+  "applies within a minute": "діятиме протягом хвилини",
+  "Needs confirming": "Потребує підтвердження",
+  "This lowers protection or deletes data, so confirm it's you.": "Це знижує захист або видаляє дані, тому підтвердьте, що це ви.",
+  "Confirm it's you before saving. Sign in again, then make the change once more within a few minutes.": "Підтвердьте, що це ви, перш ніж зберігати. Увійдіть знову й повторіть зміну протягом кількох хвилин."
 }

@@ -1,5 +1,4 @@
-//! Key/value application settings (Configuration Center values). They apply
-//! on the next start and lose to env.
+//! Key/value application settings (Configuration Center values). They lose to env.
 
 use sha2::{Digest, Sha256};
 use sqlx::Row;

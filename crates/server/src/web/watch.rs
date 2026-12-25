@@ -94,7 +94,7 @@ async fn show(st: &AppState, nav: Nav) -> Response {
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect(),
-            poll: st.cfg.watch_poll_secs.max(10),
+            poll: st.live().watch_poll_secs.max(10),
         },
     )
 }

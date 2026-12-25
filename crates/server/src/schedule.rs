@@ -171,7 +171,7 @@ pub fn spawn(st: Arc<AppState>) {
 pub async fn tick(st: &AppState) -> Result<(), crate::db::DbError> {
     let now = now_ms();
     for s in st.db.list_schedules().await? {
-        let (_, tz) = zone_of(&st.cfg, &s);
+        let (_, tz) = zone_of(&st.live(), &s);
         let open = in_window(s.window, &tz, now);
         if !open {
             close_window(st, &s, &tz).await;

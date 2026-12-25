@@ -430,12 +430,12 @@ pub async fn gather(st: &AppState, now: i64) -> Inputs {
             })
             .collect(),
         app_listener: st.cfg.app_clamd_listen.is_some(),
-        app_silent_days: st.cfg.app_clamd_silent_days,
+        app_silent_days: st.live().app_clamd_silent_days,
         updates: st.db.list_updates().await.unwrap_or_default(),
-        updates_warn_days: st.cfg.updates_security_warn_days,
+        updates_warn_days: st.live().updates_security_warn_days,
         sigsets: crate::sigsets::health_of(&st.db.list_sigsets().await.unwrap_or_default()),
         sigsets_apply: st.sigsets.status(),
-        sigsets_stale_days: st.cfg.signatures_stale_days,
+        sigsets_stale_days: st.live().signatures_stale_days,
         relay_endpoint: match st.cfg.relay_endpoint.as_deref().map(str::trim) {
             Some(n) if !n.is_empty() => Some(n.to_owned()),
             _ => st
@@ -1272,7 +1272,6 @@ pub struct Sent {
 /// Health state kept for the life of the process.
 pub struct State {
     pub started: i64,
-    delay_ms: i64,
     /// First time each check was seen in its current level, for "since".
     seen: std::sync::Mutex<HashMap<String, (Level, i64)>>,
     alerter: tokio::sync::Mutex<Alerter>,
@@ -1283,20 +1282,14 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(cfg: &crate::config::Config) -> Self {
+    pub fn start() -> Self {
         Self {
             started: now_ms(),
-            delay_ms: i64::try_from(cfg.health_alert_delay_secs.saturating_mul(1000))
-                .unwrap_or(i64::MAX),
             seen: std::sync::Mutex::default(),
             alerter: tokio::sync::Mutex::default(),
             recent: std::sync::Mutex::default(),
             fs_busy: Arc::default(),
         }
-    }
-
-    pub fn delay_ms(&self) -> i64 {
-        self.delay_ms
     }
 
     /// Fill in "since" from first sight where the data did not say.
@@ -1636,7 +1629,8 @@ pub async fn apply(st: &AppState, observed: &Observed, now: i64) {
     if !g.loaded {
         return;
     }
-    let delay = st.health.delay_ms;
+    let delay =
+        i64::try_from(st.live().health_alert_delay_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
     for o in &observed.items {
         let Some(bad) = o.bad else { continue };
         let Some(tr) = g.observe(&o.key, bad, now, delay) else {

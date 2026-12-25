@@ -2,7 +2,7 @@
 {% block title %}{{ nav.t("Settings · Palisade") }}{% endblock %}
 {% block content %}
 <div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Settings") }}</h1>
-<p class="page-sub">{{ nav.t("Saved values apply after a restart. Environment variables win over values saved here. Leave a field empty to use the default.") }}</p></div></div>
+<p class="page-sub">{{ nav.t("Saved values apply at once, without a restart. Environment variables win over values saved here. Leave a field empty to use the default.") }}</p></div></div>
 <form method="post" action="/admin/settings/review" class="settings-form">
 <input type="hidden" name="_csrf" value="{{ nav.csrf }}">
 {% for s in sections %}
@@ -24,7 +24,7 @@
 {% else if r.kind == "number" %}<input class="form-control" type="number" id="f-{{ r.env }}" name="{{ r.env }}" min="{{ r.min }}" max="{{ r.max }}" value="{{ r.value }}" placeholder="{{ r.default }}">
 {% else %}<input class="form-control" id="f-{{ r.env }}" name="{{ r.env }}" value="{{ r.value }}" placeholder="{{ r.default }}" maxlength="2048" autocomplete="off">{% endif %}
 </div>
-<div class="setting-state">{% if r.locked.is_some() %}<span class="badge badge-muted"><i class="fas fa-lock" aria-hidden="true"></i> {{ nav.t("set by environment") }}</span>{% else if r.pending %}<span class="badge badge-warn">{{ nav.t("applies after restart") }}</span>{% else if !r.value.is_empty() %}<span class="badge badge-ok">{{ nav.t("saved") }}</span>{% endif %}</div>
+<div class="setting-state">{% if r.locked.is_some() %}<span class="badge badge-muted"><i class="fas fa-lock" aria-hidden="true"></i> {{ nav.t("set by environment") }}</span>{% else if r.pending %}<span class="badge badge-warn">{{ nav.t("applies within a minute") }}</span>{% else if !r.value.is_empty() %}<span class="badge badge-ok">{{ nav.t("saved") }}</span>{% endif %}</div>
 </div>
 {% endfor %}
 </div></section>

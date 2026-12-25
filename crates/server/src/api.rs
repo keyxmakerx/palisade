@@ -138,7 +138,7 @@ pub async fn creator_problem(st: &AppState, t: &ApiToken) -> Option<&'static str
         Err(_) => return Some(UNAVAILABLE),
     };
     if seen.is_some() || u.is_external() {
-        let window = i64::from(st.cfg.sso_token_idle_days) * 86_400_000;
+        let window = i64::from(st.live().sso_token_idle_days) * 86_400_000;
         if seen.is_none_or(|at| now_ms() - at > window) {
             return Some("creator has not signed in at the provider recently");
         }
@@ -295,7 +295,7 @@ impl FromRequestParts<Arc<AppState>> for Principal {
         let session = match cookie(&parts.headers, COOKIE) {
             Some(raw) => st
                 .db
-                .session_user(&raw, st.cfg.session_idle_ms(), true)
+                .session_user(&raw, st.live().session_idle_ms(), true)
                 .await
                 .map_err(|_| unavailable())?,
             None => None,
@@ -365,7 +365,7 @@ impl FromRequestParts<Arc<AppState>> for Principal {
                             st.db.mfa_methods(&u.id).await.map_err(|_| unavailable())?;
                         if !totp
                             && keys == 0
-                            && st.cfg.require_admin_2fa
+                            && st.live().require_admin_2fa
                             && u.role == Role::Admin
                             && !u.is_external()
                         {
@@ -479,7 +479,7 @@ async fn csrf_token(State(st): State<Arc<AppState>>, p: Principal) -> Response {
                 (header::CACHE_CONTROL, "no-store".to_owned()),
                 (
                     header::SET_COOKIE,
-                    set_cookie(&raw, BASIC_SESSION_MS / 1000, st.cfg.cookie_secure),
+                    set_cookie(&raw, BASIC_SESSION_MS / 1000, st.live().cookie_secure),
                 ),
             ],
             Json(body(&s.csrf_token)),
@@ -1029,7 +1029,7 @@ async fn scan_uploads(
                 }
             }
             Some("files") => {
-                if ids.len() >= st.cfg.upload_max_files {
+                if ids.len() >= st.live().upload_max_files {
                     return err(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "upload_too_large",

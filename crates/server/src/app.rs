@@ -16,7 +16,15 @@ use crate::config::Config;
 use crate::db::{Db, redact_url};
 
 pub struct AppState {
+    /// The configuration from flags and the environment, fixed at start. Everything
+    /// the Settings page can change is read from [`AppState::live`] instead.
     pub cfg: Config,
+    /// `cfg` with the saved settings on top; swapped when one changes.
+    live: std::sync::RwLock<Arc<Config>>,
+    /// Tells waiting tasks that `live` changed.
+    live_changed: tokio::sync::watch::Sender<()>,
+    /// The stored settings `live` was built from; held while settings are saved or read again.
+    pub settings_seen: tokio::sync::Mutex<String>,
     pub db: Db,
     pub lockout: Lockout,
     /// Password checks running at once (sa3: each holds 19 MiB).
@@ -62,16 +70,12 @@ pub struct AppState {
     pub installs: crate::install::Pending,
     /// File-system facts for the Setup page and the sign-in hint.
     pub setup_fs: crate::web::setup::FsCache,
-    /// "Advanced features" (firewall writes, CrowdSec ban editing); changes live from Settings.
-    pub advanced: std::sync::atomic::AtomicBool,
     /// Protection-status "since" times and the health alert debouncer.
     pub health: crate::health::State,
     /// HEARTBEAT_URL's last result, for the Integrations page.
     pub heartbeat: crate::heartbeat::State,
     /// Shared clamd for apps: the app list, caps and counters of the listener.
     pub apps: crate::appscan::Apps,
-    /// HIDE_VIRUSTOTAL_LINKS; changes live from Settings.
-    pub hide_vt: std::sync::atomic::AtomicBool,
     /// Audit hash chain verification results and the forwarders.
     pub audit: crate::auditlog::State,
     /// Extra signature sets: apply status, agent reports, the wanted generation.
@@ -103,7 +107,7 @@ pub struct Stepup {
 impl AppState {
     pub fn new(cfg: Config, db: Db) -> Self {
         Self {
-            runner: crate::scan::Runner::new(cfg.scan_concurrency),
+            runner: crate::scan::Runner::default(),
             scan_rate: crate::auth::ratelimit::RateLimit::new(
                 30,
                 std::time::Duration::from_secs(60),
@@ -136,14 +140,19 @@ impl AppState {
                 .filter_map(|c| crate::webhook::Cidr::parse(c).ok())
                 .collect(),
             setup_fs: crate::web::setup::FsCache::new(&cfg),
-            advanced: std::sync::atomic::AtomicBool::new(cfg.advanced_features),
-            health: crate::health::State::new(&cfg),
-            hide_vt: std::sync::atomic::AtomicBool::new(cfg.hide_virustotal_links),
+            health: crate::health::State::start(),
             sealer: crate::auth::sealed::Sealer::new(
                 cfg.secret_key_file
                     .clone()
                     .unwrap_or_else(|| cfg.data_dir.join("secret.key")),
             ),
+            live: std::sync::RwLock::new(Arc::new({
+                let mut c = cfg.clone();
+                c.cookie_secure |= c.tls_enabled();
+                c
+            })),
+            live_changed: tokio::sync::watch::Sender::new(()),
+            settings_seen: tokio::sync::Mutex::default(),
             cfg,
             db,
             lockout: Lockout::new(LockoutPolicy::default()),
@@ -183,14 +192,52 @@ impl AppState {
         }
     }
 
+    /// The configuration in force right now: environment, then saved settings, then defaults.
+    /// Take it once where several values must agree.
+    pub fn live(&self) -> Arc<Config> {
+        self.live
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Put `new` in force and wake everything that waits on a setting.
+    pub fn set_live(&self, mut new: Config) {
+        // A session cookie never travels in the clear on a server that has HTTPS.
+        new.cookie_secure |= new.tls_enabled();
+        self.notifier.reconfigure(&new);
+        let old = self.live();
+        if old.log_level != new.log_level && !crate::logging::set_level(&new.log_level) {
+            tracing::warn!(event = "settings.log_level", level = %new.log_level, "could not change the log level");
+        }
+        *self
+            .live
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(new);
+        self.runner.recheck();
+        self.live_changed.send_replace(());
+    }
+
+    /// Change the configuration in force directly, without storing anything.
+    pub fn edit_live(&self, f: impl FnOnce(&mut Config)) {
+        let mut c = (*self.live()).clone();
+        f(&mut c);
+        self.set_live(c);
+    }
+
+    /// Wakes when a setting changes from now on.
+    pub fn live_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.live_changed.subscribe()
+    }
+
     /// Whether "Advanced features" is on right now.
     pub fn advanced(&self) -> bool {
-        self.advanced.load(std::sync::atomic::Ordering::Relaxed)
+        self.live().advanced_features
     }
 
     /// Whether pages show "Look up on VirusTotal" next to file hashes.
     pub fn vt_links(&self) -> bool {
-        !self.hide_vt.load(std::sync::atomic::Ordering::Relaxed)
+        !self.live().hide_virustotal_links
     }
 
     /// True if the mounted clamd.conf excludes `path` (ExcludePath).
@@ -204,8 +251,8 @@ impl AppState {
 
     pub fn clamd(&self, ep: clamd::Endpoint) -> clamd::Client {
         let limits = clamd::Limits {
-            max_stream_bytes: self.cfg.clamd_max_stream_mb.saturating_mul(1024 * 1024),
-            scan_timeout: self.cfg.clamd_scan_timeout(),
+            max_stream_bytes: self.live().clamd_max_stream_mb.saturating_mul(1024 * 1024),
+            scan_timeout: self.live().clamd_scan_timeout(),
             ..clamd::Limits::default()
         };
         clamd::Client::new(ep, limits)
@@ -255,6 +302,64 @@ const SECURITY_HEADERS: &[(&str, &str)] = &[
     ("cross-origin-opener-policy", "same-origin"),
 ];
 
+/// REQUEST_TIMEOUT_SECS as it is now, for pages and API calls.
+async fn page_timeout(
+    State(st): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let limit = st.live().request_timeout();
+    match tokio::time::timeout(limit, next.run(req)).await {
+        Ok(r) => r,
+        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+    }
+}
+
+/// Room for UPLOAD_MAX_FILES files of CLAMD_MAX_STREAM_MB each, as set now.
+async fn upload_limit(
+    State(st): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let c = st.live();
+    let per_file = c
+        .clamd_max_stream_mb
+        .saturating_add(1)
+        .saturating_mul(1024 * 1024);
+    let max = per_file.saturating_mul(c.upload_max_files.max(1) as u64);
+    limited(max, req, next).await
+}
+
+/// One relayed file, at the size limit in force now.
+async fn relay_limit(
+    State(st): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let max = crate::agent::relay::max_bytes(&st.live()).saturating_add(64 * 1024);
+    limited(max, req, next).await
+}
+
+/// What tower-http's `RequestBodyLimitLayer` does, with a limit chosen per request:
+/// a longer Content-Length is refused at once, and a body never reads past `max`.
+async fn limited(
+    max: u64,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let declared = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > max) {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "length limit exceeded").into_response();
+    }
+    let max = usize::try_from(max).unwrap_or(usize::MAX);
+    let req = req.map(|b| axum::body::Body::new(http_body_util::Limited::new(b, max)));
+    next.run(req).await
+}
+
 pub fn router(state: Arc<AppState>, cfg: &Config) -> Router {
     crate::web::menu::set_crowdsec_configured(cfg.crowdsec_lapi_url.is_some());
     let pages = Router::new()
@@ -264,21 +369,18 @@ pub fn router(state: Arc<AppState>, cfg: &Config) -> Router {
         .merge(crate::api::routes())
         .merge(crate::web::routes())
         .layer(tower_http::limit::RequestBodyLimitLayer::new(64 * 1024))
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            cfg.request_timeout(),
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            page_timeout,
         ));
     // Uploads stream for as long as the client sends; each file is capped while streaming.
-    let per_file = cfg
-        .clamd_max_stream_mb
-        .saturating_add(1)
-        .saturating_mul(1024 * 1024);
-    let upload_limit = usize::try_from(per_file.saturating_mul(cfg.upload_max_files.max(1) as u64))
-        .unwrap_or(usize::MAX);
     let uploads = crate::web::scan::upload_routes()
         .merge(crate::api::upload_routes())
         .layer(axum::extract::DefaultBodyLimit::disable())
-        .layer(tower_http::limit::RequestBodyLimitLayer::new(upload_limit));
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            upload_limit,
+        ));
     // Agents long-poll and send whole reports: own timeout and body limit.
     let agents = crate::agent::routes()
         .layer(axum::extract::DefaultBodyLimit::disable())
@@ -298,12 +400,12 @@ pub fn router(state: Arc<AppState>, cfg: &Config) -> Router {
             std::time::Duration::from_secs(30),
         ));
     // Relay mode: one file per request, streamed to clamd; capped at RELAY_MAX_FILE_MB.
-    let relay_limit =
-        usize::try_from(crate::agent::relay::max_bytes(cfg).saturating_add(64 * 1024))
-            .unwrap_or(usize::MAX);
     let relay = crate::agent::relay::routes()
         .layer(axum::extract::DefaultBodyLimit::disable())
-        .layer(tower_http::limit::RequestBodyLimitLayer::new(relay_limit))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            relay_limit,
+        ))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             crate::agent::relay::TIMEOUT,
@@ -431,7 +533,6 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
             anyhow::anyhow!("database {}: {e}; {fix}", redact_url(&url))
         })?;
     tracing::info!(database = %redact_url(&url), "database ready");
-    let mut cfg = crate::settings::overlay(cfg, &db.list_settings().await.unwrap_or_default());
     crate::auth::oidc::Oidc::from_config(&cfg)?;
     crate::auth::ldap::Ldap::from_config(&cfg)?;
     for c in &cfg.trusted_proxies {
@@ -440,9 +541,6 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
                 "TRUSTED_PROXIES: {e}; list proxy networks as CIDRs, e.g. 172.16.0.0/12"
             )
         })?;
-    }
-    if cfg.tls_enabled() {
-        cfg.cookie_secure = true;
     }
     let supplied = cfg.bootstrap_admin_password()?;
     crate::auth::bootstrap::ensure_admin(&db, &cfg.data_dir, supplied.as_deref())
@@ -460,6 +558,9 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
         .sealer
         .prepare(&state.db, &cfg.data_dir, cfg.sealed_key_reset)
         .await?;
+    // Before anything reads a setting. If the database fails here, the next look retries.
+    crate::settings::reload(&state).await;
+    crate::settings::spawn(state.clone());
     crate::webhook::reload(&state).await;
     crate::auditlog::start(&state)?;
     crate::auditlog::spawn(state.clone());
@@ -693,17 +794,17 @@ fn spawn_housekeeping(state: Arc<AppState>) {
             bootstrap_file_cleanup(&state.db, &state.cfg.data_dir, false).await;
             match state
                 .db
-                .purge_expired_sessions(state.cfg.session_idle_ms())
+                .purge_expired_sessions(state.live().session_idle_ms())
                 .await
             {
                 Ok(n) if n > 0 => tracing::debug!(removed = n, "expired sessions purged"),
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %e, "session purge failed"),
             }
-            let days = state.cfg.job_retention_days;
+            let days = state.live().job_retention_days;
             if days > 0 {
                 let ms = i64::try_from(days.saturating_mul(86_400_000)).unwrap_or(i64::MAX);
-                let det = match state.cfg.detection_retention_days {
+                let det = match state.live().detection_retention_days {
                     0 => i64::MIN,
                     d => crate::db::now_ms().saturating_sub(
                         i64::try_from(d.saturating_mul(86_400_000)).unwrap_or(i64::MAX),
@@ -737,7 +838,7 @@ fn spawn_housekeeping(state: Arc<AppState>) {
                     Err(e) => tracing::warn!(error = %e, "app scan prune failed"),
                 }
             }
-            let days = state.cfg.audit_retention_days;
+            let days = state.live().audit_retention_days;
             if days > 0 {
                 let ms = i64::try_from(days.saturating_mul(86_400_000)).unwrap_or(i64::MAX);
                 match state

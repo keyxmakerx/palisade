@@ -218,7 +218,6 @@
   "Change password": "Passwort ändern",
   "Change password · Palisade": "Passwort ändern · Palisade",
   "Changed": "Geändert",
-  "Changes apply after the container restarts.": "Änderungen gelten nach dem Neustart des Containers.",
   "Check and add": "Prüfen und hinzufügen",
   "Check that the app still points at this server; its files may not be scanned.": "Prüfen Sie, ob die App noch auf diesen Server zeigt; ihre Dateien werden womöglich nicht geprüft.",
   "Check uploaded files right away, or queue a scan of a folder on this server or an agent.": "Hochgeladene Dateien sofort prüfen oder einen Ordner auf diesem Server oder einem Agent zum Scan einreihen.",
@@ -825,7 +824,6 @@
   "Save language": "Sprache speichern",
   "Save the compose below as": "Save the compose below as",
   "Saved in this browser.": "In diesem Browser gespeichert.",
-  "Saved values apply after a restart. Environment variables win over values saved here. Leave a field empty to use the default.": "Gespeicherte Werte gelten nach einem Neustart. Umgebungsvariablen haben Vorrang vor hier gespeicherten Werten. Lassen Sie ein Feld leer, um den Standard zu verwenden.",
   "Saved. Times update on the next page.": "Gespeichert. Zeiten werden auf der nächsten Seite aktualisiert.",
   "Saving a role or resetting a password signs that user out everywhere.": "Eine Rolle zu speichern oder ein Passwort zurückzusetzen meldet diese Person überall ab.",
   "Scan": "Scannen",
@@ -1147,7 +1145,6 @@
   "and restart, then point each app at this server on a private network.": "und starten Sie neu; richten Sie dann jede App in einem privaten Netz auf diesen Server.",
   "and the configured": "und dem konfigurierten",
   "answers 404 until a token is set (see below).": "antwortet mit 404, bis ein Token gesetzt ist (siehe unten).",
-  "applies after restart": "gilt nach Neustart",
   "armed": "scharf",
   "as root:": "als root:",
   "asked": "verlangt",
@@ -1586,5 +1583,11 @@
   "Browsers, clamctl, decoy services, and unused enrollment codes and install commands that pin the old certificate need the new one. Take a new backup afterwards.": "Browser, clamctl, Köderdienste sowie unbenutzte Anmeldecodes und Installationsbefehle, die das alte Zertifikat festlegen, brauchen das neue. Machen Sie danach eine neue Sicherung.",
   "Change it anyway and cut those agents off": "Trotzdem wechseln und diese Agenten trennen",
   "Change the server key": "Serverschlüssel wechseln",
-  "Confirm it's you above first, then change the key here.": "Bestätigen Sie zuerst oben, dass Sie es sind, und wechseln Sie dann hier den Schlüssel."
+  "Confirm it's you above first, then change the key here.": "Bestätigen Sie zuerst oben, dass Sie es sind, und wechseln Sie dann hier den Schlüssel.",
+  "Saved values apply at once, without a restart. Environment variables win over values saved here. Leave a field empty to use the default.": "Gespeicherte Werte gelten sofort, ohne Neustart. Umgebungsvariablen haben Vorrang vor hier gespeicherten Werten. Lassen Sie ein Feld leer, um den Standard zu verwenden.",
+  "Changes apply as soon as you save them.": "Änderungen gelten, sobald Sie sie speichern.",
+  "applies within a minute": "gilt in höchstens einer Minute",
+  "Needs confirming": "Muss bestätigt werden",
+  "This lowers protection or deletes data, so confirm it's you.": "Das senkt den Schutz oder löscht Daten. Bestätigen Sie daher, dass Sie es sind.",
+  "Confirm it's you before saving. Sign in again, then make the change once more within a few minutes.": "Bestätigen Sie vor dem Speichern, dass Sie es sind. Melden Sie sich erneut an und nehmen Sie die Änderung dann innerhalb weniger Minuten noch einmal vor."
 }

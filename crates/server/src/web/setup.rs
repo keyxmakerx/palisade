@@ -1106,7 +1106,7 @@ async fn two_factor(st: &AppState, users: &[User]) -> (Health, String) {
             without.push(u.username.clone());
         }
     }
-    let required = if st.cfg.require_admin_2fa {
+    let required = if st.live().require_admin_2fa {
         " REQUIRE_ADMIN_2FA is on."
     } else {
         ""
@@ -1310,7 +1310,7 @@ fn quarantine(st: &AppState) -> (Health, String) {
             format!(
                 "Infected files go to {}{}.",
                 d.display(),
-                if st.cfg.quarantine_auto {
+                if st.live().quarantine_auto {
                     ", every new detection on its own"
                 } else {
                     ""
@@ -1504,7 +1504,7 @@ async fn watch(st: &AppState) -> (Health, String) {
             Health::Ok,
             format!(
                 "{n} folder(s) checked every {} s (WATCH_REALTIME is off).",
-                st.cfg.watch_poll_secs
+                st.live().watch_poll_secs
             ),
         ),
     }

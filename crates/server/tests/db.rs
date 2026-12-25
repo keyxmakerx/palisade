@@ -152,6 +152,21 @@ async fn users_and_sessions() {
                 .is_none()
         );
 
+        // A shortened limit moves the end forward for local users only, and never back.
+        for (local, external, want) in [
+            (3_600_000, 60_000, 3_600_000),
+            (1_800_000, 60_000, 1_800_000),
+            (7_200_000, 7_200_000, 1_800_000),
+        ] {
+            db.cap_sessions(local, external).await.expect("cap");
+            let (c, _) = db
+                .session_user(&raw, 600_000, false)
+                .await
+                .expect("lookup")
+                .expect("valid");
+            assert_eq!(c.expires_at - c.created_at, want, "{kind:?}");
+        }
+
         // Password change ends sessions (N7).
         db.set_password(&u.id, "$argon2id$z", false, true)
             .await

@@ -186,7 +186,7 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
     };
     let apps: Vec<AppView> = list
         .iter()
-        .map(|a| AppView::new(a, stats.get(&a.id), st.cfg.app_clamd_silent_days, now))
+        .map(|a| AppView::new(a, stats.get(&a.id), st.live().app_clamd_silent_days, now))
         .collect();
     let t = target(&st);
     let nav = Nav::new("apps", &s, &u);
@@ -202,12 +202,12 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
             apps,
             listen: t.listen,
             port: t.port,
-            max_stream_mb: st.cfg.clamd_max_stream_mb.max(1),
+            max_stream_mb: st.live().clamd_max_stream_mb.max(1),
             max_connections: st.cfg.app_clamd_max_connections,
-            default_mb: appscan::DEFAULT_MAX_FILE_MB.min(st.cfg.clamd_max_stream_mb.max(1)),
+            default_mb: appscan::DEFAULT_MAX_FILE_MB.min(st.live().clamd_max_stream_mb.max(1)),
             default_per_minute: appscan::DEFAULT_PER_MINUTE,
             default_connections: appscan::DEFAULT_CONNECTIONS.min(st.cfg.app_clamd_max_connections),
-            silent_days: st.cfg.app_clamd_silent_days,
+            silent_days: st.live().app_clamd_silent_days,
             eicar: EICAR_CMD,
             confirm: super::mfa::confirm_view(&st, &s, &u, PAGE).await,
             nav,
@@ -238,7 +238,7 @@ async fn detail(State(st): State<Arc<AppState>>, auth: Auth, Path(id): Path<i64>
     render(
         StatusCode::OK,
         &DetailPage {
-            a: AppView::new(&a, stats.get(&id), st.cfg.app_clamd_silent_days, now),
+            a: AppView::new(&a, stats.get(&id), st.live().app_clamd_silent_days, now),
             scans: scans.into_iter().map(ScanView::new).collect(),
             listen: t.listen,
             port: t.port,
@@ -317,7 +317,7 @@ async fn check(st: &AppState, f: &AppForm, except: Option<i64>) -> Result<Checke
             "{other} lists {n} already; one network can name only one app."
         ));
     }
-    let max_mb = st.cfg.clamd_max_stream_mb.max(1);
+    let max_mb = st.live().clamd_max_stream_mb.max(1);
     Ok(Checked {
         name,
         sources: nets.iter().map(ToString::to_string).collect(),

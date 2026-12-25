@@ -68,7 +68,7 @@ For the full set, run `docker compose -f docker-compose.full.yml up -d`, or save
 
 ### Turning on more features
 
-These match the items on **Settings > Setup**. Each one is an environment variable on the `palisade` service; restart with `docker compose up -d` after a change.
+These match the items on **Settings > Setup**. Each one is an environment variable on the `palisade` service; restart with `docker compose up -d` after a change. Limits, retention, sessions, notifications and more can also be changed under **Settings** without a restart.
 
 - **Folders to scan**: mount them read-only and list them in `SCAN_ROOTS`, e.g. `- /srv/media:/srv/media:ro` and `SCAN_ROOTS: /scan,/srv/media`. Mount them into the clamav container at the same path too.
 - **HTTPS**: `TLS_SELF_SIGNED: "true"`, plus `TLS_SELF_SIGNED_NAMES` with the names you browse to. Or use a [reverse proxy](docs/REVERSE_PROXY.md) and set `PUBLIC_URL`.

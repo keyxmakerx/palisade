@@ -345,7 +345,22 @@ Syslog messages carry `id`, `seq`, `action`, `outcome`, `hash` and `prev` as str
 
 ## Settings page
 
-The Settings page (Admin) can change the scan, retention, watch, webhook-policy and session tunables at runtime; they apply after a restart, except Advanced features and Hide VirusTotal links, which apply at once. A value set by an environment variable or flag is locked there. Changes are audited.
+**Settings** (Admin) changes these without a restart. A saved value applies at once: running scans finish, and the next page, scan, check or alert uses it. A second server on the same database follows within 30 seconds. An environment variable or flag always wins and locks its field. Each change is audited as `SETTINGS_UPDATE` with the old and the new value.
+
+| Section | Settings |
+|---|---|
+| Scanning | `SCAN_CONCURRENCY`, `UPLOAD_MAX_FILES`, `CLAMD_MAX_STREAM_MB`, `WATCH_POLL_SECS`, `CLAMD_SCAN_TIMEOUT_MINUTES`, `CLAMD_RETRY_MAX_MINUTES`, `SCHEDULE_TZ`, `SIGNATURES_UPDATE_HOURS` |
+| History | `JOB_RETENTION_DAYS`, `AUDIT_RETENTION_DAYS`, `DETECTION_RETENTION_DAYS` |
+| Notifications | `WEBHOOK_EVENTS`, `WEBHOOK_IGNORE_SIGNATURES`, `WEBHOOK_ALLOWED_CIDRS`, `WEBHOOK_ALLOW_PRIVATE`, `HEALTH_ALERT_DELAY_SECS`, `FALCO_MIN_PRIORITY` (this server only) |
+| Sessions | `SESSION_IDLE_MINUTES`, `SESSION_MAX_HOURS`, `SSO_SESSION_MINUTES`, `SSO_TOKEN_IDLE_DAYS`, `REQUIRE_ADMIN_2FA`, `COOKIE_SECURE` |
+| System | `REQUEST_TIMEOUT_SECS`, `LOG_LEVEL`, `UPDATE_CHECK` |
+| Detections | `HIDE_VIRUSTOTAL_LINKS`, `QUARANTINE_AUTO` |
+| Protection status | `MIRROR_CHECK`, `UPDATES_CHECK_MINUTES`, `UPDATES_SECURITY_WARN_DAYS`, `SIGNATURES_STALE_DAYS`, `APP_CLAMD_SILENT_DAYS` |
+| Advanced | `ADVANCED_FEATURES` |
+
+Changes that lower protection or delete data ask for your password or code first; [SECURITY.md](SECURITY.md) lists them. A shorter session limit also ends older sessions; a longer one counts from the next sign-in. Secure cookies can't be turned on from a page opened over plain HTTP, because nobody could sign in there again.
+
+Everything else stays in the environment, on purpose: secrets and keys, the listen address, TLS, `TRUSTED_PROXIES`, `PUBLIC_URL` and `ALLOWED_HOSTS`, the database, SSO and LDAP, `SCAN_ROOTS`, `CLAMD_HOST_ALLOWLIST`, `QUARANTINE_DIR`, `QUARANTINE_NEVER` and the quarantine size limits, `CROWDSEC_READ_ONLY`, and whatever an agent host allows. Someone who takes over an admin session should not be able to move those.
 
 ## Languages
 

@@ -408,14 +408,14 @@ pub async fn render(st: &AppState) -> String {
         Ok((q, r)) => (q, r, 1),
         Err(_) => (-1, -1, 0),
     };
-    let cap = st.cfg.scan_concurrency.max(1);
+    let cap = st.live().scan_concurrency.max(1);
     for (name, help, v) in [
         ("clamav_scan_jobs_pending", "Queued scan jobs", pending),
         ("clamav_scan_jobs_running", "Running scan jobs", running),
         (
             "clamav_scan_workers_busy",
             "Path scan workers in use",
-            st.runner.busy(cap) as i64,
+            st.runner.busy() as i64,
         ),
         (
             "clamav_scan_workers_capacity",
