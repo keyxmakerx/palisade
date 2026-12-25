@@ -4,7 +4,7 @@ set -euo pipefail
 : "${SERVER_IMAGE:?}"
 tmp=$(mktemp -d)
 units() { systemctl list-unit-files 'palisade-*' --no-legend --plain | awk '{print $1}' | sort; }
-setup() { sudo docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host "$SERVER_IMAGE" host-setup "$@"; }
+setup() { sudo docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host "$SERVER_IMAGE" host-setup; }
 sums() { sudo find /etc/systemd/system /usr/local/libexec/palisade /etc/polkit-1/rules.d /etc/sysusers.d -name '*palisade*' -type f -exec sha256sum {} + | sort; }
 
 test -z "$(units)"
@@ -28,8 +28,6 @@ run palisade-drift-check.service
 sudo tail -n 1 /var/log/palisade/drift.txt | grep -qx 'Palisade drift check done'
 run palisade-mirror-facts.service
 sudo tail -n 1 /var/log/palisade/mirror.txt | grep -qx 'Palisade mirror facts done'
-run palisade-packages-check.service
-sudo head -n 20 /var/log/palisade/packages.log
 echo 03:30 | as tee /var/lib/palisade/timers/aide.want >/dev/null
 run palisade-timer-set.service
 sudo grep -qx 03:30 /var/lib/palisade/timers/aide.applied

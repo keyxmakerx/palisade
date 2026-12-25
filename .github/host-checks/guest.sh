@@ -35,7 +35,7 @@ EOF
 printf 'instance-id: %s\nlocal-hostname: hc-%s\n' "$name" "$name" > "$w/meta-data"
 cloud-localds "$w/seed.img" "$w/user-data" "$w/meta-data"
 qemu-img resize -q "$w/$img" 20G
-qemu-system-x86_64 -name "$name" -machine q35,accel=kvm -cpu host -smp 2 -m 4096 -display none \
+qemu-system-x86_64 -name "$name" -machine q35,accel=kvm -cpu host -smp 2 -m 3072 -display none \
   -serial "file:$w/console" -pidfile "$w/pid" -daemonize \
   -drive "file=$w/$img,if=virtio,cache=unsafe" -drive "file=$w/seed.img,if=virtio,format=raw" \
   -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$port-:22"

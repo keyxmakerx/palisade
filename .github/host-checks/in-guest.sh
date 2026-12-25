@@ -22,7 +22,7 @@ sudo install -m 0755 "$HOME/palisade-host-test" /usr/local/bin/palisade-host-tes
 rm -f "$HOME/images.tar" "$HOME/palisade-host-test"
 
 rc=0
-part() { echo "==> $1"; if ! bash ".github/host-checks/$1.sh" "${@:2}"; then echo "FAILED: $1 on $PRETTY_NAME" >&2; rc=1; fi; }
+part() { echo "==> $1 $(date +%T)"; if ! bash ".github/host-checks/$1.sh" "${@:2}"; then echo "FAILED: $1 on $PRETTY_NAME" >&2; rc=1; fi; }
 part units
 part visitor
 # gVisor and CrowdSec (a5, a6) are covered once, on the runner itself.

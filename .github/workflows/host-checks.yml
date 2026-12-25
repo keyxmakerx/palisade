@@ -29,6 +29,7 @@ env:
   TARGET: x86_64-unknown-linux-musl
   SERVER_IMAGE: ghcr.io/keyxmakerx/palisade:latest  # built here from this commit, never pulled or pushed
   DECOY_IMAGE: ghcr.io/keyxmakerx/palisade-decoy:latest
+  GUEST_FILES: /mnt/guests
 
 jobs:
   host:
@@ -90,49 +91,47 @@ jobs:
           sudo install -m 0644 daemon.json /etc/docker/daemon.json
           sudo systemctl restart docker
 
+      - name: Start Debian 13 and Rocky Linux 9 (SELinux) as guests, for the same checks alongside
+        id: guests
+        run: |
+          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils >/dev/null
+          sudo chmod 0666 /dev/kvm
+          sudo install -d -o "$USER" "$GUEST_FILES"
+          docker pull -q busybox:latest
+          docker save -o "$GUEST_FILES/images.tar" "$SERVER_IMAGE" busybox:latest
+          for g in debian:2201 rocky:2202; do
+            n=${g%:*}
+            # The timeout leaves time to print what the guest said.
+            (rc=0; timeout -k 10 60m .github/host-checks/guest.sh "$n" "${g#*:}" || rc=$?; echo "$rc" > "$GUEST_FILES/$n.rc") \
+              > "$GUEST_FILES/$n.log" 2>&1 < /dev/null &
+          done
       - name: 1. host-setup installs the units, and they run when palisade asks
         run: .github/host-checks/units.sh
-      - name: A visitor outside this host, and the images the checks use
+      - name: A visitor outside this host, and what else the checks need
         if: ${{ !cancelled() }}  # one failure should not hide the rest
         run: |
           .github/host-checks/visitor.sh
-          docker pull -q busybox:latest
           docker pull -q crowdsecurity/crowdsec:latest
           # This VM carries tens of GB of build tools; AIDE's checks look at the system only.
           sudo mkdir -p /etc/aide/aide.conf.d
           echo '!/(home|mnt|opt|snap|usr/include|usr/lib|usr/local|usr/share|usr/src|var/cache|var/lib)' | sudo tee /etc/aide/aide.conf.d/00_host_checks >/dev/null
       - name: 2 to 10. The checks
         if: ${{ !cancelled() }}
-        run: .github/host-checks/checks.sh
+        run: .github/host-checks/checks.sh --skip b4_
       - name: The units' own words
         if: failure()
         run: .github/host-checks/words.sh
       - name: 1. host-setup --remove takes them away
         if: ${{ !cancelled() }}
         run: .github/host-checks/remove.sh
-
-      - name: Get ready to start guests
-        id: guests
-        if: ${{ !cancelled() }}
-        run: |
-          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils >/dev/null
-          sudo chmod 0666 /dev/kvm
-          sudo install -d -o "$USER" /mnt/guests
-          docker save -o /mnt/guests/images.tar "$SERVER_IMAGE" busybox:latest
-          df -h / /mnt
-      - name: The same on Debian 13 and on Rocky Linux 9 with SELinux, side by side
+      - name: What the guests found
         if: ${{ !cancelled() && steps.guests.outcome == 'success' }}
         run: |
-          for g in debian:2201 rocky:2202; do
-            .github/host-checks/guest.sh "${g%:*}" "${g#*:}" > "/mnt/guests/${g%:*}.log" 2>&1 &
-            echo "$!" > "/mnt/guests/${g%:*}.job"
-          done
           rc=0
           for g in debian rocky; do
-            if wait "$(cat "/mnt/guests/$g.job")"; then r=passed; else r=FAILED rc=1; fi
-            echo "::group::$g: $r"; cat "/mnt/guests/$g.log"; echo "::endgroup::"
+            until [ -s "$GUEST_FILES/$g.rc" ]; do sleep 5; done
+            r=passed; [ "$(cat "$GUEST_FILES/$g.rc")" = 0 ] || r=FAILED rc=1
+            echo "::group::$g: $r"; cat "$GUEST_FILES/$g.log"; echo "::endgroup::"
             echo "$g: $r"
           done
           exit "$rc"
-        env:
-          GUEST_FILES: /mnt/guests

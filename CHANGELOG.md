@@ -4,6 +4,15 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+Run `host-setup` again on every host that has Palisade's units, to get the fixed AIDE and rkhunter ones.
+
+### Fixed
+
+- Managed AIDE never ran on Debian and Ubuntu, whose AIDE needs its config named, nor on RPM distros, where it is `/usr/sbin/aide`. Accepting a baseline could not write to Debian's `/var/lib/aide`, which belongs to its `_aide` user.
+- The host installer left Debian and Ubuntu without an AIDE config or baseline, because both come from `aide-common`, which it did not install.
+- AIDE and rkhunter reports from the managed units now also land in `/var/log/palisade`, and Palisade reads the newest of the two. Before, a report stayed unread where the distro keeps the tool's log closed (`/var/log/aide` on RPM distros), rotates it away from a mounted file (`/var/log/rkhunter.log` on Debian) or puts it elsewhere.
+- Updating rkhunter's properties no longer shows up as a clean rkhunter run.
+
 ## [0.2.0] - 2026-12-22
 
 The first beta. To upgrade:

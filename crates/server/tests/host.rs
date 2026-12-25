@@ -920,34 +920,28 @@ async fn a7_an_agent_blocks_end_to_end() {
 
 // ---- AIDE, rkhunter and the package check, as the installer and host-setup leave them ----
 
-fn unit(name: &str, prop: &str) -> String {
-    run("systemctl", &["show", "-P", prop, name])
-        .1
-        .trim()
-        .to_owned()
+/// How each start of `unit` ended, in systemd's own words. systemd forgets a unit that is
+/// done, so its journal is asked, not its state.
+fn ends(unit: &str) -> Vec<String> {
+    let of = format!("UNIT={unit}");
+    let mut args = vec!["journalctl", "--no-pager", "-q", "-o", "cat", &of];
+    args.extend(["JOB_RESULT=done", "JOB_RESULT=failed", "JOB_RESULT=timeout"]);
+    must(&args).lines().map(str::to_owned).collect()
 }
 
 /// Start a host check as the Host Checks page does, and wait until its unit has ended well.
 async fn check(action: &str) {
     let a = hostchecks::check_action(action).expect("a known check");
-    let before = unit(a.unit, "InvocationID");
+    let before = ends(a.unit).len();
     let began = Instant::now();
     hostchecks::run(a)
         .await
         .unwrap_or_else(|e| panic!("{action}: {} {}", e.code, e.message));
-    until(action, 1200, || async {
-        unit(a.unit, "InvocationID") != before
-            && matches!(unit(a.unit, "ActiveState").as_str(), "inactive" | "failed")
-    })
-    .await;
-    let result = unit(a.unit, "Result");
-    println!(
-        "{action}: {result}, exit {}, {:?}",
-        unit(a.unit, "ExecMainStatus"),
-        began.elapsed()
-    );
+    until(action, 600, || async { ends(a.unit).len() > before }).await;
+    let end = ends(a.unit).pop().expect("an end");
+    println!("{action}: {end} {:?}", began.elapsed());
     let journal = must(&["journalctl", "-u", a.unit, "--no-pager", "-n", "40"]);
-    assert_eq!(result, "success", "{action}:\n{journal}");
+    assert!(end.starts_with("Finished "), "{action}: {end}\n{journal}");
 }
 
 /// The newest report, read as the server or an agent reads it: as uid 10001, at the default places.
@@ -1006,10 +1000,21 @@ async fn b2_aide_finds_a_new_program_until_it_is_accepted() {
     must(&["rm", ADDED]);
 }
 
+/// A packaged program the checks change and put back.
+const PROGRAM: &str = "/usr/bin/uniq";
+
+fn alter() {
+    must(&["cp", "-p", PROGRAM, "/root/uniq"]);
+    must(&["sh", "-c", &format!("echo >>{PROGRAM}")]);
+}
+
+fn restore() {
+    must(&["cp", "-p", "/root/uniq", PROGRAM]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "changes the host; see host-checks.yml"]
-async fn b3_rkhunter_and_the_packages_find_a_changed_program() {
-    const PROGRAM: &str = "/usr/bin/uniq";
+async fn b3_rkhunter_finds_a_changed_program() {
     const CHANGED: &str = "The file properties have changed:";
     let said = |r: &Report| r.findings.iter().any(|f| f == CHANGED);
     check("rkhunter.check").await;
@@ -1017,20 +1022,13 @@ async fn b3_rkhunter_and_the_packages_find_a_changed_program() {
     assert!(!said(&clean), "nothing was changed yet");
     let was = clean.baseline.clone().expect("the baseline is named");
 
-    must(&["cp", "-p", PROGRAM, "/root/uniq"]);
-    must(&["sh", "-c", &format!("echo >>{PROGRAM}")]);
-    check("packages.check").await;
-    let packages = report(integrity::PACKAGES);
-    assert!(packages.findings.contains(&format!("changed: {PROGRAM}")));
+    alter();
     check("rkhunter.check").await;
     let changed = report(integrity::RKHUNTER);
     assert!(said(&changed) && !changed.ok);
     assert_eq!(changed.baseline.as_deref(), Some(was.as_str()));
 
-    must(&["cp", "-p", "/root/uniq", PROGRAM]);
-    check("packages.check").await;
-    let packages = report(integrity::PACKAGES);
-    assert!(!packages.findings.contains(&format!("changed: {PROGRAM}")));
+    restore();
     check("rkhunter.propupd").await;
     assert_eq!(
         report(integrity::RKHUNTER).ran_at,
@@ -1041,4 +1039,18 @@ async fn b3_rkhunter_and_the_packages_find_a_changed_program() {
     let after = report(integrity::RKHUNTER);
     assert!(!said(&after));
     assert!(after.baseline.is_some());
+}
+
+/// Only in the guests: this takes minutes over the build tools of GitHub's own image.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "changes the host; see host-checks.yml"]
+async fn b4_the_package_check_finds_a_changed_program() {
+    let changed = format!("changed: {PROGRAM}");
+    check("packages.check").await;
+    assert!(!report(integrity::PACKAGES).findings.contains(&changed));
+    alter();
+    check("packages.check").await;
+    let r = report(integrity::PACKAGES);
+    restore();
+    assert!(r.findings.contains(&changed) && !r.ok);
 }
