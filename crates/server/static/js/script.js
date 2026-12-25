@@ -1,7 +1,7 @@
 // Palisade UI behaviour: theme and motion preferences, local times, remembered filters, search help,
 // display preferences, background refresh (focus, scroll and disclosure state kept; changed values
 // highlighted), phone tables, uploads, copy buttons, sidebar rail and phone drawer, popovers, flash
-// toasts, busy submit buttons and the command palette.
+// toasts, busy submit buttons, ticked rows and the command palette.
 // Rules: every page works without this file; untrusted text only ever goes in via textContent.
 (function () {
   "use strict";
@@ -587,6 +587,29 @@
     });
   }
 
+  // ---- ticked rows: a "tick all" box and a count for the form named in data-check-all ----
+  function initChecks() {
+    $$("[data-check-all]").forEach(function (all) {
+      var id = all.getAttribute("data-check-all");
+      var boxes = $$("input[type=checkbox][name=id][form='" + id + "']");
+      var count = $("[data-check-count='" + id + "']");
+      function sync() {
+        var n = boxes.filter(function (b) { return b.checked; }).length;
+        all.checked = n > 0 && n === boxes.length;
+        all.indeterminate = n > 0 && n < boxes.length;
+        if (count) count.textContent = n;
+      }
+      all.hidden = boxes.length === 0;
+      all.addEventListener("change", function () {
+        boxes.forEach(function (b) { b.checked = all.checked; });
+        sync();
+      });
+      boxes.forEach(function (b) { b.addEventListener("change", sync); });
+      window.addEventListener("pageshow", sync); // the browser may restore ticks
+      sync();
+    });
+  }
+
   // ---- sidebar: desktop icon rail and phone drawer ----
   var desktop = window.matchMedia ? window.matchMedia("(min-width: 1024px)") : { matches: true };
   function railTitles() {
@@ -909,6 +932,7 @@
     initSidebar();
     initPopovers();
     initBusy();
+    initChecks();
     initPalette();
     initKeys();
     initRefresh();

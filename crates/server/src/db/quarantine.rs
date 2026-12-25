@@ -2,7 +2,7 @@
 
 use sqlx::Row;
 
-use super::stats::DetectionRow;
+use super::stats::{DetectionRow, det_cols, detection_row};
 use super::{Db, DbError, new_id, now_ms};
 
 pub const PENDING: &str = "PENDING";
@@ -57,54 +57,29 @@ fn item(r: &sqlx::any::AnyRow) -> Result<Item, DbError> {
 impl Db {
     /// One detection, for quarantining it by id rather than by a path the browser sends.
     pub async fn detection(&self, id: i64) -> Result<Option<DetectionRow>, DbError> {
-        let r = sqlx::query(self.sql(
-            "SELECT id, job_id, found_at, path, signature, kind, endpoint_id, agent_id, sha256, triage FROM detections WHERE id = ?",
-        ))
+        let r = sqlx::query(self.sql(concat!(
+            "SELECT ",
+            det_cols!(),
+            " FROM detections WHERE id = ?"
+        )))
         .bind(id)
         .fetch_optional(self.pool())
         .await?;
-        r.map(|r| {
-            Ok(DetectionRow {
-                id: r.try_get("id")?,
-                job_id: r.try_get("job_id")?,
-                found_at: r.try_get("found_at")?,
-                path: r.try_get("path")?,
-                signature: r.try_get("signature")?,
-                kind: r.try_get("kind")?,
-                endpoint_id: r.try_get("endpoint_id")?,
-                agent_id: r.try_get("agent_id")?,
-                sha256: r.try_get("sha256")?,
-                triage: r.try_get("triage")?,
-            })
-        })
-        .transpose()
+        r.as_ref().map(detection_row).transpose()
     }
 
     /// A finished job's detections, at most [`JOB_DETECTIONS`].
     pub async fn detections_for_job(&self, job: &str) -> Result<Vec<DetectionRow>, DbError> {
-        let rows = sqlx::query(self.sql(
-            "SELECT id, job_id, found_at, path, signature, kind, endpoint_id, agent_id, sha256, triage FROM detections WHERE job_id = ? ORDER BY id LIMIT ?",
-        ))
+        let rows = sqlx::query(self.sql(concat!(
+            "SELECT ",
+            det_cols!(),
+            " FROM detections WHERE job_id = ? ORDER BY id LIMIT ?"
+        )))
         .bind(job)
         .bind(i64::try_from(JOB_DETECTIONS).unwrap_or(100))
         .fetch_all(self.pool())
         .await?;
-        rows.iter()
-            .map(|r| {
-                Ok(DetectionRow {
-                    id: r.try_get("id")?,
-                    job_id: r.try_get("job_id")?,
-                    found_at: r.try_get("found_at")?,
-                    path: r.try_get("path")?,
-                    signature: r.try_get("signature")?,
-                    kind: r.try_get("kind")?,
-                    endpoint_id: r.try_get("endpoint_id")?,
-                    agent_id: r.try_get("agent_id")?,
-                    sha256: r.try_get("sha256")?,
-                    triage: r.try_get("triage")?,
-                })
-            })
-            .collect()
+        rows.iter().map(detection_row).collect()
     }
 
     /// A new PENDING entry; None when this file is already held or on its way.

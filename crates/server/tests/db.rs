@@ -1918,8 +1918,9 @@ async fn reanchor_accepts_a_known_break() {
 #[tokio::test]
 async fn extra_signature_sets_ignores_and_false_positives_everywhere() {
     use palisade::db::jobs::{NewJob, Outcome};
-    use palisade::db::sigsets::{FALSE_POSITIVE, NewSigSet};
+    use palisade::db::sigsets::NewSigSet;
     use palisade::db::stats::DetectionFilter;
+    use palisade::db::triage::FALSE_POSITIVE;
     for db in databases().await {
         let kind = db.kind();
         let tag = new_id()[..8].to_owned();
@@ -2050,34 +2051,34 @@ async fn extra_signature_sets_ignores_and_false_positives_everywhere() {
         assert_eq!(rows.len(), 3, "{kind:?}");
         assert!(rows.iter().all(|r| r.triage.is_none()));
         let (a, b) = (rows[0].id, rows[1].id);
-        assert!(
-            db.set_detection_triage(a, Some(FALSE_POSITIVE), "op")
-                .await
-                .expect("fp")
-        );
-        assert!(
-            db.set_detection_triage(b, Some(FALSE_POSITIVE), "op")
-                .await
-                .expect("fp")
-        );
-        assert!(
-            db.set_detection_triage(b, None, "op")
-                .await
-                .expect("reopen")
-        );
-        assert!(
-            !db.set_detection_triage(-1, Some(FALSE_POSITIVE), "op")
-                .await
-                .expect("none")
-        );
+        let fp = Some(FALSE_POSITIVE);
+        let r = db
+            .triage_detections(&[a, b, -1], fp, Some("ours"), "op")
+            .await
+            .expect("fp");
         assert_eq!(
-            db.detection_signature(a).await.expect("sig"),
-            Some((extra.clone(), Some(FALSE_POSITIVE.to_owned()))),
+            r.changed,
+            [(a, extra.clone()), (b, extra.clone())],
+            "{kind:?}: a missing id is left out"
+        );
+        db.triage_detections(&[b], None, None, "op")
+            .await
+            .expect("reopen");
+        let d = db.detection(a).await.expect("q").expect("a");
+        assert_eq!(
+            (
+                d.triage.as_deref(),
+                d.triage_by.as_deref(),
+                d.triage_note.as_deref()
+            ),
+            (fp, Some("op"), Some("ours")),
             "{kind:?}"
         );
+        let d = db.detection(b).await.expect("q").expect("b");
         assert_eq!(
-            db.detection_signature(b).await.expect("sig"),
-            Some((extra.clone(), None))
+            (d.triage, d.triage_by, d.triage_at, d.triage_note.as_deref()),
+            (None, None, None, Some("ours")),
+            "{kind:?}: the note stays"
         );
         let rows = db.list_detections(&f, 0, 10).await.expect("rows");
         assert_eq!(
@@ -2175,5 +2176,153 @@ async fn held_agent_jobs_never_starve_newer_ones_on_every_backend() {
                 .is_empty()
         );
         db.close().await;
+    }
+}
+
+/// Triage on every backend: repeats, counts per state, and quarantine closing what it moved.
+#[tokio::test]
+async fn triage_follows_a_file_across_scans() {
+    use palisade::db::jobs::{NewJob, Outcome};
+    use palisade::db::stats::DetectionFilter;
+    use palisade::db::triage::{ACKNOWLEDGED, FALSE_POSITIVE, OPEN, RESOLVED};
+    for db in databases().await {
+        let kind = db.kind();
+        let sig = format!("Win.Triage.{}", new_id());
+        let f = DetectionFilter {
+            signature: Some(sig.clone()),
+            ..Default::default()
+        };
+        // One scan of /t reporting `path`; returns the new detection.
+        let scan = |path: &'static str, sha: Option<&'static str>| {
+            let (db, sig, f) = (&db, &sig, &f);
+            async move {
+                let j = db
+                    .create_job(NewJob {
+                        kind: "PATH",
+                        target: "/t",
+                        endpoint_id: None,
+                        schedule_id: None,
+                        agent_id: None,
+                        submitted_by: Some("op"),
+                        transport: "UI",
+                        running: true,
+                    })
+                    .await
+                    .expect("job");
+                let mut o = Outcome {
+                    verdict: "VIRUS_FOUND",
+                    files_scanned: 1,
+                    ..Outcome::default()
+                };
+                o.detections.insert(path.into(), vec![sig.clone()]);
+                if let Some(h) = sha {
+                    o.hashes.insert(path.into(), h.repeat(64));
+                }
+                db.finish_job(&j.id, &o).await.expect("finish");
+                let id = db.detection_ids(f, 1).await.expect("ids")[0];
+                db.detection(id).await.expect("q").expect("row")
+            }
+        };
+        let state = |id: i64| {
+            let db = &db;
+            async move { db.detection(id).await.expect("q").expect("row").triage }
+        };
+
+        // Three nights, then someone looks: the older reports follow, the next one too.
+        let (a, b, c) = (
+            scan("/t/x", None).await,
+            scan("/t/x", None).await,
+            scan("/t/x", None).await,
+        );
+        let other = scan("/t/y", None).await;
+        assert!([&a, &b, &c].iter().all(|d| d.triage.is_none()), "{kind:?}");
+        let r = db
+            .triage_detections(&[b.id], Some(ACKNOWLEDGED), Some("mine"), "op")
+            .await
+            .expect("ack");
+        assert_eq!((r.changed.len(), r.repeats), (1, 1), "{kind:?}");
+        assert_eq!(state(a.id).await.as_deref(), Some(ACKNOWLEDGED));
+        assert_eq!(
+            state(c.id).await,
+            None,
+            "{kind:?}: a newer report stays open"
+        );
+        assert_eq!(state(other.id).await, None);
+        db.triage_detections(&[c.id], Some(ACKNOWLEDGED), Some("mine"), "op")
+            .await
+            .expect("ack");
+        let d = scan("/t/x", None).await;
+        assert_eq!(
+            (
+                d.triage.as_deref(),
+                d.triage_note.as_deref(),
+                d.triage_by.as_deref()
+            ),
+            (Some(ACKNOWLEDGED), Some("mine"), Some("op")),
+            "{kind:?}"
+        );
+
+        // Resolved and reported again: open.
+        db.triage_detections(&[d.id], Some(RESOLVED), None, "op")
+            .await
+            .expect("resolve");
+        let e = scan("/t/x", None).await;
+        assert_eq!(e.triage, None, "{kind:?}: it is back");
+
+        // A false positive follows the same contents only.
+        let h1 = scan("/t/h", Some("a")).await;
+        db.triage_detections(&[h1.id], Some(FALSE_POSITIVE), None, "op")
+            .await
+            .expect("fp");
+        let same = scan("/t/h", Some("a")).await;
+        assert_eq!(same.triage.as_deref(), Some(FALSE_POSITIVE), "{kind:?}");
+        let new = scan("/t/h", Some("b")).await;
+        assert_eq!(new.triage, None, "{kind:?}: other contents, other file");
+
+        let mut counts = db.detection_states(&f).await.expect("counts");
+        counts.sort();
+        assert_eq!(
+            counts,
+            [
+                (ACKNOWLEDGED.to_owned(), 3),
+                (FALSE_POSITIVE.to_owned(), 2),
+                (OPEN.to_owned(), 3),
+                (RESOLVED.to_owned(), 1),
+            ],
+            "{kind:?}"
+        );
+        let open = DetectionFilter {
+            state: Some(OPEN.into()),
+            ..f.clone()
+        };
+        assert_eq!(
+            db.detection_ids(&open, 10).await.expect("ids"),
+            [new.id, e.id, other.id],
+            "{kind:?}"
+        );
+        let before = DetectionFilter {
+            upto: Some(e.id),
+            ..open
+        };
+        assert_eq!(
+            db.count_detections(&before).await.expect("n"),
+            2,
+            "{kind:?}"
+        );
+
+        // Quarantined: open and acknowledged reports of that path close, marks stay.
+        assert_eq!(
+            db.resolve_quarantined(Some(9_999_999), "/t/h", "op")
+                .await
+                .expect("other host"),
+            0
+        );
+        assert_eq!(
+            db.resolve_quarantined(None, "/t/h", "op").await.expect("q"),
+            1,
+            "{kind:?}"
+        );
+        assert_eq!(state(new.id).await.as_deref(), Some(RESOLVED));
+        assert_eq!(state(h1.id).await.as_deref(), Some(FALSE_POSITIVE));
     }
 }
