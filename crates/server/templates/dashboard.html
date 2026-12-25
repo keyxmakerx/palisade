@@ -39,7 +39,7 @@
 <span class="dash-check-note"><span class="status-dot is-{{ t }}" aria-hidden="true"></span>{% if enabled == 0 %}{{ nav.t("No endpoint configured") }}{% else if up < enabled %}{{ enabled - up }} {{ nav.t("unreachable") }}{% else if self.stale() > 0 %}{{ nav.t("Signatures out of date") }}{% else %}{{ nav.t("Reachable, signatures current") }}{% endif %}</span></a></li>
 {% let t = self.hits_tone() %}<li><a class="dash-check is-{{ t }}"{% if nav.is_operator %} href="/detections?range={{ range }}"{% endif %}><span class="dash-check-label"><i class="fas fa-biohazard" aria-hidden="true"></i> {{ nav.t("Detections") }}</span>
 <span class="dash-check-value">{{ nav.n(hits) }}</span>
-<span class="dash-check-note"><span class="status-dot is-{{ t }}" aria-hidden="true"></span>{% if hits > 0 %}{{ nav.t("Infected files to review") }}{% else %}{{ nav.t("Nothing found") }}{% endif %}</span></a></li>
+<span class="dash-check-note"><span class="status-dot is-{{ t }}" aria-hidden="true"></span>{% if hits_open > 0 %}{{ nav.n(hits_open) }} {{ nav.t("to review") }}{% else if hits > 0 %}{{ nav.t("All dealt with") }}{% else %}{{ nav.t("Nothing found") }}{% endif %}</span></a></li>
 {% let t = self.failed_tone() %}<li><a class="dash-check is-{{ t }}"{% if nav.is_operator %} href="/jobs?range={{ range }}&amp;verdict=ERROR"{% endif %}><span class="dash-check-label"><i class="fas fa-times-circle" aria-hidden="true"></i> {{ nav.t("Failed scans") }}</span>
 <span class="dash-check-value">{{ nav.n(failed) }}</span>
 <span class="dash-check-note"><span class="status-dot is-{{ t }}" aria-hidden="true"></span>{% if failed > 0 %}{{ nav.t("Results may be incomplete") }}{% else %}{{ nav.t("No failures") }}{% endif %}</span></a></li>
@@ -52,7 +52,7 @@
 </ul>
 </section>
 {% if nav.is_operator && !recent_hits.is_empty() %}<section class="card">
-<div class="card-head"><h2 class="card-title">{{ nav.t("Latest detections") }}</h2><div class="card-actions"><a class="btn btn-sm btn-outline-secondary" href="/detections">{{ nav.t("all detections") }}</a></div></div>
+<div class="card-head"><h2 class="card-title">{{ nav.t("Latest detections") }}</h2><div class="card-actions">{% if attention > 0 %}<a class="btn btn-sm btn-outline-danger" href="/detections?state=open">{{ nav.t("Needs attention") }} <span class="num">{{ nav.n(attention) }}</span></a>{% endif %}<a class="btn btn-sm btn-outline-secondary" href="/detections?reset=1">{{ nav.t("all detections") }}</a></div></div>
 <div class="table-responsive"><table class="table table-sm align-middle"><thead><tr><th>{{ nav.t("Found") }}</th><th>{{ nav.t("File") }}</th><th>{{ nav.t("Signature") }}</th><th>{{ nav.t("Host") }}</th></tr></thead><tbody>
 {% for d in recent_hits %}<tr><td class="small text-nowrap"><a href="/jobs/{{ d.job_id }}">{{ d.at }}</a></td><td class="small path">{{ crate::web::wbr(d.path)|safe }}</td><td><span class="sig-text">{{ d.signature }}</span></td><td class="small">{{ d.host }}</td></tr>{% endfor %}
 </tbody></table></div></section>{% endif %}

@@ -81,7 +81,7 @@ If clamd's `OfficialDatabaseOnly` is `yes`, it loads no extra set, so every chan
 
 ## False positives
 
-Operators and admins can mark a detection as a **False positive** in **Detections**. Nothing happens to the file; the mark only counts. **Not a false positive** takes the mark back. Each change is audited.
+Operators and admins can mark detections as **False positive** in **Detections**. Nothing happens to the file; the mark only counts. **Reopen** takes the mark back. Each change is audited. Older open reports of the same file get the mark too. See [Detection states](CONFIGURATION.md#detection-states).
 
 **Scanners > Extra signatures** shows, for each set and each rule from an extra set: hits, false positives, the false-positive rate and the last hit. Extra-set detections are the ones clamd names `<rule>.UNOFFICIAL` or `YARA.<rule>`.
 

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use sqlx::any::AnyRow;
 
-use super::{Db, DbError, new_id, now_ms};
+use super::{Db, DbError, new_id, now_ms, triage};
 
 pub const QUEUED: &str = "QUEUED";
 pub const RUNNING: &str = "RUNNING";
@@ -427,6 +427,13 @@ impl Db {
             let whole = (detections.len() == 1)
                 .then_some(o.sha256.as_deref())
                 .flatten();
+            let (kind, agent): (String, Option<i64>) = {
+                let r = sqlx::query(self.sql("SELECT kind, agent_id FROM scan_jobs WHERE id = ?"))
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                (r.try_get("kind")?, r.try_get("agent_id")?)
+            };
             for (path, sigs) in &detections {
                 let sha = o
                     .hashes
@@ -436,14 +443,30 @@ impl Db {
                     .filter(|h| crate::signature::is_sha256(h));
                 for sig in sigs {
                     let sig: String = sig.chars().take(255).collect();
+                    let key = triage::repeat_key(agent, path, &sig);
+                    // The same file reported again keeps the state someone already gave it.
+                    let last = sqlx::query(self.sql(triage::LAST_REPEAT))
+                        .bind(&key)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                    let c = match last {
+                        Some(r) => triage::carry(&triage::Carried::read(&r)?, &kind, sha),
+                        None => triage::Carried::default(),
+                    };
                     sqlx::query(self.sql(
-                        "INSERT INTO detections (job_id, found_at, path, signature, kind, endpoint_id, agent_id, sha256) \
-                         SELECT id, ?, ?, ?, kind, endpoint_id, agent_id, ? FROM scan_jobs WHERE id = ?",
+                        "INSERT INTO detections (job_id, found_at, path, signature, kind, endpoint_id, agent_id, sha256, \
+                         triage, triage_by, triage_at, triage_note, repeat_key) \
+                         SELECT id, ?, ?, ?, kind, endpoint_id, agent_id, ?, ?, ?, ?, ?, ? FROM scan_jobs WHERE id = ?",
                     ))
                     .bind(now)
                     .bind(path)
                     .bind(sig)
                     .bind(sha)
+                    .bind(c.triage)
+                    .bind(c.by)
+                    .bind(c.at)
+                    .bind(c.note)
+                    .bind(key)
                     .bind(id)
                     .execute(&mut *tx)
                     .await?;

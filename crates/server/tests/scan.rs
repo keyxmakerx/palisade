@@ -174,7 +174,9 @@ async fn detections_record_the_hash_and_explain_the_signature() {
         assert!(!page.contains("style="), "CSP: no inline styles");
     }
     let csv = get_text(&app, "/detections.csv", &c).await;
-    assert!(csv.starts_with("found_at,path,signature,type,host,job_id,sha256\n"));
+    assert!(
+        csv.starts_with("found_at,path,signature,type,host,job_id,sha256,state,state_by,note\n")
+    );
     assert!(csv.contains(EICAR_SHA256));
 
     // A path scan: clamd read the file itself, so there is no hash and no link.

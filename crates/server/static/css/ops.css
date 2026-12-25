@@ -254,6 +254,14 @@ html[data-motion="reduce"] .chart-grow .bar-stack { animation: none; }
   .det-layout > .facets { order: 2; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); }
 }
 
+.bulk-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); padding: var(--sp-3); border-bottom: 1px solid var(--border); }
+.bulk-note { flex: 1 1 180px; width: auto; max-width: 320px; }
+.bulk-all { flex-basis: 100%; }
+.bulk-cell { width: 1%; }
+.bulk-bar .confirm-box { left: 0; right: auto; }
+.det-file { min-width: 200px; }
+.det-note { max-width: 260px; overflow-wrap: anywhere; }
+
 /* ---------- Timeline ---------- */
 .tl-list { margin: 0; padding: 0; list-style: none; }
 .tl-item {

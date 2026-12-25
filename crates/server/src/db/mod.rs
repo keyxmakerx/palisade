@@ -31,6 +31,7 @@ pub mod settings;
 pub mod sigsets;
 pub mod stats;
 pub mod tokens;
+pub mod triage;
 pub mod updates;
 pub mod users;
 pub mod visits;
