@@ -1438,7 +1438,7 @@
   "accepting the next one": "die nächste wird übernommen",
   "packages": "Pakete",
   "Check packages": "Pakete prüfen",
-  "AIDE, rkhunter, package and drift checks all report into one folder, so also mount": "AIDE-, rkhunter-, Paket- und Drift-Prüfungen schreiben ihre Berichte in einen Ordner; binden Sie ihn ebenfalls ein:",
+  "AIDE, rkhunter, package and drift checks all report into one folder, so also mount": "AIDE-, rkhunter-, Paket- und Drift-Prüfungen schreiben ihre Berichte in einen Ordner; binden Sie ebenfalls",
   "read-only.": "schreibgeschützt ein.",
   "drift": "Drift",
   "every four hours": "alle vier Stunden",
