@@ -4,10 +4,13 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-25
+
 To upgrade:
 
-1. Run `host-setup` again on every host that has Palisade's units, to get the fixed AIDE, rkhunter and package check ones.
-2. Containers that read AIDE or rkhunter reports need `/var/log/palisade` mounted read-only (`/var/log/palisade:/var/log/palisade:ro`); the managed checks now report there.
+1. Make a backup, then update agents along with the server. The database is migrated at start and can't go back to 0.2.0.
+2. On every host that has Palisade's units, run `docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host ghcr.io/keyxmakerx/palisade:latest host-setup` again, to get the fixed AIDE, rkhunter and package check units.
+3. Containers that read AIDE or rkhunter reports need `/var/log/palisade` mounted read-only (`/var/log/palisade:/var/log/palisade:ro`); the managed checks now report there.
 
 ### Added
 
