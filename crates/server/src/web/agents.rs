@@ -565,7 +565,7 @@ fn compose(c: &Choices, cred: Cred, fingerprint: Option<&str>, plaintext: bool) 
                 .to_owned(),
         );
         vols.push(
-            "      # - /var/log/palisade:/var/log/palisade:ro  # package and drift checks, after host-setup"
+            "      # - /var/log/palisade:/var/log/palisade:ro  # AIDE, rkhunter, package and drift check reports, after host-setup"
                 .to_owned(),
         );
     }

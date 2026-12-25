@@ -31,9 +31,8 @@
 <ol class="howto-steps"><li>{{ nav.t("On the host, run") }} <code>docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host ghcr.io/keyxmakerx/palisade:latest host-setup</code>{{ nav.t(". It adds a") }} <code>palisade</code> {{ nav.t("user with Palisade's container uid (10001), the units and the polkit rule.") }}</li>
 <li>{{ nav.t("Mount the host's") }} <code>/run/dbus/system_bus_socket</code> {{ nav.t("read-only into the Palisade or agent container.") }}</li>
 <li>{{ nav.t("On Ubuntu, AppArmor keeps containers off that socket; add this under security_opt:") }} <code>- apparmor=unconfined</code></li>
-<li>{{ nav.t("Reports land where Palisade already reads them (") }}<code>/var/log/palisade/aide.log</code>, <code>/var/log/palisade/rkhunter.log</code>).</li>
 <li>{{ nav.t("Drift checks compare accounts, SSH keys, sudo and sshd files, units, cron, SUID programs, kernel modules, listening ports and containers with the state you accepted, which this server keeps.") }}</li>
-<li>{{ nav.t("For the package check, which compares installed programs with their dpkg or rpm hashes, also mount") }} <code>/var/log/palisade</code> {{ nav.t("read-only.") }}</li></ol></details>
+<li>{{ nav.t("AIDE, rkhunter, package and drift checks all report into one folder, so also mount") }} <code>/var/log/palisade</code> {{ nav.t("read-only.") }}</li></ol></details>
 </section>
 </section>
 <section class="ops-section" id="hc-falco" aria-labelledby="hc-falco-title">

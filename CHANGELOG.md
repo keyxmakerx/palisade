@@ -4,7 +4,10 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
-Run `host-setup` again on every host that has Palisade's units, to get the fixed AIDE and rkhunter ones.
+To upgrade:
+
+1. Run `host-setup` again on every host that has Palisade's units, to get the fixed AIDE, rkhunter and package check ones.
+2. Containers that read AIDE or rkhunter reports need `/var/log/palisade` mounted read-only (`/var/log/palisade:/var/log/palisade:ro`); the managed checks now report there.
 
 ### Added
 
@@ -31,9 +34,9 @@ Run `host-setup` again on every host that has Palisade's units, to get the fixed
 
 ### Fixed
 
-- Managed AIDE never ran on Debian and Ubuntu, whose AIDE needs its config named, nor on RPM distros, where it is `/usr/sbin/aide`. Accepting a baseline could not write to Debian's `/var/lib/aide`, which belongs to its `_aide` user.
+- **In 0.2.0, managed AIDE checks never worked on Debian, Ubuntu or RPM distros.** Debian's and Ubuntu's AIDE needs its config named, and on RPM distros it is `/usr/sbin/aide`. Accepting a baseline could not write to Debian's `/var/lib/aide`, which belongs to its `_aide` user.
 - The host installer left Debian and Ubuntu without an AIDE config or baseline, because both come from `aide-common`, which it did not install.
-- The package check on RPM distros reported every program as fine without checking any: its sandbox stopped `rpm`. A check that cannot run now says so.
+- **In 0.2.0, the package check on RPM distros reported a match without checking anything, so a clean result from it there means nothing.** Its sandbox stopped `rpm`. A check that cannot run is now a finding.
 - AIDE and rkhunter reports from the managed units now land in `/var/log/palisade` (mount it read-only), and Palisade reads the newest report. Before, SELinux stopped AIDE's report on RPM distros, and others stayed unread where the distro keeps the tool's log closed, rotates it away from a mounted file (`/var/log/rkhunter.log` on Debian) or puts it elsewhere.
 - Managed AIDE runs no longer list Palisade's own reports, AIDE's database and systemd's per-service folders as changes, which kept every run from being clean.
 - Updating rkhunter's properties no longer shows up as a clean rkhunter run.

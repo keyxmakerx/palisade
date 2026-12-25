@@ -332,7 +332,7 @@ impl Plan {
         }
         if self.managed() {
             l(
-                "      - /var/log/palisade:/var/log/palisade:ro  # Palisade's package and drift checks",
+                "      - /var/log/palisade:/var/log/palisade:ro  # reports of Palisade's AIDE, rkhunter, package and drift checks",
             );
         }
         if self.aide || self.rkhunter {
