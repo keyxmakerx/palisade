@@ -68,7 +68,7 @@ Both commands work with SQLite only. For PostgreSQL, MySQL or MariaDB use `pg_du
 | `CLAMD_RETRY_MAX_MINUTES` | `360` | How long a queued scan waits for an unreachable clamd before it fails; `0` fails at once (see below) |
 | `SCAN_ROOTS` | empty | Comma-separated paths that path scans, schedules and watches may use; clamd must see them at the same paths. A missing folder is logged at start, not fatal |
 | `SCAN_CONCURRENCY` | `2` | Path scans running at once |
-| `SCHEDULE_TZ` | `TZ`, else `UTC` | Default time zone for schedules (IANA name, e.g. `Europe/Berlin`); each schedule can set its own |
+| `SCHEDULE_TZ` | `TZ`, else `UTC` | Default time zone for schedules (IANA name, e.g. `Europe/Berlin`); each schedule can set its own. With neither set, the Schedules form fills in the browser's zone |
 | `UPLOAD_MAX_FILES` | `10` | Files per upload |
 | `WATCH_POLL_SECS` | `60` | Seconds between looks at watched folders |
 | `WATCH_REALTIME` | `true` | Scan files in watched folders as soon as they are written |

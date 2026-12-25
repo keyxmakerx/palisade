@@ -2177,3 +2177,74 @@ async fn held_agent_jobs_never_starve_newer_ones_on_every_backend() {
         db.close().await;
     }
 }
+
+#[tokio::test]
+async fn sessions_and_new_detections_per_user() {
+    for db in databases().await {
+        let kind = db.kind();
+        let u = db
+            .create_user(
+                &format!("s-{}", &new_id()[..12]),
+                "x",
+                palisade::auth::Role::Operator,
+                false,
+            )
+            .await
+            .expect("user");
+        let (_, a) = db
+            .create_session(&u.id, 60_000, Some("203.0.113.7"), Some("curl/8"))
+            .await
+            .expect("session");
+        db.create_session(&u.id, 60_000, None, None)
+            .await
+            .expect("session");
+        db.create_session(&u.id, -1, None, None)
+            .await
+            .expect("expired session");
+        let list = db.list_user_sessions(&u.id, 60_000).await.expect("list");
+        assert_eq!(list.len(), 2, "{kind:?}: expired ones are left out");
+        let one = list.iter().find(|s| s.id_hash == a.id_hash).expect("a");
+        assert_eq!(one.ip.as_deref(), Some("203.0.113.7"), "{kind:?}");
+        let n = db
+            .delete_other_sessions(&u.id, &a.id_hash)
+            .await
+            .expect("others");
+        assert_eq!(n, 2, "{kind:?}");
+
+        db.mark_detections_seen(&u.id).await.expect("seen");
+        assert_eq!(db.new_detections(&u.id, 5).await.expect("n"), 0, "{kind:?}");
+        let job = new_id();
+        sqlx::query(db.sql(
+            "INSERT INTO scan_jobs (id, kind, target, status, files_scanned, submitted_at) \
+             VALUES (?, 'PATH', '/scan', 'FINISHED', 1, ?)",
+        ))
+        .bind(&job)
+        .bind(now_ms())
+        .execute(db.pool())
+        .await
+        .expect("job");
+        for i in 0..7 {
+            sqlx::query(db.sql(
+                "INSERT INTO detections (job_id, found_at, path, signature, kind) VALUES (?, 1, ?, 'Test.New', 'PATH')",
+            ))
+            .bind(&job)
+            .bind(format!("/scan/{i}"))
+            .execute(db.pool())
+            .await
+            .expect("detection");
+        }
+        assert_eq!(
+            db.new_detections(&u.id, 5).await.expect("n"),
+            5,
+            "{kind:?}: capped"
+        );
+        db.mark_detections_seen(&u.id).await.expect("seen");
+        assert_eq!(db.new_detections(&u.id, 5).await.expect("n"), 0, "{kind:?}");
+        sqlx::query(db.sql("DELETE FROM scan_jobs WHERE id = ?"))
+            .bind(&job)
+            .execute(db.pool())
+            .await
+            .expect("clean up");
+        db.close().await;
+    }
+}

@@ -26,7 +26,7 @@
 <select class="form-select form-select-sm" name="expired" aria-label="{{ nav.t("Which decisions") }}"><option value="">{{ nav.t("Active") }}</option><option value="1"{% if expired %} selected{% endif %}>{{ nav.t("Ended") }}</option></select>
 <label class="form-check-inline small"><input class="form-check-input" type="checkbox" name="all" value="1"{% if all %} checked{% endif %}> {{ nav.t("show duplicates") }}</label>
 <button class="btn btn-sm btn-primary" type="submit">{{ nav.t("Apply") }}</button>
-<span class="page-count">{{ total }} {{ nav.t("decision(s)") }}</span>
+<span class="page-count">{{ nav.n(total) }} {{ nav.t("decision(s)") }}</span>
 </div>
 </form>
 <section class="card"><div class="table-responsive">

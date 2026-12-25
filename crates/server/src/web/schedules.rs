@@ -5,7 +5,7 @@ use std::sync::Arc;
 use askama::Template;
 use axum::Router;
 use axum::extract::{Form, Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
 use serde::Deserialize;
@@ -100,6 +100,26 @@ fn fmt_in(tz: &jiff::tz::TimeZone, ms: i64) -> String {
         .unwrap_or_default()
 }
 
+/// One coming run, in the schedule's zone and, when they differ, the user's.
+pub struct Run {
+    at: String,
+    /// UTC text the browser shows in the user's own zone; empty when the
+    /// schedule already runs in it.
+    yours: String,
+}
+
+/// Runs as the pages list them. `offset` is the browser's (`tz_offset_ms`).
+fn runs(tz: &jiff::tz::TimeZone, offset: i64, times: &[i64]) -> Vec<Run> {
+    let same = crate::cron::offset_ms(tz, now_ms()) == Some(offset);
+    times
+        .iter()
+        .map(|t| Run {
+            at: fmt_in(tz, *t),
+            yours: if same { String::new() } else { fmt_ts(*t) },
+        })
+        .collect()
+}
+
 /// What the form holds, kept when it is shown again (errors, preview).
 #[derive(Default)]
 pub struct Draft {
@@ -131,17 +151,14 @@ pub struct Row {
     cron: String,
     /// The cron line in words, e.g. "Nightly at 02:00", or empty.
     cron_label: &'static str,
-    /// The edit form's preset select value.
-    preset: String,
     next: String,
     paths: Vec<String>,
     endpoint: String,
-    /// The "Run on" value for the edit form: "", an endpoint id, or `a:<id>`.
-    run_on: String,
-    /// The edit form's own zone and window values (empty when unset).
-    time_zone: String,
-    window_start: String,
-    window_end: String,
+    /// What the edit form holds: the saved schedule, or what was just typed.
+    form: Draft,
+    /// The edit form is shown again, with these next runs if asked for.
+    editing: bool,
+    preview: Vec<Run>,
     enabled: bool,
     eicar: bool,
     control: &'static str,
@@ -164,11 +181,18 @@ struct SchedulesPage {
     roots: Vec<String>,
     default_zone: String,
     draft: Draft,
-    preview: Vec<String>,
+    preview: Vec<Run>,
+    /// No zone is set on the server, so a new schedule starts in the browser's.
+    browser_zone: bool,
     presets: &'static [(&'static str, &'static str)],
 }
 
 impl SchedulesPage {
+    /// The message on the page is about the Add form, not an edit.
+    fn add_failed(&self) -> bool {
+        self.nav.error.is_some() && !self.rows.iter().any(|r| r.editing)
+    }
+
     /// The "Run on" value an endpoint has in the form.
     fn endpoint_value(&self, e: &Endpoint) -> String {
         if e.is_default {
@@ -193,7 +217,27 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
         .map(|p| p.display().to_string())
         .collect::<Vec<_>>()
         .join("\n");
-    show(&st, Nav::new("schedules", &s, &u), draft, Vec::new()).await
+    let again = Again::Add {
+        draft,
+        preview: Vec::new(),
+        fresh: true,
+    };
+    show(&st, Nav::new("schedules", &s, &u), again).await
+}
+
+/// Which form the page shows filled in.
+enum Again {
+    Add {
+        draft: Draft,
+        preview: Vec<Run>,
+        /// A first look at the page, not a form coming back.
+        fresh: bool,
+    },
+    Edit {
+        id: String,
+        draft: Draft,
+        preview: Vec<Run>,
+    },
 }
 
 fn fresh() -> Draft {
@@ -201,6 +245,31 @@ fn fresh() -> Draft {
         eicar: true,
         preset: DEFAULT_PRESET.to_owned(),
         ..Draft::default()
+    }
+}
+
+/// The edit form's values for a saved schedule.
+fn saved(s: &Schedule) -> Draft {
+    let preset = preset_for(&s.cron);
+    Draft {
+        name: s.name.clone(),
+        cron: if preset == "custom" {
+            s.cron.clone()
+        } else {
+            String::new()
+        },
+        preset,
+        paths: s.paths.join("\n"),
+        endpoint: match (s.agent_id, s.endpoint_id) {
+            (Some(a), _) => format!("a:{a}"),
+            (None, Some(e)) => e.to_string(),
+            (None, None) => String::new(),
+        },
+        eicar: s.eicar_check,
+        time_zone: s.time_zone.clone().unwrap_or_default(),
+        window_start: s.window.map(|w| hhmm(w.0)).unwrap_or_default(),
+        window_end: s.window.map(|w| hhmm(w.1)).unwrap_or_default(),
+        exclusions: s.exclusions.join("\n"),
     }
 }
 
@@ -230,14 +299,9 @@ async fn row(st: &AppState, s: Schedule, names: &super::scan::Names) -> Row {
     };
     Row {
         endpoint: names.label(s.endpoint_id, s.agent_id),
-        run_on: match (s.agent_id, s.endpoint_id) {
-            (Some(a), _) => format!("a:{a}"),
-            (None, Some(e)) => e.to_string(),
-            (None, None) => String::new(),
-        },
-        time_zone: s.time_zone.clone().unwrap_or_default(),
-        window_start: s.window.map(|w| hhmm(w.0)).unwrap_or_default(),
-        window_end: s.window.map(|w| hhmm(w.1)).unwrap_or_default(),
+        form: saved(&s),
+        editing: false,
+        preview: Vec::new(),
         next,
         control: state,
         control_job: cj,
@@ -246,7 +310,6 @@ async fn row(st: &AppState, s: Schedule, names: &super::scan::Names) -> Row {
         id: s.id,
         name: s.name,
         cron_label: cron_label(&s.cron),
-        preset: preset_for(&s.cron),
         cron: s.cron,
         paths: s.paths,
         enabled: s.enabled,
@@ -258,7 +321,7 @@ async fn row(st: &AppState, s: Schedule, names: &super::scan::Names) -> Row {
     }
 }
 
-async fn show(st: &AppState, nav: Nav, draft: Draft, preview: Vec<String>) -> Response {
+async fn show(st: &AppState, nav: Nav, again: Again) -> Response {
     let (Ok(list), Ok(endpoints)) = (st.db.list_schedules().await, st.db.list_endpoints().await)
     else {
         return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
@@ -268,6 +331,21 @@ async fn show(st: &AppState, nav: Nav, draft: Draft, preview: Vec<String>) -> Re
     for s in list {
         rows.push(row(st, s, &names).await);
     }
+    let (draft, preview, first) = match again {
+        Again::Add {
+            draft,
+            preview,
+            fresh,
+        } => (draft, preview, fresh),
+        Again::Edit { id, draft, preview } => {
+            if let Some(r) = rows.iter_mut().find(|r| r.id == id) {
+                r.form = draft;
+                r.preview = preview;
+                r.editing = true;
+            }
+            (fresh(), Vec::new(), true)
+        }
+    };
     let status = if nav.error.is_some() {
         StatusCode::BAD_REQUEST
     } else {
@@ -289,6 +367,7 @@ async fn show(st: &AppState, nav: Nav, draft: Draft, preview: Vec<String>) -> Re
             default_zone: crate::schedule::default_zone(&st.cfg).0,
             draft,
             preview,
+            browser_zone: first && crate::schedule::configured_zone(&st.cfg).is_none(),
             presets: &PRESETS,
         },
     )
@@ -304,19 +383,17 @@ async fn result(
     super::ux::back(s, "/admin/schedules", error, success)
 }
 
+/// The page again with a form as it was typed: an error or a preview.
 async fn with_draft(
     st: &AppState,
     s: &Session,
     me: &User,
     error: Option<String>,
-    success: Option<String>,
-    draft: Draft,
-    preview: Vec<String>,
+    again: Again,
 ) -> Response {
     let mut nav = Nav::new("schedules", s, me);
     nav.error = error;
-    nav.success = success;
-    show(st, nav, draft, preview).await
+    show(st, nav, again).await
 }
 
 #[derive(Deserialize)]
@@ -344,6 +421,28 @@ struct CreateForm {
     exclusions: String,
     /// Show the next run times instead of saving.
     preview: Option<String>,
+}
+
+impl CreateForm {
+    /// What was typed, to show again.
+    fn draft(&self) -> Draft {
+        Draft {
+            name: self.name.clone(),
+            preset: if self.preset.is_empty() {
+                "custom".to_owned()
+            } else {
+                self.preset.clone()
+            },
+            cron: self.cron.clone(),
+            paths: self.paths.clone(),
+            endpoint: self.endpoint.clone().unwrap_or_default(),
+            eicar: self.eicar.is_some(),
+            time_zone: self.time_zone.clone(),
+            window_start: self.window_start.clone(),
+            window_end: self.window_end.clone(),
+            exclusions: self.exclusions.clone(),
+        }
+    }
 }
 
 /// Check one exclusion line for where the schedule runs.
@@ -376,6 +475,13 @@ struct Checked {
     zone_name: String,
     tz: jiff::tz::TimeZone,
     upcoming: Vec<i64>,
+}
+
+/// What a preview says when there is nothing to list.
+fn never_runs(c: &Checked) -> Option<String> {
+    c.upcoming
+        .is_empty()
+        .then(|| "That schedule never runs inside its window.".to_owned())
 }
 
 impl Checked {
@@ -537,42 +643,28 @@ async fn create(
     State(st): State<Arc<AppState>>,
     auth: Auth,
     info: RequestInfo,
+    headers: HeaderMap,
     Form(f): Form<CreateForm>,
 ) -> Response {
     let (s, me) = match admin_post(auth, f.csrf.as_deref()) {
         Ok(x) => x,
         Err(r) => return r,
     };
-    let draft = || Draft {
-        name: f.name.clone(),
-        preset: if f.preset.is_empty() {
-            "custom".to_owned()
-        } else {
-            f.preset.clone()
-        },
-        cron: f.cron.clone(),
-        paths: f.paths.clone(),
-        endpoint: f.endpoint.clone().unwrap_or_default(),
-        eicar: f.eicar.is_some(),
-        time_zone: f.time_zone.clone(),
-        window_start: f.window_start.clone(),
-        window_end: f.window_end.clone(),
-        exclusions: f.exclusions.clone(),
+    let offset = super::tz_offset_ms(&headers);
+    let again = |preview| Again::Add {
+        draft: f.draft(),
+        preview,
+        fresh: false,
     };
     // Errors and the preview show the form again with what was typed.
-    let fail = |m: String| with_draft(&st, &s, &me, Some(m), None, draft(), Vec::new());
+    let fail = |m: String| with_draft(&st, &s, &me, Some(m), again(Vec::new()));
     let c = match check(&st, &f, f.preview.is_some()).await {
         Ok(c) => c,
         Err(m) => return fail(m).await,
     };
     if f.preview.is_some() {
-        let shown: Vec<String> = c.upcoming.iter().map(|t| fmt_in(&c.tz, *t)).collect();
-        let msg = if shown.is_empty() {
-            Some("That schedule never runs inside its window.".to_owned())
-        } else {
-            None
-        };
-        return with_draft(&st, &s, &me, msg, None, draft(), shown).await;
+        let shown = runs(&c.tz, offset, &c.upcoming);
+        return with_draft(&st, &s, &me, never_runs(&c), again(shown)).await;
     }
     match st.db.create_schedule(c.new_schedule()).await {
         Ok(_) => {
@@ -588,6 +680,7 @@ async fn edit(
     auth: Auth,
     info: RequestInfo,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Form(f): Form<CreateForm>,
 ) -> Response {
     let (s, me) = match admin_post(auth, f.csrf.as_deref()) {
@@ -597,25 +690,27 @@ async fn edit(
     if !matches!(st.db.schedule(&id).await, Ok(Some(_))) {
         return result(&st, &s, &me, Some("No such schedule.".into()), None).await;
     }
-    let c = match check(&st, &f, false).await {
-        Ok(c) => c,
-        Err(m) => return result(&st, &s, &me, Some(m), None).await,
+    let offset = super::tz_offset_ms(&headers);
+    let again = |preview| Again::Edit {
+        id: id.clone(),
+        draft: f.draft(),
+        preview,
     };
+    let fail = |m: String| with_draft(&st, &s, &me, Some(m), again(Vec::new()));
+    let c = match check(&st, &f, f.preview.is_some()).await {
+        Ok(c) => c,
+        Err(m) => return fail(m).await,
+    };
+    if f.preview.is_some() {
+        let shown = runs(&c.tz, offset, &c.upcoming);
+        return with_draft(&st, &s, &me, never_runs(&c), again(shown)).await;
+    }
     match st.db.update_schedule(&id, c.new_schedule()).await {
         Ok(_) => {
             audit(&st, &me, &info, "SCHEDULE_UPDATE", c.audit_line()).await;
             result(&st, &s, &me, None, Some(format!("Saved {}.", c.name))).await
         }
-        Err(_) => {
-            result(
-                &st,
-                &s,
-                &me,
-                Some("That name is already taken.".into()),
-                None,
-            )
-            .await
-        }
+        Err(_) => fail("That name is already taken.".into()).await,
     }
 }
 
