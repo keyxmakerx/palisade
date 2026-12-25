@@ -441,19 +441,24 @@ async fn apply(
     let sent = |name: &str| {
         form.iter()
             .find(|(k, _)| k == name)
-            .map_or("", |(_, v)| v.as_str())
+            .map(|(_, v)| v.as_str())
     };
     let mut nav = Nav::new("settings", &s, &me);
-    if sent("_revision") != c.revision {
+    if sent("_revision") != Some(c.revision.as_str()) {
         nav.error = Some(STALE.into());
         return show(&st, nav).await;
     }
     // A stolen session alone must not lower protection or erase history.
-    if c.risky()
-        && let Err(m) = prove(&st, &s, &me, &info, sent("_proof")).await
-    {
-        nav.error = Some(m.to_owned());
-        return show_review(&st, &s, &me, nav, &c).await;
+    if c.risky() {
+        let proven = match sent("_proof") {
+            Some(p) => prove(&st, &s, &me, &info, p).await,
+            None if is_confirmed(&st, &s) => Ok(()),
+            None => Err("Confirm it's you before saving this."),
+        };
+        if let Err(m) = proven {
+            nav.error = Some(m.to_owned());
+            return show_review(&st, &s, &me, nav, &c).await;
+        }
     }
     let writes: Vec<(String, Option<String>)> = c
         .changes
