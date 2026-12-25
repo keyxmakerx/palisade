@@ -616,10 +616,15 @@ pub fn weakens(env: &str, old: &Config, new: &Config) -> Option<&'static str> {
     fn shorter(old: u64, new: u64) -> bool {
         new != 0 && (old == 0 || new < old)
     }
+    /// Days where 0 means never.
+    fn longer(old: u64, new: u64) -> bool {
+        old != 0 && (new == 0 || new > old)
+    }
     fn adds(old: &[String], new: &[String]) -> bool {
         new.iter().any(|n| !old.contains(n))
     }
     const HISTORY: &str = "Older history is deleted for good, starting within 10 minutes.";
+    const LATER: &str = "Protection status warns later.";
     const STAY: &str = "Sign-ins and tokens stay valid for longer.";
     let (yes, why) = match env {
         "JOB_RETENTION_DAYS" => (
@@ -656,6 +661,27 @@ pub fn weakens(env: &str, old: &Config, new: &Config) -> Option<&'static str> {
         "HEALTH_ALERT_DELAY_SECS" => (
             new.health_alert_delay_secs > old.health_alert_delay_secs,
             "Problems alert later.",
+        ),
+        "UPDATES_CHECK_MINUTES" => (
+            new.updates_check_minutes == 0 && old.updates_check_minutes != 0,
+            "Pending security updates on this server are no longer noticed.",
+        ),
+        "UPDATES_SECURITY_WARN_DAYS" => (
+            new.updates_security_warn_days > old.updates_security_warn_days,
+            LATER,
+        ),
+        "SIGNATURES_STALE_DAYS" => (new.signatures_stale_days > old.signatures_stale_days, LATER),
+        "APP_CLAMD_SILENT_DAYS" => (
+            longer(old.app_clamd_silent_days, new.app_clamd_silent_days),
+            "An app that stops scanning is noticed later, or never.",
+        ),
+        "SIGNATURES_UPDATE_HOURS" => (
+            new.signatures_update_hours > old.signatures_update_hours,
+            "New extra signatures arrive later.",
+        ),
+        "WATCH_POLL_SECS" => (
+            new.watch_poll_secs > old.watch_poll_secs,
+            "New files in watched folders are scanned later.",
         ),
         "FALCO_MIN_PRIORITY" => (
             crate::falco::rank(&new.falco_min_priority)
@@ -814,6 +840,33 @@ mod tests {
         assert!(weak("WEBHOOK_IGNORE_SIGNATURES", &c) && !back("WEBHOOK_IGNORE_SIGNATURES", &c));
         let c = with(|c| c.falco_min_priority = "critical".into());
         assert!(weak("FALCO_MIN_PRIORITY", &c) && !back("FALCO_MIN_PRIORITY", &c));
+        // Quieter or slower checks could hide a problem from the health alerts.
+        let c = with(|c| {
+            c.updates_security_warn_days += 1;
+            c.signatures_stale_days += 1;
+            c.app_clamd_silent_days += 1;
+            c.signatures_update_hours += 1;
+            c.watch_poll_secs += 1;
+        });
+        for env in [
+            "UPDATES_SECURITY_WARN_DAYS",
+            "SIGNATURES_STALE_DAYS",
+            "APP_CLAMD_SILENT_DAYS",
+            "SIGNATURES_UPDATE_HOURS",
+            "WATCH_POLL_SECS",
+        ] {
+            assert!(weak(env, &c) && !back(env, &c), "{env}");
+        }
+        // 0 switches these two off.
+        let c = with(|c| {
+            c.updates_check_minutes = 0;
+            c.app_clamd_silent_days = 0;
+        });
+        for env in ["UPDATES_CHECK_MINUTES", "APP_CLAMD_SILENT_DAYS"] {
+            assert!(weak(env, &c) && !back(env, &c), "{env}");
+        }
+        let c = with(|c| c.updates_check_minutes += 60);
+        assert!(!weak("UPDATES_CHECK_MINUTES", &c));
         // Turning automatic quarantine on moves files; turning it off leaves malware in place.
         let c = with(|c| c.quarantine_auto = true);
         assert!(weak("QUARANTINE_AUTO", &c) && back("QUARANTINE_AUTO", &c));
