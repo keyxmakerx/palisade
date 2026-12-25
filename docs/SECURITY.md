@@ -48,6 +48,7 @@ A stolen session cookie alone cannot add its own sign-in method or make a new ad
 `POST /api/v1/tokens` with HTTP Basic needs no separate confirmation: the password on that request is the proof, and Basic is refused for accounts with a second factor anyway.
 - adding, changing or removing an alert destination (it receives detection details).
 - adding, changing or removing an app for the shared clamd (listing a network lets whatever runs there use the scanner).
+- in Settings, a change that lowers protection or deletes data: keeping history for less time, a smaller scan size limit, more muted signatures or allowed networks, later health alerts, a higher Falco priority, turning off the pending-updates check, later warnings about security updates, old extra signatures or silent apps (or none for apps), slower signature downloads or watched-folder looks, longer sessions or token life, turning off the 2FA requirement, Secure cookies or the program comparison, switching automatic quarantine on or off, and turning on Advanced features. The password or code is asked for on the review page. The opposite changes need no confirmation.
 
 What counts as confirmation: a current authenticator code (if you have one), else your password, else your directory password (LDAP). SSO users sign in again at the provider, which is asked for a fresh login (`prompt=login`, `max_age=0`) and must return a recent `auth_time`. Confirmations are kept in memory, so a restart forgets them.
 

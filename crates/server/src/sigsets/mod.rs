@@ -547,7 +547,7 @@ async fn refresh_due(st: &AppState) {
         return;
     };
     let now = now_ms();
-    let every = i64::try_from(st.cfg.signatures_update_hours)
+    let every = i64::try_from(st.live().signatures_update_hours)
         .unwrap_or(24)
         .saturating_mul(3_600_000);
     for s in sets.iter().filter(|s| s.enabled && s.url.is_some()) {

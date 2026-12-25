@@ -253,7 +253,7 @@ pub async fn list_schedules(State(st): State<Arc<AppState>>, p: Principal) -> Re
     let items: Vec<Value> = list
         .iter()
         .filter(|s| reaches_schedule(&p, roots.as_deref(), s))
-        .map(|s| schedule_json(&st.cfg, s, &agents))
+        .map(|s| schedule_json(&st.live(), s, &agents))
         .collect();
     ok(StatusCode::OK, Value::Array(items))
 }
@@ -315,7 +315,7 @@ pub async fn create_schedule(
     };
     let zone_name = b.time_zone.as_deref().map(str::trim).unwrap_or("");
     let tz = match zone_name {
-        "" => crate::schedule::default_zone(&st.cfg).1,
+        "" => crate::schedule::default_zone(&st.live()).1,
         z => match crate::cron::zone(z) {
             Ok(tz) => tz,
             Err(e) => return bad(&format!("timeZone: {e}.")),
@@ -457,7 +457,7 @@ pub async fn create_schedule(
             )
             .await;
             let agents = st.db.list_agents().await.unwrap_or_default();
-            ok(StatusCode::CREATED, schedule_json(&st.cfg, &s, &agents))
+            ok(StatusCode::CREATED, schedule_json(&st.live(), &s, &agents))
         }
         Err(_) => err(
             StatusCode::CONFLICT,
@@ -551,7 +551,7 @@ pub async fn patch_schedule(
     match st.db.schedule(&s.id).await {
         Ok(Some(s)) => {
             let agents = st.db.list_agents().await.unwrap_or_default();
-            ok(StatusCode::OK, schedule_json(&st.cfg, &s, &agents))
+            ok(StatusCode::OK, schedule_json(&st.live(), &s, &agents))
         }
         _ => unavailable(),
     }

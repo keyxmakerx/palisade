@@ -495,7 +495,7 @@ pub(super) async fn facts(st: &AppState, now: i64, role: Role) -> Facts {
     let falco_here = st.setup_fs.get().falco_readable();
     let realtime = st.cfg.watch_realtime;
     let updates = st.db.list_updates().await.unwrap_or_default();
-    let warn_days = st.cfg.updates_security_warn_days;
+    let warn_days = st.live().updates_security_warn_days;
     let mut cs_hosts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for a in st.crowdsec.alerts(now - WEEK, |_| true) {
         *cs_hosts.entry(a.machine.to_lowercase()).or_default() += 1;

@@ -879,8 +879,7 @@ async fn host_check_baselines_need_a_fresh_passkey() {
 
     // Firewall plans need the same passkey; a plan that closes SSH to everyone is refused.
     // Firewall writes are an Advanced feature (off by default).
-    st.advanced
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    st.edit_live(|c| c.advanced_features = true);
     use palisade::firewall::{Proto, Rule};
     let stepup = |host: String| {
         let app = app.clone();

@@ -274,7 +274,7 @@ fn saved(s: &Schedule) -> Draft {
 }
 
 async fn row(st: &AppState, s: Schedule, names: &super::scan::Names) -> Row {
-    let (zone, tz) = crate::schedule::zone_of(&st.cfg, &s);
+    let (zone, tz) = crate::schedule::zone_of(&st.live(), &s);
     let from = now_ms().max(s.last_run_at.unwrap_or(0));
     let runs = match s.cron.parse::<Cron>() {
         Ok(c) => crate::schedule::next_runs(&c, s.window, &tz, from, 3),
@@ -364,10 +364,10 @@ async fn show(st: &AppState, nav: Nav, again: Again) -> Response {
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect(),
-            default_zone: crate::schedule::default_zone(&st.cfg).0,
+            default_zone: crate::schedule::default_zone(&st.live()).0,
             draft,
             preview,
-            browser_zone: first && crate::schedule::configured_zone(&st.cfg).is_none(),
+            browser_zone: first && crate::schedule::configured_zone(&st.live()).is_none(),
             presets: &PRESETS,
         },
     )
@@ -524,7 +524,7 @@ impl Checked {
 async fn check(st: &AppState, f: &CreateForm, preview_only: bool) -> Result<Checked, String> {
     let zone_name = f.time_zone.trim();
     let tz = match zone_name {
-        "" => crate::schedule::default_zone(&st.cfg).1,
+        "" => crate::schedule::default_zone(&st.live()).1,
         z => crate::cron::zone(z).map_err(|e| format!("Time zone: {e}."))?,
     };
     let window = match (parse_hhmm(&f.window_start), parse_hhmm(&f.window_end)) {

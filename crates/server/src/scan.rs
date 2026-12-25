@@ -6,9 +6,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Notify;
 
 use crate::app::AppState;
 use crate::db::endpoints::Endpoint;
@@ -553,17 +554,20 @@ pub struct Runner {
     /// clamd endpoints that are down, and when to try them again (A1).
     pub health: crate::outage::ClamdHealth,
     wake: Notify,
-    permits: Arc<Semaphore>,
+    /// Path scans running now, and a wake-up for when one ends or the limit rises.
+    running: Arc<AtomicUsize>,
+    freed: Arc<Notify>,
     /// Stops a running local job when it is cancelled.
     stops: std::sync::Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl Runner {
-    pub fn new(concurrency: usize) -> Self {
+    fn new() -> Self {
         Self {
             health: crate::outage::ClamdHealth::default(),
             wake: Notify::new(),
-            permits: Arc::new(Semaphore::new(concurrency.max(1))),
+            running: Arc::default(),
+            freed: Arc::default(),
             stops: std::sync::Mutex::default(),
         }
     }
@@ -581,8 +585,47 @@ impl Runner {
         self.wake.notify_one();
     }
 
-    pub fn busy(&self, capacity: usize) -> usize {
-        capacity.saturating_sub(self.permits.available_permits())
+    /// The scan limit may have changed: look again whether a job may start.
+    pub fn recheck(&self) {
+        self.freed.notify_one();
+    }
+
+    /// Path scans running now. Above the limit for a while after it is lowered,
+    /// because running scans finish.
+    pub fn busy(&self) -> usize {
+        self.running.load(Ordering::Acquire)
+    }
+
+    /// Wait until fewer than `limit()` scans run, then take a slot. `limit` is read
+    /// again on every wake-up. Only the dispatcher takes slots, one at a time.
+    async fn slot(&self, limit: impl Fn() -> usize) -> Slot {
+        while self.busy() >= limit().max(1) {
+            self.freed.notified().await;
+        }
+        self.running.fetch_add(1, Ordering::AcqRel);
+        Slot {
+            running: self.running.clone(),
+            freed: self.freed.clone(),
+        }
+    }
+}
+
+impl Default for Runner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A running path scan; dropping it lets the next one start.
+struct Slot {
+    running: Arc<AtomicUsize>,
+    freed: Arc<Notify>,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.running.fetch_sub(1, Ordering::AcqRel);
+        self.freed.notify_one();
     }
 }
 
@@ -638,9 +681,7 @@ async fn dispatch(st: &Arc<AppState>) {
         }
     };
     for (id, endpoint_id) in list {
-        let Ok(permit) = st.runner.permits.clone().acquire_owned().await else {
-            return;
-        };
+        let slot = st.runner.slot(|| st.live().scan_concurrency).await;
         // It may have gone down while this waited for a slot.
         if job_endpoint_id(endpoint_id, default_id).is_some_and(|e| st.runner.health.is_down(e)) {
             continue;
@@ -654,7 +695,7 @@ async fn dispatch(st: &Arc<AppState>) {
                 let st = st.clone();
                 tokio::spawn(async move {
                     tokio::select! {
-                        () = run(st.clone(), id.clone(), permit) => {}
+                        () = run(st.clone(), id.clone(), slot) => {}
                         Ok(()) = rx => tracing::info!(job_id = %id, "cancelled scan stopped"),
                     }
                     if let Ok(mut g) = st.runner.stops.lock() {
@@ -668,7 +709,7 @@ async fn dispatch(st: &Arc<AppState>) {
     }
 }
 
-async fn run(st: Arc<AppState>, id: String, _permit: OwnedSemaphorePermit) {
+async fn run(st: Arc<AppState>, id: String, _slot: Slot) {
     let job = match st.db.job(&id).await {
         Ok(Some(j)) => j,
         _ => return,
@@ -768,7 +809,7 @@ async fn run_path(st: &AppState, job: &Job) -> Stored {
                 st.runner.health.answered(ep.id);
             }
             tracing::warn!(job_id = %job.id, endpoint = %ep.name, error = %e, "clamd path scan failed");
-            clamd_failure(reason_of(&e), st.cfg.clamd_max_stream_mb)
+            clamd_failure(reason_of(&e), st.live().clamd_max_stream_mb)
         }
     };
     if let Some((mtime, size)) = seen {
@@ -787,7 +828,7 @@ fn wait_or_give_up(
     reason: &'static str,
     attempt: u32,
 ) -> Option<Outcome> {
-    let max = st.cfg.clamd_retry_max();
+    let max = st.live().clamd_retry_max();
     if max.is_zero() {
         return Some(failure(reason, reason_text(reason)));
     }
@@ -910,7 +951,7 @@ async fn probe(st: &AppState, id: i64) {
 
 /// Fail queued jobs of endpoints that have been down longer than the retry limit.
 async fn give_up_waiting(st: &AppState) {
-    let max = st.cfg.clamd_retry_max();
+    let max = st.live().clamd_retry_max();
     let max_ms = i64::try_from(max.as_millis()).unwrap_or(i64::MAX);
     let now = crate::db::now_ms();
     for o in st.runner.health.outages() {
@@ -1286,5 +1327,42 @@ mod tests {
             reason_of(&clamd::Error::Protocol("x".into())),
             CLAMD_BAD_REPLY
         );
+    }
+}
+
+#[cfg(test)]
+mod runner_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_scan_limit_can_change_while_scans_run() {
+        let limit = AtomicUsize::new(1);
+        let read = || limit.load(Ordering::Acquire);
+        let r = Runner::new();
+        let blocked = async |r: &Runner| {
+            tokio::time::timeout(Duration::from_millis(50), r.slot(read))
+                .await
+                .is_err()
+        };
+        let a = r.slot(read).await;
+        assert!(blocked(&r).await, "one at a time");
+        // Raised: the waiting job starts without another one ending.
+        let (b, ()) = tokio::join!(r.slot(read), async {
+            tokio::task::yield_now().await;
+            limit.store(3, Ordering::Release);
+            r.recheck();
+        });
+        let c = r.slot(read).await;
+        assert_eq!(r.busy(), 3);
+        // Lowered: running scans finish, and nothing starts until there is room.
+        limit.store(1, Ordering::Release);
+        r.recheck();
+        drop(a);
+        assert!(blocked(&r).await);
+        drop(b);
+        assert!(blocked(&r).await);
+        drop(c);
+        let _d = r.slot(read).await;
+        assert_eq!(r.busy(), 1);
     }
 }

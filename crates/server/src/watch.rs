@@ -170,10 +170,13 @@ pub async fn record(st: &AppState, path: &str, mtime: i64, size: i64, o: &Outcom
 
 pub fn spawn(st: Arc<AppState>) {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(st.cfg.watch_poll_secs.max(10)));
         loop {
-            tick.tick().await;
+            let from = tokio::time::Instant::now();
             pass(&st).await;
+            crate::settings::sleep_since(&st, from, |c| {
+                Some(Duration::from_secs(c.watch_poll_secs.max(10)))
+            })
+            .await;
         }
     });
 }

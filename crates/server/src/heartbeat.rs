@@ -81,7 +81,7 @@ pub async fn beat(st: &AppState, t: &Target) -> Result<bool, String> {
 
 /// Beat every HEARTBEAT_INTERVAL_MINUTES, starting a minute after start so clamd can answer first.
 pub fn spawn(st: Arc<AppState>) {
-    let t = match target(&st.cfg) {
+    let mut t = match target(&st.cfg) {
         Ok(Some(t)) => t,
         Ok(None) => return,
         // preflight already refused a bad URL; this only covers a file that changed since.
@@ -90,6 +90,7 @@ pub fn spawn(st: Arc<AppState>) {
             return;
         }
     };
+    t.follow(st.notifier.policy());
     let minutes = st.cfg.heartbeat_interval_minutes.clamp(1, 1440);
     st.heartbeat.set(|s| {
         s.host = t.host();

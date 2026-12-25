@@ -863,7 +863,7 @@ async fn instream<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let started = Instant::now();
     let at = crate::db::now_ms();
     let max = rule.max_bytes.min(
-        st.cfg
+        st.live()
             .clamd_max_stream_mb
             .max(1)
             .saturating_mul(1024 * 1024),
@@ -886,7 +886,7 @@ async fn instream<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             (Ok(addr), None) => {
                 let limits = clamd::Limits {
                     max_stream_bytes: max,
-                    scan_timeout: st.cfg.clamd_scan_timeout().min(STREAM_TIMEOUT),
+                    scan_timeout: st.live().clamd_scan_timeout().min(STREAM_TIMEOUT),
                     chunk_bytes: WINDOW,
                     ..clamd::Limits::default()
                 };

@@ -194,7 +194,7 @@ async fn look_bounded(busy: &Arc<AtomicBool>, roots: Vec<PathBuf>) -> Result<FsL
 /// What protecting this server would do now.
 pub async fn plan_server(st: &AppState) -> Plan {
     let mut plan = Plan {
-        browser_zone: crate::schedule::configured_zone(&st.cfg).is_none(),
+        browser_zone: crate::schedule::configured_zone(&st.live()).is_none(),
         ..Plan::default()
     };
     if st.cfg.scan_roots.iter().all(|r| r.as_os_str().is_empty()) {
@@ -232,7 +232,7 @@ pub async fn plan_server(st: &AppState) -> Plan {
 pub async fn plan_agent(st: &AppState, id: i64) -> Plan {
     let mut plan = Plan {
         agent_id: Some(id),
-        browser_zone: crate::schedule::configured_zone(&st.cfg).is_none(),
+        browser_zone: crate::schedule::configured_zone(&st.live()).is_none(),
         ..Plan::default()
     };
     let a = match st.db.agent(id).await {

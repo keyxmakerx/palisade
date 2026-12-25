@@ -15,9 +15,13 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 - Timeline: filter by sensor and by text or date, and page through every event instead of the newest 500. It reads up to 10,000 events per sensor and says when there are more.
 - Schedules: **Preview next runs** also works while editing, and a preview shows your own time next to the schedule's when they differ.
 - A copy button beside each SHA-256.
+- Settings: 15 more can be changed in the UI, among them the schedule time zone, automatic quarantine, scan timeouts, the health alert delay, the lowest Falco priority, the update checks and debug logging.
 
 ### Changed
 
+- Settings saved in the UI apply at once, without a restart, and are audited with the old and new value. Environment variables still win and lock their field.
+- Settings that lower protection or delete data (shorter history, more muted signatures, longer sessions, Advanced features on, and so on) need your password or code. See docs/SECURITY.md.
+- Shortening a session limit also ends older sessions. Secure cookies can't be turned on from a page opened over plain HTTP.
 - The false-positive button in **Detections** is now one of the states. `POST /detections/{id}/false-positive` is replaced by `POST /detections/triage`.
 - A new schedule starts in your browser's time zone when neither `SCHEDULE_TZ` nor `TZ` is set, also from **Protect this server**. Saved schedules keep the zone they had.
 - A mistake in a schedule edit keeps the form open with what you typed.

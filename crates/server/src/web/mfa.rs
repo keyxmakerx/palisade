@@ -72,7 +72,7 @@ pub(crate) async fn after_password(
                 (
                     [(
                         header::SET_COOKIE,
-                        mfa_cookie(&raw, ttl, st.cfg.cookie_secure),
+                        mfa_cookie(&raw, ttl, st.live().cookie_secure),
                     )],
                     Redirect::to("/login/2fa"),
                 )
@@ -275,6 +275,7 @@ pub(crate) fn confirm_next(raw: &str) -> &'static str {
         "/admin/integrations" => "/admin/integrations",
         "/admin/apps" => "/admin/apps",
         "/admin/signatures" => "/admin/signatures",
+        "/admin/settings" => "/admin/settings",
         _ => "/account/security",
     }
 }
@@ -364,7 +365,10 @@ async fn second_submit(
         let _ = st.db.delete_mfa_pending(&p.id_hash).await;
         tracing::warn!(event = "auth.locked", user = %u.username, ip = %info.ip, transport = "2FA", "second factor refused while locked");
         return (
-            [(header::SET_COOKIE, mfa_cookie("", 0, st.cfg.cookie_secure))],
+            [(
+                header::SET_COOKIE,
+                mfa_cookie("", 0, st.live().cookie_secure),
+            )],
             render(
                 StatusCode::TOO_MANY_REQUESTS,
                 &SecondPage {
@@ -381,7 +385,10 @@ async fn second_submit(
         let _ = st.db.delete_mfa_pending(&p.id_hash).await;
         fail_audit(&st, &u, &info, "too many codes").await;
         return (
-            [(header::SET_COOKIE, mfa_cookie("", 0, st.cfg.cookie_secure))],
+            [(
+                header::SET_COOKIE,
+                mfa_cookie("", 0, st.live().cookie_secure),
+            )],
             render(
                 StatusCode::TOO_MANY_REQUESTS,
                 &SecondPage {
@@ -446,7 +453,10 @@ pub(crate) async fn finish(
         Ok((c, to)) => (
             axum::response::AppendHeaders([
                 (header::SET_COOKIE, c),
-                (header::SET_COOKIE, mfa_cookie("", 0, st.cfg.cookie_secure)),
+                (
+                    header::SET_COOKIE,
+                    mfa_cookie("", 0, st.live().cookie_secure),
+                ),
             ]),
             Redirect::to(to),
         )
@@ -604,7 +614,11 @@ async fn set_language(
     let cookie = format!(
         "{}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}{}",
         crate::i18n::COOKIE,
-        if st.cfg.cookie_secure { "; Secure" } else { "" }
+        if st.live().cookie_secure {
+            "; Secure"
+        } else {
+            ""
+        }
     );
     (
         [(header::SET_COOKIE, cookie)],

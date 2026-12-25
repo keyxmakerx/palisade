@@ -116,7 +116,7 @@ async fn show(st: &AppState, nav: Nav) -> Response {
             nav,
             entries,
             enabled: st.cfg.quarantine_dir.is_some(),
-            auto: st.cfg.quarantine_auto,
+            auto: st.live().quarantine_auto,
             dir: st
                 .cfg
                 .quarantine_dir

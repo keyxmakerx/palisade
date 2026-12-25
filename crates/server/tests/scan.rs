@@ -188,7 +188,7 @@ async fn detections_record_the_hash_and_explain_the_signature() {
     assert!(!page.contains("virustotal.com"));
 
     // The admin switch hides the link but keeps the hash.
-    st.hide_vt.store(true, std::sync::atomic::Ordering::Relaxed);
+    st.edit_live(|c| c.hide_virustotal_links = true);
     let page = get_text(&app, &format!("/jobs/{job}"), &c).await;
     assert!(page.contains(EICAR_SHA256));
     assert!(!page.contains("virustotal.com"));
