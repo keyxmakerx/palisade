@@ -1,7 +1,7 @@
 {% extends "shell.html" %}
 {% block title %}{{ nav.t("Audit log · Palisade") }}{% endblock %}
 {% block content %}
-<div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Audit log") }} <span class="page-count tabular">{{ total }} {{ nav.t("event(s)") }}</span></h1>
+<div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Audit log") }} <span class="page-count tabular">{{ nav.n(total) }} {{ nav.t("event(s)") }}</span></h1>
 <p class="page-sub">{{ nav.t("Every event is also written to the container log. The export holds up to 10,000 events.") }}</p></div>
 <div class="page-actions"><a class="btn btn-outline-secondary" href="{{ self.csv_link() }}"><i class="fas fa-file-csv" aria-hidden="true"></i> {{ nav.t("Export CSV") }}</a></div></div>
 <section class="card mt-3" aria-labelledby="chain-title">
@@ -40,7 +40,7 @@
 </div>
 {% if pages > 1 %}<nav aria-label="{{ nav.t("Pages") }}" class="pager">
 {% if page > 0 %}<a class="btn btn-sm btn-outline-secondary" href="{{ self.link(page - 1) }}"><i class="fas fa-chevron-left" aria-hidden="true"></i> {{ nav.t("Newer") }}</a>{% endif %}
-<span class="small text-muted tabular">{{ nav.t("Page") }} {{ page + 1 }} {{ nav.t("of") }} {{ pages }}</span>
+<span class="small text-muted tabular">{{ nav.t("Page") }} {{ page + 1 }} {{ nav.t("of") }} {{ nav.n(pages) }}</span>
 {% if page + 1 < pages %}<a class="btn btn-sm btn-outline-secondary" href="{{ self.link(page + 1) }}">{{ nav.t("Older") }} <i class="fas fa-chevron-right" aria-hidden="true"></i></a>{% endif %}
 </nav>{% endif %}
 </section>

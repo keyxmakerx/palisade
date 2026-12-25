@@ -54,6 +54,8 @@ pub struct Plan {
     pub watch: Option<String>,
     /// Why nothing can be done, or empty.
     pub blocked: String,
+    /// The server has no zone set, so a new schedule takes the browser's.
+    pub browser_zone: bool,
 }
 
 impl Plan {
@@ -191,7 +193,10 @@ async fn look_bounded(busy: &Arc<AtomicBool>, roots: Vec<PathBuf>) -> Result<FsL
 
 /// What protecting this server would do now.
 pub async fn plan_server(st: &AppState) -> Plan {
-    let mut plan = Plan::default();
+    let mut plan = Plan {
+        browser_zone: crate::schedule::configured_zone(&st.cfg).is_none(),
+        ..Plan::default()
+    };
     if st.cfg.scan_roots.iter().all(|r| r.as_os_str().is_empty()) {
         plan.blocked =
             "SCAN_ROOTS is not set, so there is no folder to scan. Set it on the Setup page first."
@@ -227,6 +232,7 @@ pub async fn plan_server(st: &AppState) -> Plan {
 pub async fn plan_agent(st: &AppState, id: i64) -> Plan {
     let mut plan = Plan {
         agent_id: Some(id),
+        browser_zone: crate::schedule::configured_zone(&st.cfg).is_none(),
         ..Plan::default()
     };
     let a = match st.db.agent(id).await {
@@ -318,6 +324,9 @@ struct ApplyForm {
     agent: Option<String>,
     /// The suggested folder, when its box is ticked.
     watch: Option<String>,
+    /// The browser's time zone, for a new schedule.
+    #[serde(default)]
+    time_zone: String,
 }
 
 async fn apply(
@@ -355,6 +364,9 @@ async fn apply(
     let mut done = Vec::new();
     let mut sched = None;
     if let Some((name, paths)) = &plan.create {
+        // An unknown name falls back to the server's zone rather than failing.
+        let zone = Some(f.time_zone.trim())
+            .filter(|z| plan.browser_zone && !z.is_empty() && crate::cron::zone(z).is_ok());
         let n = NewSchedule {
             name,
             cron: super::schedules::DEFAULT_PRESET,
@@ -364,13 +376,14 @@ async fn apply(
             eicar_check: true,
             exclusions: &[],
             window: None,
-            time_zone: None,
+            time_zone: zone,
         };
         match st.db.create_schedule(n).await {
             Ok(x) => {
                 done.push(format!(
-                    "added the schedule {name} ({}, EICAR control on) for {}",
+                    "added the schedule {name} ({}{}, EICAR control on) for {}",
                     plan.when(),
+                    zone.map(|z| format!(" {z}")).unwrap_or_default(),
                     paths.join(", ")
                 ));
                 sched = Some(x);

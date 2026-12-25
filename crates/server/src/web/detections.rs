@@ -1,23 +1,24 @@
-//! Detections: every infected file found, with count-aware quick filters,
-//! search and CSV export.
+//! Detections: every infected file found, what someone decided about each, with
+//! count-aware quick filters, search and CSV export. Changes are in `triage`.
 
 use std::sync::Arc;
 
 use askama::Template;
 use axum::Router;
-use axum::extract::{Form, Path, Query, State};
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::get;
 use serde::Deserialize;
 
 use super::admin::fmt_ts;
 use super::scan::{Names, endpoint_names, parse_source, range_since};
 use super::session::Auth;
-use super::{Nav, RequestInfo, error_page, render};
+use super::{Nav, error_page, render};
 use crate::app::AppState;
 use crate::auth::Role;
 use crate::db::stats::{DetectionFilter, DetectionRow};
+use crate::db::triage as t;
 
 const PAGE_SIZE: i64 = 50;
 const CSV_MAX: i64 = 50_000;
@@ -26,7 +27,6 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/detections", get(page))
         .route("/detections.csv", get(csv))
-        .route("/detections/{id}/false-positive", post(false_positive))
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -36,6 +36,8 @@ pub struct DetQuery {
     signature: Option<String>,
     kind: Option<String>,
     source: Option<String>,
+    /// A triage state; `all` or anything unknown shows every one.
+    state: Option<String>,
     #[serde(default)]
     q: String,
 }
@@ -55,7 +57,13 @@ pub struct Row {
     kind: String,
     host: String,
     job_id: String,
-    false_positive: bool,
+    /// `open`, `acknowledged`, `resolved` or `false_positive`.
+    state: String,
+    state_by: String,
+    state_at: String,
+    note: String,
+    /// Took its state from an earlier report of the same file.
+    carried: bool,
     /// Under QUARANTINE_NEVER: report only.
     protected: bool,
 }
@@ -77,9 +85,35 @@ struct DetPage {
     warnings: Vec<String>,
     active: Vec<(String, String)>,
     query_string: String,
+    /// The same without the state.
+    rest: String,
+    /// The state shown, empty for all.
+    state: String,
+    /// Detections per state under the other filters.
+    counts: StateCounts,
+    /// The newest id on the page, so "all matching" leaves out what comes in later.
+    upto: i64,
+}
+
+#[derive(Default)]
+struct StateCounts {
+    all: i64,
+    open: i64,
+    acknowledged: i64,
+    resolved: i64,
+    false_positive: i64,
 }
 
 impl DetPage {
+    /// The list in one state, other filters kept.
+    fn state_link(&self, state: &str) -> String {
+        if self.rest.is_empty() {
+            format!("/detections?state={state}")
+        } else {
+            format!("/detections?{}&state={state}", self.rest)
+        }
+    }
+
     fn link(&self, page: i64) -> String {
         format!("/detections?{}&page={page}", self.query_string)
     }
@@ -89,14 +123,23 @@ fn enc(v: &str) -> String {
     url::form_urlencoded::byte_serialize(v.as_bytes()).collect()
 }
 
-struct Parsed {
-    filter: DetectionFilter,
-    warnings: Vec<String>,
+/// A state as the filters name it; `fp` and `false-positive` work in the search box.
+fn known_state(v: &str) -> Option<String> {
+    let v = match v {
+        "fp" | "false-positive" => t::FALSE_POSITIVE,
+        v => v,
+    };
+    t::STATES.contains(&v).then(|| v.to_owned())
+}
+
+pub(super) struct Parsed {
+    pub filter: DetectionFilter,
+    pub warnings: Vec<String>,
     range: String,
     source: String,
 }
 
-fn parse(q: &DetQuery, names: &Names, now: i64, offset: i64) -> Parsed {
+pub(super) fn parse(q: &DetQuery, names: &Names, now: i64, offset: i64) -> Parsed {
     let range = match q.range.as_deref() {
         Some(r @ ("1h" | "24h" | "7d" | "30d")) => r.to_owned(),
         _ => String::new(),
@@ -116,6 +159,7 @@ fn parse(q: &DetQuery, names: &Names, now: i64, offset: i64) -> Parsed {
             .filter(|k| super::scan::KINDS.contains(&k.as_str())),
         endpoint_id,
         agent_id,
+        state: q.state.as_deref().and_then(known_state),
         ..Default::default()
     };
     let terms = super::search::parse(&q.q);
@@ -141,6 +185,10 @@ fn parse(q: &DetQuery, names: &Names, now: i64, offset: i64) -> Parsed {
                     warnings.push(format!("Unknown type: {v}"));
                 }
             }
+            ("state", _, false) => match known_state(v) {
+                Some(s) => f.state = Some(s),
+                None => warnings.push(format!("Unknown state: {v}")),
+            },
             ("host" | "agent" | "endpoint", _, false) => match names.find(v) {
                 Some((e, a)) => {
                     f.endpoint_id = e;
@@ -174,6 +222,7 @@ fn qs(q: &DetQuery, drop: &str) -> String {
         ("signature", q.signature.as_deref().unwrap_or_default()),
         ("kind", q.kind.as_deref().unwrap_or_default()),
         ("source", q.source.as_deref().unwrap_or_default()),
+        ("state", q.state.as_deref().unwrap_or_default()),
         ("q", q.q.as_str()),
     ] {
         if k != drop && !v.is_empty() {
@@ -183,10 +232,19 @@ fn qs(q: &DetQuery, drop: &str) -> String {
     parts.join("&")
 }
 
+/// The list with one filter removed. Without any filter left it asks for a reset, or the
+/// browser's remembered filters would bring the removed one back.
+fn without(q: &DetQuery, key: &str) -> String {
+    match qs(q, key) {
+        s if s.is_empty() => "/detections?reset=1".to_owned(),
+        s => format!("/detections?{s}"),
+    }
+}
+
 fn facet_href(q: &DetQuery, key: &str, value: &str, active: bool) -> String {
     let base = qs(q, key);
     if active {
-        format!("/detections?{base}")
+        without(q, key)
     } else if base.is_empty() {
         format!("/detections?{key}={}", enc(value))
     } else {
@@ -228,6 +286,31 @@ async fn page(
         endpoint_id: None,
         agent_id: None,
         ..f.clone()
+    };
+    let mut counts = StateCounts::default();
+    let state_f = DetectionFilter {
+        state: None,
+        ..f.clone()
+    };
+    for (state, n) in st.db.detection_states(&state_f).await.unwrap_or_default() {
+        counts.all += n;
+        match state.as_str() {
+            t::OPEN => counts.open = n,
+            t::ACKNOWLEDGED => counts.acknowledged = n,
+            t::RESOLVED => counts.resolved = n,
+            t::FALSE_POSITIVE => counts.false_positive = n,
+            _ => {}
+        }
+    }
+    // The first page holds the newest match. Later pages can't tell, so they ask.
+    let newest = if page == 0 {
+        list.iter().map(|d| d.id).max()
+    } else {
+        st.db
+            .detection_ids(f, 1)
+            .await
+            .ok()
+            .and_then(|v| v.first().copied())
     };
     let sig_facets = st
         .db
@@ -307,22 +390,16 @@ async fn page(
         .collect();
     let mut active = Vec::new();
     if let Some(sig) = q.signature.as_deref().filter(|s| !s.is_empty()) {
-        active.push((
-            format!("Signature: {sig}"),
-            format!("/detections?{}", qs(&q, "signature")),
-        ));
+        active.push((format!("Signature: {sig}"), without(&q, "signature")));
     }
     if let Some(k) = q.kind.as_deref().filter(|k| !k.is_empty()) {
-        active.push((
-            format!("Type: {k}"),
-            format!("/detections?{}", qs(&q, "kind")),
-        ));
+        active.push((format!("Type: {k}"), without(&q, "kind")));
     }
     if !p.source.is_empty() {
         let (e, a) = parse_source(&p.source);
         active.push((
             format!("Host: {}", names.label(e, a)),
-            format!("/detections?{}", qs(&q, "source")),
+            without(&q, "source"),
         ));
     }
     render(
@@ -345,6 +422,10 @@ async fn page(
             warnings: p.warnings,
             active,
             query_string: qs(&q, ""),
+            rest: qs(&q, "state"),
+            state: f.state.clone().unwrap_or_default(),
+            counts,
+            upto: newest.unwrap_or(0),
         },
     )
 }
@@ -359,84 +440,12 @@ fn view(d: DetectionRow, names: &Names, links: bool, never: &[std::path::PathBuf
         path: d.path,
         kind: d.kind,
         job_id: d.job_id,
-        false_positive: d.triage.as_deref() == Some(crate::db::sigsets::FALSE_POSITIVE),
+        carried: d.triage_at.is_some_and(|at| at < d.found_at),
+        state: d.triage.unwrap_or_else(|| t::OPEN.to_owned()),
+        state_by: d.triage_by.unwrap_or_default(),
+        state_at: d.triage_at.map(fmt_ts).unwrap_or_default(),
+        note: d.triage_note.unwrap_or_default(),
     }
-}
-
-#[derive(Deserialize)]
-struct FpForm {
-    #[serde(rename = "_csrf")]
-    csrf: Option<String>,
-    /// 1 marks a false positive, 0 opens it again.
-    #[serde(default)]
-    fp: String,
-    /// The list to go back to (`/detections?...` only).
-    #[serde(default)]
-    back: String,
-}
-
-/// Where to return after marking: the detections list with its filters, nothing else.
-fn back_to(raw: &str) -> String {
-    let ok = raw == "/detections"
-        || (raw.starts_with("/detections?")
-            && raw.len() <= 2048
-            && !raw.contains("//")
-            && !raw.chars().any(|c| c.is_control() || c == '\\'));
-    if ok {
-        raw.to_owned()
-    } else {
-        "/detections".to_owned()
-    }
-}
-
-/// Mark a detection as a false positive, or open it again. It only changes the counts
-/// (Scanners > Extra signatures); nothing is rescanned or released.
-async fn false_positive(
-    State(st): State<Arc<AppState>>,
-    auth: Auth,
-    info: RequestInfo,
-    Path(id): Path<i64>,
-    Form(f): Form<FpForm>,
-) -> Response {
-    let (s, u) = match auth.require(Role::Operator) {
-        Ok(x) => x,
-        Err(r) => return r,
-    };
-    if !super::csrf::token_ok(&s.csrf_token, f.csrf.as_deref()) {
-        return error_page(
-            StatusCode::FORBIDDEN,
-            "Your session form expired. Reload and try again.",
-        );
-    }
-    let back = back_to(&f.back);
-    let mark = f.fp == "1";
-    let sig = match st.db.detection_signature(id).await {
-        Ok(Some((sig, _))) => sig,
-        Ok(None) => return super::ux::back(&s, &back, Some("No such detection.".into()), None),
-        Err(_) => return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable."),
-    };
-    let triage = mark.then_some(crate::db::sigsets::FALSE_POSITIVE);
-    if st
-        .db
-        .set_detection_triage(id, triage, &u.username)
-        .await
-        .is_err()
-    {
-        return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
-    }
-    let action = if mark {
-        "DETECTION_FALSE_POSITIVE"
-    } else {
-        "DETECTION_REOPENED"
-    };
-    super::admin::audit(&st, &u, &info, action, format!("detection {id}: {sig}")).await;
-    tracing::info!(event = "detection.triage", id, signature = %sig, false_positive = mark, by = %u.username, "detection marked");
-    let msg = if mark {
-        "Marked as a false positive. It counts against its rule under Scanners > Extra signatures; the file was not touched."
-    } else {
-        "No longer marked as a false positive."
-    };
-    super::ux::back(&s, &back, None, Some(msg.into()))
 }
 
 /// Spreadsheet-safe CSV cell: quoted, and formulas neutralised.
@@ -470,17 +479,21 @@ async fn csv(
         return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
     };
     tracing::info!(event = "detections.exported", user = %u.username, rows = list.len(), "detections exported as CSV");
-    let mut out = String::from("found_at,path,signature,type,host,job_id,sha256\n");
+    let mut out =
+        String::from("found_at,path,signature,type,host,job_id,sha256,state,state_by,note\n");
     for d in list {
         out.push_str(&format!(
-            "{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{}\n",
             cell(&crate::timefmt::rfc3339(d.found_at)),
             cell(&d.path),
             cell(&d.signature),
             cell(&d.kind),
             cell(&names.label(d.endpoint_id, d.agent_id)),
             cell(&d.job_id),
-            cell(d.sha256.as_deref().unwrap_or_default())
+            cell(d.sha256.as_deref().unwrap_or_default()),
+            cell(d.triage.as_deref().unwrap_or(t::OPEN)),
+            cell(d.triage_by.as_deref().unwrap_or_default()),
+            cell(d.triage_note.as_deref().unwrap_or_default())
         ));
     }
     (
@@ -499,24 +512,6 @@ async fn csv(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn marking_returns_only_to_the_detections_list() {
-        assert_eq!(
-            super::back_to("/detections?range=7d&q=x"),
-            "/detections?range=7d&q=x"
-        );
-        assert_eq!(super::back_to("/detections"), "/detections");
-        for bad in [
-            "https://evil.example/",
-            "//evil.example",
-            "/detections?//x",
-            "/admin",
-            "",
-        ] {
-            assert_eq!(super::back_to(bad), "/detections", "{bad}");
-        }
-    }
-
     #[test]
     fn csv_cells_cannot_become_formulas() {
         assert_eq!(super::cell("=cmd()"), "\"'=cmd()\"");

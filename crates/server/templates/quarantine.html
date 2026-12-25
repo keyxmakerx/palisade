@@ -17,7 +17,7 @@
 <thead><tr><th>{{ nav.t("File") }}</th><th>{{ nav.t("Host") }}</th><th>{{ nav.t("Signature") }}</th><th>{{ nav.t("State") }}</th><th>{{ nav.t("Changed") }}</th><th><span class="visually-hidden">{{ nav.t("Actions") }}</span></th></tr></thead>
 <tbody>
 {% for e in entries %}<tr>
-<td class="small path"><span class="path-text">{{ crate::web::wbr(e.path)|safe }}</span>{% if !e.sha256.is_empty() %}<div class="text-muted text-break mono-sm">{{ nav.t("sha256") }} {{ e.sha256 }} · {{ e.size }}</div>{% endif %}</td>
+<td class="small path"><span class="path-text">{{ crate::web::wbr(e.path)|safe }}</span>{% if !e.sha256.is_empty() %}<div class="text-muted text-break mono-sm">{{ nav.t("sha256") }} <span class="user-select-all">{{ e.sha256 }}</span><button class="btn btn-sm btn-link copy-inline" type="button" data-copy="" title="{{ nav.t("Copy the SHA-256") }}" aria-label="{{ nav.t("Copy the SHA-256") }}"><i class="fas fa-copy" aria-hidden="true"></i></button> · {{ e.size }}</div>{% endif %}</td>
 <td class="small">{{ e.host }}</td>
 <td>{% let sv = e.sv %}{% include "_sig.html" %}</td>
 <td class="small">{% if e.held %}<span class="badge badge-warn"><i class="fas fa-lock" aria-hidden="true"></i> {{ e.state }}</span>{% else %}<span class="badge badge-muted">{{ e.state }}</span>{% endif %}{% if !e.why.is_empty() %}<div class="text-muted">{{ e.why }}</div>{% endif %}</td>

@@ -14,7 +14,8 @@ use palisade::app::{AppState, router};
 use palisade::config::Cli;
 use palisade::db::Db;
 use palisade::db::jobs::{NewJob, Outcome};
-use palisade::db::sigsets::{FALSE_POSITIVE, NewSigSet};
+use palisade::db::sigsets::NewSigSet;
+use palisade::db::triage::FALSE_POSITIVE;
 use palisade::sigsets::install::{LEGACY_IGNORE_FILE, MARKER_FILE};
 use tower::ServiceExt;
 
@@ -636,8 +637,8 @@ async fn false_positives_are_marked_by_operators_and_counted_per_rule() {
     let (s, _) = html(
         &e.app,
         form(
-            &format!("/detections/{id}/false-positive"),
-            &format!("_csrf={tv}&fp=1"),
+            "/detections/triage",
+            &format!("_csrf={tv}&id={id}&state=false_positive"),
             &cv,
         ),
     )
@@ -646,20 +647,15 @@ async fn false_positives_are_marked_by_operators_and_counted_per_rule() {
     let (s, _) = html(
         &e.app,
         form(
-            &format!("/detections/{id}/false-positive"),
-            "_csrf=nope&fp=1",
+            "/detections/triage",
+            &format!("_csrf=nope&id={id}&state=false_positive"),
             &co,
         ),
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     assert_eq!(
-        e.st.db
-            .detection_signature(id)
-            .await
-            .expect("q")
-            .expect("row")
-            .1,
+        e.st.db.detection(id).await.expect("q").expect("row").triage,
         None
     );
 
@@ -668,8 +664,8 @@ async fn false_positives_are_marked_by_operators_and_counted_per_rule() {
         .app
         .clone()
         .oneshot(form(
-            &format!("/detections/{id}/false-positive"),
-            &format!("_csrf={to}&fp=1&back=https%3A%2F%2Fevil.example%2F"),
+            "/detections/triage",
+            &format!("_csrf={to}&id={id}&state=false_positive&back=https%3A%2F%2Fevil.example%2F"),
             &co,
         ))
         .await
@@ -678,17 +674,17 @@ async fn false_positives_are_marked_by_operators_and_counted_per_rule() {
     assert_eq!(res.headers()[header::LOCATION], "/detections");
     assert_eq!(
         e.st.db
-            .detection_signature(id)
+            .detection(id)
             .await
             .expect("q")
             .expect("row")
-            .1
+            .triage
             .as_deref(),
         Some(FALSE_POSITIVE)
     );
     let list = html(&e.app, get("/detections", &co)).await.1;
     assert!(
-        list.contains("Not a false positive"),
+        list.contains("value=\"false_positive\" selected"),
         "the mark shows and can be undone"
     );
 
@@ -703,12 +699,12 @@ async fn false_positives_are_marked_by_operators_and_counted_per_rule() {
     // Opened again.
     let p = post(
         &e.app,
-        &format!("/detections/{id}/false-positive"),
-        &format!("_csrf={to}&fp=0&back=/detections"),
+        "/detections/triage",
+        &format!("_csrf={to}&id={id}&state=open&back=/detections"),
         &co,
     )
     .await;
-    assert!(p.contains("No longer marked"), "{p}");
+    assert!(p.contains("1 detection(s) open again."), "{p}");
     let counts = e.st.db.extra_signature_counts(10).await.expect("counts");
     assert_eq!((counts[0].hits, counts[0].false_positives), (4, 0));
     let audit = e.st.db.audit_page(0, 20).await.expect("audit").0;

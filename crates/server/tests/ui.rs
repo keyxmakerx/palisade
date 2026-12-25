@@ -373,11 +373,15 @@ async fn route_table_by_role() {
         ("/admin/firewall/rules", Role::Admin),
         ("/admin/quarantine", Role::Admin),
         ("/admin/firewall/rules/delete", Role::Admin),
+        ("/detections/triage", Role::Operator),
+        ("/detections/quarantine", Role::Admin),
         ("/admin/firewall/refresh", Role::Admin),
         ("/admin/api-tokens", Role::Admin),
         ("/admin/api-tokens/x/revoke", Role::Admin),
         ("/admin/schedules", Role::Admin),
         ("/admin/schedules/x/run", Role::Admin),
+        ("/admin/schedules/x/edit", Role::Admin),
+        ("/account/sessions/end", Role::Viewer),
         ("/admin/schedules/x/enabled", Role::Admin),
         ("/admin/schedules/x/delete", Role::Admin),
         ("/admin/watch", Role::Admin),
@@ -2793,4 +2797,265 @@ async fn a_host_page_gathers_one_hosts_state_by_role() {
     assert!(!html.contains("action=\"/integrity/run\""));
     // The Firewall page falls back to this server for a disabled agent: no link there.
     assert!(!html.contains("Rules, plan and apply"));
+}
+
+#[tokio::test]
+async fn account_lists_sessions_and_ends_them() {
+    use palisade::auth::Role;
+    let (app, st) = app().await;
+    let (c, t) = session_as(&st, Role::Viewer).await;
+    let me = st
+        .db
+        .user_by_username(&format!("u-{}", Role::Viewer))
+        .await
+        .expect("q")
+        .expect("user");
+    let phone_ua = "Mozilla/5.0 (Linux; Android 16) Chrome/140.0 Mobile Safari/537.36";
+    let open = |ua: &'static str| {
+        let (st, id) = (st.clone(), me.id.clone());
+        async move {
+            st.db
+                .create_session(&id, 3_600_000, Some("203.0.113.7"), Some(ua))
+                .await
+                .expect("session")
+        }
+    };
+    let (phone, phone_s) = open(phone_ua).await;
+    let (_, other_s) = session_as_named(&st, "someone-else").await;
+    let html = body(
+        app.clone()
+            .oneshot(get("/account/security", Some(&c)))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(html.contains("Chrome on Android") && html.contains("203.0.113.7"));
+    assert!(html.contains("this browser"));
+    assert!(html.contains(&phone_s.id_hash[..16]));
+    assert!(!html.contains(&phone_s.id_hash), "only a short handle");
+    assert!(!html.contains(&other_s.id_hash[..16]), "own sessions only");
+
+    let alive = |raw: String| {
+        let st = st.clone();
+        async move {
+            st.db
+                .session_user(&raw, 3_600_000, false)
+                .await
+                .expect("q")
+                .is_some()
+        }
+    };
+    let count = |id: String| {
+        let st = st.clone();
+        async move {
+            st.db
+                .list_user_sessions(&id, 3_600_000)
+                .await
+                .expect("q")
+                .len()
+        }
+    };
+    // Without the token nothing ends.
+    let res = app
+        .clone()
+        .oneshot(form("/account/sessions/end-all", "_csrf=x", Some(&c)))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    // Another user's session cannot be named, nor can the current one.
+    let my_hash = palisade::auth::token::hash_secret(c.split_once('=').expect("raw").1);
+    for h in [&other_s.id_hash[..16], &my_hash[..16], ""] {
+        send(
+            app.clone(),
+            form(
+                "/account/sessions/end",
+                &format!("_csrf={t}&session={h}"),
+                Some(&c),
+            ),
+        )
+        .await
+        .expect("res");
+    }
+    assert_eq!(count(me.id.clone()).await, 2);
+    assert_eq!(count(other_s.user_id.clone()).await, 1);
+    // One session.
+    let res = send(
+        app.clone(),
+        form(
+            "/account/sessions/end",
+            &format!("_csrf={t}&session={}", &phone_s.id_hash[..16]),
+            Some(&c),
+        ),
+    )
+    .await
+    .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(body(res).await.contains("Signed out that session."));
+    assert!(!alive(phone).await);
+    // Everywhere else.
+    let (a, _) = open(phone_ua).await;
+    let (b, _) = open("curl/8").await;
+    send(
+        app.clone(),
+        form(
+            "/account/sessions/end-others",
+            &format!("_csrf={t}"),
+            Some(&c),
+        ),
+    )
+    .await
+    .expect("res");
+    assert!(!alive(a).await && !alive(b).await);
+    assert_eq!(count(me.id.clone()).await, 1, "this browser stays");
+    // Everywhere.
+    let res = app
+        .clone()
+        .oneshot(form(
+            "/account/sessions/end-all",
+            &format!("_csrf={t}"),
+            Some(&c),
+        ))
+        .await
+        .expect("res");
+    assert_eq!(res.headers()[header::LOCATION], "/login?everywhere");
+    assert!(
+        res.headers()[header::SET_COOKIE]
+            .to_str()
+            .expect("str")
+            .contains("Max-Age=0")
+    );
+    assert_eq!(count(me.id.clone()).await, 0);
+    assert_eq!(count(other_s.user_id.clone()).await, 1);
+    let (rows, _) = st
+        .db
+        .search_audit(&Default::default(), 0, 50)
+        .await
+        .expect("audit");
+    assert_eq!(rows.iter().filter(|r| r.action == "SESSION_END").count(), 3);
+}
+
+async fn session_as_named(st: &AppState, name: &str) -> (String, palisade::db::sessions::Session) {
+    let h = palisade::auth::password::hash(&palisade::auth::token::random_secret()).expect("hash");
+    let u = st
+        .db
+        .create_user(name, &h, palisade::auth::Role::Operator, false)
+        .await
+        .expect("user");
+    st.db
+        .create_session(&u.id, 3_600_000, None, None)
+        .await
+        .expect("session")
+}
+
+/// `n` detections found at `at`, one job each.
+async fn add_detections(st: &AppState, n: usize, at: i64, sig: &str) {
+    let pool = st.db.pool();
+    for i in 0..n {
+        let job = palisade::db::new_id();
+        sqlx::query("INSERT INTO scan_jobs (id, kind, target, status, files_scanned, submitted_at) VALUES (?, 'PATH', '/scan', 'FINISHED', 1, ?)")
+            .bind(&job)
+            .bind(at)
+            .execute(pool)
+            .await
+            .expect("job");
+        sqlx::query("INSERT INTO detections (job_id, found_at, path, signature, kind) VALUES (?, ?, ?, ?, 'PATH')")
+            .bind(&job)
+            .bind(at)
+            .bind(format!("/scan/{sig}-{i}.bin"))
+            .bind(sig)
+            .execute(pool)
+            .await
+            .expect("detection");
+    }
+}
+
+/// The text of the menu's new-detections badge.
+fn new_badge(html: &str) -> String {
+    let at = html.find("id=\"new-menu\"").expect("badge");
+    let rest = &html[at..];
+    let rest = &rest[rest.find('>').expect("open") + 1..];
+    rest[..rest.find('<').expect("text")].trim().to_owned()
+}
+
+#[tokio::test]
+async fn the_menu_counts_new_detections_per_user() {
+    let (app, st) = app().await;
+    let now = palisade::db::now_ms();
+    let (raw, _) = session_as_named(&st, "one").await;
+    let (raw2, _) = session_as_named(&st, "two").await;
+    let (c, c2) = (
+        format!("palisade_session={raw}"),
+        format!("palisade_session={raw2}"),
+    );
+    let badge = |uri: &'static str, c: String| {
+        let app = app.clone();
+        async move { new_badge(&body(app.oneshot(get(uri, Some(&c))).await.expect("res")).await) }
+    };
+    assert_eq!(badge("/dashboard", c.clone()).await, "");
+    // A late report from an agent has an old time but is still new here.
+    add_detections(&st, 3, now - 3_600_000, "Win.Test.A").await;
+    assert_eq!(badge("/jobs", c.clone()).await, "3");
+    sqlx::query("UPDATE detections SET triage = 'false_positive' WHERE id = 1")
+        .execute(st.db.pool())
+        .await
+        .expect("mark");
+    assert_eq!(badge("/jobs", c.clone()).await, "2", "triaged is not new");
+    assert_eq!(badge("/detections", c.clone()).await, "");
+    assert_eq!(badge("/jobs", c.clone()).await, "");
+    assert_eq!(badge("/jobs", c2).await, "2", "each user has their own");
+    add_detections(&st, 120, now, "Win.Test.B").await;
+    assert_eq!(badge("/jobs", c).await, "99+");
+    // A viewer cannot open Detections, so nothing is counted for them.
+    let (v, _) = session_as(&st, palisade::auth::Role::Viewer).await;
+    let html = body(
+        app.clone()
+            .oneshot(get("/dashboard", Some(&v)))
+            .await
+            .expect("res"),
+    )
+    .await;
+    assert!(!html.contains("id=\"new-menu\""));
+}
+
+#[tokio::test]
+async fn the_timeline_filters_and_pages() {
+    let (app, st) = app().await;
+    let now = palisade::db::now_ms();
+    add_detections(&st, 620, now - 7_200_000, "Win.Test.A").await;
+    add_detections(&st, 1, now - 60_000, "Unix.Rare.B").await;
+    let (c, _) = session_as(&st, palisade::auth::Role::Operator).await;
+    let page = |uri: &'static str| {
+        let (app, c) = (app.clone(), c.clone());
+        async move { body(app.oneshot(get(uri, Some(&c))).await.expect("res")).await }
+    };
+    let html = page("/timeline").await;
+    assert!(html.contains("Unix.Rare.B") && html.contains(">621<"));
+    assert_eq!(html.matches("Win.Test.A</a>").count(), 99);
+    assert!(
+        html.contains("/timeline?range=7d&#38;page=1")
+            || html.contains("/timeline?range=7d&page=1")
+    );
+    let last = page("/timeline?page=6").await;
+    assert_eq!(last.matches("Win.Test.A</a>").count(), 21, "past row 500");
+    assert_eq!(
+        page("/timeline?page=999")
+            .await
+            .matches("Win.Test.A</a>")
+            .count(),
+        21,
+        "past the end is the last page"
+    );
+    let html = page("/timeline?q=rare").await;
+    assert!(html.contains("Unix.Rare.B</a>") && !html.contains("Win.Test.A</a>"));
+    let html = page("/timeline?q=-rare&sensor=ClamAV&range=30d").await;
+    assert!(!html.contains("Unix.Rare.B</a>") && html.contains(">620<"));
+    assert!(
+        html.contains("range=24h&#38;sensor=ClamAV&#38;q=-rare")
+            || html.contains("range=24h&sensor=ClamAV&q=-rare")
+    );
+    let html = page("/timeline?sensor=Falco").await;
+    assert!(html.contains("No events match."));
+    // Thousands separators.
+    add_detections(&st, 700, now - 7_200_000, "Win.Test.A").await;
+    assert!(page("/timeline").await.contains(">1,321<"));
 }

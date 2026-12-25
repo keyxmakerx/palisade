@@ -45,6 +45,9 @@ pub struct Section {
     pub pages: &'static [Page],
 }
 
+/// The menu counts new detections up to this, then shows "99+".
+pub const MAX_NEW: i64 = 99;
+
 /// Most pages a user may pin.
 pub const MAX_PINS: usize = 6;
 

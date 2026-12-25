@@ -1,13 +1,10 @@
-//! Extra signature sets, rules switched off locally, and false-positive
-//! marks on detections with the counts per rule.
+//! Extra signature sets, rules switched off locally, and hit and
+//! false-positive counts per rule.
 
 use sqlx::Row;
 use sqlx::any::AnyRow;
 
 use super::{Db, DbError, Kind, now_ms};
-
-/// The triage value for a detection someone marked as a false positive.
-pub const FALSE_POSITIVE: &str = "false_positive";
 
 /// One extra signature set. Its content lives in DATA_DIR, not here.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,42 +250,6 @@ impl Db {
             .execute(self.pool())
             .await?;
         Ok(r.rows_affected() == 1)
-    }
-
-    /// Mark a detection as a false positive (`Some(FALSE_POSITIVE)`) or open it again (`None`).
-    pub async fn set_detection_triage(
-        &self,
-        id: i64,
-        triage: Option<&str>,
-        by: &str,
-    ) -> Result<bool, DbError> {
-        let (by, at) = match triage {
-            Some(_) => (Some(by), Some(now_ms())),
-            None => (None, None),
-        };
-        let r = sqlx::query(
-            self.sql("UPDATE detections SET triage = ?, triage_by = ?, triage_at = ? WHERE id = ?"),
-        )
-        .bind(triage)
-        .bind(by)
-        .bind(at)
-        .bind(id)
-        .execute(self.pool())
-        .await?;
-        Ok(r.rows_affected() == 1)
-    }
-
-    /// The signature and triage of one detection.
-    pub async fn detection_signature(
-        &self,
-        id: i64,
-    ) -> Result<Option<(String, Option<String>)>, DbError> {
-        let row = sqlx::query(self.sql("SELECT signature, triage FROM detections WHERE id = ?"))
-            .bind(id)
-            .fetch_optional(self.pool())
-            .await?;
-        row.map(|r| Ok((r.try_get("signature")?, r.try_get("triage")?)))
-            .transpose()
     }
 
     /// Hits and false positives per signature from extra sets (`.UNOFFICIAL` and

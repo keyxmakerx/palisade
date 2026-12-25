@@ -1,0 +1,2 @@
+{# How many detections are new to this user, beside the menu entry. Needs `nav` and `cid` (a unique id). Always present, so background refreshes can fill it. #}
+<span class="nav-count" id="{{ cid }}" data-refresh-region data-live="off">{% let new = nav.new_label() %}{% if !new.is_empty() %}{{ new }}<span class="visually-hidden"> {{ nav.t("new") }}</span>{% endif %}</span>

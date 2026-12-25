@@ -34,8 +34,8 @@ pub const WINDOW_CLOSED: &str = "WINDOW_CLOSED";
 /// At most this many scan jobs per run once exclusions split the paths.
 pub const MAX_RUN_JOBS: usize = 500;
 
-/// The server's default schedule zone: SCHEDULE_TZ, else TZ if it names a zone, else UTC.
-pub fn default_zone(cfg: &crate::config::Config) -> (String, TimeZone) {
+/// The zone the operator set for the server: SCHEDULE_TZ, else TZ if it names a zone.
+pub fn configured_zone(cfg: &crate::config::Config) -> Option<(String, TimeZone)> {
     let from_env = std::env::var("TZ").ok();
     for name in [cfg.schedule_tz.as_deref(), from_env.as_deref()]
         .into_iter()
@@ -45,10 +45,15 @@ pub fn default_zone(cfg: &crate::config::Config) -> (String, TimeZone) {
         if let Ok(tz) = crate::cron::zone(name)
             && !name.is_empty()
         {
-            return (name.to_owned(), tz);
+            return Some((name.to_owned(), tz));
         }
     }
-    ("UTC".into(), TimeZone::UTC)
+    None
+}
+
+/// The server's default schedule zone: the configured one, else UTC.
+pub fn default_zone(cfg: &crate::config::Config) -> (String, TimeZone) {
+    configured_zone(cfg).unwrap_or_else(|| ("UTC".into(), TimeZone::UTC))
 }
 
 /// The zone a schedule runs in, and its name.

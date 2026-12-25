@@ -121,6 +121,7 @@ mod tests {
             last_seen_at: 0,
             expires_at: 0,
             lang: "en",
+            new_detections: 0,
         };
         let r = back(&s, "/x", None, Some("Saved.".into()));
         assert_eq!(r.status(), axum::http::StatusCode::SEE_OTHER);

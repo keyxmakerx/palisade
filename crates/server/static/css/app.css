@@ -298,6 +298,14 @@ html[data-sidebar="collapsed"] .app-shell { grid-template-columns: var(--sidebar
 .nav-icon { width: 18px; flex: none; text-align: center; font-size: 14px; color: var(--text-subtle); }
 .nav-item:hover .nav-icon { color: var(--text-muted); }
 .nav-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* New detections, beside the Detections entry; empty when there are none. */
+.nav-count {
+  margin-left: auto; flex: none; min-width: 20px; padding: 0 6px; border-radius: var(--r-pill);
+  background: var(--danger-soft); color: var(--danger); font-size: var(--fs-xs); font-weight: 600; line-height: 1.6;
+  font-variant-numeric: tabular-nums; text-align: center;
+}
+.nav-count:empty { display: none; }
+.section-tab .nav-count { margin-left: 0; }
 .sidebar-foot { flex: none; padding: var(--sp-2); border-top: 1px solid var(--border); }
 .sidebar-foot .nav-item { color: var(--text-subtle); }
 .sidebar-collapse .nav-icon { transition: transform var(--dur-base) var(--ease-out); }
@@ -315,6 +323,7 @@ html[data-sidebar="collapsed"] .app-shell { grid-template-columns: var(--sidebar
   html[data-sidebar="collapsed"] .sidebar-nav + .sidebar-nav { margin-top: var(--sp-3); padding-top: var(--sp-3); border-top: 1px solid var(--border); }
   html[data-sidebar="collapsed"] .nav-item { justify-content: center; padding: 0; min-height: 40px; }
   html[data-sidebar="collapsed"] .nav-icon { font-size: 15px; }
+  html[data-sidebar="collapsed"] .nav-item .nav-count { position: absolute; top: 2px; right: 0; min-width: 16px; padding: 0 4px; font-size: 10px; }
   html[data-sidebar="collapsed"] .sidebar-collapse .nav-icon { transform: rotate(180deg); }
 }
 
@@ -526,6 +535,7 @@ dl.row > dd { margin-bottom: var(--sp-2); overflow-wrap: anywhere; }
 .btn-link { min-height: 0; padding: 0 2px; border-color: transparent; background: transparent; color: var(--accent); font-weight: 500; }
 .btn-link:hover { background: transparent; border-color: transparent; color: var(--accent-hover); text-decoration: underline; }
 .btn-link.btn-sm { padding: 0 2px; }
+.copy-inline { margin-left: var(--sp-1); vertical-align: baseline; }
 .btn.copied, [data-copy].copied { border-color: var(--ok); color: var(--ok); }
 
 /* Forms */
@@ -1050,3 +1060,6 @@ html .visually-hidden, html .visually-hidden-focusable:not(:focus):not(:focus-wi
 }
 @media (min-width: 576px) { .d-sm-inline { display: inline; } .d-sm-flex { display: flex; } .d-sm-none { display: none; } }
 @media (min-width: 768px) { .d-md-flex { display: flex; } .d-md-block { display: block; } .d-md-none { display: none; } }
+
+/* Account: a message about a session comes back to this card, below the top bar. */
+#sessions, details.edit { scroll-margin-top: calc(var(--topbar-h) + var(--sp-4)); }

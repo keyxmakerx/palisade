@@ -16,6 +16,18 @@ pub struct Session {
     pub expires_at: i64,
     /// UI language for this request; set by the web layer, not stored.
     pub lang: &'static str,
+    /// Detections this user has not seen yet; set by the web layer, not stored.
+    pub new_detections: i64,
+}
+
+/// One of a user's sign-ins, for the Account page.
+#[derive(Debug, Clone)]
+pub struct SessionInfo {
+    pub id_hash: String,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+    pub ip: Option<String>,
+    pub user_agent: Option<String>,
 }
 
 impl Db {
@@ -37,6 +49,7 @@ impl Db {
             last_seen_at: now,
             expires_at: now.saturating_add(ttl_ms),
             lang: "en",
+            new_detections: 0,
         };
         let ua: Option<String> = user_agent.map(|u| u.chars().take(255).collect());
         sqlx::query(self.sql(
@@ -81,6 +94,7 @@ impl Db {
             last_seen_at: row.try_get("last_seen_at")?,
             expires_at: row.try_get("expires_at")?,
             lang: "en",
+            new_detections: 0,
         };
         if s.expires_at <= now || now.saturating_sub(s.last_seen_at) > idle_ms {
             self.delete_session_by_hash(&s.id_hash).await?;
@@ -120,6 +134,46 @@ impl Db {
     pub async fn delete_user_sessions(&self, user_id: &str) -> Result<u64, DbError> {
         let r = sqlx::query(self.sql("DELETE FROM sessions WHERE user_id = ?"))
             .bind(user_id)
+            .execute(self.pool())
+            .await?;
+        Ok(r.rows_affected())
+    }
+
+    /// This user's sessions that still work, most recently used first.
+    pub async fn list_user_sessions(
+        &self,
+        user_id: &str,
+        idle_ms: i64,
+    ) -> Result<Vec<SessionInfo>, DbError> {
+        let now = now_ms();
+        let rows = sqlx::query(self.sql(
+            "SELECT id_hash, created_at, last_seen_at, ip, user_agent FROM sessions \
+             WHERE user_id = ? AND expires_at > ? AND last_seen_at >= ? \
+             ORDER BY last_seen_at DESC, created_at DESC",
+        ))
+        .bind(user_id)
+        .bind(now)
+        .bind(now.saturating_sub(idle_ms))
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(SessionInfo {
+                    id_hash: r.try_get("id_hash")?,
+                    created_at: r.try_get("created_at")?,
+                    last_seen_at: r.try_get("last_seen_at")?,
+                    ip: r.try_get("ip")?,
+                    user_agent: r.try_get("user_agent")?,
+                })
+            })
+            .collect()
+    }
+
+    /// End every session of this user except `keep` (an id hash).
+    pub async fn delete_other_sessions(&self, user_id: &str, keep: &str) -> Result<u64, DbError> {
+        let r = sqlx::query(self.sql("DELETE FROM sessions WHERE user_id = ? AND id_hash <> ?"))
+            .bind(user_id)
+            .bind(keep)
             .execute(self.pool())
             .await?;
         Ok(r.rows_affected())

@@ -1,7 +1,7 @@
 // Palisade UI behaviour: theme and motion preferences, local times, remembered filters, search help,
 // display preferences, background refresh (focus, scroll and disclosure state kept; changed values
 // highlighted), phone tables, uploads, copy buttons, sidebar rail and phone drawer, popovers, flash
-// toasts, busy submit buttons and the command palette.
+// toasts, busy submit buttons, ticked rows and the command palette.
 // Rules: every page works without this file; untrusted text only ever goes in via textContent.
 (function () {
   "use strict";
@@ -115,6 +115,25 @@
         if (n.parentNode && n.parentNode.nodeType === 1 && !n.parentNode.title) n.parentNode.title = all;
         return fmt.format(dt);
       });
+    });
+  }
+
+  // ---- time zone fields: suggest every zone, and start in the user's own where the server has none ----
+  function initZones() {
+    var list = doc.getElementById("tz-names");
+    if (list && Intl.supportedValuesOf) {
+      ["UTC"].concat(Intl.supportedValuesOf("timeZone")).forEach(function (z) { var o = doc.createElement("option"); o.value = z; list.appendChild(o); });
+    }
+    fillZones(doc);
+  }
+  function fillZones(scope) {
+    var mine = zone(prefs());
+    if (!mine || mine === "UTC" || mine === "Etc/Unknown") return;
+    $$("input[data-user-zone]", scope).forEach(function (i) {
+      if (i.value) return;
+      i.value = mine;
+      var label = i.form && i.form.querySelector("[data-zone-label]");
+      if (label) label.textContent = ", " + mine;
     });
   }
 
@@ -326,6 +345,7 @@
       var before = snapshot(old);
       var node = doc.importNode(fresh, true);
       localizeTimes(node);
+      fillZones(node);
       stackTables(node);
       // Keep what the user opened or closed, both ways (Setup rows the server opens stay closed if closed).
       $$("details[id]", node).forEach(function (d) { if (d.id in openById) d.open = openById[d.id]; });
@@ -424,7 +444,7 @@
     });
   }
 
-  // ---- copy buttons: data-copy names the element whose text is copied ----
+  // ---- copy buttons: data-copy names the element whose text is copied; empty means the one before the button ----
   function announce(text) {
     var region = doc.getElementById("toast-region");
     if (!region) return;
@@ -433,7 +453,8 @@
     setTimeout(function () { n.remove(); }, 2000);
   }
   function copyText(btn) {
-    var src = doc.getElementById(btn.getAttribute("data-copy"));
+    var id = btn.getAttribute("data-copy");
+    var src = id ? doc.getElementById(id) : btn.previousElementSibling;
     if (!src || btn.classList.contains("copied")) return;
     // Keep the button's own nodes (icon and label) to put back, and its width so nothing shifts.
     var kept = Array.prototype.slice.call(btn.childNodes);
@@ -584,6 +605,29 @@
       $$(POPOVERS.split(", ").map(function (s) { return s + "[open]"; }).join(", ")).forEach(function (d) {
         if (!d.contains(ev.target)) closeDetails(d, false);
       });
+    });
+  }
+
+  // ---- ticked rows: a "tick all" box and a count for the form named in data-check-all ----
+  function initChecks() {
+    $$("[data-check-all]").forEach(function (all) {
+      var id = all.getAttribute("data-check-all");
+      var boxes = $$("input[type=checkbox][name=id][form='" + id + "']");
+      var count = $("[data-check-count='" + id + "']");
+      function sync() {
+        var n = boxes.filter(function (b) { return b.checked; }).length;
+        all.checked = n > 0 && n === boxes.length;
+        all.indeterminate = n > 0 && n < boxes.length;
+        if (count) count.textContent = n;
+      }
+      all.hidden = boxes.length === 0;
+      all.addEventListener("change", function () {
+        boxes.forEach(function (b) { b.checked = all.checked; });
+        sync();
+      });
+      boxes.forEach(function (b) { b.addEventListener("change", sync); });
+      window.addEventListener("pageshow", sync); // the browser may restore ticks
+      sync();
     });
   }
 
@@ -905,10 +949,12 @@
     window.addEventListener("hashchange", openHash);
     openHash();
     initPrefs();
+    try { initZones(); } catch (e) { /* the server default applies */ }
     stackTables(doc);
     initSidebar();
     initPopovers();
     initBusy();
+    initChecks();
     initPalette();
     initKeys();
     initRefresh();

@@ -23,7 +23,7 @@ pub fn zone(name: &str) -> Result<TimeZone, String> {
 }
 
 /// Milliseconds east of UTC in `tz` at `ms`.
-fn offset_ms(tz: &TimeZone, ms: i64) -> Option<i64> {
+pub fn offset_ms(tz: &TimeZone, ms: i64) -> Option<i64> {
     let ts = Timestamp::from_millisecond(ms).ok()?;
     Some(i64::from(tz.to_offset(ts).seconds()) * 1000)
 }

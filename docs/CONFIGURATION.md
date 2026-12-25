@@ -68,7 +68,7 @@ Both commands work with SQLite only. For PostgreSQL, MySQL or MariaDB use `pg_du
 | `CLAMD_RETRY_MAX_MINUTES` | `360` | How long a queued scan waits for an unreachable clamd before it fails; `0` fails at once (see below) |
 | `SCAN_ROOTS` | empty | Comma-separated paths that path scans, schedules and watches may use; clamd must see them at the same paths. A missing folder is logged at start, not fatal |
 | `SCAN_CONCURRENCY` | `2` | Path scans running at once |
-| `SCHEDULE_TZ` | `TZ`, else `UTC` | Default time zone for schedules (IANA name, e.g. `Europe/Berlin`); each schedule can set its own |
+| `SCHEDULE_TZ` | `TZ`, else `UTC` | Default time zone for schedules (IANA name, e.g. `Europe/Berlin`); each schedule can set its own. With neither set, the Schedules form fills in the browser's zone |
 | `UPLOAD_MAX_FILES` | `10` | Files per upload |
 | `WATCH_POLL_SECS` | `60` | Seconds between looks at watched folders |
 | `WATCH_REALTIME` | `true` | Scan files in watched folders as soon as they are written |
@@ -220,11 +220,28 @@ On this server, an apply rolls back after 90 s unless your browser can still rea
 
 Changing the firewall plan, applying it and removing Palisade's table, on this server and on agents, need **Advanced features** (`ADVANCED_FEATURES`, or Settings). It is off by default. With it off, the Firewall page still shows each host's rules and the saved plan, read-only, and those actions are refused (HTTP 403 naming the switch). Rules already loaded on a host stay as they are; a plan waiting to be confirmed still gets its confirmation. If you already use the firewall, turn the switch on after upgrading.
 
+## Detection states
+
+Each detection is **open** until an operator or admin acknowledges it, resolves it or marks it as a false positive, with an optional note. **Detections > Needs attention** lists the open ones. States are for people: they never touch the file, and never silence an alert or stop `QUARANTINE_AUTO`.
+
+A nightly scan reports a file that is still there every night. Palisade ties those reports together by host, path and signature:
+
+| The last report was | A new report of the same file is |
+| --- | --- |
+| acknowledged | acknowledged, with the same note |
+| resolved | open: it is back |
+| false positive | false positive if the SHA-256 is known and equal, otherwise acknowledged |
+| any of these, but the SHA-256 differs | open |
+
+Uploads and app scans only have a file name, so they need an equal SHA-256. Giving a report a state also closes its older open repeats. A file moved into quarantine has its detections resolved.
+
+Tick rows to change several at once, or change every match of the filters (up to 2000 at a time). Admins can also quarantine the ticked files.
+
 ## Quarantine
 
 Off until `QUARANTINE_DIR` is set (on the server, or on an agent that also allows `quarantine`). An admin then moves a detection there from **Detections**: clamd must still find the file infected, and the scan root must be mounted read-write. The copy is kept read-only with its SHA-256. Restore (to the original path, never over a file) and delete each need a passkey. `QUARANTINE_AUTO=true` moves every new detection automatically. Each step is logged and audited.
 
-`QUARANTINE_NEVER` lists folders quarantine never moves files out of, whatever the verdict, e.g. `QUARANTINE_NEVER=/scan/photos,/scan/drive` (paths as the container sees them; a relative entry stops the start). Detections there show **protected** instead of a quarantine button and can only be marked as false positives; recover such files from a backup rather than removing them. `QUARANTINE_AUTO` skips them too. The server's list is checked for every host's detections by path; an agent checks its own `QUARANTINE_NEVER` again, on the resolved path, so a link inside a scan root can't lead into a protected folder.
+`QUARANTINE_NEVER` lists folders quarantine never moves files out of, whatever the verdict, e.g. `QUARANTINE_NEVER=/scan/photos,/scan/drive` (paths as the container sees them; a relative entry stops the start). Detections there show **protected** instead of a quarantine button and can only be given a state; recover such files from a backup rather than removing them. `QUARANTINE_AUTO` skips them too. The server's list is checked for every host's detections by path; an agent checks its own `QUARANTINE_NEVER` again, on the resolved path, so a link inside a scan root can't lead into a protected folder.
 
 `QUARANTINE_MAX_FILE_MB` (default 1024) is the largest file moved, and `QUARANTINE_MIN_FREE_MB` (default 1024) is the space that must stay free where `QUARANTINE_DIR` is after the copy. A file over either limit is reported and left in place, so quarantine can't fill the disk the database lives on. `QUARANTINE_AUTO` moves at most 100 detections per job and logs `quarantine.auto_capped` when it stops. Quarantine the rest from the job's page.
 
