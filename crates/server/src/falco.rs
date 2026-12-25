@@ -28,7 +28,7 @@ pub struct Alert {
     pub container: Option<String>,
 }
 
-const PRIORITIES: [&str; 8] = [
+pub const PRIORITIES: [&str; 8] = [
     "debug",
     "informational",
     "notice",
@@ -111,8 +111,8 @@ pub fn parse_line(line: &str) -> Option<Alert> {
 }
 
 /// Follow `path` from its current end, handing over batches of alerts at or
-/// above `min_rank`. Copes with rotation and truncation.
-pub fn follow<F, Fut>(path: PathBuf, min_rank: usize, mut sink: F)
+/// above `min_rank()`. Copes with rotation and truncation.
+pub fn follow<F, Fut>(path: PathBuf, min_rank: impl Fn() -> usize + Send + 'static, mut sink: F)
 where
     F: FnMut(Vec<Alert>) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send,
@@ -143,10 +143,11 @@ where
                 continue;
             };
             let lines: String = carry.drain(..=cut).collect();
+            let min = min_rank();
             let mut batch: Vec<Alert> = lines
                 .lines()
                 .filter_map(parse_line)
-                .filter(|a| rank(&a.priority) >= min_rank)
+                .filter(|a| rank(&a.priority) >= min)
                 .collect();
             while !batch.is_empty() {
                 let rest = batch.split_off(batch.len().min(MAX_BATCH));
@@ -239,8 +240,9 @@ pub async fn record(st: &AppState, agent: Option<i64>, host: &str, alerts: Vec<A
 /// Follow this server's Falco output.
 pub fn spawn(st: Arc<AppState>) {
     let path = st.cfg.falco_events.clone();
-    let min = rank(&st.cfg.falco_min_priority);
     let host = crate::canary::hostname();
+    let st2 = st.clone();
+    let min = move || rank(&st2.live().falco_min_priority);
     follow(path, min, move |batch| {
         let (st, host) = (st.clone(), host.clone());
         async move { record(&st, None, &host, batch).await }
@@ -277,12 +279,16 @@ mod tests {
         };
         std::fs::write(&f, line("old", "Error")).expect("write");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        follow(f.clone(), rank("warning"), move |b| {
-            let tx = tx.clone();
-            async move {
-                let _ = tx.send(b);
-            }
-        });
+        follow(
+            f.clone(),
+            || rank("warning"),
+            move |b| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(b);
+                }
+            },
+        );
         tokio::time::sleep(Duration::from_millis(300)).await;
         let mut s = std::fs::read_to_string(&f).expect("read");
         s.push_str(&line("noise", "Notice"));

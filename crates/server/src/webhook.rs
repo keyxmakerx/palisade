@@ -150,15 +150,19 @@ fn metadata(ip: IpAddr) -> bool {
     }
 }
 
+/// Which addresses destinations may reach. Clones share the same rules, so a
+/// change on the Settings page reaches every destination already built with them.
 #[derive(Debug, Clone)]
-pub struct Policy {
+pub struct Policy(Arc<RwLock<Arc<Reach>>>);
+
+#[derive(Debug)]
+struct Reach {
     allow_private: bool,
     cidrs: Vec<Cidr>,
 }
 
-impl Policy {
-    /// WEBHOOK_ALLOWED_CIDRS and WEBHOOK_ALLOW_PRIVATE; they apply to every destination.
-    pub fn from_config(cfg: &Config) -> anyhow::Result<Self> {
+impl Reach {
+    fn from_config(cfg: &Config) -> anyhow::Result<Self> {
         let cidrs = cfg
             .webhook_allowed_cidrs
             .iter()
@@ -172,15 +176,7 @@ impl Policy {
         })
     }
 
-    /// Public addresses only.
-    pub(crate) fn strict() -> Self {
-        Self {
-            allow_private: false,
-            cidrs: Vec::new(),
-        }
-    }
-
-    pub(crate) fn permits(&self, ip: IpAddr) -> bool {
+    fn permits(&self, ip: IpAddr) -> bool {
         if self.cidrs.iter().any(|c| c.contains(ip)) {
             return true;
         }
@@ -189,6 +185,42 @@ impl Policy {
             IpAddr::V6(a) => v6_special(a),
         };
         !special || (self.allow_private && !metadata(ip))
+    }
+}
+
+impl Policy {
+    /// WEBHOOK_ALLOWED_CIDRS and WEBHOOK_ALLOW_PRIVATE; they apply to every destination.
+    pub fn from_config(cfg: &Config) -> anyhow::Result<Self> {
+        Ok(Self::of(Reach::from_config(cfg)?))
+    }
+
+    fn of(r: Reach) -> Self {
+        Self(Arc::new(RwLock::new(Arc::new(r))))
+    }
+
+    /// Public addresses only.
+    pub(crate) fn strict() -> Self {
+        Self::of(Reach {
+            allow_private: false,
+            cidrs: Vec::new(),
+        })
+    }
+
+    /// Take over the rules in `cfg`, here and in every clone.
+    fn update(&self, cfg: &Config) -> anyhow::Result<()> {
+        let new = Arc::new(Reach::from_config(cfg)?);
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = new;
+        Ok(())
+    }
+
+    pub(crate) fn permits(&self, ip: IpAddr) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .permits(ip)
     }
 }
 
@@ -272,6 +304,10 @@ impl std::fmt::Debug for Target {
 impl Target {
     /// Every configured destination (none when unset); an error for a bad URL or CIDR.
     pub fn from_config(cfg: &Config) -> anyhow::Result<Vec<Self>> {
+        Self::from_config_with(cfg, &Policy::from_config(cfg)?)
+    }
+
+    fn from_config_with(cfg: &Config, policy: &Policy) -> anyhow::Result<Vec<Self>> {
         let raw = match &cfg.webhook_url_file {
             Some(p) => std::fs::read_to_string(p)
                 .map_err(|e| anyhow::anyhow!("cannot read WEBHOOK_URL_FILE {}: {e}", p.display()))?
@@ -284,7 +320,6 @@ impl Target {
                 .trim()
                 .to_owned(),
         };
-        let policy = Policy::from_config(cfg)?;
         let parts: Vec<&str> = raw
             .split([',', '\n'])
             .map(str::trim)
@@ -371,6 +406,11 @@ impl Target {
             token,
             policy,
         })
+    }
+
+    /// Follow `policy` (and its later changes) instead of the one it was built with.
+    pub fn follow(&mut self, policy: &Policy) {
+        self.policy = policy.clone();
     }
 
     pub fn host(&self) -> String {
@@ -917,6 +957,28 @@ pub struct Dest {
     pub enabled: bool,
 }
 
+/// What the Settings page decides about notifications.
+#[derive(Debug)]
+struct Rules {
+    events: WebhookEvents,
+    /// Lower-case signature prefixes that never notify on their own.
+    ignore: Vec<String>,
+}
+
+impl Rules {
+    fn from_config(cfg: &Config) -> Self {
+        Self {
+            events: cfg.webhook_events,
+            ignore: cfg
+                .webhook_ignore_signatures
+                .iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        }
+    }
+}
+
 /// Queues events for a small worker pool so scans never wait on the network.
 pub struct Notifier {
     /// WEBHOOK_URL or WEBHOOK_URL_FILE is set: its destinations win and UI ones are not used.
@@ -926,8 +988,7 @@ pub struct Notifier {
     /// UI rows that cannot be used, by id: why (never a secret).
     problems: RwLock<HashMap<String, String>>,
     policy: Policy,
-    events: WebhookEvents,
-    ignore: Vec<String>,
+    rules: RwLock<Arc<Rules>>,
     tx: mpsc::Sender<Event>,
     rx: Mutex<Option<mpsc::Receiver<Event>>>,
     last: Mutex<HashMap<String, Delivery>>,
@@ -964,7 +1025,8 @@ fn test_event() -> Event {
 
 impl Notifier {
     pub fn new(cfg: &Config) -> Self {
-        let targets = Target::from_config(cfg).unwrap_or_else(|e| {
+        let policy = Policy::from_config(cfg).unwrap_or_else(|_| Policy::strict());
+        let targets = Target::from_config_with(cfg, &policy).unwrap_or_else(|e| {
             tracing::error!(event = "webhook.config_invalid", error = %e, "webhook disabled");
             Vec::new()
         });
@@ -975,7 +1037,7 @@ impl Notifier {
         };
         let filter = Filter {
             scans: true,
-            clean: cfg.webhook_events == WebhookEvents::All,
+            clean: false, // set from WEBHOOK_EVENTS in env_dests
             intrusion: true,
             health: true,
         };
@@ -996,14 +1058,8 @@ impl Notifier {
                 .collect(),
             ui: RwLock::new(Arc::new(Vec::new())),
             problems: RwLock::default(),
-            policy: Policy::from_config(cfg).unwrap_or_else(|_| Policy::strict()),
-            events: cfg.webhook_events,
-            ignore: cfg
-                .webhook_ignore_signatures
-                .iter()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect(),
+            policy,
+            rules: RwLock::new(Arc::new(Rules::from_config(cfg))),
             tx,
             rx: Mutex::new(Some(rx)),
             last: Mutex::default(),
@@ -1019,8 +1075,31 @@ impl Notifier {
         self.env_set
     }
 
-    pub fn env_dests(&self) -> &[Dest] {
-        &self.env
+    pub fn env_dests(&self) -> Vec<Dest> {
+        let clean = self.events() == WebhookEvents::All;
+        let mut v = self.env.clone();
+        for d in &mut v {
+            d.filter.clean = clean;
+        }
+        v
+    }
+
+    fn rules(&self) -> Arc<Rules> {
+        self.rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Take over the notification settings in `cfg`; queued events follow them too.
+    pub fn reconfigure(&self, cfg: &Config) {
+        if let Err(e) = self.policy.update(cfg) {
+            tracing::error!(event = "webhook.config_invalid", error = %e, "keeping the current webhook networks");
+        }
+        *self
+            .rules
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(Rules::from_config(cfg));
     }
 
     /// Every usable destination stored in the UI, enabled or not.
@@ -1041,7 +1120,7 @@ impl Notifier {
     /// Where events go now: the environment's destinations when set, else the enabled UI ones.
     pub fn active(&self) -> Vec<Dest> {
         if self.env_set {
-            return self.env.clone();
+            return self.env_dests();
         }
         self.ui_dests()
             .iter()
@@ -1068,24 +1147,25 @@ impl Notifier {
     }
 
     /// Signature prefixes that never raise a notification on their own.
-    pub fn ignored(&self) -> &[String] {
-        &self.ignore
+    pub fn ignored(&self) -> Vec<String> {
+        self.rules().ignore.clone()
     }
 
     /// A detection whose every signature is on the ignore list, with nothing else wrong.
     fn muted(&self, e: &Event) -> bool {
+        let rules = self.rules();
         e.event == "scan.finished"
             && e.verdict == jobs::VIRUS_FOUND
             && e.file_errors == 0
             && !e.found_viruses.is_empty()
             && e.found_viruses.iter().all(|v| {
                 let v = v.to_ascii_lowercase();
-                self.ignore.iter().any(|p| v.starts_with(p.as_str()))
+                rules.ignore.iter().any(|p| v.starts_with(p.as_str()))
             })
     }
 
     pub fn events(&self) -> WebhookEvents {
-        self.events
+        self.rules().events
     }
 
     /// The latest delivery to any destination.
@@ -1160,10 +1240,9 @@ impl Notifier {
     /// [`TEST_TIMEOUT`]. None when there is no such destination.
     pub async fn test_one(&self, id: &str) -> Option<(Dest, Result<u16, String>)> {
         let d = self
-            .env
-            .iter()
+            .env_dests()
+            .into_iter()
             .find(|d| d.id == id)
-            .cloned()
             .or_else(|| self.ui_dests().iter().find(|d| d.id == id).cloned())?;
         let e = test_event();
         let r = d.target.deliver_test(&e).await;
@@ -1409,13 +1488,13 @@ mod tests {
     use clap::Parser;
 
     fn policy(private: bool, cidrs: &[&str]) -> Policy {
-        Policy {
+        Policy::of(Reach {
             allow_private: private,
             cidrs: cidrs
                 .iter()
                 .map(|c| Cidr::parse(c).expect("cidr"))
                 .collect(),
-        }
+        })
     }
 
     fn ip(s: &str) -> IpAddr {

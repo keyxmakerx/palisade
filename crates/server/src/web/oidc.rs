@@ -80,7 +80,7 @@ async fn start_confirm(
             (
                 [(
                     header::SET_COOKIE,
-                    state_cookie(&state, 600, st.cfg.cookie_secure),
+                    state_cookie(&state, 600, st.live().cookie_secure),
                 )],
                 Redirect::to(&url),
             )
@@ -136,7 +136,7 @@ fn login_error(st: &AppState, status: StatusCode, msg: &'static str) -> Response
             first_run: None,
         },
     );
-    if let Ok(v) = state_cookie("", 0, st.cfg.cookie_secure).parse() {
+    if let Ok(v) = state_cookie("", 0, st.live().cookie_secure).parse() {
         r.headers_mut().append(header::SET_COOKIE, v);
     }
     r
@@ -162,7 +162,7 @@ async fn start(State(st): State<Arc<AppState>>, info: RequestInfo) -> Response {
         Ok((url, state)) => (
             [(
                 header::SET_COOKIE,
-                state_cookie(&state, 600, st.cfg.cookie_secure),
+                state_cookie(&state, 600, st.live().cookie_secure),
             )],
             Redirect::to(&url),
         )
@@ -293,7 +293,7 @@ async fn callback(
         .iter()
         .cloned()
         .collect();
-    hop(&to, cookies, st.cfg.cookie_secure)
+    hop(&to, cookies, st.live().cookie_secure)
 }
 
 /// The provider showed a fresh sign-in for a confirmation: if it is the same
@@ -340,5 +340,5 @@ async fn confirmed(
             ..Default::default()
         })
         .await;
-    hop(p.next, Vec::new(), st.cfg.cookie_secure)
+    hop(p.next, Vec::new(), st.live().cookie_secure)
 }

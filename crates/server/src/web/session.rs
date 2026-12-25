@@ -32,7 +32,7 @@ impl FromRequestParts<Arc<AppState>> for Auth {
             .db
             .session_user(
                 &raw,
-                state.cfg.session_idle_ms(),
+                state.live().session_idle_ms(),
                 !super::ux::is_refresh(&parts.headers),
             )
             .await
@@ -109,7 +109,7 @@ fn enrol_allowed(path: &str) -> bool {
 
 /// REQUIRE_ADMIN_2FA: a local admin with no authenticator app or passkey goes to enrolment.
 async fn must_enrol(st: &AppState, u: &User, path: &str) -> bool {
-    if !st.cfg.require_admin_2fa
+    if !st.live().require_admin_2fa
         || u.role != Role::Admin
         || u.is_external()
         || u.must_change_password

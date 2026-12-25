@@ -497,7 +497,7 @@ pub async fn build(st: &AppState, settings: &Settings, end: i64, trigger: &'stat
         .iter()
         .filter(|s| s.enabled)
         .filter_map(|s| {
-            let exp = expected_run(&st.cfg, s, start, end - MISSED_GRACE_MS)?;
+            let exp = expected_run(&st.live(), s, start, end - MISSED_GRACE_MS)?;
             (s.last_run_at.is_none_or(|t| t < exp)).then(|| Missed {
                 schedule: s.name.clone(),
                 expected_at: crate::timefmt::rfc3339(exp),
@@ -837,7 +837,7 @@ pub async fn deliver(st: &AppState, d: &Digest, attempts: u32, limit: Option<Dur
 /// "Send a digest now": built and sent at once; the schedule is not touched.
 pub async fn send_now(st: &AppState) -> Outcome {
     let row = st.db.digest_settings().await.unwrap_or_default();
-    let settings = effective(&st.cfg, &row);
+    let settings = effective(&st.live(), &row);
     let d = build(st, &settings, now_ms(), "manual").await;
     let out = deliver(st, &d, 1, Some(crate::webhook::TEST_TIMEOUT)).await;
     tracing::info!(
@@ -869,7 +869,7 @@ pub enum Tick {
 /// not claimed yet.
 pub async fn tick_at(st: &AppState, now: i64) -> Result<Tick, crate::db::DbError> {
     let row = st.db.digest_settings().await?;
-    let s = effective(&st.cfg, &row);
+    let s = effective(&st.live(), &row);
     let Some(key) = s.key() else {
         if row.schedule_key.is_some() {
             st.db.rebase_digest(None, None).await?;

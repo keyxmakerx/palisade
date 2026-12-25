@@ -147,7 +147,7 @@ pub fn grant(st: &AppState, a: &crate::db::agents::Agent, secure: bool) -> Relay
     RelayGrant {
         allowed: code.is_none(),
         code: code.map(str::to_owned),
-        max_bytes: max_bytes(&st.cfg),
+        max_bytes: max_bytes(&st.live()),
         concurrency: st.cfg.relay_agent_concurrency.max(1),
     }
 }
@@ -368,7 +368,7 @@ async fn scan(
     if !c.agent.relay_allowed || !c.agent.relay_mode {
         return refuse(&st, &c, StatusCode::FORBIDDEN, scan::RELAY_NOT_ALLOWED);
     }
-    let max = max_bytes(&st.cfg);
+    let max = max_bytes(&st.live());
     let Some(len) = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -427,7 +427,7 @@ async fn scan(
     let started = Instant::now();
     let limits = clamd::Limits {
         max_stream_bytes: max,
-        scan_timeout: st.cfg.clamd_scan_timeout().min(TIMEOUT),
+        scan_timeout: st.live().clamd_scan_timeout().min(TIMEOUT),
         chunk_bytes: WINDOW,
         ..clamd::Limits::default()
     };

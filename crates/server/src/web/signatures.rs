@@ -313,7 +313,7 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
             hosts: hosts(&st, &agents, want.as_deref()),
             kinds: format::KINDS.to_vec(),
             max_mb: st.cfg.signatures_max_mb,
-            update_hours: st.cfg.signatures_update_hours,
+            update_hours: st.live().signatures_update_hours,
             confirm: super::mfa::confirm_view(&st, &s, &u, PAGE).await,
             nav,
         },

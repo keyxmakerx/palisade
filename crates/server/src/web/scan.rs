@@ -154,8 +154,8 @@ async fn show_scan(st: &AppState, nav: Nav, path: String) -> Response {
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect(),
-            max_mb: st.cfg.clamd_max_stream_mb,
-            max_files: st.cfg.upload_max_files,
+            max_mb: st.live().clamd_max_stream_mb,
+            max_files: st.live().upload_max_files,
             path,
             down: crate::outage::down_endpoints(st)
                 .await
@@ -494,7 +494,7 @@ pub(crate) async fn scan_field(
                 scan::reason_of(&e)
             };
             tracing::warn!(file = %name, endpoint = %ep.name, error = %e, reason = code, "clamd stream scan failed");
-            scan::clamd_failure(code, st.cfg.clamd_max_stream_mb)
+            scan::clamd_failure(code, st.live().clamd_max_stream_mb)
         }
     };
     o.sha256 = sha;
@@ -557,12 +557,12 @@ async fn scan_upload(
                 if field.file_name().is_none_or(str::is_empty) {
                     continue;
                 }
-                if ids.len() >= st.cfg.upload_max_files {
+                if ids.len() >= st.live().upload_max_files {
                     return scan_error(
                         &st,
                         &s,
                         &u,
-                        &format!("At most {} files per upload.", st.cfg.upload_max_files),
+                        &format!("At most {} files per upload.", st.live().upload_max_files),
                         String::new(),
                     )
                     .await;

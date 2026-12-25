@@ -97,7 +97,7 @@ fn row(i: SessionInfo, me: &Session) -> Row {
 pub async fn rows(st: &AppState, s: &Session) -> Vec<Row> {
     let mut v: Vec<Row> = st
         .db
-        .list_user_sessions(&s.user_id, st.cfg.session_idle_ms())
+        .list_user_sessions(&s.user_id, st.live().session_idle_ms())
         .await
         .unwrap_or_default()
         .into_iter()
@@ -135,7 +135,7 @@ async fn end_one(
     };
     let list = match st
         .db
-        .list_user_sessions(&u.id, st.cfg.session_idle_ms())
+        .list_user_sessions(&u.id, st.live().session_idle_ms())
         .await
     {
         Ok(l) => l,

@@ -322,8 +322,7 @@ async fn route_table_by_role() {
     use palisade::auth::{Role, password};
     let (app, st) = app().await;
     // Role gates only; the Advanced switch has its own tests.
-    st.advanced
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    st.edit_live(|c| c.advanced_features = true);
     let pages: &[(&str, Role)] = &[
         ("/dashboard", Role::Viewer),
         ("/clamd", Role::Viewer),
@@ -965,7 +964,13 @@ async fn settings_are_reviewed_then_saved() {
     let apply = format!("_csrf={t}&_revision={rev}&SCAN_CONCURRENCY=5&WEBHOOK_EVENTS=all");
     let res = post("/admin/settings/apply", apply.clone()).await;
     assert_eq!(res.status(), StatusCode::OK);
-    assert!(body(res).await.contains("applies after restart"));
+    assert!(body(res).await.contains("In force now."));
+    assert_eq!(st.live().scan_concurrency, 5);
+    assert_eq!(st.notifier.events(), palisade::config::WebhookEvents::All);
+    assert_ne!(
+        st.cfg.scan_concurrency, 5,
+        "the start-up configuration stays as it was"
+    );
     let saved: Vec<(String, String)> = st
         .db
         .list_settings()
@@ -988,7 +993,7 @@ async fn settings_are_reviewed_then_saved() {
     )
     .await;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-    // Stored values reach the config on the next start.
+    // Stored values also reach the config on the next start.
     let rows = st.db.list_settings().await.expect("list");
     let cfg = palisade::settings::overlay(st.cfg.clone(), &rows);
     assert_eq!(cfg.scan_concurrency, 5);
@@ -1001,7 +1006,8 @@ async fn settings_are_reviewed_then_saved() {
     .await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(st.db.list_settings().await.expect("list").len(), 1);
-    // "Advanced features" applies at once, without a restart.
+    assert_eq!(st.live().scan_concurrency, st.cfg.scan_concurrency);
+    // Turning "Advanced features" on needs a fresh password; the changes stay on the page.
     assert!(!st.advanced());
     let rev = palisade::db::settings::revision(&st.db.list_settings().await.expect("list"));
     let res = post(
@@ -1009,8 +1015,29 @@ async fn settings_are_reviewed_then_saved() {
         format!("_csrf={t}&_revision={rev}&ADVANCED_FEATURES=true"),
     )
     .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let html = body(res).await;
+    assert!(
+        html.contains("name=\"_proof\"")
+            && html.contains("name=\"ADVANCED_FEATURES\" value=\"true\"")
+    );
+    assert!(!st.advanced());
+    let res = post(
+        "/admin/settings/apply",
+        format!("_csrf={t}&_revision={rev}&ADVANCED_FEATURES=true&_proof=wrong-password"),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(!st.advanced());
+    let res = post(
+        "/admin/settings/apply",
+        format!(
+            "_csrf={t}&_revision={rev}&ADVANCED_FEATURES=true&_proof={}",
+            pw()
+        ),
+    )
+    .await;
     assert_eq!(res.status(), StatusCode::OK);
-    assert!(body(res).await.contains("It applies now."));
     assert!(st.advanced());
     let rev = palisade::db::settings::revision(&st.db.list_settings().await.expect("list"));
     let res = post(
@@ -1349,8 +1376,7 @@ async fn this_servers_aide_report_is_read_and_shown() {
 async fn docker_published_ports_say_whether_the_plan_covers_them() {
     let (app, st) = app().await;
     let (c, t) = admin_cookie(&st).await;
-    st.advanced
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    st.edit_live(|c| c.advanced_features = true);
     st.firewalls.set(
         None,
         "### nft\ntable inet filter {\n}\n### listening\n\
@@ -1487,8 +1513,7 @@ async fn firewall_plan_is_checked_and_previewed() {
             .rules
             .is_empty()
     );
-    st.advanced
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    st.edit_live(|c| c.advanced_features = true);
     let res = post(
         "/admin/firewall/rules",
         format!("_csrf={t}&host=&port=2049&proto=tcp&allow=100.82.0.0%2F16%2C+10.0.0.0%2F8"),
@@ -2464,8 +2489,7 @@ async fn menu_sections_tabs_and_pins() {
     use palisade::auth::{Role, password};
     use palisade::web::menu;
     let (app, st) = app().await;
-    st.advanced
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    st.edit_live(|c| c.advanced_features = true);
     for role in [Role::Viewer, Role::Operator, Role::Admin] {
         let h = password::hash(&palisade::auth::token::random_secret()).expect("hash");
         let u = st

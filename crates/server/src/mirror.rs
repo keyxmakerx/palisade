@@ -506,7 +506,7 @@ pub fn compare(
 
 /// Fetch, compare, store and alert. `agent` None is this server.
 pub async fn record(st: &AppState, agent: Option<i64>, host: &str, raw: &str, ran_at: i64) {
-    if !st.cfg.mirror_check {
+    if !st.live().mirror_check {
         return;
     }
     let Some(facts) = parse(raw) else {
@@ -575,7 +575,7 @@ pub async fn record(st: &AppState, agent: Option<i64>, host: &str, raw: &str, ra
 /// After an AIDE or rkhunter alert, ask that host for fresh facts (at most every few hours).
 pub async fn after_alert(st: &AppState, agent: Option<i64>) {
     static LAST: OnceLock<Mutex<HashMap<i64, i64>>> = OnceLock::new();
-    if !st.cfg.mirror_check {
+    if !st.live().mirror_check {
         return;
     }
     let now = crate::db::now_ms();

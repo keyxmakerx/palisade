@@ -131,6 +131,31 @@ impl Db {
         Ok(())
     }
 
+    /// End sessions no later than a shortened limit allows: `local_ms` after
+    /// sign-in, or `external_ms` for SSO and LDAP users. Never extends one.
+    pub async fn cap_sessions(&self, local_ms: i64, external_ms: i64) -> Result<(), DbError> {
+        for (q, ms) in [
+            (
+                "UPDATE sessions SET expires_at = created_at + ? WHERE expires_at > created_at + ? \
+                 AND user_id IN (SELECT id FROM users WHERE password_hash <> ?)",
+                local_ms,
+            ),
+            (
+                "UPDATE sessions SET expires_at = created_at + ? WHERE expires_at > created_at + ? \
+                 AND user_id IN (SELECT id FROM users WHERE password_hash = ?)",
+                external_ms,
+            ),
+        ] {
+            sqlx::query(self.sql(q))
+                .bind(ms)
+                .bind(ms)
+                .bind(super::users::NO_PASSWORD)
+                .execute(self.pool())
+                .await?;
+        }
+        Ok(())
+    }
+
     pub async fn delete_user_sessions(&self, user_id: &str) -> Result<u64, DbError> {
         let r = sqlx::query(self.sql("DELETE FROM sessions WHERE user_id = ?"))
             .bind(user_id)

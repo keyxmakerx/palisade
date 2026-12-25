@@ -1248,12 +1248,12 @@ pub fn interval(cfg: &crate::config::Config) -> Option<Duration> {
 
 /// The server's own host: check now and then every UPDATES_CHECK_MINUTES, storing each result.
 pub fn spawn_local(st: std::sync::Arc<crate::app::AppState>) {
-    let Some(every) = interval(&st.cfg) else {
-        return;
-    };
     tokio::spawn(async move {
         // Let start-up settle first.
         tokio::time::sleep(Duration::from_secs(30)).await;
+        let mut from = tokio::time::Instant::now();
+        // The first check is due at once, unless the check is off.
+        crate::settings::sleep_since(&st, from, |c| interval(c).map(|_| Duration::ZERO)).await;
         loop {
             let s = check().await;
             log(&s, None);
@@ -1264,7 +1264,8 @@ pub fn spawn_local(st: std::sync::Arc<crate::app::AppState>) {
             {
                 tracing::warn!(error = %e, "could not store this host's pending updates");
             }
-            tokio::time::sleep(every).await;
+            from = tokio::time::Instant::now();
+            crate::settings::sleep_since(&st, from, interval).await;
         }
     });
 }

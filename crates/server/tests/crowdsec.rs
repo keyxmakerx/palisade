@@ -409,8 +409,7 @@ async fn console_reads_alerts_and_manages_decisions() {
         let f = fake.lock().expect("lock");
         assert!(f.posted.is_empty() && f.deleted.is_empty());
     }
-    st.advanced
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    st.edit_live(|c| c.advanced_features = true);
     let page = body(
         app.clone()
             .oneshot(get_req("/crowdsec/decisions", &c))
@@ -572,8 +571,7 @@ async fn read_only_wrong_password_and_unset() {
     ])
     .await;
     // Even with Advanced features on, CROWDSEC_READ_ONLY (on by default) keeps bans read-only.
-    st.advanced
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    st.edit_live(|c| c.advanced_features = true);
     palisade::crowdsec::tick(&st, true).await;
     let s = st.crowdsec.status();
     assert!(!s.up);
@@ -1043,8 +1041,7 @@ async fn a_passkey_ban_that_cannot_be_recorded_is_lifted_and_reported() {
 async fn a_local_block_goes_to_crowdsec_for_the_time_it_has_left() {
     use palisade::response::{self as engine, Act, Mode, Source, Trip};
     let (st, fake) = lapi_app().await;
-    st.advanced
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    st.edit_live(|c| c.advanced_features = true);
     let mut cfg = engine::config(&st).await;
     (cfg.mode, cfg.tier1) = (Mode::Live, Act::Fleet);
     engine::save(&st, &cfg, None).await.expect("save");
@@ -1089,8 +1086,7 @@ async fn a_local_block_goes_to_crowdsec_for_the_time_it_has_left() {
         .expect("drop");
 
     let st = Arc::new(AppState::new(st.cfg.clone(), st.db.clone()));
-    st.advanced
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    st.edit_live(|c| c.advanced_features = true);
     let id = engine::process(&st, trip()).await.expect("record");
     let d = st.db.decision(&id).await.expect("q").expect("row");
     assert_eq!(d.outcome, "widened", "{:?}", d.reason);

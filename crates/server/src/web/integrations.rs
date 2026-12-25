@@ -631,14 +631,14 @@ struct DigestView {
 
 async fn digest_view(st: &AppState) -> DigestView {
     let row = st.db.digest_settings().await.unwrap_or_default();
-    let s = crate::digest::effective(&st.cfg, &row);
+    let s = crate::digest::effective(&st.live(), &row);
     let now = crate::db::now_ms();
     DigestView {
         enabled: s.enabled,
         day: s.day,
         hour: s.hour,
         zone: row.time_zone.clone().unwrap_or_default(),
-        default_zone: crate::schedule::default_zone(&st.cfg).0,
+        default_zone: crate::schedule::default_zone(&st.live()).0,
         next: if s.enabled {
             s.next_slot(now)
                 .map(|t| format!("{} ({})", crate::digest::local(t, &s.zone), s.zone_name))
@@ -686,7 +686,7 @@ async fn save_digest(
     let Ok(old) = st.db.digest_settings().await else {
         return super::error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
     };
-    let locks = crate::digest::effective(&st.cfg, &old).locks;
+    let locks = crate::digest::effective(&st.live(), &old).locks;
     let mut row = old.clone();
     if !locks.enabled {
         row.enabled = f.enabled.is_some();
@@ -714,7 +714,7 @@ async fn save_digest(
             Some(z.to_owned())
         };
     }
-    let new = crate::digest::effective(&st.cfg, &row);
+    let new = crate::digest::effective(&st.live(), &row);
     let key = new.key();
     // A changed schedule starts from its next time: nothing is sent at once.
     let rebase = (key != old.schedule_key).then(|| {

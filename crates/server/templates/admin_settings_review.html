@@ -2,22 +2,28 @@
 {% block title %}{{ nav.t("Review Settings · Palisade") }}{% endblock %}
 {% block content %}
 <div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Review changes") }}</h1>
-<p class="page-sub">{{ nav.t("Changes apply after the container restarts.") }}</p></div></div>
+<p class="page-sub">{{ nav.t("Changes apply as soon as you save them.") }}</p></div></div>
 <section class="card mt-3">
 <div class="table-responsive">
 <table class="table table-sm align-middle diff-table">
 <thead><tr><th>{{ nav.t("Setting") }}</th><th>{{ nav.t("Now saved") }}</th><th>{{ nav.t("New") }}</th></tr></thead>
 <tbody>
-{% for c in changes %}<tr><td><strong>{{ c.label }}</strong><div class="small text-muted"><code>{{ c.env }}</code></div></td><td class="text-break diff-old">{{ c.old }}</td><td class="text-break diff-new">{{ c.new }}</td></tr>{% endfor %}
+{% for c in changes %}<tr><td><strong>{{ c.label }}</strong><div class="small text-muted"><code>{{ c.env }}</code></div>{% if let Some(r) = c.risk %}<div class="small mt-1">{% if proof.is_some() %}<span class="badge badge-warn"><i class="fas fa-exclamation-triangle" aria-hidden="true"></i> {{ nav.t("Needs confirming") }}</span>{% else %}<i class="fas fa-exclamation-triangle" aria-hidden="true"></i>{% endif %} {{ r }}</div>{% endif %}</td><td class="text-break diff-old">{{ c.old }}</td><td class="text-break diff-new">{{ c.new }}</td></tr>{% endfor %}
 </tbody></table>
 </div>
 <div class="card-body">
-<form method="post" action="/admin/settings/apply" class="form-actions">
+{% if let Some(p) = proof %}{% if p.kind == "sso" %}<div class="callout callout-warn mb-3" role="status"><i class="fas fa-user-shield callout-icon" aria-hidden="true"></i><div class="callout-body">{{ nav.t("Confirm it's you before saving. Sign in again, then make the change once more within a few minutes.") }} <a href="/account/confirm/sso?next=/admin/settings">{{ nav.t("Sign in again with") }} {{ p.sso_label }}</a></div></div>{% endif %}{% endif %}
+<form method="post" action="/admin/settings/apply">
 <input type="hidden" name="_csrf" value="{{ nav.csrf }}">
 <input type="hidden" name="_revision" value="{{ revision }}">
 {% for c in changes %}<input type="hidden" name="{{ c.env }}" value="{{ c.value }}">{% endfor %}
+{% if let Some(p) = proof %}{% if p.kind != "sso" %}<div class="field mb-3"><label class="form-label" for="settings-proof">{% if p.kind == "totp" %}{{ nav.t("Authenticator code or recovery code") }}{% else if p.kind == "ldap" %}{{ nav.t("Directory password") }}{% else %}{{ nav.t("Current password") }}{% endif %}</label>
+<input class="form-control" id="settings-proof" name="_proof" required{% if p.kind == "totp" %} autocomplete="one-time-code" maxlength="64"{% else %} type="password" autocomplete="current-password" maxlength="256"{% endif %} aria-describedby="settings-proof-help">
+<div class="form-text" id="settings-proof-help">{{ nav.t("This lowers protection or deletes data, so confirm it's you.") }}</div></div>{% endif %}{% endif %}
+<div class="form-actions">
 <button class="btn btn-primary" type="submit"><i class="fas fa-check" aria-hidden="true"></i> {{ nav.t("Save") }}</button>
 <a class="btn btn-outline-secondary" href="/admin/settings">{{ nav.t("Back") }}</a>
+</div>
 </form>
 </div></section>
 {% endblock %}

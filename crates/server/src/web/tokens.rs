@@ -143,7 +143,7 @@ async fn show(st: &AppState, s: &Session, u: &User, nav: Nav, secret: Option<Str
                 .join(", "),
             secret,
             confirm: super::mfa::confirm_view(st, s, u, "/admin/api-tokens").await,
-            idle_days: st.cfg.sso_token_idle_days,
+            idle_days: st.live().sso_token_idle_days,
         },
     )
 }

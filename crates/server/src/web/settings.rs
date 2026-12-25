@@ -1,4 +1,5 @@
-//! Admin settings: edit, review the diff, apply. Saved values apply on restart.
+//! Admin settings: edit, review the diff, apply. Saved values apply at once.
+//! Changes that lower protection or delete data need a fresh proof of who asks.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -6,19 +7,21 @@ use std::sync::Arc;
 use askama::Template;
 use axum::Router;
 use axum::extract::{Form, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use axum::routing::{get, post};
 
 use super::admin::{admin_post, audit};
+use super::mfa::{is_confirmed, proof_kind, prove};
 use super::session::Auth;
 use super::{Nav, RequestInfo, error_page, render};
 use crate::app::AppState;
 use crate::auth::Role;
+use crate::config::Config;
+use crate::db::sessions::Session;
 use crate::db::settings::{Setting, revision};
-use crate::settings::{
-    ADVANCED_FEATURES, FIELDS, Field, HIDE_VIRUSTOTAL_LINKS, Kind, field, locked, normalize,
-};
+use crate::db::users::User;
+use crate::settings::{FIELDS, Field, Kind, field, locked, normalize, overlay, weakens};
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -60,6 +63,14 @@ pub struct Change {
     old: String,
     new: String,
     value: String,
+    /// Why this change needs a fresh confirmation.
+    risk: Option<&'static str>,
+}
+
+/// Asks for a password or code on the review page itself, so the changes are not lost.
+struct Proof {
+    kind: &'static str,
+    sso_label: String,
 }
 
 #[derive(Template)]
@@ -68,6 +79,7 @@ struct ReviewPage {
     nav: Nav,
     changes: Vec<Change>,
     revision: String,
+    proof: Option<Proof>,
 }
 
 fn stored_map(rows: &[Setting]) -> BTreeMap<String, String> {
@@ -78,11 +90,13 @@ fn stored_map(rows: &[Setting]) -> BTreeMap<String, String> {
 }
 
 /// What the field is without a UI value: env if pinned, else the default.
-fn default_of(f: &Field) -> String {
-    match crate::settings::check(&[]) {
-        Ok(c) => (f.current)(&c),
-        Err(_) => String::new(),
-    }
+fn default_of(st: &AppState, f: &Field) -> String {
+    (f.current)(&st.cfg)
+}
+
+/// What pins this field: its variable or flag, or HTTPS for the Secure cookie.
+fn lock_of(st: &AppState, f: &Field) -> Option<String> {
+    locked(f).or_else(|| (f.env == "COOKIE_SECURE" && st.cfg.tls_enabled()).then(|| "true".into()))
 }
 
 fn show_value(f: &Field, v: &str) -> String {
@@ -149,22 +163,17 @@ async fn show(st: &AppState, nav: Nav) -> Response {
         return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
     };
     let stored = stored_map(&rows);
+    let live = st.live();
     let mut sections: Vec<Section> = Vec::new();
     for f in FIELDS {
         let value = stored.get(f.env).cloned().unwrap_or_default();
-        let lock = locked(f);
-        let running = if f.env == ADVANCED_FEATURES {
-            st.advanced().to_string()
-        } else if f.env == HIDE_VIRUSTOTAL_LINKS {
-            (!st.vt_links()).to_string()
-        } else {
-            (f.current)(&st.cfg)
-        };
+        let lock = lock_of(st, f);
+        let running = (f.current)(&live);
         let (kind, min, max, options) = match f.kind {
             Kind::Bool => ("bool", 0, 0, Vec::new()),
             Kind::Number { min, max } => ("number", min, max, Vec::new()),
             Kind::Select(o) => ("select", 0, 0, o.to_vec()),
-            Kind::Cidrs | Kind::List => ("text", 0, 0, Vec::new()),
+            Kind::Cidrs | Kind::List | Kind::Zone => ("text", 0, 0, Vec::new()),
         };
         let row = Row {
             env: f.env,
@@ -175,7 +184,7 @@ async fn show(st: &AppState, nav: Nav) -> Response {
             max,
             options,
             pending: lock.is_none() && !value.is_empty() && value != running,
-            default: default_of(f),
+            default: default_of(st, f),
             value,
             locked: lock,
         };
@@ -211,13 +220,14 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
 
 /// Validated changes from a submitted form: (field, new stored value or None).
 fn changes(
+    st: &AppState,
     form: &[(String, String)],
     stored: &BTreeMap<String, String>,
 ) -> Result<Vec<(&'static Field, Option<String>)>, String> {
     let mut out = Vec::new();
     let mut errors = Vec::new();
     for f in FIELDS {
-        if locked(f).is_some() {
+        if lock_of(st, f).is_some() {
             continue;
         }
         let Some((_, raw)) = form.iter().find(|(k, _)| k == f.env) else {
@@ -256,144 +266,255 @@ fn merged(
     m.into_iter().collect()
 }
 
+/// A submitted form, checked against what is stored now.
+struct Checked {
+    changes: Vec<(&'static Field, Option<String>)>,
+    stored: BTreeMap<String, String>,
+    revision: String,
+    /// The configuration in force before and after.
+    old: Arc<Config>,
+    new: Config,
+}
+
+impl Checked {
+    fn risk(&self, f: &Field) -> Option<&'static str> {
+        weakens(f.env, &self.old, &self.new)
+    }
+
+    fn risky(&self) -> bool {
+        self.changes.iter().any(|(f, _)| self.risk(f).is_some())
+    }
+}
+
+/// The settings page with an error on top.
+async fn refuse(st: &AppState, s: &Session, me: &User, m: String) -> Response {
+    let mut nav = Nav::new("settings", s, me);
+    nav.error = Some(m);
+    show(st, nav).await
+}
+
+/// Validate a form. `Err` is the settings page with the reason, or an error page.
+async fn checked(
+    st: &AppState,
+    form: &[(String, String)],
+    headers: &HeaderMap,
+    s: &Session,
+    me: &User,
+) -> Result<Checked, Response> {
+    let Ok(rows) = st.db.list_settings().await else {
+        return Err(error_page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Service unavailable.",
+        ));
+    };
+    let stored = stored_map(&rows);
+    let ch = match changes(st, form, &stored) {
+        Ok(c) => c,
+        Err(e) => return Err(refuse(st, s, me, e).await),
+    };
+    if ch.is_empty() {
+        let mut nav = Nav::new("settings", s, me);
+        nav.success = Some("Nothing changed.".into());
+        return Err(show(st, nav).await);
+    }
+    let pairs = merged(&stored, &ch);
+    if let Err(e) = crate::settings::check(&pairs) {
+        return Err(refuse(
+            st,
+            s,
+            me,
+            format!("These settings do not fit together: {e}."),
+        )
+        .await);
+    }
+    let after: Vec<Setting> = pairs
+        .into_iter()
+        .map(|(name, value)| Setting {
+            name,
+            value,
+            updated_at: 0,
+            updated_by: None,
+        })
+        .collect();
+    let c = Checked {
+        changes: ch,
+        stored,
+        revision: revision(&rows),
+        old: st.live(),
+        new: overlay(st.cfg.clone(), &after),
+    };
+    // Browsers never send a Secure cookie over HTTP: nobody on this address could sign in again.
+    let plain = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|o| o.starts_with("http://"));
+    if plain && c.new.cookie_secure && !c.old.cookie_secure {
+        return Err(refuse(st, s, me, "Secure cookies: you opened Palisade over plain HTTP, so this would lock you out. Open it over https:// and turn it on there.".into(),
+        )
+        .await);
+    }
+    Ok(c)
+}
+
+async fn show_review(st: &AppState, s: &Session, me: &User, nav: Nav, c: &Checked) -> Response {
+    let changes = c
+        .changes
+        .iter()
+        .map(|(f, v)| {
+            let name = |v: Option<&String>| {
+                v.map_or_else(
+                    || {
+                        let d = show_value(f, &default_of(st, f));
+                        format!("default ({})", d.trim_matches(['(', ')']))
+                    },
+                    |v| show_value(f, v),
+                )
+            };
+            Change {
+                env: f.env,
+                label: f.label,
+                old: name(c.stored.get(f.env)),
+                new: name(v.as_ref()),
+                value: v.clone().unwrap_or_default(),
+                risk: c.risk(f),
+            }
+        })
+        .collect();
+    let proof = if c.risky() && !is_confirmed(st, s) {
+        Some(Proof {
+            kind: proof_kind(st, me).await,
+            sso_label: st
+                .oidc
+                .as_ref()
+                .map_or_else(|| "your provider".to_owned(), |o| o.label().to_owned()),
+        })
+    } else {
+        None
+    };
+    let status = if nav.error.is_some() {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::OK
+    };
+    render(
+        status,
+        &ReviewPage {
+            nav,
+            changes,
+            revision: c.revision.clone(),
+            proof,
+        },
+    )
+}
+
 async fn review(
     State(st): State<Arc<AppState>>,
     auth: Auth,
+    headers: HeaderMap,
     Form(form): Form<Vec<(String, String)>>,
 ) -> Response {
     let (s, me) = match admin_post(auth, csrf_of(&form)) {
         Ok(x) => x,
         Err(r) => return r,
     };
-    let mut nav = Nav::new("settings", &s, &me);
-    let Ok(rows) = st.db.list_settings().await else {
-        return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
-    };
-    let stored = stored_map(&rows);
-    let ch = match changes(&form, &stored) {
-        Ok(c) => c,
-        Err(e) => {
-            nav.error = Some(e);
-            return show(&st, nav).await;
-        }
-    };
-    if ch.is_empty() {
-        nav.success = Some("Nothing changed.".into());
-        return show(&st, nav).await;
+    match checked(&st, &form, &headers, &s, &me).await {
+        Ok(c) => show_review(&st, &s, &me, Nav::new("settings", &s, &me), &c).await,
+        Err(r) => r,
     }
-    if let Err(e) = crate::settings::check(&merged(&stored, &ch)) {
-        nav.error = Some(format!("These settings do not fit together: {e}."));
-        return show(&st, nav).await;
-    }
-    let changes = ch
-        .iter()
-        .map(|(f, v)| Change {
-            env: f.env,
-            label: f.label,
-            old: stored.get(f.env).map_or_else(
-                || format!("default ({})", show_value(f, &default_of(f))),
-                |o| show_value(f, o),
-            ),
-            new: v.as_deref().map_or_else(
-                || format!("default ({})", show_value(f, &default_of(f))),
-                |n| show_value(f, n),
-            ),
-            value: v.clone().unwrap_or_default(),
-        })
-        .collect();
-    render(
-        StatusCode::OK,
-        &ReviewPage {
-            nav,
-            changes,
-            revision: revision(&rows),
-        },
-    )
 }
 
 async fn apply(
     State(st): State<Arc<AppState>>,
     auth: Auth,
     info: RequestInfo,
+    headers: HeaderMap,
     Form(form): Form<Vec<(String, String)>>,
 ) -> Response {
     let (s, me) = match admin_post(auth, csrf_of(&form)) {
         Ok(x) => x,
         Err(r) => return r,
     };
+    let c = match checked(&st, &form, &headers, &s, &me).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let sent = |name: &str| {
+        form.iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
     let mut nav = Nav::new("settings", &s, &me);
-    let Ok(rows) = st.db.list_settings().await else {
-        return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
-    };
-    let stored = stored_map(&rows);
-    let ch = match changes(&form, &stored) {
-        Ok(c) if !c.is_empty() => c,
-        Ok(_) => {
-            nav.success = Some("Nothing changed.".into());
-            return show(&st, nav).await;
-        }
-        Err(e) => {
-            nav.error = Some(e);
-            return show(&st, nav).await;
-        }
-    };
-    if let Err(e) = crate::settings::check(&merged(&stored, &ch)) {
-        nav.error = Some(format!("These settings do not fit together: {e}."));
+    if sent("_revision") != Some(c.revision.as_str()) {
+        nav.error = Some(STALE.into());
         return show(&st, nav).await;
     }
-    let expected = form
-        .iter()
-        .find(|(k, _)| k == "_revision")
-        .map_or("", |(_, v)| v.as_str());
-    let writes: Vec<(String, Option<String>)> = ch
+    // A stolen session alone must not lower protection or erase history.
+    if c.risky() {
+        let proven = match sent("_proof") {
+            Some(p) => prove(&st, &s, &me, &info, p).await,
+            None if is_confirmed(&st, &s) => Ok(()),
+            None => Err("Confirm it's you before saving this."),
+        };
+        if let Err(m) = proven {
+            nav.error = Some(m.to_owned());
+            return show_review(&st, &s, &me, nav, &c).await;
+        }
+    }
+    let writes: Vec<(String, Option<String>)> = c
+        .changes
         .iter()
         .map(|(f, v)| (f.env.to_owned(), v.clone()))
         .collect();
-    match st.db.apply_settings(&writes, &me.username, expected).await {
+    let saved = {
+        // Two admins saving at once: the second one sees the first one's revision.
+        let _g = st.settings_seen.lock().await;
+        st.db
+            .apply_settings(&writes, &me.username, &c.revision)
+            .await
+    };
+    match saved {
         Ok(true) => {}
         Ok(false) => {
-            nav.error = Some(
-                "Settings were changed by someone else since your review. Review again.".into(),
-            );
+            nav.error = Some(STALE.into());
             return show(&st, nav).await;
         }
         Err(_) => return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable."),
     }
-    for (f, v) in &ch {
+    for (f, _) in &c.changes {
         audit(
             &st,
             &me,
             &info,
             "SETTINGS_UPDATE",
-            format!("{}={}", f.env, v.as_deref().unwrap_or("(default)")),
+            format!(
+                "{}: {} -> {}",
+                f.env,
+                show_value(f, &(f.current)(&c.old)),
+                show_value(f, &(f.current)(&c.new))
+            ),
         )
         .await;
     }
-    let mut later = 0;
-    for (f, v) in &ch {
-        if f.env == ADVANCED_FEATURES {
-            let on = v.as_deref() == Some("true");
-            st.advanced.store(on, std::sync::atomic::Ordering::Relaxed);
-            tracing::warn!(event = "settings.advanced", on, by = %me.username, "advanced features switched");
-        } else if f.env == HIDE_VIRUSTOTAL_LINKS {
-            let hide = v.as_deref() == Some("true");
-            st.hide_vt.store(hide, std::sync::atomic::Ordering::Relaxed);
-            tracing::info!(event = "settings.virustotal_links", hidden = hide, by = %me.username, "VirusTotal links switched");
-        } else {
-            later += 1;
-        }
+    tracing::info!(event = "settings.saved", count = c.changes.len(), by = %me.username, "settings saved");
+    let live = crate::settings::reload(&st).await;
+    let (local, external) = (c.new.session_max_ms(), c.new.external_session_ms());
+    if (local < c.old.session_max_ms() || external < c.old.external_session_ms())
+        && let Err(e) = st.db.cap_sessions(local, external).await
+    {
+        tracing::warn!(error = %e, "older sessions keep their earlier end");
     }
-    tracing::info!(event = "settings.saved", count = ch.len(), by = %me.username, "settings saved; restart to apply");
-    nav.success = Some(if later == 0 {
-        "Saved. It applies now.".to_owned()
+    nav.success = Some(if live {
+        format!("Saved {} setting(s). In force now.", c.changes.len())
     } else {
         format!(
-            "Saved {} setting(s). Restart the container to apply them.",
-            ch.len()
+            "Saved {} setting(s). The database did not answer just now, so they apply within a minute.",
+            c.changes.len()
         )
     });
     show(&st, nav).await
 }
+
+const STALE: &str = "Settings were changed by someone else since your review. Review again.";
 
 /// Firewall writes and CrowdSec ban editing are refused while "Advanced features" is off.
 pub const ADVANCED_OFF: &str = "Firewall changes and CrowdSec ban editing are Advanced features, which are off. An admin can turn them on under Settings > Advanced features.";

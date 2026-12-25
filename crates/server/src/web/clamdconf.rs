@@ -138,7 +138,7 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
     let fresh = st.freshclam_conf.load(fp);
     let (checks, excludes) = match &clamd {
         Ok(Some(c)) => (
-            checks(c, st.cfg.clamd_max_stream_mb),
+            checks(c, st.live().clamd_max_stream_mb),
             c.excludes.iter().map(|r| r.as_str().to_owned()).collect(),
         ),
         _ => (Vec::new(), Vec::new()),

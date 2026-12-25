@@ -870,7 +870,7 @@ pub fn spawn_settler(st: Arc<AppState>) {
 
 /// With QUARANTINE_AUTO, quarantine each new detection from a finished job.
 pub async fn auto(st: &AppState, job_id: &str) {
-    if !st.cfg.quarantine_auto {
+    if !st.live().quarantine_auto {
         return;
     }
     let list = st.db.detections_for_job(job_id).await.unwrap_or_default();

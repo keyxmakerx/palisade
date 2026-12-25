@@ -675,7 +675,10 @@ impl State {
 
 /// Start forwarding as configured (none: nothing to do).
 pub fn start(st: &AppState) -> anyhow::Result<()> {
-    let d = Destinations::from_config(&st.cfg)?;
+    let mut d = Destinations::from_config(&st.cfg)?;
+    if let Some(t) = &mut d.otlp {
+        t.follow(st.notifier.policy());
+    }
     let what: Vec<String> = [
         d.syslog
             .as_ref()

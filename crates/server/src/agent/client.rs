@@ -1998,10 +1998,14 @@ async fn realtime_scan(a: &Agent, p: &std::path::Path) -> AgentEvent {
 fn spawn_falco(a: Arc<Agent>) {
     let path = a.cfg.falco_events.clone();
     let min = crate::falco::rank(&a.cfg.falco_min_priority);
-    crate::falco::follow(path, min, move |alerts| {
-        let a = a.clone();
-        async move { send_event(&a, AgentEvent::Falco { alerts }) }
-    });
+    crate::falco::follow(
+        path,
+        move || min,
+        move |alerts| {
+            let a = a.clone();
+            async move { send_event(&a, AgentEvent::Falco { alerts }) }
+        },
+    );
 }
 
 /// Send each new drift report and mirror facts file to the server, which keeps the baseline and compares.
