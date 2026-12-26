@@ -29,7 +29,12 @@ excluded_re() {
 
 # Left out, or no run could ever be clean: Palisade's own reports and plans, AIDE's database (its
 # hash is kept off this host) and what systemd makes under /run for each service it starts.
-skip='var/log/palisade/[^/]+\.(log|txt)$|var/lib/palisade/(firewall|timers)/|var/lib/aide/aide\.db(\.new|\.old)?(\.gz)?$|run/(credentials|systemd/(propagate|journal/streams))/'
+skip='var/log/palisade/[^/]+\.(log|txt)$|var/lib/palisade/(firewall|timers)/|run/palisade-(firewall|mirror|rkhunter|timers)(/|$)|var/lib/aide/aide\.db(\.new|\.old)?(\.gz)?$|run/(credentials|systemd/(propagate|journal/streams))/'
+# And what Docker, containerd and systemd keep under /run for each container, which every start and stop changes.
+# Only a container's own scope: any other unit in /run/systemd still shows.
+scope='docker-[0-9a-f]{64}\.scope'
+skip="$skip|run/docker/(containerd|netns|runtime-runc)(/|\$)|run/containerd/(s|fifo|io\.containerd\.[^/]+)(/|\$)"
+skip="$skip|run/systemd/(transient/$scope(\.d(/[0-9]+-[A-Za-z]+\.conf)?)?|units/invocation:$scope)\$"
 data=$(excluded_re . '.?') # AIDE may read a path as bytes or as characters
 skip="!/($skip${data:+|($data)(/|\$)})"
 

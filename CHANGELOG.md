@@ -13,6 +13,7 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 ### Changed
 
 - AIDE leaves data folders out: `/home`, scanned folders, other mounted disks, and Docker's and other container folders. The host script shows the list and lets you change it, checks that it takes effect before and after building the baseline, and keeps no baseline where it does not. The list is `/etc/palisade/aide-exclude`. A baseline that is already there stays until you ask for a new one.
+- Starting or stopping a container no longer shows up in AIDE's report: what Docker, containerd and systemd keep for each container under `/run` is left out, and so are Palisade's own folders there. The rest of `/run` stays watched. On a host with a baseline from before, the next check lists these once as removed; accept it.
 - The host script turns off Debian's and Ubuntu's own `dailyaidecheck.timer`, and gives ClamAV half the peak memory by reloading signatures in place.
 - **PostgreSQL, MySQL and MariaDB: an update that changes the database now waits for you.** Palisade can't back these up, so it stops before the change until you have your own backup and set `MIGRATE_WITHOUT_BACKUP` to the number in the log.
 - Bans by hand follow the Response engine's protected list: private ranges (home networks, routers, VPN meshes), this server's gateway and DNS, trusted proxies, agents, decoys, `PUBLIC_URL` and your own entries. A range is refused if it overlaps any of them. To ban a device on your own network, allow private addresses under Traps > Response.

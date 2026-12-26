@@ -1229,10 +1229,27 @@ async fn c1_the_uninstaller_takes_the_agent_away() {
 
 /// A program the checks add to the host.
 const ADDED: &str = "/usr/bin/palisade-host-check";
+/// Units planted under /run, one of them named like a container's.
+const PLANTED: [&str; 2] = [
+    "/run/systemd/system/hc-planted.service",
+    "/run/systemd/transient/docker-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.service",
+];
+
+/// A container that only sleeps, as Docker starts any other; its id.
+fn sleeper(name: &str) -> String {
+    sudo(&["docker", "rm", "-f", name]);
+    let args = ["-d", "--name", name, "--memory", "64m", "busybox:latest"];
+    let run = ["docker", "run"]
+        .iter()
+        .chain(&args)
+        .chain(&["sleep", "infinity"]);
+    must(&run.copied().collect::<Vec<_>>()).trim().to_owned()
+}
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "changes the host; see host-checks.yml"]
 async fn b2_aide_finds_a_new_program_until_it_is_accepted() {
+    let mut containers = vec![sleeper("hc-sleep-1"), sleeper("hc-sleep-2")];
     must(&["cp", "/bin/true", ADDED]);
     check("aide.check").await;
     let first = report(integrity::AIDE);
@@ -1246,17 +1263,41 @@ async fn b2_aide_finds_a_new_program_until_it_is_accepted() {
         first.ran_at,
         "accepting is not a check"
     );
+    // Containers that end, start and restart are a host's daily life; a planted unit is not.
+    must(&["docker", "rm", "-f", "hc-sleep-1"]);
+    must(&["docker", "restart", "-t", "0", "hc-sleep-2"]);
+    containers.push(sleeper("hc-sleep-3"));
+    for unit in PLANTED {
+        must(&[
+            "cp",
+            "/etc/systemd/system/palisade-aide-check.service",
+            unit,
+        ]);
+    }
     check("aide.check").await;
     let second = report(integrity::AIDE);
     assert!(second.ran_at > first.ran_at);
-    // Nor may a check find itself, or what accepting left behind.
-    let ours = ["palisade", "/var/lib/aide/", "/run/credentials/"];
-    assert!(
-        !second
-            .findings
-            .iter()
-            .any(|f| ours.iter().any(|o| f.contains(o)))
-    );
+    // The AIDE config of RPM distros does not watch /run.
+    if Path::new("/etc/debian_version").exists() {
+        for unit in PLANTED {
+            let unit = format!("added: {unit}");
+            assert!(second.findings.contains(&unit), "no {unit}");
+        }
+    }
+    // Nor may a check find itself, what accepting left behind, or a container.
+    let mut not = ["palisade", "/var/lib/aide/", "/run/credentials/"]
+        .map(String::from)
+        .to_vec();
+    not.extend(["/run/docker/", "/run/containerd/"].map(String::from));
+    not.append(&mut containers);
+    let found: Vec<_> = (second.findings.iter())
+        .filter(|f| not.iter().any(|n| f.contains(n.as_str())))
+        .collect();
+    assert!(found.is_empty(), "{found:?}");
+    for unit in PLANTED {
+        must(&["rm", unit]);
+    }
+    must(&["docker", "rm", "-f", "hc-sleep-2", "hc-sleep-3"]);
     assert_ne!(second.baseline.expect("the baseline is named"), was);
     must(&["rm", ADDED]);
 }
