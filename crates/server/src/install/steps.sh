@@ -46,4 +46,8 @@ acl_read() { # acl_read DIR: lets uid 10001 read DIR and what is written there l
   record "acl $1"
   setfacl -m u:10001:rx "$1" && setfacl -d -m u:10001:r "$1" && find "$1" -maxdepth 1 -type f -exec setfacl -m u:10001:r,m::r {} +
 }
+# Docker won't start a container whose profile isn't loaded, so without it the line falls back.
+apparmor_line() { # apparmor_line FILE
+  grep -qs '^palisade-container ' /sys/kernel/security/apparmor/profiles || sed -i "s|- apparmor=palisade-container .*|$UNCONFINED|" "$1"
+}
 install -d -m 0750 "$DIR"

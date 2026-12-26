@@ -488,6 +488,10 @@ impl Plan {
         ] {
             s.push_str(&format!("{name}={}\n", u8::from(on)));
         }
+        s.push_str(&format!(
+            "UNCONFINED={}\n",
+            sq(crate::hostchecks::APPARMOR_UNCONFINED)
+        ));
         s.push_str(&vital());
         s
     }
@@ -586,7 +590,9 @@ impl Plan {
             &format!(
                 "install -d -m 0750 \"$DIR\"\n{dirs}\
                  {WRITE_CODE}\
-                 put 644 \"$DIR/docker-compose.yml\" <<'PALISADE_COMPOSE'\n{}PALISADE_COMPOSE\n\
+                 cat > \"$TMP/compose.yml\" <<'PALISADE_COMPOSE'\n{}PALISADE_COMPOSE\n\
+                 apparmor_line \"$TMP/compose.yml\"\n\
+                 put 644 \"$DIR/docker-compose.yml\" <\"$TMP/compose.yml\"\n\
                  put 700 \"$DIR/uninstall.sh\" <<'PALISADE_UNINSTALL'\n{UNINSTALL}PALISADE_UNINSTALL\n\
                  ok \"wrote $DIR/docker-compose.yml and $DIR/uninstall.sh\"\n",
                 self.compose()
@@ -1293,7 +1299,7 @@ mod tests {
         );
         let c = p.compose();
         assert!(c.contains("\"/data:/data:rw\"") && c.contains("/var/lib/palisade/firewall"));
-        assert!(c.contains("- no-new-privileges:true\n      - apparmor=unconfined  #"));
+        assert!(c.contains("- no-new-privileges:true\n      - apparmor=palisade-container  #"));
         assert!(!c.contains("clamav/clamav"));
         let s = p.script(&Cred::Preview);
         assert!(c.contains("/etc/ssh/sshd_config:/etc/ssh/sshd_config:ro"));

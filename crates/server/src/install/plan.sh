@@ -174,7 +174,7 @@ confirm() {
     case "$AIDE_BASE" in
       none) printf 'Enter to start, q to stop: ' >&3 ;;
       keep) printf 'Enter to start, r to build a new AIDE baseline with that list, q to stop: ' >&3 ;;
-      *) printf 'Enter to start, q to stop. A folder (/srv/data) is left out of AIDE too; with a dash (-/home) it is checked: ' >&3 ;;
+      *) printf 'Enter to start, q to stop. A folder (/data/media) is left out of AIDE too; with a dash (-/home) it is checked: ' >&3 ;;
     esac
     IFS= read -r a <&3 || a=q
     case "$a" in

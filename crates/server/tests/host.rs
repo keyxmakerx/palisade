@@ -71,6 +71,17 @@ fn must(args: &[&str]) -> String {
     out
 }
 
+/// What containers with the system bus get under security_opt: our own profile where host-setup
+/// could load it, as on every Ubuntu.
+fn apparmor() -> &'static str {
+    let loaded = "grep -qs '^palisade-container ' /sys/kernel/security/apparmor/profiles";
+    if sudo(&["sh", "-c", loaded]).0 {
+        "apparmor=palisade-container"
+    } else {
+        "apparmor=unconfined"
+    }
+}
+
 fn table(name: &str) -> bool {
     sudo(&["nft", "list", "table", "inet", name]).0
 }
@@ -904,7 +915,7 @@ async fn a7_an_agent_blocks_end_to_end() {
             "--security-opt",
             "no-new-privileges:true",
             "--security-opt",
-            "apparmor=unconfined",
+            apparmor(),
         ];
         env.iter().for_each(|e| args.extend(["-e", e]));
         mounts.iter().for_each(|m| args.extend(["-v", m]));
@@ -1214,6 +1225,10 @@ async fn b1_the_installer_sets_the_host_up() {
     let a = srv.st.db.list_agents().await.expect("q");
     assert!(a.len() == 1 && a[0].checks_only(), "{a:?}");
 
+    let opts = "{{.HostConfig.SecurityOpt}}";
+    let opts = must(&["docker", "inspect", "-f", opts, "palisade-agent"]);
+    assert!(opts.contains(apparmor()), "{opts}");
+
     // AIDE's baseline has the system, and none of what was left out.
     assert!(in_baseline("/etc") > 100);
     for p in [
@@ -1412,7 +1427,7 @@ async fn d1_the_server_setup_connects_its_own_container() {
         "/run/dbus/system_bus_socket",
         "/var/lib/palisade/firewall",
         "/var/log/palisade",
-        "apparmor=unconfined",
+        apparmor(),
     ] {
         assert!(with.contains(m), "{m}: {with}");
     }
@@ -1491,7 +1506,7 @@ async fn d1_the_server_setup_connects_its_own_container() {
     for l in [
         "- /run/dbus/system_bus_socket:/run/dbus/system_bus_socket:ro",
         "- /var/lib/palisade/firewall:/var/lib/palisade/firewall",
-        "- apparmor=unconfined",
+        &format!("- {}", apparmor()),
     ] {
         assert!(lines.contains(l), "{l}: {out}");
     }

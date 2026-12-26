@@ -46,7 +46,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-      # - apparmor=unconfined  # with the system_bus_socket mount: Ubuntu's AppArmor keeps confined containers off the bus
+      # - apparmor=palisade-container  # with the system_bus_socket mount, after host-setup, which installs this profile (or says to use unconfined)
     volumes:
       - agent-data:/app/data  # unsent results and agent state; starts owned by the app's UID 10001
       - /data:/data:ro  # the folders in SCAN_ROOTS; clamd must see the same paths

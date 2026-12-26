@@ -1290,6 +1290,7 @@
   "for": "для",
   "for each. After changing the compose file run": "для кожного. Після зміни compose-файлу виконайте",
   "from": "з",
+  "host-setup installs that profile, and says so if this host needs unconfined instead.": "host-setup встановлює цей профіль і повідомляє, якщо хосту натомість потрібен unconfined.",
   "https:// and public addresses only; a redirect is checked the same way. Leave it empty to upload a file.": "Лише https:// і публічні адреси; переспрямування перевіряється так само. Залиште порожнім, щоб вивантажити файл.",
   "in": "у",
   "in 24 h": "за 24 год",

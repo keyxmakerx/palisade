@@ -446,8 +446,8 @@ pub const GUIDES: &[Guide] = &[
                 "docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host ghcr.io/keyxmakerx/palisade:latest host-setup",
             ),
             (
-                "On Ubuntu, AppArmor keeps containers off that socket; add this under security_opt:",
-                "- apparmor=unconfined",
+                "On Ubuntu, AppArmor keeps containers off that socket; add this under security_opt (host-setup installs that profile, and says so if this host needs unconfined instead):",
+                "- apparmor=palisade-container",
             ),
         ],
         page: Some(("/admin/firewall", "Firewall")),

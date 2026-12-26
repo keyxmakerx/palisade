@@ -1470,7 +1470,7 @@ mod tests {
         assert!(y.contains("QUARANTINE_DIR: /quarantine"));
         assert!(y.contains("- /srv/media:/srv/media  # read-write"));
         assert!(y.contains("system_bus_socket") && y.contains("/var/lib/palisade/firewall"));
-        assert!(y.contains("- no-new-privileges:true\n      - apparmor=unconfined  #"));
+        assert!(y.contains("- no-new-privileges:true\n      - apparmor=palisade-container  #"));
         assert!(
             y.contains("- /etc/ssh/sshd_config:/etc/ssh/sshd_config:ro"),
             "{y}"

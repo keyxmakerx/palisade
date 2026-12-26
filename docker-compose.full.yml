@@ -51,7 +51,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-      # - apparmor=unconfined  # with the system_bus_socket mount: Ubuntu's AppArmor keeps confined containers off the bus
+      # - apparmor=palisade-container  # with the system_bus_socket mount, after host-setup, which installs this profile (or says to use unconfined)
     volumes:
       - palisade-data:/app/data  # database, keys, certificate and quarantine (back this up); upgrading from ./data? keep ./data:/app/data
       - palisade-secrets:/secrets:ro  # passwords made by secrets-init
