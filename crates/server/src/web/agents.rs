@@ -55,9 +55,9 @@ pub struct AgentRow {
     problem: String,
     /// Connected, but nothing is scheduled on it yet: offer "Protect this host".
     protect: bool,
-    /// The host has no clamd and relays its files here (its AGENT_RELAY).
     /// It scans nothing, by its own setup.
     checks_only: bool,
+    /// The host has no clamd and relays its files here (its AGENT_RELAY).
     relay: bool,
     /// An admin lets it relay.
     relay_allowed: bool,

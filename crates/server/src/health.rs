@@ -689,20 +689,34 @@ fn coverage_checks(i: &Inputs, out: &mut Vec<Check>) {
     {
         let a = &o.agent;
         let key = format!("coverage:agent:{}", a.id);
-        if a.checks_only() {
-            out.push(Check::new(
-                key,
-                "coverage",
-                &a.name,
-                Level::Ok,
-                "Host checks only: this host has no folders to scan, as it was set up.",
-            ));
-            continue;
-        }
         let s = i
             .schedules
             .iter()
             .find(|s| s.enabled && s.agent_id == Some(a.id));
+        if a.checks_only() {
+            // A schedule for it means it did have folders: a lost SCAN_ROOTS, or an agent tampered with.
+            out.push(match s {
+                None => Check::new(
+                    key,
+                    "coverage",
+                    &a.name,
+                    Level::Ok,
+                    "Host checks only: this host has no folders to scan, as it was set up.",
+                ),
+                Some(s) => Check::new(
+                    key,
+                    "coverage",
+                    &a.name,
+                    Level::Warn,
+                    format!(
+                        "This host reports no folders to scan, but schedule {} expects them, so nothing on it is scanned. Check SCAN_ROOTS on that host, or remove the schedule.",
+                        s.name
+                    ),
+                )
+                .fix("/admin/schedules"),
+            });
+            continue;
+        }
         if let Some(code) = o.relay_blocked() {
             out.push(
                 Check::new(
@@ -2115,6 +2129,25 @@ mod tests {
             assert!(!c.iter().any(|c| c.key == k), "{k}");
         }
         assert_eq!(head(&i), Headline::Protected);
+        // A schedule still expects its folders, so they went missing.
+        i.schedules
+            .push(sched("nightly", &["/data"], Some(1), true));
+        let c = compute(&i, NOW);
+        assert_eq!(level(&c, "coverage:agent:1"), Level::Warn);
+        let d = c.iter().find(|c| c.key == "coverage:agent:1").expect("it");
+        assert!(
+            d.reason.contains("schedule s-nightly expects them"),
+            "{d:?}"
+        );
+        assert_ne!(head(&i), Headline::Protected);
+        if let Some(s) = i.schedules.last_mut() {
+            s.enabled = false;
+        }
+        assert_eq!(
+            level(&compute(&i, NOW), "coverage:agent:1"),
+            Level::Ok,
+            "paused"
+        );
         // Offline is still a problem.
         i.agents = vec![agent(1, Some(NOW - DAY), "1.0.0")];
         i.agents[0].agent.roots.clear();

@@ -16,33 +16,49 @@ case "${1:-}" in "" | --plan | --yes) ;; *) die "unknown option $1; there are --
 notes() { [ ! -f "$DIR/installed" ] || sed -n "s/^$1 //p" "$DIR/installed"; }
 
 UNITS=0 OTHERS='' HELD=0
-if [ -d "$LIBEXEC" ]; then
-  UNITS=1
-  # A Palisade server on this host uses the same units.
-  if command -v docker >/dev/null; then
-    OTHERS=$(docker ps -a --filter volume=/run/dbus/system_bus_socket --format '{{.Names}} {{.Image}}' | grep palisade | grep -v '^palisade-agent ' | cut -d ' ' -f 1 | paste -s -d ' ' - || true)
-  fi
-  if [ -n "$OTHERS" ]; then UNITS=0; fi
+# Another Palisade container on this host, such as the server, that needs the same units and logs.
+if command -v docker >/dev/null; then
+  OTHERS=$(docker ps -a --filter volume=/run/dbus/system_bus_socket --filter volume=/var/log/palisade --filter volume=/var/log/audit \
+    --filter volume=/var/log/falco --filter volume=/var/log/rkhunter.log --format '{{.Names}} {{.Image}}' |
+    awk '$1 != "palisade-agent" && /palisade/ {print $1}' | paste -s -d ' ' -) || die "Docker does not answer, so this can't see what else uses Palisade's units; start it and run this again. Nothing was changed"
 fi
+if [ -d "$LIBEXEC" ] && [ -z "$OTHERS" ]; then UNITS=1; fi
 if [ -d "$DIR/quarantine" ] && [ -n "$(ls -A "$DIR/quarantine")" ]; then HELD=1; fi
 mapfile -t PACKAGES < <(notes package)
 mapfile -t DISTRO_TIMERS < <(notes timer)
 mapfile -t ACLS < <(notes acl)
+KEPT=()
+if [ -n "$OTHERS" ]; then
+  # What this script would take back, but the other container still needs.
+  if [ -d "$LIBEXEC" ]; then KEPT+=("Palisade's host units and timers, its polkit rule and /etc/palisade"); fi
+  for t in "${DISTRO_TIMERS[@]}"; do KEPT+=("the distribution's own $t, which stays off"); done
+  DISTRO_TIMERS=() OURS=()
+  for a in "${ACLS[@]}"; do
+    if [ "$a" = /var/log/audit ]; then KEPT+=("Palisade's access to $a"); else OURS+=("$a"); fi
+  done
+  ACLS=("${OURS[@]}")
+  if [ -n "$(notes rkhunter)" ]; then KEPT+=("rkhunter's settings"); fi
+  if [ -e /etc/falco/config.d/palisade.yaml ]; then KEPT+=("Falco's alert file and its rotation"); fi
+fi
 
 echo "This takes Palisade's agent off $(uname -n):"
 will "stop and remove the containers palisade-agent and palisade-clamav, with ClamAV's signatures"
 if [ "$UNITS" -eq 1 ]; then will "remove Palisade's host units, timers and polkit rule, and the firewall rules it added"; fi
 for t in "${DISTRO_TIMERS[@]}"; do will "turn the distribution's own $t back on"; done
 for a in "${ACLS[@]}"; do will "take the agent's access to $a away"; done
-if [ -n "$(notes rkhunter)" ]; then will "take back Palisade's changes to rkhunter's settings"; fi
-for f in /etc/palisade /etc/falco/config.d/palisade.yaml /etc/logrotate.d/palisade-falco; do
-  if [ -e "$f" ] && { [ "$f" != /etc/palisade ] || [ "$UNITS" -eq 1 ]; }; then will "delete $f"; fi
-done
-if [ "$HELD" -eq 1 ]; then will "delete $DIR (the agent's token and settings), but keep the files in $DIR/quarantine"
+if [ -z "$OTHERS" ]; then
+  if [ -n "$(notes rkhunter)" ]; then will "take back Palisade's changes to rkhunter's settings"; fi
+  for f in /etc/palisade /etc/falco/config.d/palisade.yaml /etc/logrotate.d/palisade-falco; do
+    if [ -e "$f" ]; then will "delete $f"; fi
+  done
+fi
+if [ -n "$OTHERS" ]; then will "delete the agent's token and settings in $DIR"
+elif [ "$HELD" -eq 1 ]; then will "delete $DIR (the agent's token and settings), but keep the files in $DIR/quarantine"
 else will "delete $DIR (the agent's token and settings)"
 fi
 echo "It leaves these alone:"
-if [ -n "$OTHERS" ]; then will "Palisade's host units, as $OTHERS on this host uses them"; fi
+for k in "${KEPT[@]}"; do will "$k, because $OTHERS on this host needs it"; done
+if [ -n "$OTHERS" ]; then will "$DIR/uninstall.sh and its notes; run it again once $OTHERS is gone"; fi
 will "Docker, the scanned folders and decoys, AIDE's baseline and the reports in /var/log/palisade"
 if [ "${#PACKAGES[@]}" -gt 0 ]; then will "packages the setup installed: $(IFS=' '; echo "${PACKAGES[*]}")"; fi
 echo
@@ -81,19 +97,24 @@ for a in "${ACLS[@]}"; do
     { setfacl -x u:10001 "$a" && setfacl -d -x u:10001 "$a" && find "$a" -maxdepth 1 -type f -exec setfacl -x u:10001 {} +; } 2>/dev/null || true
   fi
 done
-if [ -e /etc/falco/config.d/palisade.yaml ]; then
-  rm -f /etc/falco/config.d/palisade.yaml
-  systemctl try-restart falco-modern-bpf.service >/dev/null 2>&1 || true
+if [ -z "$OTHERS" ]; then
+  if [ -e /etc/falco/config.d/palisade.yaml ]; then
+    rm -f /etc/falco/config.d/palisade.yaml
+    systemctl try-restart falco-modern-bpf.service >/dev/null 2>&1 || true
+  fi
+  rm -f /etc/logrotate.d/palisade-falco
+  if grep -qsx "rkhunter hidden_procs" "$DIR/installed" && [ -f /etc/rkhunter.conf.local ]; then
+    sed -i '/^# Palisade: hidden-process check on/,+1d' /etc/rkhunter.conf.local
+    [ -s /etc/rkhunter.conf.local ] || rm -f /etc/rkhunter.conf.local
+  fi
+  if grep -qsx "rkhunter autogen" "$DIR/installed" && [ -f /etc/default/rkhunter ]; then
+    sed -i 's/^APT_AUTOGEN=.*/APT_AUTOGEN="true"/' /etc/default/rkhunter
+  fi
 fi
-rm -f /etc/logrotate.d/palisade-falco
-if grep -qsx "rkhunter hidden_procs" "$DIR/installed" && [ -f /etc/rkhunter.conf.local ]; then
-  sed -i '/^# Palisade: hidden-process check on/,+1d' /etc/rkhunter.conf.local
-  [ -s /etc/rkhunter.conf.local ] || rm -f /etc/rkhunter.conf.local
-fi
-if grep -qsx "rkhunter autogen" "$DIR/installed" && [ -f /etc/default/rkhunter ]; then
-  sed -i 's/^APT_AUTOGEN=.*/APT_AUTOGEN="true"/' /etc/default/rkhunter
-fi
-if [ "$HELD" -eq 1 ]; then
+if [ -n "$OTHERS" ]; then
+  find "$DIR" -mindepth 1 -maxdepth 1 ! -name quarantine ! -name installed ! -name uninstall.sh -exec rm -rf -- {} +
+  ok "deleted the agent's token and settings"
+elif [ "$HELD" -eq 1 ]; then
   find "$DIR" -mindepth 1 -maxdepth 1 ! -name quarantine -exec rm -rf -- {} +
   ok "deleted what was in $DIR except quarantine"
 else

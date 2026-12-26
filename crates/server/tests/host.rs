@@ -1035,6 +1035,7 @@ async fn b1_the_installer_sets_the_host_up() {
         rkhunter: on(),
         baseline: on(),
         firewall: on(),
+        auditd: on(),
         crowdsec: crowdsec.as_ref().and_then(|_| on()),
         ..Form::defaults(format!("https://{HOST4}:{SERVER_PORT}"))
     };
@@ -1139,8 +1140,45 @@ async fn c1_the_uninstaller_takes_the_agent_away() {
     ]);
     let out = must(&[script, "--plan"]);
     assert!(out.contains("Nothing was changed"), "{out}");
+
+    // With a server next to it, what that one needs stays.
+    must(&[
+        "docker",
+        "create",
+        "--name",
+        "hc-neighbour",
+        "-v",
+        "/run/dbus/system_bus_socket:/run/dbus/system_bus_socket:ro",
+        "-v",
+        "/var/log/audit:/var/log/audit:ro",
+        SERVER_IMAGE,
+    ]);
+    let audit_acl = || {
+        must(&["getfacl", "-p", "/var/log/audit"])
+            .lines()
+            .any(|l| l.starts_with("user:10001:r-x") || l.starts_with("user:palisade:r-x"))
+    };
+    let rkhunter = "/etc/rkhunter.conf.local";
+    let hidden = || sudo(&["grep", "-q", "Palisade: hidden-process", rkhunter]).0;
+    let (had_acl, had_hidden) = (audit_acl(), hidden());
+    assert!(had_acl, "the installer gave the agent the audit log");
     let out = must(&[script, "--yes"]);
     println!("{out}");
+    assert!(out.contains("because hc-neighbour on this host needs it"));
+    assert!(audit_acl(), "the audit log");
+    assert_eq!(hidden(), had_hidden, "rkhunter's settings");
+    assert_ne!(enabled("dailyaidecheck.timer"), "enabled");
+    for t in DAILY {
+        assert_eq!(enabled(t), "enabled", "{t}");
+    }
+    must(&["test", "-s", "/etc/palisade/aide-exclude"]);
+    assert!(!sudo(&["test", "-e", "/opt/palisade-agent/state"]).0);
+
+    // Once that one is gone, the same script takes the rest.
+    must(&["docker", "rm", "hc-neighbour"]);
+    let out = must(&[script, "--yes"]);
+    println!("{out}");
+    assert!(!audit_acl() && !hidden());
     assert_eq!(
         must(&["ls", "-A", "/opt/palisade-agent"]).trim(),
         "quarantine"
