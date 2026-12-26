@@ -62,7 +62,7 @@ Lost the admin password? Run `docker compose exec palisade /app/palisade reset-a
 | Prometheus `/metrics` | No | Yes, token generated for you |
 | Canary file | No | Yes, `./canary/passwords.kdbx` |
 | Alerts (webhook, ntfy, Slack, ...) | No | Uncomment the webhook lines |
-| AIDE, rkhunter, Falco, auditd | No | Uncomment once the host has them |
+| AIDE, rkhunter, Falco, auditd | No | **Setup > Set up this server** makes a script that adds them |
 
 For the full set, run `docker compose -f docker-compose.full.yml up -d`, or save that file as `docker-compose.yml`. Both files use the same volume, so you keep your data when you switch. The full file generates its own passwords into a volume, so it needs no preparation either. To use a clamd you already run, start from [docker-compose.external-clamd.yml](docker-compose.external-clamd.yml).
 
@@ -78,7 +78,7 @@ These match the items on **Settings > Setup**. Each one is an environment variab
 - **Quarantine**: `QUARANTINE_DIR: /app/data/quarantine`, and mount the scan folder read-write.
 - **Metrics**: `METRICS_TOKEN_FILE` with a token of 16 or more characters.
 - **Canaries**: add decoy files on the **Canaries** page, or list them in `CANARY_FILES`.
-- **AIDE, rkhunter, Falco**: install them on the host, then mount their logs read-only ([details](docs/CONFIGURATION.md#managed-host-checks-and-firewall)).
+- **AIDE, rkhunter, Falco, firewall page**: **Setup > Set up this server** makes one script that installs them, adds the mounts in a file of its own and undoes that if Palisade does not come up healthy. By hand: install them on the host, then mount their logs read-only ([details](docs/CONFIGURATION.md#managed-host-checks-and-firewall)).
 - **Sign-in with SSO or LDAP**: see [OIDC](docs/CONFIGURATION.md#oidc-single-sign-on) and [LDAP](docs/CONFIGURATION.md#ldap).
 - **Other hosts**: see [Agents](#agents) below.
 

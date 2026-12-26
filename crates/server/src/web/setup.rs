@@ -158,6 +158,11 @@ impl Guide {
         out.trim_end().to_owned()
     }
 
+    /// Whether the script of "Set up this server" does this one.
+    pub fn scripted(&self) -> bool {
+        matches!(self.key, "integrity" | "host-setup" | "falco" | "auditd")
+    }
+
     pub fn docs_url(&self) -> String {
         format!("{DOCS}{}", self.docs)
     }

@@ -2360,6 +2360,64 @@ async fn relay_is_labelled_and_allowing_it_needs_step_up() {
 }
 
 #[tokio::test]
+async fn server_setup_makes_a_script_without_a_secret() {
+    let (app, st) = app().await;
+    let (c, t) = admin_cookie(&st).await;
+    let page = |path: &'static str, cookie: Option<String>| {
+        let app = app.clone();
+        async move {
+            app.oneshot(get(path, cookie.as_deref()))
+                .await
+                .expect("res")
+        }
+    };
+    let post = |b: String| {
+        let app = app.clone();
+        let c = c.clone();
+        async move {
+            send(app, form("/admin/setup/server", &b, Some(&c)))
+                .await
+                .expect("res")
+        }
+    };
+    let html = body(page("/admin/setup", Some(c.clone())).await).await;
+    assert!(html.contains("href=\"/admin/setup/server\""));
+    let html = body(page("/admin/setup/server", Some(c.clone())).await).await;
+    assert!(html.contains("What the script does") && html.contains("name=\"falco\""));
+    assert_ne!(
+        page("/admin/setup/server", None).await.status(),
+        StatusCode::OK
+    );
+
+    // Nothing ticked, a folder AIDE must watch, no CSRF token: refused.
+    for bad in [
+        format!("_csrf={t}&action=create"),
+        format!("_csrf={t}&aide=1&aide_exclude=%2Fetc&action=create"),
+    ] {
+        assert_eq!(post(bad).await.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(
+        post("aide=1&action=create".into()).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let html = body(post(format!("_csrf={t}&aide=1&action=preview")).await).await;
+    assert!(html.contains("Script preview") && html.contains("WITH_AIDE=1"));
+    let html = body(post(format!("_csrf={t}&aide=1&action=create")).await).await;
+    assert!(
+        html.contains("so there is no one-line command"),
+        "plain HTTP gets no curl | bash"
+    );
+    let start = html.find("/admin/agents/install/").expect("download link");
+    let link = &html[start..html[start..].find('"').expect("end") + start];
+    let res = app.clone().oneshot(get(link, Some(&c))).await.expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let script = body(res).await;
+    assert!(script.starts_with("#!/usr/bin/env bash") && !script.contains("pal_"));
+    assert!(st.db.list_enrollments().await.expect("list").is_empty());
+}
+
+#[tokio::test]
 async fn installer_page_makes_a_one_time_script() {
     let (app, st) = app().await;
     let (c, t) = admin_cookie(&st).await;

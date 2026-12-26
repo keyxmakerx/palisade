@@ -107,9 +107,24 @@ fn passwd(root: &Path, uid: u32) -> (Option<u32>, Option<String>) {
     (palisade, holder)
 }
 
-fn write(root: &Path, rel: &Path, body: &str, mode: u32) -> anyhow::Result<()> {
+/// A plain file that already is what `write` would make of it, owner and mode included.
+fn same(dest: &Path, body: &str, mode: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let me = (rustix::process::geteuid(), rustix::process::getegid());
+    dest.symlink_metadata().is_ok_and(|m| {
+        m.is_file()
+            && m.mode() & 0o7777 == mode
+            && (m.uid(), m.gid()) == (me.0.as_raw(), me.1.as_raw())
+    }) && std::fs::read(dest).is_ok_and(|b| b == body.as_bytes())
+}
+
+/// False when the file was left alone: a file written again for nothing shows as changed in AIDE.
+fn write(root: &Path, rel: &Path, body: &str, mode: u32) -> anyhow::Result<bool> {
     use std::os::unix::fs::PermissionsExt;
     let dest = root.join(rel);
+    if same(&dest, body, mode) {
+        return Ok(false);
+    }
     let parent = dest.parent().context("no parent")?;
     std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     let tmp = parent.join(format!(
@@ -120,7 +135,7 @@ fn write(root: &Path, rel: &Path, body: &str, mode: u32) -> anyhow::Result<()> {
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
     std::fs::rename(&tmp, &dest).with_context(|| format!("install {}", dest.display()))?;
     println!("  /{}", rel.display());
-    Ok(())
+    Ok(true)
 }
 
 fn check_root(h: &HostSetup) -> anyhow::Result<()> {
@@ -226,8 +241,14 @@ pub async fn run(h: &HostSetup) -> anyhow::Result<()> {
         );
     }
     println!("Installing into {}:", h.root.display());
+    let mut kept = 0;
     for (rel, body, mode) in files(h.uid) {
-        write(&h.root, &rel, &body, mode)?;
+        if !write(&h.root, &rel, &body, mode)? {
+            kept += 1;
+        }
+    }
+    if kept > 0 {
+        println!("  {kept} files were already up to date and were left alone");
     }
     std::fs::create_dir_all(h.root.join("var/log/aide"))?;
     // Root's units write reports here; root-owned so Palisade cannot plant a link in it.
@@ -1030,6 +1051,29 @@ mod tests {
         let d = std::env::temp_dir().join(format!("palisade-{tag}-{}", crate::db::new_id()));
         std::fs::create_dir_all(d.join("etc/systemd/system/timers.target.wants")).expect("dirs");
         d
+    }
+
+    #[test]
+    fn writes_only_what_differs() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = tmp_root("write");
+        let rel = Path::new("etc/systemd/system/x.service");
+        let f = d.join(rel);
+        let put = |body: &str| write(&d, rel, body, 0o644).expect("write");
+        assert!(put("one"));
+        let inode = f.metadata().expect("meta").ino();
+        assert!(!put("one"), "the same file is left alone");
+        assert_eq!(f.metadata().expect("meta").ino(), inode);
+        assert!(put("two"), "other contents");
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o666)).expect("chmod");
+        assert!(put("two"), "another mode");
+        assert_eq!(f.metadata().expect("meta").mode() & 0o7777, 0o644);
+        // A link to a file with the right contents is still replaced.
+        std::fs::rename(&f, d.join("elsewhere")).expect("move");
+        std::os::unix::fs::symlink(d.join("elsewhere"), &f).expect("link");
+        assert!(put("two"), "a link");
+        assert!(f.symlink_metadata().expect("meta").is_file());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[cfg(target_os = "linux")]

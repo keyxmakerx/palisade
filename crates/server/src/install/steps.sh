@@ -15,11 +15,30 @@ pkg() {
   esac || return 1
   for p in "${new[@]}"; do record "package $p"; done
 }
+put() { # put MODE PATH: writes what it reads there. A file that says so already is left alone, or AIDE would report it.
+  cat >"$TMP/put"
+  if [ -f "$2" ] && [ ! -L "$2" ] && [ "$(stat -c %a "$2")" = "$1" ] && cmp -s "$TMP/put" "$2" 2>/dev/null; then return 0; fi
+  install -m "$1" "$TMP/put" "$2"
+}
 mkdir_if_missing() { [ -d "$1" ] || { install -d -m 0755 "$1"; ok "created $1"; }; }
+# auditd closes each new log, and its folder at each start, to all but root where log_group is root: no ACL survives that.
+# Then the group becomes Palisade's, as a number: a name that is gone later would keep auditd from starting.
+audit_group() {
+  local conf=/etc/audit/auditd.conf key='^[[:space:]]*log_group[[:space:]]*='
+  [ -f "$conf" ] || return 0
+  case "$(sed -n "s/$key//Ip" "$conf" | tail -n 1 | tr -d '[:space:]')" in '' | root | 0) ;; *) return 0 ;; esac
+  if grep -qi "$key" "$conf"; then sed -i "s/$key.*/log_group = 10001/I" "$conf"
+  else printf '%s\n' 'log_group = 10001' >>"$conf"
+  fi
+  record auditd log_group
+  chgrp 10001 /var/log/audit && find /var/log/audit -maxdepth 1 -type f -name 'audit.log*' -exec chgrp 10001 {} +
+  pkill -HUP -x auditd || true
+  ok "auditd keeps its logs readable for group 10001 (Palisade); log_group in $conf was root"
+}
 acl_read() { # acl_read DIR: lets uid 10001 read DIR and what is written there later.
   command -v setfacl >/dev/null || pkg acl >/dev/null 2>&1 || true
   command -v setfacl >/dev/null || return 1
   record "acl $1"
-  setfacl -m u:10001:rx "$1" && setfacl -d -m u:10001:r "$1" && find "$1" -maxdepth 1 -type f -exec setfacl -m u:10001:r {} +
+  setfacl -m u:10001:rx "$1" && setfacl -d -m u:10001:r "$1" && find "$1" -maxdepth 1 -type f -exec setfacl -m u:10001:r,m::r {} +
 }
 install -d -m 0750 "$DIR"

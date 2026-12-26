@@ -81,17 +81,22 @@ install -d -m 0755 /usr/local/libexec/palisade /var/log/aide /var/log/palisade
 # Group root may write: the units run as root without CAP_DAC_OVERRIDE and answer in these folders.
 install -d -m 0770 -o palisade -g root /var/lib/palisade/firewall /var/lib/palisade/timers
 install -d -m 0755 /etc/systemd/system/palisade-aide-check.timer.d /etc/systemd/system/palisade-rkhunter-check.timer.d
+# Only what differs is written: AIDE would report a file written again as changed.
+put() {
+  if [ -f "$3" ] && [ ! -L "$3" ] && [ "$(stat -c '%a %u %g' "$3")" = "$1 0 0" ] && cmp -s "$2" "$3" 2>/dev/null; then return 0; fi
+  install -m "$1" "$2" "$3"
+}
 for s in aide-lib aide-check rkhunter-check packages-check drift-check mirror-facts aide-accept firewall-snapshot firewall-apply firewall-remove firewall-ban firewall-lib timer-set; do
-  install -m 0755 "$here/$s" "/usr/local/libexec/palisade/$s"
+  put 755 "$here/$s" "/usr/local/libexec/palisade/$s"
 done
 for u in palisade-aide-check.service palisade-aide-check.timer palisade-aide-accept.service \
          palisade-rkhunter-check.service palisade-rkhunter-check.timer palisade-rkhunter-propupd.service \
          palisade-firewall-snapshot.service palisade-firewall-apply.service palisade-firewall-remove.service palisade-firewall-ban.service \
          palisade-timer-set.service palisade-packages-check.service palisade-packages-check.timer \
          palisade-drift-check.service palisade-drift-check.timer palisade-mirror-facts.service; do
-  install -m 0644 "$here/$u" "/etc/systemd/system/$u"
+  put 644 "$here/$u" "/etc/systemd/system/$u"
 done
 install -d -m 0755 /etc/polkit-1/rules.d
-install -m 0644 "$here/50-palisade-host-checks.rules" /etc/polkit-1/rules.d/50-palisade-host-checks.rules
+put 644 "$here/50-palisade-host-checks.rules" /etc/polkit-1/rules.d/50-palisade-host-checks.rules
 systemctl daemon-reload
 echo "Installed. Mount /var/lib/palisade/firewall read-write into Palisade for the Firewall page."

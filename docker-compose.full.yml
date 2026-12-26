@@ -1,7 +1,7 @@
 # Palisade with everything on: clamd, CrowdSec, HTTPS, quarantine, metrics, canaries, plus alerts and host checks to fill in.
 # Start: docker compose -f docker-compose.full.yml up -d (or save this file as docker-compose.yml), then open https://localhost:8080.
 # First password, copied to a file you own without printing it: docker compose -f docker-compose.full.yml cp palisade:/app/data/bootstrap-admin-password ./admin-password
-# Lines marked "host:" need something on the host first; uncomment them once it is there. Admin > Setup shows what is still missing.
+# Lines marked "host:" need something on the host first. Setup > Set up this server makes a script that does those; or uncomment them once it is there.
 services:
   palisade:
     image: ghcr.io/keyxmakerx/palisade:latest

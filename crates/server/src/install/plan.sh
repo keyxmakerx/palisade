@@ -1,13 +1,15 @@
 # What this run will do. Everything up to confirm only reads.
-PLAN_ONLY=0 YES=0 IGNORE_MEMORY=0
-for a in "$@"; do
-  case "$a" in
-    --plan) PLAN_ONLY=1 ;;
-    --yes) YES=1 ;;
-    --ignore-memory) IGNORE_MEMORY=1 ;;
-    *) die "unknown option $a; there are --plan (show what it would do and stop), --yes (don't ask) and --ignore-memory" ;;
-  esac
-done
+PLAN_ONLY=0 YES=0
+options() {
+  local a
+  for a in "$@"; do
+    case "$a" in
+      --plan) PLAN_ONLY=1 ;;
+      --yes) YES=1 ;;
+      *) own_option "$a" || die "unknown option $a; there are --plan (show what it would do and stop), --yes (don't ask) and $OWN_OPTION" ;;
+    esac
+  done
+}
 EXCLUDE=/etc/palisade/aide-exclude
 have() { command -v "$1" >/dev/null 2>&1; }
 will() { printf '  - %s\n' "$1"; }
@@ -95,6 +97,7 @@ skip_find() { # Fill the list for this host.
   skip_found "$DIR/state"
   skip_found "$DIR/quarantine"
 }
+# shellcheck disable=SC2034 # HAD_AIDE is for checks.sh, which a script without host units leaves out
 aide_plan() {
   HAD_AIDE=0 AIDE_BASE=none
   [ "$WITH_AIDE" -eq 1 ] || return 0
@@ -128,29 +131,15 @@ aide_write() { # The list, for Palisade's AIDE units.
     printf '%s\n' "${SKIP[@]}"
   } >"$TMP/aide-exclude"
   install -d -m 0755 /etc/palisade
-  install -m 0644 "$TMP/aide-exclude" "$EXCLUDE"
-}
-
-# ---- memory ----
-CLAMAV_MB=1536 # ClamAV 1.5 with its full signatures holds 1.0 GB; the rest is for scans and growth
-memory_check() {
-  [ "$SCANNER" = own ] || return 0
-  if have docker && [ "$(docker inspect -f '{{.State.Running}}' palisade-clamav 2>/dev/null)" = true ]; then return 0; fi
-  local free
-  free=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
-  echo
-  echo "ClamAV needs about $CLAMAV_MB MB of memory; $free MB are available."
-  [ "$free" -lt "$CLAMAV_MB" ] || return 0
-  if [ "$IGNORE_MEMORY" -eq 1 ]; then echo "Going on because of --ignore-memory."; return 0; fi
-  die "too little memory for ClamAV on this host. Make the script again with This server's scanner or Host checks only, or run it with --ignore-memory. Nothing was changed"
+  put 644 "$EXCLUDE" <"$TMP/aide-exclude"
 }
 
 # ---- the plan ----
 missing() { # missing CMD PACKAGE...: remembers the packages when CMD is not there.
   if ! have "$1"; then shift; TO_INSTALL+=("$@"); fi
 }
-show_plan() {
-  local p t
+plan_tools() { # The lines about packages, services and units.
+  local p
   TO_INSTALL=()
   [ "$WITH_AIDE" -eq 0 ] || missing aide aide
   [ "$WITH_RKHUNTER" -eq 0 ] || { missing rkhunter rkhunter; have unhide-linux || missing unhide unhide; }
@@ -158,34 +147,15 @@ show_plan() {
   [ "$WITH_AUDITD" -eq 0 ] || missing auditctl auditd
   [ "$WITH_FALCO" -eq 0 ] || missing falco "falco (from Falco's repository)"
   [ "$WITH_CROWDSEC" -eq 0 ] || missing cscli "crowdsec and its firewall bouncer (from CrowdSec's repository)"
-  echo "Palisade will set up $AGENT on this host ($(uname -n)):"
-  if ! have docker; then
-    if [ "$WITH_DOCKER" -eq 1 ]; then will "install Docker with its get.docker.com script"
-    else die "Docker is missing; tick Install Docker or install it first. Nothing was changed"
-    fi
-  elif ! docker compose version >/dev/null 2>&1; then
-    die "Docker is here, but not its compose plugin. Install it first: docker-compose on Debian 13 and later, docker-compose-plugin with Docker's own packages. Nothing was changed"
-  fi
   for p in "${TO_INSTALL[@]}"; do will "install $p"; done
   if [ "$WITH_RKHUNTER" -eq 1 ]; then will "turn on rkhunter's hidden-process check in /etc/rkhunter.conf.local, and its APT_AUTOGEN off"; fi
-  if [ "$WITH_AUDITD" -eq 1 ]; then will "start auditd and let the agent (uid 10001) read /var/log/audit"; fi
+  if [ "$WITH_AUDITD" -eq 1 ]; then will "start auditd and let Palisade (uid 10001) read /var/log/audit; where auditd keeps its logs for root alone, its log_group becomes 10001"; fi
   if [ "$WITH_FALCO" -eq 1 ]; then will "start Falco, writing alerts to /var/log/falco/events.json"; fi
   if [ "$MANAGED" -eq 1 ]; then will "add Palisade's host units: the user palisade, palisade-* services and timers, one polkit rule"; fi
   if [ "$WITH_AIDE" -eq 1 ] && [ "$(systemctl is-enabled dailyaidecheck.timer 2>/dev/null)" = enabled ]; then
     will "turn off the distribution's own daily AIDE run (dailyaidecheck.timer), as Palisade runs AIDE"
   fi
   if [ "$WITH_TIMERS" -eq 1 ]; then will "turn on Palisade's daily checks"; fi
-  for p in "${SCAN_ROOTS[@]}" "${CANARY_DIRS[@]}"; do if [ ! -d "$p" ]; then will "create $p"; fi; done
-  for p in "${CANARY_DIRS[@]}"; do will "let the agent (uid 10001) write decoys to $p"; done
-  case "$SCANNER" in
-    own) t="the agent and ClamAV" ;;
-    server) t="the agent; this host's files are sent to the server's scanner over HTTPS" ;;
-    existing) t="the agent, using a clamd you already run" ;;
-    *) t="the agent, for host checks only; no files are scanned" ;;
-  esac
-  will "write $DIR and start $t"
-  aide_show
-  memory_check
 }
 confirm() {
   local a
@@ -193,7 +163,11 @@ confirm() {
   if [ "$PLAN_ONLY" -eq 1 ]; then echo "Nothing was changed (--plan)."; exit 0; fi
   [ "$YES" -eq 0 ] || return 0
   # The script itself may be on standard input, so the question goes to the terminal.
-  if ! (exec 3<>/dev/tty) 2>/dev/null; then echo "No terminal to ask on, so it goes ahead as listed."; return 0; fi
+  if ! (exec 3<>/dev/tty) 2>/dev/null; then
+    [ "${PENDING:-0}" -eq 0 ] || die "no terminal to ask on. Run it with --yes if those changes should go live too. Nothing was changed"
+    echo "No terminal to ask on, so it goes ahead as listed."
+    return 0
+  fi
   exec 3<>/dev/tty
   while :; do
     case "$AIDE_BASE" in

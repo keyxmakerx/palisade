@@ -5,11 +5,16 @@ set -euo pipefail
 tmp=$(mktemp -d)
 units() { systemctl list-unit-files 'palisade-*' --no-legend --plain | awk '{print $1}' | sort; }
 setup() { sudo docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host "$SERVER_IMAGE" host-setup; }
-sums() { sudo find /etc/systemd/system /usr/local/libexec/palisade /etc/polkit-1/rules.d /etc/sysusers.d -name '*palisade*' -type f -exec sha256sum {} + | sort; }
+# Inode and change time too: AIDE reports a file written again as changed.
+sums() {
+  sudo find /etc/systemd/system /usr/local/libexec/palisade /etc/polkit-1/rules.d /etc/sysusers.d \( -name '*palisade*' -o -path '*/palisade/*' \) \
+    -type f -exec sha256sum {} + -exec stat -c '%n %i %a %u %g %z' {} + | sort
+}
 
 test -z "$(units)"
 setup
 sums > "$tmp/first"
+grep -q '/usr/local/libexec/palisade/aide-check ' "$tmp/first"
 setup
 sums | diff "$tmp/first" -
 ls examples/host-checks | grep -E '^palisade-.*\.(service|timer)$' | sort | diff - <(units)
