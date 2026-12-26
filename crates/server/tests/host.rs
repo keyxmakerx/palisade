@@ -1316,10 +1316,11 @@ async fn c1_the_uninstaller_takes_the_agent_away() {
     assert_eq!(crowdsec_there(), crowdsec, "CrowdSec is as it was");
 }
 
-/// Palisade's own container as an admin runs it: a compose project in a folder of its own.
-const PROJECT: &str = "/srv/palisade host check";
-const PROJECT_FILE: &str = "/srv/palisade host check/docker-compose.yml";
-const ADDED_FILE: &str = "/srv/palisade host check/docker-compose.override.yml";
+/// Palisade's own container as an admin runs it: a compose project in a folder of its own. AIDE looks
+/// there, so the scan folder in it has to be left out by name.
+const PROJECT: &str = "/opt/palisade host check";
+const PROJECT_FILE: &str = "/opt/palisade host check/docker-compose.yml";
+const ADDED_FILE: &str = "/opt/palisade host check/docker-compose.override.yml";
 
 /// Where the server's container mounts something, and what AppArmor option it has.
 fn server_mounts() -> String {
