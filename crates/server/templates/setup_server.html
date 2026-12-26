@@ -1,0 +1,45 @@
+{% extends "shell.html" %}
+{% block title %}{{ nav.t("Set up this server · Palisade") }}{% endblock %}
+{% block content %}
+<p class="small mb-1"><a href="/admin/setup">{{ nav.t("Setup") }}</a> /</p>
+<h1 class="h3">{{ nav.t("Set up this server") }}</h1>
+<p class="muted">{{ nav.t("For the machine Palisade itself runs on. One script installs what you tick and gives Palisade's container access to it.") }} {{ nav.t("For other machines, use") }} <a href="/admin/agents/install">{{ nav.t("Set up a host") }}</a>.</p>
+{% if let Some(r) = ready %}<div class="alert alert-success" role="alert"><strong>{{ nav.t("Run this on Palisade's own machine as root:") }}</strong>
+{% if let Some(c) = r.command %}<pre class="small mt-2 mb-2 user-select-all text-wrap text-break"><code>{{ c }}</code></pre>
+<div class="small">{{ nav.t("The link works once and expires in") }} {{ r.minutes }} {{ nav.t("minutes.") }} {{ nav.t("Use it or the download, not both.") }}</div>
+{% else %}<div class="small mt-2">{{ nav.t("This server uses plain HTTP, where a script can be changed on its way, so there is no one-line command. Download it, look through it, then copy it over.") }}</div>{% endif %}
+<div class="mt-2"><a class="btn btn-sm btn-outline-secondary" href="{{ r.download }}">{{ nav.t("Download the script instead") }}</a> <span class="small muted">{{ nav.t("then run") }} <code>sudo bash palisade-install-{{ r.name }}.sh</code></span></div></div>{% endif %}
+<div class="card mt-3"><div class="card-body">
+<h2 class="h5">{{ nav.t("What the script does") }}</h2>
+<ul class="mb-0 small">
+<li>{{ nav.t("It lists every change and asks before the first one.") }}</li>
+<li>{{ nav.t("Your compose file stays as it is; the new lines go into a small file next to it.") }}</li>
+<li>{{ nav.t("It backs Palisade up, starts it again, and goes back to how it was if Palisade isn't healthy within 2 minutes.") }}</li>
+<li>{{ nav.t("If your compose file isn't on that machine (Portainer, Arcane), it shows you the lines to add.") }}</li>
+<li>{{ nav.t("You can run it again at any time, and its uninstall.sh takes everything back.") }}</li>
+</ul></div></div>
+<form method="post" action="/admin/setup/server">
+<input type="hidden" name="_csrf" value="{{ nav.csrf }}">
+<section class="card mt-3"><div class="card-body row g-3">
+<h2 class="h5 col-12 mb-0">{{ nav.t("What to set up") }}</h2>
+<div class="col-md-6 d-flex flex-column gap-2">
+<label class="form-check-label"><input class="form-check-input" type="checkbox" name="aide" value="1"{% if f.aide.is_some() %} checked{% endif %}> {{ nav.t("AIDE file integrity checks") }} <span class="small muted">{{ nav.t("(builds a first baseline; takes minutes)") }}</span></label>
+<label class="form-check-label ms-4 small"><input class="form-check-input" type="checkbox" name="aide_rebuild" value="1"{% if f.aide_rebuild.is_some() %} checked{% endif %}> {{ nav.t("build a new baseline even if the host has one") }}</label>
+<label class="form-check-label"><input class="form-check-input" type="checkbox" name="rkhunter" value="1"{% if f.rkhunter.is_some() %} checked{% endif %}> {{ nav.t("rkhunter rootkit checks") }}</label>
+<label class="form-check-label"><input class="form-check-input" type="checkbox" name="timers" value="1"{% if f.timers.is_some() %} checked{% endif %}> {{ nav.t("Run Palisade's checks every day") }} <span class="small muted">{{ nav.t("(the ones ticked here, packages and drift; the distribution's own daily AIDE run is turned off)") }}</span></label>
+<label class="form-check-label"><input class="form-check-input" type="checkbox" name="firewall" value="1"{% if f.firewall.is_some() %} checked{% endif %}> {{ nav.t("Firewall page for this host") }} <span class="small muted">{{ nav.t("(nftables; plans only narrow access, and each apply is confirmed)") }}</span></label>
+<label class="form-check-label"><input class="form-check-input" type="checkbox" name="auditd" value="1"{% if f.auditd.is_some() %} checked{% endif %}> {{ nav.t("auditd, so canary alerts name who touched the file") }}</label>
+<label class="form-check-label"><input class="form-check-input" type="checkbox" name="falco" value="1"{% if f.falco.is_some() %} checked{% endif %}> {{ nav.t("Falco runtime alerts") }} <span class="small muted">{{ nav.t("(modern eBPF, from Falco's repository)") }}</span></label>
+</div>
+<div class="col-md-6"><label class="form-label" for="ix">{{ nav.t("Folders AIDE leaves out") }}</label><textarea class="form-control form-control-sm" id="ix" name="aide_exclude" rows="3" maxlength="2200" placeholder="/srv/media">{{ f.aide_exclude }}</textarea><div class="form-text">{{ nav.t("Data mounts, /home, Docker's folders and the ones Palisade scans are left out anyway. The script shows the whole list first and lets you change it.") }}</div></div>
+</div></section>
+<div class="d-flex gap-2 mt-3 mb-3">
+<button class="btn btn-outline-secondary" type="submit" name="action" value="preview">{{ nav.t("Preview the script") }}</button>
+<button class="btn btn-primary" type="submit" name="action" value="create">{{ nav.t("Create the script") }}</button>
+</div>
+</form>
+{% if let Some(p) = preview %}<section class="card mt-3"><div class="card-body">
+<h2 class="h5">{{ nav.t("Script preview") }}</h2>
+<pre class="small mb-0"><code>{{ p }}</code></pre>
+</div></section>{% endif %}
+{% endblock %}

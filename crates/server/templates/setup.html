@@ -12,6 +12,7 @@
 <p class="setup-progress-label" id="setup-progress-label"><strong class="setup-progress-count">{{ self.progress().0 }} / {{ self.progress().1 }}</strong> {{ nav.t("required and recommended checks done") }}</p>
 <progress class="setup-progress" value="{{ self.progress().0 }}" max="{{ self.progress().1 }}" aria-labelledby="setup-progress-label">{{ self.progress().0 }} / {{ self.progress().1 }}</progress>
 </div>
+<a class="btn btn-sm btn-outline-secondary" href="/admin/setup/server"><i class="fas fa-magic" aria-hidden="true"></i> {{ nav.t("Set up this server") }}</a>
 {% if attention > 0 %}<form method="post" action="/admin/setup/dismiss" class="setup-dismiss"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><input type="hidden" name="next" value="setup"><button class="btn btn-sm btn-outline-secondary" type="submit"><i class="fas fa-bell-slash" aria-hidden="true"></i> {{ nav.t("Hide the dashboard reminder until something new comes up") }}</button></form>{% endif %}
 </div>
 <div class="stat-grid setup-stats">

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Takes Palisade's agent and host units off this host. It says what it will do and asks first.
+# Takes what Palisade's setup script added off this host again. It says what it will do and asks first.
 # usage: uninstall.sh [--plan|--yes]   --plan: only show it; --yes: don't ask
 main() {
 set -euo pipefail
-DIR=/opt/palisade-agent
+FOR=agent
+DIR=/opt/palisade-$FOR
 LIBEXEC=/usr/local/libexec/palisade
 will() { printf '  - %s\n' "$1"; }
 ok() { printf '    ok: %s\n' "$1"; }
@@ -16,11 +17,19 @@ case "${1:-}" in "" | --plan | --yes) ;; *) die "unknown option $1; there are --
 notes() { [ ! -f "$DIR/installed" ] || sed -n "s/^$1 //p" "$DIR/installed"; }
 
 UNITS=0 OTHERS='' HELD=0
-# Another Palisade container on this host, such as the server, that needs the same units and logs.
+OVERRIDE=$(notes override)
+# The container whose access to the host units ends here.
+if [ "$FOR" = agent ]; then OWN=palisade-agent
+elif [ -n "$OVERRIDE" ] && grep -qs system_bus_socket "$OVERRIDE"; then OWN=$(notes container)
+else OWN=
+fi
+IMAGE=ghcr.io/keyxmakerx/palisade:latest
+if [ -n "$OWN" ] && command -v docker >/dev/null; then IMAGE=$(docker inspect -f '{{.Image}}' "$OWN" 2>/dev/null) || IMAGE=ghcr.io/keyxmakerx/palisade:latest; fi
+# Another Palisade container on this host that needs the same units and logs: a server next to an agent, or the other way round.
 if command -v docker >/dev/null; then
   OTHERS=$(docker ps -a --filter volume=/run/dbus/system_bus_socket --filter volume=/var/log/palisade --filter volume=/var/log/audit \
     --filter volume=/var/log/falco --filter volume=/var/log/rkhunter.log --format '{{.Names}} {{.Image}}' |
-    awk '$1 != "palisade-agent" && /palisade/ {print $1}' | paste -s -d ' ' -) || die "Docker does not answer, so this can't see what else uses Palisade's units; start it and run this again. Nothing was changed"
+    awk -v own="$OWN" '$1 != own && /palisade/ {print $1}' | paste -s -d ' ' -) || die "Docker does not answer, so this can't see what else uses Palisade's units; start it and run this again. Nothing was changed"
 fi
 if [ -d "$LIBEXEC" ] && [ -z "$OTHERS" ]; then UNITS=1; fi
 if [ -d "$DIR/quarantine" ] && [ -n "$(ls -A "$DIR/quarantine")" ]; then HELD=1; fi
@@ -41,25 +50,34 @@ if [ -n "$OTHERS" ]; then
   if [ -e /etc/falco/config.d/palisade.yaml ]; then KEPT+=("Falco's alert file and its rotation"); fi
 fi
 
-echo "This takes Palisade's agent off $(uname -n):"
-will "stop and remove the containers palisade-agent and palisade-clamav, with ClamAV's signatures"
+if [ "$FOR" = agent ]; then
+  echo "This takes Palisade's agent off $(uname -n):"
+  will "stop and remove the containers palisade-agent and palisade-clamav, with ClamAV's signatures"
+  WHAT="the agent's token and settings"
+else
+  echo "This takes what the server setup added off $(uname -n); Palisade itself stays:"
+  if [ -n "$OVERRIDE" ]; then will "delete $OVERRIDE and start $(notes container) again without it (offline for a few seconds)"; fi
+  WHAT="this script's notes"
+fi
 if [ "$UNITS" -eq 1 ]; then will "remove Palisade's host units, timers and polkit rule, and the firewall rules it added"; fi
 for t in "${DISTRO_TIMERS[@]}"; do will "turn the distribution's own $t back on"; done
-for a in "${ACLS[@]}"; do will "take the agent's access to $a away"; done
+for a in "${ACLS[@]}"; do will "take Palisade's access to $a away"; done
 if [ -z "$OTHERS" ]; then
   if [ -n "$(notes rkhunter)" ]; then will "take back Palisade's changes to rkhunter's settings"; fi
   for f in /etc/palisade /etc/falco/config.d/palisade.yaml /etc/logrotate.d/palisade-falco; do
     if [ -e "$f" ]; then will "delete $f"; fi
   done
 fi
-if [ -n "$OTHERS" ]; then will "delete the agent's token and settings in $DIR"
-elif [ "$HELD" -eq 1 ]; then will "delete $DIR (the agent's token and settings), but keep the files in $DIR/quarantine"
-else will "delete $DIR (the agent's token and settings)"
+if [ -n "$OTHERS" ]; then
+  if [ "$FOR" = agent ]; then will "delete $WHAT in $DIR"; fi
+elif [ "$HELD" -eq 1 ]; then will "delete $DIR ($WHAT), but keep the files in $DIR/quarantine"
+else will "delete $DIR ($WHAT)"
 fi
 echo "It leaves these alone:"
 for k in "${KEPT[@]}"; do will "$k, because $OTHERS on this host needs it"; done
-if [ -n "$OTHERS" ]; then will "$DIR/uninstall.sh and its notes; run it again once $OTHERS is gone"; fi
+if [ -n "$OTHERS" ]; then will "$DIR/uninstall.sh and its notes; run it again once $OTHERS no longer needs them"; fi
 will "Docker, the scanned folders and decoys, AIDE's baseline and the reports in /var/log/palisade"
+if [ "$FOR" = server ]; then will "lines you added to your compose file by hand"; fi
 if [ "${#PACKAGES[@]}" -gt 0 ]; then will "packages the setup installed: $(IFS=' '; echo "${PACKAGES[*]}")"; fi
 echo
 case "${1:-}" in
@@ -79,8 +97,16 @@ if command -v docker >/dev/null && [ -f "$DIR/docker-compose.yml" ]; then
   else die "could not remove the containers; nothing else was changed"
   fi
 fi
+if [ -n "$OVERRIDE" ]; then
+  if [ -f "$OVERRIDE" ]; then mv -f -- "$OVERRIDE" "$DIR/override.old"; fi
+  if bash "$DIR/start-without.sh"; then ok "$(notes container) runs without the added file"
+  else
+    if [ -f "$DIR/override.old" ]; then mv -f -- "$DIR/override.old" "$OVERRIDE"; fi
+    die "could not start $(notes container) without $OVERRIDE, so that file is back and nothing else was changed"
+  fi
+fi
 if [ "$UNITS" -eq 1 ]; then
-  if command -v docker >/dev/null && docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host ghcr.io/keyxmakerx/palisade:latest host-setup --remove; then
+  if command -v docker >/dev/null && docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host "$IMAGE" host-setup --remove; then
     rm -f /etc/palisade/aide-exclude
     rmdir /etc/palisade 2>/dev/null || true
     ok "host units removed"
@@ -113,7 +139,8 @@ if [ -z "$OTHERS" ]; then
 fi
 if [ -n "$OTHERS" ]; then
   find "$DIR" -mindepth 1 -maxdepth 1 ! -name quarantine ! -name installed ! -name uninstall.sh -exec rm -rf -- {} +
-  ok "deleted the agent's token and settings"
+  sed -i '/^override /d' "$DIR/installed" 2>/dev/null || true
+  if [ "$FOR" = agent ]; then ok "deleted $WHAT"; fi
 elif [ "$HELD" -eq 1 ]; then
   find "$DIR" -mindepth 1 -maxdepth 1 ! -name quarantine -exec rm -rf -- {} +
   ok "deleted what was in $DIR except quarantine"
@@ -122,7 +149,7 @@ else
   ok "deleted $DIR"
 fi
 echo
-echo "Done$([ "$WARNINGS" -eq 0 ] || echo " with $WARNINGS warning(s) above"). Remove this host on Hosts > Agents in Palisade too."
+echo "Done$([ "$WARNINGS" -eq 0 ] || echo " with $WARNINGS warning(s) above").$([ "$FOR" = server ] || echo " Remove this host on Hosts > Agents in Palisade too.")"
 exit 0
 }
 main "$@"

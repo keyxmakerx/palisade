@@ -37,6 +37,8 @@ skip='var/log/palisade/[^/]+\.(log|txt)$|var/lib/palisade/(firewall|timers)/|run
 scope='docker-[0-9a-f]{64}\.scope'
 skip="$skip|run/docker/(containerd|netns|runtime-runc)(/|\$)|run/containerd/(s|fifo|io\.containerd\.[^/]+)(/|\$)"
 skip="$skip|run/systemd/(transient/$scope(\.d(/[0-9]+-[A-Za-z]+\.conf)?)?|units/invocation:$scope)\$"
+# And the older logs of auditd and CrowdSec: each turn of the log would show as a new file.
+skip="$skip|var/log/(audit/audit\.log\.[0-9]+|crowdsec[a-z_-]*(-[0-9][0-9T.-]+\.log|\.log\.[0-9]+)(\.gz)?)\$"
 data=$(excluded_re . '.?') # AIDE may read a path as bytes or as characters
 skip="!/($skip${data:+|($data)(/|\$)})"
 
@@ -48,11 +50,12 @@ run_aide() {
 /var/log/palisade
 /var/lib/systemd/timers
 /var/tmp
-/var/log/audit(/audit\.log(\.[0-9]+)?)?
+/var/log/audit
 /var/lib/crowdsec/data(/crowdsec\.db)?
 /var/log/crowdsec[a-z_-]*\.log
 EOF
-  "$aide" --config "$conf" --before "$skip" "$@"
+  # A new audit.log takes its ACL from the folder, so only the mode, which holds the ACL's mask, stays the same.
+  "$aide" --config "$conf" --before "$skip" --before '/var/log/audit/audit\.log$ p+u+g' "$@"
 }
 
 # Name up to five left-out paths that are in database $1 all the same; fails if there are none.

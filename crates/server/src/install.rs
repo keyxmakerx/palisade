@@ -10,6 +10,8 @@ use std::sync::Mutex;
 
 use crate::auth::token::{hash_secret, random_secret};
 
+pub mod server;
+
 /// Where the script keeps the agent's compose file and state (token, host id, queue).
 pub const DIR: &str = "/opt/palisade-agent";
 /// How long a one-time install link works.
@@ -530,7 +532,8 @@ impl Plan {
             Cred::Code(_) | Cred::Preview => s.push_str(CODE_CHECK),
         }
         s.push_str(PLAN);
-        s.push_str("aide_plan\nshow_plan\nconfirm\n");
+        s.push_str(AGENT_PLAN);
+        s.push_str("options \"$@\"\naide_plan\nshow_plan\nconfirm\n");
         s.push_str(STEPS);
         let mut step = |title: &str, body: &str| {
             s.push_str(&format!("step {}\n{body}", sq(title)));
@@ -559,7 +562,10 @@ impl Plan {
             step("CrowdSec and its firewall bouncer", CROWDSEC);
         }
         if self.managed() {
-            step("Palisade host units", HOST_SETUP);
+            step(
+                "Palisade host units",
+                &format!("{LATEST_IMAGE}{HOST_SETUP}"),
+            );
         }
         let mut dirs = String::new();
         for p in self.scan_roots.iter().chain(&self.canary_dirs) {
@@ -580,9 +586,8 @@ impl Plan {
             &format!(
                 "install -d -m 0750 \"$DIR\"\n{dirs}\
                  {WRITE_CODE}\
-                 cat > \"$DIR/docker-compose.yml\" <<'PALISADE_COMPOSE'\n{}PALISADE_COMPOSE\n\
-                 cat > \"$DIR/uninstall.sh\" <<'PALISADE_UNINSTALL'\n{UNINSTALL}PALISADE_UNINSTALL\n\
-                 chmod 0700 \"$DIR/uninstall.sh\"\n\
+                 put 644 \"$DIR/docker-compose.yml\" <<'PALISADE_COMPOSE'\n{}PALISADE_COMPOSE\n\
+                 put 700 \"$DIR/uninstall.sh\" <<'PALISADE_UNINSTALL'\n{UNINSTALL}PALISADE_UNINSTALL\n\
                  ok \"wrote $DIR/docker-compose.yml and $DIR/uninstall.sh\"\n",
                 self.compose()
             ),
@@ -878,8 +883,10 @@ const HEAD: &str = r#"#!/usr/bin/env bash
 # Safe to run again; it rewrites the agent's files and leaves other settings alone. /opt/palisade-agent/uninstall.sh takes it all away.
 "#;
 
-/// What it will do: the list for AIDE, the memory check and the question.
+/// What it will do: the list for AIDE, the packages and the question.
 const PLAN: &str = include_str!("install/plan.sh");
+/// The agent's part of the plan, with the memory check.
+const AGENT_PLAN: &str = include_str!("install/agent-plan.sh");
 /// Helpers of the steps that change the host.
 const STEPS: &str = include_str!("install/steps.sh");
 /// Timers and AIDE's baseline.
@@ -907,7 +914,7 @@ if [ "$NEEDS_PACKAGES" -eq 1 ] && [ "$PM" = none ]; then
 fi
 case "$(getent passwd 10001 | cut -d: -f1)" in
   ""|palisade|clamv) ;;  # clamv: hosts set up before the rename
-  *) die "uid 10001 belongs to $(getent passwd 10001 | cut -d: -f1) on this host, and the agent runs as 10001. Nothing was changed" ;;
+  *) die "uid 10001 belongs to $(getent passwd 10001 | cut -d: -f1) on this host, and Palisade runs as 10001. Nothing was changed" ;;
 esac
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -998,9 +1005,10 @@ else
 fi
 systemctl enable auditd >/dev/null 2>&1 || true
 systemctl start auditd >/dev/null 2>&1 || service auditd start >/dev/null 2>&1 || warn "start auditd by hand"
-install -d /var/log/audit
-if acl_read /var/log/audit; then ok "uid 10001 (the agent) may read the audit log"
-else warn "no setfacl, so the agent cannot read the audit log; canary alerts will not name who touched a file"
+# Up to 0.3.0 this script opened the folder to every user.
+if [ -d /var/log/audit ]; then chmod o= /var/log/audit; else install -d -m 0750 /var/log/audit; fi
+if acl_read /var/log/audit; then ok "uid 10001 (Palisade) may read the audit log"
+else warn "no setfacl, so Palisade cannot read the audit log; canary alerts will not name who touched a file"
 fi
 "#;
 
@@ -1023,7 +1031,7 @@ else
   ok "installed"
 fi
 install -d -m 0755 /etc/falco/config.d /var/log/falco
-cat > /etc/falco/config.d/palisade.yaml <<'PALISADE_FALCO'
+put 644 /etc/falco/config.d/palisade.yaml <<'PALISADE_FALCO'
 # Palisade reads JSON alerts from this file; warning and above only.
 json_output: true
 priority: warning
@@ -1032,7 +1040,7 @@ file_output:
   keep_alive: false
   filename: /var/log/falco/events.json
 PALISADE_FALCO
-cat > /etc/logrotate.d/palisade-falco <<'PALISADE_ROTATE'
+put 644 /etc/logrotate.d/palisade-falco <<'PALISADE_ROTATE'
 # Keeps Falco's alert file from filling the disk.
 /var/log/falco/events.json {
   daily
@@ -1064,9 +1072,13 @@ else warn "could not install a firewall bouncer"
 fi
 "#;
 
+/// `host-setup` must match the agent's version.
+const LATEST_IMAGE: &str = r#"IMAGE=ghcr.io/keyxmakerx/palisade:latest
+docker pull -q "$IMAGE" >/dev/null 2>&1 || true
+"#;
+
 const HOST_SETUP: &str = r#"UNITS=0
-docker pull -q ghcr.io/keyxmakerx/palisade:latest >/dev/null 2>&1 || true  # host-setup must match the agent's version
-if docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host ghcr.io/keyxmakerx/palisade:latest host-setup; then UNITS=1; ok "units installed"
+if docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host "$IMAGE" host-setup; then UNITS=1; ok "units installed"
 else warn "host-setup failed; Palisade still reads the reports, but cannot run checks or the firewall from the UI"
 fi
 "#;
@@ -1306,7 +1318,7 @@ mod tests {
     }
 
     /// The whole script parses, and shellcheck has nothing to say where it is installed (CI has both).
-    fn lint(s: &str) {
+    pub(super) fn lint(s: &str) {
         use std::io::Write;
         use std::process::{Command, Stdio};
         for cmd in [

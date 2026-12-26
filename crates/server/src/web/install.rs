@@ -1,6 +1,7 @@
 //! Hosts > Agents > Set up a host: tick what a host should run and get one script that
 //! installs it and enrolls the host. The script is fetched once, by a one-time link or a
-//! download, and is kept only in memory until then.
+//! download, and is kept only in memory until then. Setup > Set up this server does the
+//! same for the host Palisade itself runs on, with a script that holds no secret.
 
 use std::sync::Arc;
 
@@ -19,7 +20,7 @@ use crate::app::AppState;
 use crate::auth::Role;
 use crate::db::audit::AuditEntry;
 use crate::db::now_ms;
-use crate::install::{self, Cred, Plan};
+use crate::install::{self, Cred, Plan, server};
 
 /// Where "Confirm it's you" returns to.
 const NEXT: &str = "/admin/agents/install";
@@ -28,6 +29,10 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/admin/agents/install", get(page).post(generate))
         .route("/admin/agents/install/{code}/script", get(download))
+        .route(
+            "/admin/setup/server",
+            get(server_page).post(server_generate),
+        )
         // POST only: link previewers and mail scanners fetch with GET and would use it up.
         .route("/install/{code}", axum::routing::post(fetch))
 }
@@ -278,22 +283,14 @@ async fn generate(
     drop(cred);
     let code = st.installs.add(&plan.name, script, now_ms());
     tracing::info!(event = "agent.install_script", agent = %plan.name, by = %me.username, "install script made");
-    let link = format!("{}/install/{code}", plan.server);
-    let command = if plan.server.starts_with("https://") {
-        let pin = match (
-            &plan.fingerprint,
-            crt.as_deref().and_then(crate::tls::spki_pin),
-        ) {
-            (Some(_), Some(pin)) => Some(pin),
-            _ => None,
-        };
-        Some(match pin {
-            Some(pin) => format!("curl -fsSk -X POST --pinnedpubkey '{pin}' '{link}' | sudo bash"),
-            None => format!("curl -fsS -X POST '{link}' | sudo bash"),
-        })
-    } else {
-        None
-    };
+    let command = one_liner(
+        &plan.server,
+        &code,
+        plan.fingerprint
+            .is_some()
+            .then_some(crt.as_deref())
+            .flatten(),
+    );
     nav.success = Some(format!("{} is ready to install.", plan.name));
     let ready = Ready {
         name: plan.name.clone(),
@@ -302,6 +299,98 @@ async fn generate(
         minutes: install::TTL_MS / 60_000,
     };
     show(nav, confirm, p.f, false, None, Some(ready), StatusCode::OK)
+}
+
+/// `curl … | sudo bash` for a one-time link; `None` over plain HTTP. `cert` pins this server's key.
+fn one_liner(server: &str, code: &str, cert: Option<&std::path::Path>) -> Option<String> {
+    let link = format!("{server}/install/{code}");
+    if !server.starts_with("https://") {
+        return None;
+    }
+    Some(match cert.and_then(crate::tls::spki_pin) {
+        Some(pin) => format!("curl -fsSk -X POST --pinnedpubkey '{pin}' '{link}' | sudo bash"),
+        None => format!("curl -fsS -X POST '{link}' | sudo bash"),
+    })
+}
+
+#[derive(Template)]
+#[template(path = "setup_server.html")]
+struct ServerPage {
+    nav: Nav,
+    f: server::Form,
+    preview: Option<String>,
+    ready: Option<Ready>,
+}
+
+#[derive(Deserialize)]
+struct ServerPosted {
+    #[serde(rename = "_csrf")]
+    csrf: Option<String>,
+    #[serde(default)]
+    action: String,
+    #[serde(flatten)]
+    f: server::Form,
+}
+
+async fn server_page(auth: Auth) -> Response {
+    let (s, u) = match auth.require(Role::Admin) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    render(
+        StatusCode::OK,
+        &ServerPage {
+            nav: Nav::new("setup", &s, &u),
+            f: server::Form::defaults(),
+            preview: None,
+            ready: None,
+        },
+    )
+}
+
+/// The script installs things on this server's host but carries no credential, so it needs no
+/// fresh confirmation; root on that host is what runs it.
+async fn server_generate(
+    State(st): State<Arc<AppState>>,
+    auth: Auth,
+    info: RequestInfo,
+    headers: HeaderMap,
+    uri: Uri,
+    Form(p): Form<ServerPosted>,
+) -> Response {
+    let (s, me) = match admin_post(auth, p.csrf.as_deref()) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let mut page = ServerPage {
+        nav: Nav::new("setup", &s, &me),
+        f: p.f,
+        preview: None,
+        ready: None,
+    };
+    let plan = match server::Plan::from_form(&page.f) {
+        Ok(plan) => plan,
+        Err(e) => {
+            page.nav.error = Some(e);
+            return render(StatusCode::BAD_REQUEST, &page);
+        }
+    };
+    if p.action != "create" {
+        page.preview = Some(plan.script());
+        return render(StatusCode::OK, &page);
+    }
+    audit(&st, &me, &info, "SERVER_SETUP_SCRIPT", plan.components()).await;
+    let code = st.installs.add(server::NAME, plan.script(), now_ms());
+    let own = install::server_url(&super::agents::server_url_at(&st, &headers, Some(&uri)));
+    page.ready = Some(Ready {
+        name: server::NAME.into(),
+        command: own
+            .ok()
+            .and_then(|own| one_liner(&own, &code, cert(&st).as_deref())),
+        download: format!("/admin/agents/install/{code}/script"),
+        minutes: install::TTL_MS / 60_000,
+    });
+    render(StatusCode::OK, &page)
 }
 
 fn script_response(name: &str, script: String, attachment: bool) -> Response {
@@ -384,7 +473,7 @@ fn gone() -> Response {
             (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        "echo 'This install link was already used or has expired. Make a new one under Hosts > Agents.' >&2; exit 1\n",
+        "echo 'This install link was already used or has expired. Make a new one in Palisade.' >&2; exit 1\n",
     )
         .into_response()
 }

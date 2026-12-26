@@ -15,6 +15,11 @@ pkg() {
   esac || return 1
   for p in "${new[@]}"; do record "package $p"; done
 }
+put() { # put MODE PATH: writes what it reads there. A file that says so already is left alone, or AIDE would report it.
+  cat >"$TMP/put"
+  if [ -f "$2" ] && [ ! -L "$2" ] && [ "$(stat -c %a "$2")" = "$1" ] && cmp -s "$TMP/put" "$2" 2>/dev/null; then return 0; fi
+  install -m "$1" "$TMP/put" "$2"
+}
 mkdir_if_missing() { [ -d "$1" ] || { install -d -m 0755 "$1"; ok "created $1"; }; }
 acl_read() { # acl_read DIR: lets uid 10001 read DIR and what is written there later.
   command -v setfacl >/dev/null || pkg acl >/dev/null 2>&1 || true

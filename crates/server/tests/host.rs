@@ -979,10 +979,25 @@ fn report(tool: &str) -> Report {
 
 /// The installer's script, run as an admin would without a terminal; what it printed.
 fn install(script: &str, args: &[&str]) -> (bool, String) {
+    install_in(
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        script,
+        args,
+    )
+}
+
+fn install_in(env: &str, script: &str, args: &[&str]) -> (bool, String) {
     // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
     let f = std::env::temp_dir().join(format!("hc-install-{}.sh", palisade::db::new_id()));
     secret_file(&f, &format!("exec 2>&1\n{script}"));
-    let mut a = vec!["setsid", "-w", "bash", f.to_str().expect("path")];
+    let mut a = vec![
+        "env",
+        env,
+        "setsid",
+        "-w",
+        "bash",
+        f.to_str().expect("path"),
+    ];
     a.extend_from_slice(args);
     let r = sudo(&a);
     std::fs::remove_file(&f).expect("remove");
@@ -1211,6 +1226,191 @@ async fn c1_the_uninstaller_takes_the_agent_away() {
     }
     must(&["test", "-s", "/var/log/palisade/aide.log"]);
     assert_eq!(crowdsec_there(), crowdsec, "CrowdSec is as it was");
+}
+
+/// Palisade's own container as an admin runs it: a compose project in a folder of its own.
+const PROJECT: &str = "/srv/palisade host check";
+const PROJECT_FILE: &str = "/srv/palisade host check/docker-compose.yml";
+const ADDED_FILE: &str = "/srv/palisade host check/docker-compose.override.yml";
+
+/// Where the server's container mounts something, and what AppArmor option it has.
+fn server_mounts() -> String {
+    let out = must(&[
+        "docker",
+        "inspect",
+        "-f",
+        "{{range .Mounts}}{{.Destination}} {{end}}{{.HostConfig.SecurityOpt}}",
+        "palisade",
+    ]);
+    let mut all: Vec<&str> = out.split_whitespace().collect();
+    all.sort_unstable(); // Docker lists them in any order
+    all.join(" ")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "changes the host; see host-checks.yml"]
+async fn d1_the_server_setup_connects_its_own_container() {
+    let crowdsec = crowdsec_there();
+    must(&["mkdir", "-p", &format!("{PROJECT}/scan")]);
+    let compose = format!(
+        "services:\n  palisade:\n    image: {SERVER_IMAGE}\n    container_name: palisade\n    environment:\n      SCAN_ROOTS: /scan\n    read_only: true\n    tmpfs: [\"/tmp:size=64m,mode=1777\"]\n    cap_drop: [ALL]\n    security_opt: [\"no-new-privileges:true\"]\n    volumes:\n      - palisade-data:/app/data\n      - ./scan:/scan:ro\nvolumes:\n  palisade-data:\n"
+    );
+    must(&[
+        "sh",
+        "-c",
+        &format!("cat >'{PROJECT_FILE}' <<'E'\n{compose}E"),
+    ]);
+    let up = format!("cd '{PROJECT}' && docker compose up -d 2>&1");
+    must(&["sh", "-c", &up]);
+    let healthy = || sudo(&["docker", "exec", "palisade", "/app/palisade", "healthcheck"]).0;
+    until("the server", 60, || async { healthy() }).await;
+    let before = server_mounts();
+
+    let on = || Some("1".to_owned());
+    let script = palisade::install::server::Plan::from_form(&palisade::install::server::Form {
+        firewall: on(),
+        ..palisade::install::server::Form::defaults()
+    })
+    .expect("plan")
+    .script();
+    let (ok, out) = install(&script, &["--plan"]);
+    assert!(ok && out.contains("Nothing was changed"), "{out}");
+    assert!(out.contains(ADDED_FILE) && out.contains(&format!("{PROJECT}/scan")));
+    assert!(!sudo(&["test", "-e", "/opt/palisade-server"]).0);
+
+    // A Docker that says Palisade is ill as soon as the file is there, and one whose backup fails.
+    let shim = "/run/palisade-host-check";
+    let no_backup = "/run/palisade-host-check/no-backup";
+    must(&[
+        "sh",
+        "-c",
+        &format!(
+            "mkdir -p {shim} && cat >{shim}/docker <<'E' && chmod 0755 {shim}/docker\n#!/bin/sh\ncase \"$*\" in 'exec '*healthcheck) [ ! -e '{ADDED_FILE}' ] || exit 1 ;; 'exec '*' backup') [ ! -e {no_backup} ] || {{ echo 'the disk is full' >&2; exit 1; }} ;; esac\nexec /usr/bin/docker \"$@\"\nE"
+        ),
+    ]);
+    let quick = script.replace("$(seq 1 60)", "$(seq 1 5)");
+    let env = format!("PATH={shim}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    let id = || must(&["docker", "inspect", "-f", "{{.Id}}", "palisade"]);
+
+    // Without a backup the container is not touched.
+    let untouched = id();
+    must(&["touch", no_backup]);
+    let (ok, out) = install_in(&env, &quick, &["--yes"]);
+    println!("{out}");
+    assert!(!ok && out.contains("the backup failed"), "{out}");
+    assert_eq!(id(), untouched, "started again without a backup");
+    assert!(healthy() && !sudo(&["test", "-e", ADDED_FILE]).0);
+    must(&["rm", no_backup]);
+
+    // Started and not healthy: all goes back.
+    let (ok, out) = install_in(&env, &quick, &["--yes"]);
+    println!("{out}");
+    assert!(!ok && out.contains("it runs as before"), "{out}");
+    assert!(healthy() && !sudo(&["test", "-e", ADDED_FILE]).0);
+    assert_eq!(server_mounts(), before);
+
+    let (ok, out) = install(&script, &["--yes"]);
+    println!("{out}");
+    assert!(
+        ok && out.contains("Backup written to") && healthy(),
+        "{out}"
+    );
+    assert!(!out.contains("Important:"), "Compose finds the file itself");
+    let with = server_mounts();
+    for m in [
+        "/run/dbus/system_bus_socket",
+        "/var/lib/palisade/firewall",
+        "/var/log/palisade",
+        "apparmor=unconfined",
+    ] {
+        assert!(with.contains(m), "{m}: {with}");
+    }
+    assert_eq!(
+        must(&["cat", PROJECT_FILE]),
+        compose,
+        "the admin's own file"
+    );
+    for t in DAILY {
+        assert_eq!(enabled(t), "enabled", "{t}");
+    }
+    // The usual command keeps it, and so does running the script again.
+    let same = id();
+    must(&["sh", "-c", &up]);
+    let (ok, out) = install(&script, &["--yes"]);
+    assert!(ok && out.contains("every line it needs"), "{out}");
+    assert_eq!(id(), same, "started again for nothing");
+
+    // With an agent next to it, what that one needs stays.
+    let uninstall = &["/opt/palisade-server/uninstall.sh", "--yes"];
+    must(&[
+        "docker",
+        "create",
+        "--name",
+        "palisade-agent",
+        "-v",
+        "/run/dbus/system_bus_socket:/run/dbus/system_bus_socket:ro",
+        SERVER_IMAGE,
+    ]);
+    let out = must(uninstall);
+    println!("{out}");
+    assert!(out.contains("because palisade-agent on this host needs it"));
+    assert_eq!(server_mounts(), before);
+    assert!(healthy() && !sudo(&["test", "-e", ADDED_FILE]).0);
+    for t in DAILY {
+        assert_eq!(enabled(t), "enabled", "{t}");
+    }
+    must(&["docker", "rm", "palisade-agent"]);
+
+    let out = must(uninstall);
+    println!("{out}");
+    assert_eq!(server_mounts(), before);
+    assert!(healthy() && !sudo(&["test", "-e", "/opt/palisade-server"]).0);
+    for t in DAILY {
+        assert_ne!(enabled(t), "enabled", "{t}");
+    }
+    assert_eq!(crowdsec_there(), crowdsec, "CrowdSec is as it was");
+    must(&[
+        "sh",
+        "-c",
+        &format!("cd '{PROJECT}' && docker compose down -v 2>&1"),
+    ]);
+
+    // Started with docker run, so there is no file to add lines to: the admin gets them.
+    must(&[
+        "docker",
+        "run",
+        "-d",
+        "--name",
+        "palisade",
+        "-e",
+        "SCAN_ROOTS=/tmp",
+        "-v",
+        "hc-plain:/app/data",
+        SERVER_IMAGE,
+    ]);
+    until("the server without compose", 60, || async { healthy() }).await;
+    let plain = id();
+    let (ok, out) = install(&script, &["--yes"]);
+    println!("{out}");
+    assert!(
+        ok && out.contains("the lines to add are at the end"),
+        "{out}"
+    );
+    let lines = out.rsplit("the lines to add").next().expect("the end");
+    for l in [
+        "- /run/dbus/system_bus_socket:/run/dbus/system_bus_socket:ro",
+        "- /var/lib/palisade/firewall:/var/lib/palisade/firewall",
+        "- apparmor=unconfined",
+    ] {
+        assert!(lines.contains(l), "{l}: {out}");
+    }
+    assert_eq!(id(), plain, "not touched");
+    must(uninstall);
+    assert_eq!(id(), plain, "not touched");
+    assert!(healthy() && !sudo(&["test", "-e", "/opt/palisade-server"]).0);
+    must(&["docker", "rm", "-f", "palisade"]);
+    must(&["docker", "volume", "rm", "hc-plain"]);
+    must(&["rm", "-r", PROJECT, shim]);
     // remove.sh wants them.
     must(&[
         "docker",
@@ -1271,6 +1471,8 @@ async fn b2_aide_finds_a_new_program_until_it_is_accepted() {
     let r = firewall::snapshot(dir()).await;
     r.unwrap_or_else(|e| panic!("snapshot: {}", e.message));
     check("drift.check").await;
+    // A full audit log is turned over, where auditd runs.
+    let _ = sudo(&["pkill", "-USR1", "-x", "auditd"]);
     // Containers that end, start and restart are a host's daily life; a planted unit is not.
     must(&["docker", "rm", "-f", "hc-sleep-1"]);
     must(&["docker", "restart", "-t", "0", "hc-sleep-2"]);
