@@ -1,0 +1,42 @@
+#!/bin/sh
+# Build AIDE's first baseline without the folders in /etc/palisade/aide-exclude, and keep it only if they are not in it.
+# usage: aide-init [--replace]   --replace: build it anew where there is one; the old one stays as aide.db.old
+set -eu
+. /usr/local/libexec/palisade/aide-lib
+db=/var/lib/aide/aide.db
+log=/var/log/palisade/aide-init.log
+fail() { echo "aide-init: $1" >&2; exit 1; }
+
+[ "$(id -u)" = 0 ] || fail "run this as root"
+[ -x "$aide" ] && [ -f "$conf" ] || fail "AIDE or its config is missing"
+if { [ -e "$db" ] || [ -e "$db.gz" ]; } && [ "${1:-}" != --replace ]; then
+  fail "there is a baseline already; --replace builds a new one"
+fi
+
+# AIDE 0.17 and later answer for one folder in a second, before a wrong rule reads a whole data disk.
+excluded | while IFS= read -r p; do
+  rc=0
+  run_aide --path-check "d:$p" >/dev/null 2>&1 || rc=$?
+  [ "$rc" != 0 ] || fail "AIDE would still read $p, so nothing was built"
+done
+
+rm -f "$db.new" "$db.new.gz"
+run_aide --init >"$log" 2>&1 || fail "aide --init failed; see $log"
+new=
+for ext in .gz ""; do
+  if [ -f "$db.new$ext" ]; then new=$db.new$ext dest=$db$ext; break; fi
+done
+[ -n "$new" ] || fail "aide --init wrote no database; see $log"
+drop() { rm -f "$new"; fail "$1; the new baseline was not kept"; }
+if ! zcat -f -- "$new" | grep '^/etc/passwd ' >/dev/null; then drop "the database lacks /etc/passwd"; fi
+if found=$(left_in "$new"); then
+  drop "these are in the database although $exclude leaves them out: $(echo "$found" | paste -s -d ' ' -)"
+fi
+
+chmod 0600 "$new"
+chown --reference=/var/lib/aide "$new"
+for ext in .gz ""; do
+  [ ! -e "$db$ext" ] || mv -f "$db$ext" "$db.old$ext"
+done
+mv -f "$new" "$dest"
+echo "baseline: $dest, $(zcat -f -- "$dest" | grep -c '^/') entries"

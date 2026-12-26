@@ -2380,19 +2380,19 @@ async fn installer_page_makes_a_one_time_script() {
     let html = body(res).await;
     assert!(html.contains("Set up a host") && html.contains("name=\"falco\""));
     let base = format!(
-        "_csrf={t}&name=edge-1&server=http%3A%2F%2F10.0.0.5%3A8080&docker=1&clamav=1&scan_roots=%2Fsrv%2Fmedia&queue=1&aide=1"
+        "_csrf={t}&name=edge-1&server=http%3A%2F%2F10.0.0.5%3A8080&docker=1&scanner=own&scan_roots=%2Fsrv%2Fmedia&queue=1&aide=1"
     );
 
     // Bad input is refused and nothing is created.
     let res = post(format!(
-        "_csrf={t}&name=edge-1&server=http%3A%2F%2Fx&clamav=1&scan_roots=%2Fdata%3Bid&action=create"
+        "_csrf={t}&name=edge-1&server=http%3A%2F%2Fx&scanner=own&scan_roots=%2Fdata%3Bid&action=create"
     ))
     .await;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 
     // A preview creates nothing and holds no credential.
     let html = body(post(format!("{base}&action=preview")).await).await;
-    assert!(html.contains("Script preview") && html.contains("aideinit"));
+    assert!(html.contains("Script preview") && html.contains("aide-init"));
     assert!(!html.contains("pal_enroll_") && !html.contains("pal_agent_"));
     assert!(st.db.list_enrollments().await.expect("list").is_empty());
 

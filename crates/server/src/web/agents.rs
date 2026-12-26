@@ -56,6 +56,8 @@ pub struct AgentRow {
     /// Connected, but nothing is scheduled on it yet: offer "Protect this host".
     protect: bool,
     /// The host has no clamd and relays its files here (its AGENT_RELAY).
+    /// It scans nothing, by its own setup.
+    checks_only: bool,
     relay: bool,
     /// An admin lets it relay.
     relay_allowed: bool,
@@ -297,6 +299,7 @@ async fn show(
         let (signed, waiting) = super::approvals::summary(st, a.id).await;
         let state = state(&a, &hint, now);
         let problem = problem(st, &a);
+        let checks_only = a.checks_only();
         rows.push(AgentRow {
             id: a.id,
             name: a.name,
@@ -307,6 +310,7 @@ async fn show(
             problem,
             ip: a.last_ip.unwrap_or_default(),
             version: a.version.unwrap_or_default(),
+            checks_only,
             clamd: a.clamd_version.unwrap_or_else(|| "unknown".into()),
             roots: a.roots,
             slots: a.slots,

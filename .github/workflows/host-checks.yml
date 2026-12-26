@@ -1,6 +1,6 @@
 name: host-checks
 # Palisade on real hosts: this VM has systemd, polkit, nftables and Docker; gVisor, CrowdSec, AIDE and rkhunter are added.
-# Then the same on Debian and on an RPM distro with SELinux, each a VM inside this one (.github/host-checks).
+# Then the same on Debian, on an RPM distro with SELinux and on Ubuntu with a CrowdSec of its own, each a VM inside this one (.github/host-checks).
 # The checks are in crates/server/tests/host.rs. Every credential is made in the job and never printed.
 on:
   pull_request:
@@ -14,6 +14,7 @@ on:
       - crates/server/src/hostchecks.rs
       - crates/server/src/hostsetup.rs
       - crates/server/src/install.rs
+      - crates/server/src/install/**
       - crates/server/src/integrity.rs
       - crates/server/tests/host.rs
       - crates/decoy/**
@@ -91,7 +92,7 @@ jobs:
           sudo install -m 0644 daemon.json /etc/docker/daemon.json
           sudo systemctl restart docker
 
-      - name: Start Debian 13 and Rocky Linux 9 (SELinux) as guests, for the same checks alongside
+      - name: Start Debian 13, Rocky Linux 9 (SELinux) and Ubuntu 26.04 (CrowdSec already there) as guests, for the same checks alongside
         id: guests
         run: |
           sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils >/dev/null
@@ -99,7 +100,7 @@ jobs:
           sudo install -d -o "$USER" "$GUEST_FILES"
           docker pull -q busybox:latest
           docker save -o "$GUEST_FILES/images.tar" "$SERVER_IMAGE" busybox:latest
-          for g in debian:2201 rocky:2202; do
+          for g in debian:2201 rocky:2202 ubuntu:2203; do
             n=${g%:*}
             # The timeout leaves time to print what the guest said.
             (rc=0; timeout -k 10 60m .github/host-checks/guest.sh "$n" "${g#*:}" || rc=$?; echo "$rc" > "$GUEST_FILES/$n.rc") \
@@ -128,7 +129,7 @@ jobs:
         if: ${{ !cancelled() && steps.guests.outcome == 'success' }}
         run: |
           rc=0
-          for g in debian rocky; do
+          for g in debian rocky ubuntu; do
             until [ -s "$GUEST_FILES/$g.rc" ]; do sleep 5; done
             r=passed; [ "$(cat "$GUEST_FILES/$g.rc")" = 0 ] || r=FAILED rc=1
             echo "::group::$g: $r"; cat "$GUEST_FILES/$g.log"; echo "::endgroup::"

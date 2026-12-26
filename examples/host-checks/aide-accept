@@ -9,6 +9,11 @@ rc=${rc:-0}
 for ext in .gz ""; do
   new=/var/lib/aide/aide.db.new$ext
   if [ -f "$new" ]; then
+    if found=$(left_in "$new"); then
+      rm -f "$new"
+      echo "not accepted: in the new database although $exclude leaves them out: $(echo "$found" | paste -s -d ' ' -)" >&2
+      exit 1
+    fi
     mv -f "$new" "/var/lib/aide/aide.db$ext"
     echo "baseline accepted: /var/lib/aide/aide.db$ext" >>"$log"
     exit 0

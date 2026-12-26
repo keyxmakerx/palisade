@@ -5,8 +5,41 @@ aide=/usr/bin/aide
 # Debian's AIDE has no built-in config path; RPM distros keep theirs in /etc.
 conf=/etc/aide/aide.conf
 [ -f "$conf" ] || conf=/etc/aide.conf
+# Data folders AIDE leaves out: one absolute path per line. A new line needs a new baseline (or an accept).
+exclude=/etc/palisade/aide-exclude
+
+# The usable lines of $exclude. A folder AIDE is there to watch stays watched, whatever the file says.
+excluded() {
+  [ -f "$exclude" ] && [ ! -L "$exclude" ] || return 0
+  LC_ALL=C sed -n -e 's/[[:space:]]*$//' -e 's:/*$::' -e '/^\/[^/]/p' "$exclude" | while IFS= read -r p; do
+    case "$p/" in
+      */../* | */./* | *//* | /etc/ | /usr/ | /usr/bin/ | /usr/sbin/ | /usr/lib/ | /usr/lib64/ | /usr/local/ | /usr/local/bin/ | /usr/local/sbin/ | /bin/ | /sbin/ | /lib/ | /lib64/ | /boot/ | /root/ | /var/ | /var/lib/ | /etc/palisade/)
+        echo "ignored in $exclude: $p" >&2 ;;
+      *) printf '%s\n' "$p" ;;
+    esac
+  done
+}
+
+# Those lines as one regular expression without their first slash; empty when nothing is left out.
+# Each character that could mean something to it matches as "$1", each further byte of a UTF-8 one as "$2".
+excluded_re() {
+  excluded | LC_ALL=C sed -e 's:^/::' -e "s/[\x80-\xBF]/\x01/g" \
+    -e "s/[^A-Za-z0-9/_\x01-]/$1/g" -e "s/\x01/$2/g" | paste -s -d '|' -
+}
+
 # Left out, or no run could ever be clean: Palisade's own reports and plans, AIDE's database (its
 # hash is kept off this host) and what systemd makes under /run for each service it starts.
-skip='!/(var/log/palisade/[^/]+\.(log|txt)$|var/lib/palisade/(firewall|timers)/|var/lib/aide/aide\.db(\.new)?(\.gz)?$|run/(credentials|systemd/(propagate|journal/streams))/)'
+skip='var/log/palisade/[^/]+\.(log|txt)$|var/lib/palisade/(firewall|timers)/|var/lib/aide/aide\.db(\.new|\.old)?(\.gz)?$|run/(credentials|systemd/(propagate|journal/streams))/'
+data=$(excluded_re . '.?') # AIDE may read a path as bytes or as characters
+skip="!/($skip${data:+|($data)(/|\$)})"
 
 run_aide() { "$aide" --config "$conf" --before "$skip" "$@"; }
+
+# Name up to five left-out paths that are in database $1 all the same; fails if there are none.
+# AIDE writes odd characters in a path as %XX.
+left_in() {
+  odd='(%[0-9A-Fa-f][0-9A-Fa-f]|.)'
+  re=$(excluded_re "$odd" "$odd")
+  [ -n "$re" ] || return 1
+  zcat -f -- "$1" | LC_ALL=C grep -E "^/($re)(/| )" | head -n 5 | cut -d ' ' -f 1 | grep .
+}

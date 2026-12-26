@@ -1644,3 +1644,30 @@ async fn autoblock_is_the_hosts_choice_and_reported_back() {
     assert_eq!(r.refused.len(), 1, "{r:?}");
     assert!(r.refused[0].why.contains("AUTOBLOCK_PROTECT"));
 }
+
+#[tokio::test]
+async fn a_host_for_checks_only_needs_no_clamd() {
+    let srv = server().await;
+    let db = &srv.st.db;
+    let (agent, token) = db.create_agent("vps", "admin").await.expect("agent");
+    // Nothing listens on this port.
+    let mut c = agent_cli(&srv.url, &token, 1, "/none").config;
+    c.scan_roots.clear();
+    let e = palisade::agent::client::run(c.clone())
+        .await
+        .expect_err("scan is allowed, so a folder is missing");
+    assert!(e.to_string().contains("AGENT_ALLOW"), "{e}");
+    c.agent_allow = vec!["canaries,checks".into()];
+    let h = tokio::spawn(palisade::agent::client::run(c));
+    let a = loop {
+        let a = db.agent(agent.id).await.expect("q").expect("a");
+        if a.last_seen_at.is_some() {
+            break a;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(a.checks_only() && a.clamd_version.is_none(), "{a:?}");
+    let why = palisade::agent::refuse(&a, "/data").expect("no scans there");
+    assert!(why.contains("host checks"), "{why}");
+    h.abort();
+}

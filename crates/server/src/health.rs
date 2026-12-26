@@ -689,6 +689,16 @@ fn coverage_checks(i: &Inputs, out: &mut Vec<Check>) {
     {
         let a = &o.agent;
         let key = format!("coverage:agent:{}", a.id);
+        if a.checks_only() {
+            out.push(Check::new(
+                key,
+                "coverage",
+                &a.name,
+                Level::Ok,
+                "Host checks only: this host has no folders to scan, as it was set up.",
+            ));
+            continue;
+        }
         let s = i
             .schedules
             .iter()
@@ -814,7 +824,7 @@ fn agent_checks(i: &Inputs, now: i64, out: &mut Vec<Check>) {
         // A relay host has none: its files go to this server's clamd.
         if online && o.version_hint.is_none() && a.relay_mode {
             out.push(relay_check(i, o));
-        } else if online && o.version_hint.is_none() {
+        } else if online && o.version_hint.is_none() && !a.checks_only() {
             match a.clamd_version.as_deref() {
                 None => out.push(
                     Check::new(
@@ -866,7 +876,7 @@ fn agent_checks(i: &Inputs, now: i64, out: &mut Vec<Check>) {
                 .fix("/admin/agents"),
             );
         }
-        if a.last_seen_at.is_some() {
+        if a.last_seen_at.is_some() && !a.checks_only() {
             out.push(eicar_check(
                 i,
                 Some(a.id),
@@ -1555,7 +1565,7 @@ pub async fn observe(st: &AppState, now: i64) -> Option<Observed> {
         let own_bad = if a.relay_mode {
             !a.relay_allowed || relay_refused.is_some()
         } else {
-            a.clamd_version.is_none()
+            a.clamd_version.is_none() && !a.checks_only()
         };
         o.items.push(Observation {
             key: ck,
@@ -2091,6 +2101,24 @@ mod tests {
                 .any(|c| c.key == "agent_clamd:1" && c.reason.contains("HTTPS"))
         );
         assert_ne!(head(&i), Headline::Protected);
+    }
+
+    #[test]
+    fn a_host_for_checks_only_lacks_no_scanner() {
+        let mut i = healthy();
+        i.agents = vec![agent(1, Some(NOW - 10_000), "1.0.0")];
+        i.agents[0].agent.roots.clear();
+        let c = compute(&i, NOW);
+        assert_eq!(level(&c, "agent:1"), Level::Ok);
+        assert_eq!(level(&c, "coverage:agent:1"), Level::Ok);
+        for k in ["agent_clamd:1", "agent_signatures:1", "eicar:agent:1"] {
+            assert!(!c.iter().any(|c| c.key == k), "{k}");
+        }
+        assert_eq!(head(&i), Headline::Protected);
+        // Offline is still a problem.
+        i.agents = vec![agent(1, Some(NOW - DAY), "1.0.0")];
+        i.agents[0].agent.roots.clear();
+        assert_eq!(level(&compute(&i, NOW), "agent:1"), Level::Fail);
     }
 
     #[test]

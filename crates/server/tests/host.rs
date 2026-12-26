@@ -22,6 +22,7 @@ use palisade::db::Db;
 use palisade::db::honeytokens::NewHoneytoken;
 use palisade::firewall::{self, Proto, Rule};
 use palisade::hostchecks;
+use palisade::install::{Cred, Form, Plan};
 use palisade::integrity::{self, Report};
 use palisade::response::{self as engine, Act, Mode, Source, Trip};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -962,23 +963,213 @@ fn report(tool: &str) -> Report {
     r
 }
 
+/// The installer's script, run as an admin would without a terminal; what it printed.
+fn install(script: &str, args: &[&str]) -> (bool, String) {
+    // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
+    let f = std::env::temp_dir().join(format!("hc-install-{}.sh", palisade::db::new_id()));
+    secret_file(&f, &format!("exec 2>&1\n{script}"));
+    let mut a = vec!["setsid", "-w", "bash", f.to_str().expect("path")];
+    a.extend_from_slice(args);
+    let r = sudo(&a);
+    std::fs::remove_file(&f).expect("remove");
+    r
+}
+
+/// What systemd says about whether a unit starts by itself: "enabled", "disabled" or nothing.
+fn enabled(unit: &str) -> String {
+    sudo(&["systemctl", "is-enabled", unit])
+        .1
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// CrowdSec as an admin set it up before Palisade came, where the host has it.
+fn crowdsec_there() -> Option<String> {
+    if !sudo(&["test", "-x", "/usr/bin/cscli"]).0 {
+        return None;
+    }
+    must(&["systemctl", "is-active", "crowdsec.service"]);
+    Some(must(&[
+        "sha256sum",
+        "/etc/crowdsec/config.yaml",
+        "/etc/crowdsec/local_api_credentials.yaml",
+    ]))
+}
+
+const DAILY: [&str; 4] = [
+    "palisade-aide-check.timer",
+    "palisade-rkhunter-check.timer",
+    "palisade-packages-check.timer",
+    "palisade-drift-check.timer",
+];
+
+/// The entries of AIDE's baseline on or below a folder.
+fn in_baseline(folder: &str) -> usize {
+    let cmd = format!(
+        "for f in /var/lib/aide/aide.db.gz /var/lib/aide/aide.db; do if [ -f $f ]; then zcat -f $f; fi; done | grep -cE '^{folder}(/| )'"
+    );
+    sudo(&["sh", "-c", &cmd]).1.trim().parse().expect("a count")
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "changes the host; see host-checks.yml"]
-async fn b1_the_installer_adds_aide_and_rkhunter() {
-    // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
-    let f = std::env::temp_dir().join(format!("hc-tools-{}.sh", palisade::db::new_id()));
-    std::fs::write(&f, palisade::install::tool_steps()).expect("script");
-    let (ok, out) = sudo(&["bash", f.to_str().expect("path")]);
-    assert!(ok, "the installer failed:\n{out}");
-    let warnings: Vec<_> = out.lines().filter(|l| l.contains("warning: ")).collect();
-    println!("{warnings:?}");
-    // EPEL 9 has no unhide.
+async fn b1_the_installer_sets_the_host_up() {
+    // The images are this commit's own; the registry's must not replace them.
+    must(&[
+        "sh",
+        "-c",
+        "grep -q ' ghcr.io' /etc/hosts || echo '127.0.0.1 ghcr.io' >>/etc/hosts",
+    ]);
+    let srv = Server::prepare("install").await;
+    let fp = srv.start().await;
+    let on = || Some("1".to_owned());
+    let crowdsec = crowdsec_there();
+    let mut form = Form {
+        name: "host-check".into(),
+        scanner: "none".into(),
+        scan_roots: String::new(),
+        aide: on(),
+        aide_exclude: "/usr/share/doc".into(),
+        rkhunter: on(),
+        baseline: on(),
+        firewall: on(),
+        crowdsec: crowdsec.as_ref().and_then(|_| on()),
+        ..Form::defaults(format!("https://{HOST4}:{SERVER_PORT}"))
+    };
+    let plan = Plan::from_form(&form, Some(fp.clone())).expect("plan");
+    let (code, _) = palisade::agent::enroll::create_code(
+        &srv.st,
+        palisade::agent::enroll::CodeRequest {
+            uses: Some(1),
+            ttl_minutes: Some(120),
+            name: Some(&plan.name),
+            allow: Some(&plan.allow()),
+            created_by: "admin",
+            created_by_id: None,
+            agent_id: None,
+        },
+    )
+    .await
+    .expect("code");
+    let script = plan.script(&Cred::Code(code.clone()));
+
+    // It says what it would do and changes nothing.
+    let (ok, out) = install(&script, &["--plan"]);
+    println!("{out}");
+    assert!(ok && out.contains("Nothing was changed"));
+    for p in [
+        "/home",
+        "/var/lib/docker",
+        "/var/lib/containerd",
+        "/usr/share/doc",
+    ] {
+        assert!(out.lines().any(|l| l == format!("  - {p}")), "{p}");
+    }
+    assert!(!sudo(&["test", "-e", "/opt/palisade-agent"]).0);
+    let data = std::env::var("DATA_MOUNT").unwrap_or_default();
     assert!(
-        warnings
-            .iter()
-            .all(|w| w.contains("could not install unhide")),
-        "{out}"
+        data.is_empty() || out.lines().any(|l| l == format!("  - {data}")),
+        "{data}"
     );
+
+    let began = Instant::now();
+    let (ok, out) = install(&script, &[]);
+    println!("{out}\ninstalled in {:?}", began.elapsed());
+    assert!(
+        ok && out.contains("ok: connected"),
+        "{}",
+        log_of("palisade-agent")
+    );
+    assert!(
+        !out.contains(code.split('.').next().expect("code")),
+        "the code was printed"
+    );
+    // EPEL 9 has no unhide, and the registry is out of reach on purpose.
+    let known = ["could not install unhide", "could not fetch newer images"];
+    let odd: Vec<_> = out
+        .lines()
+        .filter(|l| l.contains("warning: ") && !known.iter().any(|k| l.contains(k)))
+        .collect();
+    assert!(odd.is_empty(), "{odd:?}");
+    let a = srv.st.db.list_agents().await.expect("q");
+    assert!(a.len() == 1 && a[0].checks_only(), "{a:?}");
+
+    // AIDE's baseline has the system, and none of what was left out.
+    assert!(in_baseline("/etc") > 100);
+    for p in [
+        "/home",
+        "/var/lib/docker",
+        "/var/lib/containerd",
+        "/usr/share/doc",
+    ] {
+        assert_eq!(in_baseline(p), 0, "{p}");
+    }
+    for t in DAILY {
+        assert_eq!(enabled(t), "enabled", "{t}");
+        must(&["systemctl", "is-active", t]);
+    }
+    assert_ne!(enabled("dailyaidecheck.timer"), "enabled");
+    assert_eq!(crowdsec_there(), crowdsec, "CrowdSec is as it was");
+
+    // Again, as an update of the same agent: it keeps its token and AIDE's baseline.
+    let kept = "sha256sum /opt/palisade-agent/state/agent_token /var/lib/aide/aide.db*";
+    let before = must(&["sh", "-c", kept]);
+    form.timers = None;
+    let update = Plan::from_form(&form, Some(fp)).expect("plan");
+    let (ok, out) = install(&update.script(&Cred::Keep), &["--yes"]);
+    assert!(ok && out.contains("kept AIDE's baseline"), "{out}");
+    assert_eq!(must(&["sh", "-c", kept]), before);
+    must(&["docker", "rm", "-f", "hc-server"]);
+}
+
+/// Last: the other checks need what the installer set up.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "changes the host; see host-checks.yml"]
+async fn c1_the_uninstaller_takes_the_agent_away() {
+    let crowdsec = crowdsec_there();
+    let script = "/opt/palisade-agent/uninstall.sh";
+    let (ok, out) = sudo(&["setsid", "-w", script]);
+    assert!(!ok && out.contains("--yes"), "it asks first: {out}");
+    must(&[
+        "sh",
+        "-c",
+        "mkdir -p /opt/palisade-agent/quarantine && echo x >/opt/palisade-agent/quarantine/held",
+    ]);
+    let out = must(&[script, "--plan"]);
+    assert!(out.contains("Nothing was changed"), "{out}");
+    let out = must(&[script, "--yes"]);
+    println!("{out}");
+    assert_eq!(
+        must(&["ls", "-A", "/opt/palisade-agent"]).trim(),
+        "quarantine"
+    );
+    let left = must(&[
+        "sh",
+        "-c",
+        "docker ps -aq --filter name=palisade-; find /etc/systemd/system /etc/polkit-1/rules.d /usr/local/libexec/palisade /etc/palisade -name '*palisade*' ! -type d 2>/dev/null; true",
+    ]);
+    assert_eq!(left.trim(), "");
+    for t in DAILY {
+        assert_ne!(enabled(t), "enabled", "{t}");
+    }
+    must(&["test", "-s", "/var/log/palisade/aide.log"]);
+    assert_eq!(crowdsec_there(), crowdsec, "CrowdSec is as it was");
+    // remove.sh wants them.
+    must(&[
+        "docker",
+        "run",
+        "--rm",
+        "--user",
+        "0",
+        "--security-opt",
+        "apparmor=unconfined",
+        "-v",
+        "/:/host",
+        SERVER_IMAGE,
+        "host-setup",
+    ]);
 }
 
 /// A program the checks add to the host.

@@ -70,6 +70,7 @@ fn agent_json(st: &AppState, a: &Agent, now: i64) -> Value {
         "roots": a.roots,
         "slots": a.slots,
         "versionHint": st.agents.version_hint(a.id),
+        "checksOnly": a.checks_only(),
         "relay": a.relay_mode,
         "relayAllowed": a.relay_allowed,
     })

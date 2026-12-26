@@ -94,6 +94,8 @@ pub struct AgentView {
     problem: String,
     ip: String,
     clamd: String,
+    /// It scans nothing, by its own setup.
+    checks_only: bool,
     relay: bool,
     slots: i64,
     running: usize,
@@ -316,6 +318,7 @@ async fn agent_view(st: &AppState, a: &Agent, now: i64) -> AgentView {
         problem: super::agents::problem(st, a),
         ip: a.last_ip.clone().unwrap_or_default(),
         clamd: a.clamd_version.clone().unwrap_or_default(),
+        checks_only: a.checks_only(),
         relay: a.relay_mode,
         slots: a.slots,
         running: jobs(crate::db::jobs::RUNNING).await,
