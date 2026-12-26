@@ -25,7 +25,9 @@ if grep -Evq "$allowed" "$plan"; then
   status refused "$hash"; exit 1
 fi
 # The plan is the inside of one table: no other tables, no ruleset or file commands, braces never close the table.
-if grep -Eqi '(^|[^a-z_-])(table|ruleset|include|define|flush|reset|destroy|delete|insert|replace|add|create|rename|export|import|monitor)([^a-z_-]|$)' "$plan"; then
+# A word next to a digit or a colon is part of an IPv6 address, such as 2001:db8:add::1, not a command.
+words='(^|[^a-z0-9_:-])(table|ruleset|include|define|flush|reset|destroy|delete|insert|replace|add|create|rename|export|import|monitor)([^a-z0-9_:-]|$)'
+if grep -Eqi "$words" "$plan"; then
   status refused "$hash"; exit 1
 fi
 if ! awk '{ n = gsub(/\{/, "{"); m = gsub(/\}/, "}"); d += n - m; if (d < 0) bad = 1 } END { exit (bad || d != 0) }' "$plan"; then

@@ -347,7 +347,8 @@ impl Link {
                 }
                 // Cut off before the whole file went: a server that refuses or is busy
                 // may answer before reading it all and close, which can reach us as a reset.
-                if !e.is_connect() && !e.is_timeout() && tally.sent() < len {
+                // The last bytes may be handed over but not written yet, so the kind counts too.
+                if !e.is_connect() && !e.is_timeout() && (tally.sent() < len || cut_off(&e)) {
                     tracing::debug!(event = "relay.cut_off", error = %e, sent = tally.sent(), len, "relay upload cut off before an answer");
                     return Ok(Sent::Early);
                 }
@@ -443,6 +444,15 @@ fn unreachable(code: &str) -> clamd::Error {
 /// unreachable clamd, never counted as clamd dropping a scan.
 fn link_broke() -> clamd::Error {
     clamd::Error::Connect(std::io::Error::from(std::io::ErrorKind::ConnectionAborted))
+}
+
+/// Whether the other end closed the connection under us, as a busy server does. One that
+/// went away looks the same once; the next try can't connect, and that is a broken link.
+fn cut_off(e: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+    std::iter::successors(Some(e), |e| e.source())
+        .filter_map(|e| e.downcast_ref::<std::io::Error>())
+        .any(|e| matches!(e.kind(), BrokenPipe | ConnectionAborted | ConnectionReset))
 }
 
 /// A failed request that is not about reading the file: the network passes.
@@ -1111,6 +1121,44 @@ mod tests {
             classify(403, with("RELAY_NOT_ALLOWED"), w),
             Ok(Sent::Done(Verdict::Refused("RELAY_NOT_ALLOWED")))
         ));
+    }
+
+    /// A server that answers and closes before it has read the file, as a busy one does. The
+    /// error's kind must say so even when every byte was already handed to the connection.
+    #[tokio::test]
+    async fn a_connection_closed_during_the_upload_is_a_cut_off() {
+        use tokio::io::AsyncReadExt as _;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = l.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.expect("accept");
+            let mut head = [0u8; 256];
+            let _ = c.read(&mut head).await;
+        });
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+        // More than the sockets' buffers hold.
+        let e = http
+            .post(format!("http://{addr}/"))
+            .body(vec![b'a'; 32 * 1024 * 1024])
+            .send()
+            .await
+            .expect_err("closed");
+        assert!(cut_off(&e), "{e:?}");
+        server.await.expect("server");
+        // Nobody listens there any more: no cut-off but a server that is away.
+        let e = http
+            .post(format!("http://{addr}/"))
+            .body("a")
+            .send()
+            .await
+            .expect_err("refused");
+        assert!(!cut_off(&e) && e.is_connect(), "{e:?}");
     }
 
     #[test]

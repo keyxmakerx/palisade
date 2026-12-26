@@ -26,6 +26,8 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 - An agent on the host's own network (`network_mode: host`) no longer stops when port 8080 is taken there, as it is next to CrowdSec. It works on and says how to give its health check another port.
 - The host script no longer lets every user list `/var/log/audit` (it set the folder to 0755; the logs in it stayed closed). Running a new script closes it again on a host set up before; so does `sudo chmod o= /var/log/audit`.
 - `palisade restore` accepts a backup made by an older version whose database lacks newer tables.
+- Firewall page: a plan that allows an IPv6 address with `add` in it, such as `2001:db8:add::1`, is no longer refused by the host. Run `host-setup` again on each host.
+- Relay mode: an agent no longer waits a minute, as if the server were down, when a busy server closes the connection just as the last part of a file is on its way. It tries that file again after a few seconds.
 - An update made with the host script uses the new version's `host-setup` instead of an image left on the host. `host-setup --remove` also takes away timers enabled with `systemctl enable`.
 
 ## [0.3.0] - 2026-12-25

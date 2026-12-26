@@ -16,18 +16,17 @@ struct In {
 }
 
 const SCRIPT: &str = include_str!("../../examples/host-checks/firewall-apply");
-const REFUSED: [&str; 16] = [
-    "table", "ruleset", "include", "define", "flush", "reset", "destroy", "delete", "insert",
-    "replace", "add", "create", "rename", "export", "import", "monitor",
-];
 
-fn allowed() -> regex::Regex {
+/// The pattern the script keeps in `name`, read from the script itself.
+fn pattern(name: &str) -> regex::Regex {
     let pat = SCRIPT
         .lines()
-        .find_map(|l| l.strip_prefix("allowed='"))
-        .and_then(|l| l.strip_suffix('\''))
-        .expect("allowed pattern in firewall-apply");
-    regex::Regex::new(pat).expect("regex")
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix("='")?.strip_suffix('\''))
+        .expect("pattern in firewall-apply");
+    regex::RegexBuilder::new(pat)
+        .case_insensitive(name == "words")
+        .build()
+        .expect("regex")
 }
 
 fuzz_target!(|rules: Vec<In>| {
@@ -44,17 +43,11 @@ fuzz_target!(|rules: Vec<In>| {
         return;
     };
     let b = body(&rules);
-    let re = allowed();
+    let (re, words) = (pattern("allowed"), pattern("words"));
     let mut depth = 0i32;
     for line in b.lines() {
         assert!(re.is_match(line), "apply script would refuse {line:?}");
-        let words = line.split(|c: char| !(c.is_ascii_alphabetic() || c == '_' || c == '-'));
-        for w in words {
-            assert!(
-                !REFUSED.contains(&w.to_ascii_lowercase().as_str()),
-                "refused word in {line:?}"
-            );
-        }
+        assert!(!words.is_match(line), "refused word in {line:?}");
         depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
         assert!(depth >= 0, "a brace closes the table: {line:?}");
     }

@@ -421,7 +421,8 @@ fn plan(allow: &str) -> Vec<Rule> {
         .map(|(port, docker)| Rule {
             port,
             proto: Proto::Tcp,
-            allow: vec![allow.to_owned()],
+            // Its `add` is part of an address, not an nft command.
+            allow: vec![allow.to_owned(), "2001:db8:add::add".to_owned()],
             docker,
         })
         .to_vec()
