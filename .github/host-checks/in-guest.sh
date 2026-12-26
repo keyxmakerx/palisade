@@ -26,8 +26,8 @@ case "$ID" in
 esac
 # 300 GB in one file: the baseline would never end if AIDE read it.
 sudo sh -c 'mkfs.ext4 -q /dev/vdc 2>/dev/null || mkfs.xfs -q /dev/vdc'
-export DATA_MOUNT='/srv/big data'
-sudo mkdir "$DATA_MOUNT"
+export DATA_MOUNT='/media/big data'
+sudo mkdir -p "$DATA_MOUNT"
 sudo mount /dev/vdc "$DATA_MOUNT"
 sudo truncate -s 300G "$DATA_MOUNT/archive"
 sudo docker version --format 'Docker {{.Server.Version}}'

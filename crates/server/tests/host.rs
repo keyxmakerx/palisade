@@ -1170,12 +1170,15 @@ async fn b1_the_installer_sets_the_host_up() {
     assert_eq!(Some(pin), shown.as_deref(), "as the page makes it");
     let script = plan.script(&Cred::Code(code.clone()));
 
+    // App data on the system disk, as many servers have it.
+    must(&["sh", "-c", "mkdir -p /srv/app && echo x >/srv/app/data"]);
     // It says what it would do and changes nothing.
     let (ok, out) = install(&script, &["--plan"]);
     println!("{out}");
     assert!(ok && out.contains("Nothing was changed"));
     for p in [
         "/home",
+        "/srv",
         "/var/lib/docker",
         "/var/lib/containerd",
         "/usr/share/doc",
@@ -1215,6 +1218,7 @@ async fn b1_the_installer_sets_the_host_up() {
     assert!(in_baseline("/etc") > 100);
     for p in [
         "/home",
+        "/srv",
         "/var/lib/docker",
         "/var/lib/containerd",
         "/usr/share/doc",

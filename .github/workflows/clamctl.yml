@@ -1,6 +1,7 @@
 name: clamctl / test and cross-platform binaries
 on:
   push:
+    branches: [main]  # a branch is tested by its pull request
     paths: ['cli/**', 'crates/**', 'Cargo.lock', 'scripts/test-clamctl-integration.py', '.github/workflows/clamctl.yml']
   pull_request:
     paths: ['cli/**', 'crates/**', 'Cargo.lock', 'scripts/test-clamctl-integration.py', '.github/workflows/clamctl.yml']
@@ -33,7 +34,7 @@ jobs:
     if: github.event_name != 'schedule'
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]  # macOS: clamctl-macos.yml
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     defaults:

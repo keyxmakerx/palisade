@@ -8,6 +8,11 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 - **CrowdSec > Connect CrowdSec** connects a CrowdSec you already run. Palisade makes its own password, registers itself and shows the one `cscli machines validate` command that approves it, with a connection test. For a CrowdSec on the host and Palisade in Docker it shows lines that pass CrowdSec's address on to Palisade's network and nobody else. It only reads unless `CROWDSEC_READ_ONLY=false`.
 
+### Changed
+
+- **Set up a host** and **Set up this server** leave `/srv` out of AIDE like `/home`, also where it is on the system disk, so AIDE no longer sees changed programs or web pages there. Answer `-/srv` when the script shows the list to keep it watched. A host with a baseline keeps its list. To leave `/srv` out there too, run `echo /srv | sudo tee -a /etc/palisade/aide-exclude`; its files show as removed until you accept the change on **Host Checks** or build a new baseline.
+- The `clamctl` tests on macOS run in a workflow of their own (`clamctl-macos.yml`), so a missing Mac at GitHub no longer skips the `clamctl` build.
+
 ## [0.4.0] - 2026-12-26
 
 To upgrade:

@@ -169,7 +169,7 @@ A static musl binary (cross-compiled in CI for amd64 and arm64, or built on `rus
 
 - `cargo test` runs unit tests and integration tests under `crates/server/tests` against a fake clamd and a temporary SQLite. `TEST_DATABASE_URLS` adds PostgreSQL, MySQL and MariaDB.
 - CI (`.github/workflows/rust.yml`) runs fmt, clippy with `-D warnings`, the tests on all four databases, LDAP against a real OpenLDAP, the migration check, `cargo deny` (advisories and licences), CodeQL and Trivy. It builds the image and starts it once before anything is tagged. On `main` and release tags it signs the image with cosign and attests its provenance and SBOMs; a release also signs the binaries and `SHA256SUMS` (see [VERIFY.md](VERIFY.md)).
-- `clamctl.yml` runs `govulncheck` (also weekly), `go vet`, the Go tests (with `-race`), cross-platform builds and an end-to-end run of `clamctl` and its MCP tools against a real server.
+- `clamctl.yml` runs `govulncheck` (also weekly), `go vet`, the Go tests (with `-race`), cross-platform builds and an end-to-end run of `clamctl` and its MCP tools against a real server. `clamctl-macos.yml` runs the same Go tests on macOS for changes in `cli/`, weekly and by hand. The release does not wait for it, so look at its last run before a release that changes `cli/`.
 
 ## Design rules
 

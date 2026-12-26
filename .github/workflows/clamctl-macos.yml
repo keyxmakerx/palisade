@@ -1,0 +1,35 @@
+name: clamctl / test on macOS
+# On its own, because GitHub sometimes has no Mac for hours: a run without one fails here and holds nothing else up.
+on:
+  push:
+    branches: [main]
+    paths: ['cli/**', 'scripts/test-clamctl-integration.py', '.github/workflows/clamctl-macos.yml']
+  pull_request:
+    paths: ['cli/**', 'scripts/test-clamctl-integration.py', '.github/workflows/clamctl-macos.yml']
+  schedule:
+    - cron: '47 5 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: cli
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26.x'
+          check-latest: true  # take the newest patch release, so stdlib fixes land at once
+          cache: false
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+      - run: go build -trimpath -o clamctl-test ./cmd/clamctl
+      - name: Executable smoke test
+        shell: bash
+        run: ./clamctl-test --version
