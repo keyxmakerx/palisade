@@ -37,6 +37,7 @@
 {% if !earlier.is_empty() %}<details class="card-foot howto"><summary>{{ nav.t("Earlier runs") }} ({{ earlier.len() }})</summary><div class="table-responsive table-scroll" tabindex="0" role="region" aria-label="{{ nav.t("Earlier runs") }}"><table class="table table-sm align-top ops-table">
 <thead><tr><th>{{ nav.t("Tool") }}</th><th>{{ nav.t("Ran") }}</th><th>{{ nav.t("Result") }}</th></tr></thead>
 <tbody>{% for r in earlier %}{% include "_run_row.html" %}{% endfor %}</tbody></table></div></details>{% endif %}</section>
+{% include "_update_notes.html" %}
 {% if enabled %}<section class="card"><div class="card-head"><h3 class="card-title">{{ nav.t("Managed checks") }}</h3></div>{% include "_managed.html" %}</section>
 {% else %}<p class="text-muted small">{{ nav.t("This agent is disabled, so checks can't be started here.") }}</p>{% endif %}
 </section>{% endif %}

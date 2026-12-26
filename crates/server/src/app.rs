@@ -655,6 +655,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     crate::integrity::spawn(state.clone());
     crate::drift::spawn(state.clone());
     crate::mirror::spawn(state.clone());
+    crate::update_notes::spawn(state.clone());
     crate::falco::spawn(state.clone());
     crate::timeline::spawn(state.clone());
     if let Err(e) = crate::crowdsec::load(&state).await {

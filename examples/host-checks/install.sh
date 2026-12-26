@@ -86,10 +86,10 @@ put() {
   if [ -f "$3" ] && [ ! -L "$3" ] && [ "$(stat -c '%a %u %g' "$3")" = "$1 0 0" ] && cmp -s "$2" "$3" 2>/dev/null; then return 0; fi
   install -m "$1" "$2" "$3"
 }
-for s in aide-lib aide-init aide-check rkhunter-check packages-check drift-check mirror-facts aide-accept firewall-snapshot firewall-apply firewall-remove firewall-ban firewall-lib timer-set; do
+for s in aide-lib aide-init aide-check rkhunter-check packages-check drift-check mirror-facts aide-accept aide-updates aide-accept-updates firewall-snapshot firewall-apply firewall-remove firewall-ban firewall-lib timer-set; do
   put 755 "$here/$s" "/usr/local/libexec/palisade/$s"
 done
-for u in palisade-aide-check.service palisade-aide-check.timer palisade-aide-accept.service \
+for u in palisade-aide-check.service palisade-aide-check.timer palisade-aide-accept.service palisade-aide-accept-updates.service \
          palisade-rkhunter-check.service palisade-rkhunter-check.timer palisade-rkhunter-propupd.service \
          palisade-firewall-snapshot.service palisade-firewall-apply.service palisade-firewall-remove.service palisade-firewall-ban.service \
          palisade-timer-set.service palisade-packages-check.service palisade-packages-check.timer \

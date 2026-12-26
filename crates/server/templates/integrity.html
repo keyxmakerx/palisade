@@ -3,7 +3,7 @@
 {% block content %}<div class="ops-page">
 <div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Host checks") }}</h1>
 <p class="page-sub">{{ nav.t("AIDE and rkhunter runs from every host, the hosts Palisade can run them on, and Falco alerts.") }}</p></div>
-<nav class="page-actions seg" aria-label="{{ nav.t("On this page") }}"><a class="seg-btn" href="#hc-runs">{{ nav.t("AIDE and rkhunter") }}</a><a class="seg-btn" href="#hc-managed">{{ nav.t("Managed checks") }}</a><a class="seg-btn" href="#hc-falco">Falco</a></nav></div>
+<nav class="page-actions seg" aria-label="{{ nav.t("On this page") }}"><a class="seg-btn" href="#hc-runs">{{ nav.t("AIDE and rkhunter") }}</a>{% if !updates.is_empty() %}<a class="seg-btn" href="#hc-updates">{{ nav.t("Changes from updates") }}</a>{% endif %}<a class="seg-btn" href="#hc-managed">{{ nav.t("Managed checks") }}</a><a class="seg-btn" href="#hc-falco">Falco</a></nav></div>
 <section class="ops-section" id="hc-runs" aria-labelledby="hc-runs-title">
 <div class="ops-section-head"><h2 class="ops-section-title" id="hc-runs-title">{{ nav.t("AIDE and rkhunter") }}</h2>
 <p class="ops-section-sub">{{ nav.t("AIDE and rkhunter runs from every host. Each host runs them on its own timer or from Managed checks below; this server and the agents read") }} <code>{{ aide }}</code> {{ nav.t("and") }} <code>{{ rkhunter }}</code> {{ nav.t("(mount them read-only) and report each new run.") }}</p></div>
@@ -21,11 +21,16 @@
 </tbody></table>
 </div></section>{% endif %}
 </section>
+<div id="passkey-error" class="alert alert-danger py-2 small d-none" role="alert"></div>
+<div id="stepup-ok" class="alert alert-success py-2 small d-none" role="status"></div>
+{% if !updates.is_empty() %}<section class="ops-section" id="hc-updates" aria-labelledby="hc-updates-title">
+<div class="ops-section-head"><h2 class="ops-section-title" id="hc-updates-title">{{ nav.t("Changes from updates") }}</h2>
+<p class="ops-section-sub">{{ nav.t("Which of the changes AIDE found come from package updates, for each host. Accept them once you have looked; nothing is accepted by itself.") }}</p></div>
+{% include "_update_notes.html" %}
+</section>{% endif %}
 <section class="ops-section" id="hc-managed" aria-labelledby="hc-managed-title">
 <div class="ops-section-head"><h2 class="ops-section-title" id="hc-managed-title">{{ nav.t("Managed checks") }}</h2>
 <p class="ops-section-sub">{{ nav.t("Palisade can start AIDE and rkhunter itself without root: each host installs fixed, sandboxed systemd units and a polkit rule once (") }}<code>host-setup</code>{{ nav.t("), and Palisade may only start those units and switch their timers. Accepting a new baseline asks for your passkey every time.") }} {{ nav.t("This server keeps each baseline's hash, so one rebuilt on the host without that raises an alert.") }}</p></div>
-<div id="passkey-error" class="alert alert-danger py-2 small d-none" role="alert"></div>
-<div id="stepup-ok" class="alert alert-success py-2 small d-none" role="status"></div>
 <section class="card">{% include "_managed.html" %}
 <details class="card-foot howto"><summary>{{ nav.t("How to set a host up") }}</summary>
 <ol class="howto-steps"><li>{{ nav.t("On the host, run") }} <code>docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host ghcr.io/keyxmakerx/palisade:latest host-setup</code>{{ nav.t(". It adds a") }} <code>palisade</code> {{ nav.t("user with Palisade's container uid (10001), the units and the polkit rule.") }}</li>

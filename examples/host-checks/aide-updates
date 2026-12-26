@@ -1,0 +1,244 @@
+#!/bin/sh
+# Say which changes in an AIDE report package updates explain, for Palisade to show; changes nothing.
+# usage: aide-updates REPORT DATABASE STATE OUTPUT (STATE: check, accepted or refused)
+# Lines: "p<TAB>package<TAB>arch<TAB>old<TAB>new<TAB>when<TAB>source<TAB>files<TAB>sha256 of its file list",
+#        "u<TAB>why<TAB>count<TAB>path": came with an update, but no package hash proves it,
+#        "x<TAB>added, removed or changed<TAB>why<TAB>path": no update explains it.
+set -u
+export LC_ALL=C
+. /usr/local/libexec/palisade/aide-lib
+report=$1 db=$2 state=$3 out=$4
+tab=$(printf '\t')
+t=$(mktemp -d) || exit 1
+trap 'rm -rf "$t"' EXIT
+info=/var/lib/dpkg/info
+
+# kind, flags, path of every entry in the report's lists; the details after them repeat these.
+awk '/^Added entries:/ {k = "added"} /^Removed entries:/ {k = "removed"} /^Changed entries:/ {k = "changed"}
+  /^Detailed information about changes:/ {exit}
+  k && (i = index($0, ": /")) {
+    f = substr($0, 1, i - 1); p = substr($0, i + 2)
+    if (f ~ /^(added|removed|changed)$/) f = "?" # an AIDE that names no attributes
+    gsub(/\t/, "?", p) # no package file has this name, so nothing explains it
+    printf "%s\t%s\t%s\n", k, f, p
+  }' "$report" >"$t/entries"
+
+# Folders that are links on this host, so that /bin/ls and /usr/bin/ls count as one file.
+for d in /bin /sbin /lib /lib32 /lib64 /libx32 /usr/sbin; do
+  [ -L "$d" ] && printf '%s\t%s\n' "$d" "$(readlink -f "$d")"
+done >"$t/merged"
+
+# Only an update made after the baseline can explain a change since then.
+since=$(stat -c %Y "$db" 2>/dev/null) || since=$(date +%s)
+: >"$t/packages"
+: >"$t/owned"
+case "$(package_manager)" in
+  dpkg)
+    hash=md5sum
+    from=$(date -d "@$since" '+%Y-%m-%d %H:%M:%S')
+    zcat -f /var/log/dpkg.log* 2>/dev/null | awk -v from="$from" '$1 " " $2 >= from && $3 ~ /^(install|upgrade|remove|purge)$/ && NF >= 6' |
+      sort -s -k 1,2 | awk -v OFS='\t' '{
+        if (!($4 in when)) {n++; name[n] = $4; old[$4] = $5}
+        new[$4] = $6; when[$4] = $1 " " $2
+      } END {for (i = 1; i <= n; i++) print name[i], old[name[i]], new[name[i]], when[name[i]]}' >"$t/log"
+    while IFS="$tab" read -r p old new when; do
+      f=$info/$p
+      [ -f "$f.list" ] || f=$info/${p%%:*}
+      sum=- files=0 src=${p%%:*}
+      if [ "$new" != "<none>" ] && [ -f "$f.list" ]; then
+        src=$(dpkg-query -W -f '${source:Package}' "$p" 2>/dev/null) || src=${p%%:*}
+        new=$(dpkg-query -W -f '${Version}' "$p" 2>/dev/null) || new='<none>'
+        if [ -f "$f.md5sums" ]; then
+          sum=$(sha256sum <"$f.md5sums" | cut -c1-64)
+          awk -v p="$p" '{i = index($0, "  "); printf "h\t%s\t%s\t/%s\n", p, substr($0, 1, i - 1), substr($0, i + 2)}' "$f.md5sums"
+        fi
+        dpkg-query -W -f '${Conffiles}\n' "$p" 2>/dev/null | awk -v p="$p" 'NF == 2 {printf "c\t%s\t%s\t%s\n", p, $2, $1}'
+        awk -v p="$p" '{printf "l\t%s\t-\t%s\n", p, $0}' "$f.list"
+      fi >>"$t/owned"
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${p%%:*}" "${p#*:}" "$old" "$new" "$when" "$src" "$files" "$sum" >>"$t/packages"
+    done <"$t/log" ;;
+  rpm)
+    hash=sha256sum
+    rpm -qa --qf '%{INSTALLTIME}\t%{NAME}\t%{ARCH}\t%{VERSION}-%{RELEASE}\t%{INSTALLTIME:date}\n' |
+      awk -F '\t' -v since="$since" '$1 >= since' >"$t/log"
+    while IFS="$tab" read -r _ p arch new when; do
+      rpm -q --qf '[%{=NAME}\t%{FILEDIGESTS}\t%{FILEFLAGS:fflags}\t%{FILENAMES}\n]' "$p-$new.$arch" |
+        awk -F '\t' -v OFS='\t' '{print "l", $1, "-", $4; if ($2 != "") print ($3 ~ /c/ ? "c" : "h"), $1, $2, $4}' >>"$t/owned"
+      old=$(owners | awk -F '\t' -v p="$p" '$1 == p {print $2; exit}')
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t0\t-\n' "$p" "$arch" "${old:-<none>}" "$new" "$when" "$p" >>"$t/packages"
+    done <"$t/log"
+    # Packages that were there at the baseline and are gone now.
+    if [ -f "$owners" ]; then
+      rpm -qa --qf '%{NAME}\n' | sort -u >"$t/now"
+      owners | cut -f 1,2 | sort -u | awk -F '\t' -v OFS='\t' 'NR == FNR {now[$1]; next} !($1 in now) {print $1, "-", $2, "<none>", "-", $1, 0, "-"}' \
+        "$t/now" - >>"$t/packages"
+    fi ;;
+  *) hash=md5sum ;;
+esac
+
+# Who owned the files that are gone.
+: >"$t/gone"
+if grep -q '^removed' "$t/entries" && [ -f "$owners" ]; then
+  owners | awk -F '\t' 'NR == FNR {if ($1 == "removed") want[$3]; next} FILENAME == ARGV[2] {to[$1] = $2; next}
+    {p = $3; if (match(p, /^(\/usr\/sbin|\/[^\/]*)\//)) {d = substr(p, 1, RLENGTH - 1); if (d in to) p = to[d] substr(p, RLENGTH)}
+     if (p in want) print p "\t" $1}' "$t/entries" "$t/merged" - >"$t/gone"
+fi
+
+# What is on disk now: each link's target, then the mode and hash of every file that may need one.
+awk -F '\t' '$1 != "removed" && substr($2, 1, 1) == "l" {print $3}' "$t/entries" >"$t/links"
+xargs -r -d '\n' -a "$t/links" readlink -m -- | paste "$t/links" - >"$t/targets"
+{
+  awk -F '\t' '$1 != "removed" && substr($2, 1, 1) !~ /[dl]/ {print $3}' "$t/entries"
+  cut -f 2 "$t/targets"
+} | sort -u >"$t/files"
+awk -F '\t' '$1 != "removed" {print $3}' "$t/entries" | xargs -r -d '\n' stat -c '%a %u %n' -- >"$t/modes" 2>/dev/null
+# Programs with more rights than their caller through file capabilities, "PATH cap_...".
+: >"$t/caps"
+if command -v getcap >/dev/null 2>&1; then
+  awk -F '\t' '$1 == "added" && $2 ~ /^f/ {print $3}' "$t/entries" | xargs -r -d '\n' getcap -- >"$t/caps" 2>/dev/null
+fi
+# Only files a package has a hash for are read.
+awk -F '\t' 'FILENAME == ARGV[1] {to[$1] = $2; next}
+  FILENAME == ARGV[2] {if ($1 != "l") {p = $4; if (match(p, /^(\/usr\/sbin|\/[^\/]*)\//)) {d = substr(p, 1, RLENGTH - 1); if (d in to) p = to[d] substr(p, RLENGTH)} own[p]}; next}
+  $0 in own' "$t/merged" "$t/owned" "$t/files" | while IFS= read -r f; do [ -f "$f" ] && printf '%s\n' "$f"; done |
+  xargs -r -d '\n' $hash -- >"$t/hashes" 2>/dev/null
+
+snapshot=0
+[ -f "$owners" ] && snapshot=1
+awk -F '\t' -v OFS='\t' -v snapshot="$snapshot" -v unhashed="$t/unhashed" '
+  function merged(p, d) {
+    if (match(p, /^(\/usr\/sbin|\/[^\/]*)\//)) {d = substr(p, 1, RLENGTH - 1); if (d in to) return to[d] substr(p, RLENGTH)}
+    return p
+  }
+  function base(p) {sub(/.*\//, "", p); return p}
+  function dir(p) {sub(/\/[^\/]*$/, "", p); return p == "" ? "/" : p}
+  function open(why) {print "x", kind, why, path; listed[dir(path)]; total["x"]++}
+  function unsure(why, shown) {key = why "\t" shown; if (!(key in many)) order[++keys] = key; many[key]++; if (why !~ /^(records|folder)$/) print path >unhashed; listed[dir(path)]; total["u"]++}
+  function match_of(p) {hit[p]++; listed[dir(path)]; total["m"]++}
+  # The columns of an AIDE entry after its type: owner, group, mode, ACL, attributes, SELinux label, capabilities.
+  function rights(f, i) {
+    if (f == "?") return 1
+    for (i = 5; i <= 7; i++) if (substr(f, i, 1) !~ /^[. :]?$/) return 1
+    for (i = 14; i <= 16; i++) if (substr(f, i, 1) !~ /^[. :]?$/) return 1
+    return substr(f, 18, 1) !~ /^[. :]?$/
+  }
+  # A socket or pipe that is only made anew keeps the rights it had.
+  function writable(t) {if (kind == "changed" && t ~ /[sp]/) return 0; return t != "l" && mode[path] ~ /[2367]$/ && (t != "d" || mode[path] !~ /^[1357]...$/)}
+  function proven(p) {return (p in sum) && disk[p] == sum[p]}
+  function generated(p) {
+    return p ~ /^\/etc\/ld\.so\.cache$|^\/boot\/(initrd|initramfs|grub2?\/grub\.cfg|loader\/entries\/)|^(\/usr)?\/lib\/modules\/[^\/]*\/modules\.|^\/etc\/alternatives\/|\.cache$|^\/var\/cache\/|\/gschemas\.compiled$|^\/usr\/share\/(mime|info\/dir)|^\/usr\/lib\/locale\/locale-archive$|\/hwdb\.bin$|^\/usr\/lib\/linux\/triggers\/|\/linux-update-symlinks$/
+  }
+  # What the package manager and its daily jobs note down. A program among it is no record, except the
+  # scripts dpkg keeps for a package that was updated.
+  function records(p, b) {
+    if (p ~ /^\/var\/lib\/dpkg\/info\/./) {b = base(p); sub(/\.[^.]*$/, "", b); return b in updated}
+    if (kind != "removed" && mode[p] ~ /[1357]/ && flags !~ /^[dl]/) return 0
+    return p ~ /^\/var\/lib\/(dpkg|apt|rpm|dnf|PackageKit|ucf|systemd\/deb-systemd-helper-enabled|logrotate|swcatalog|ubuntu-advantage|update-notifier|xfsprogs)(\/|$)|^\/usr\/(lib\/sysimage|share)\/rpm\/|^\/var\/log\/(apt|dpkg\.log|alternatives\.log|dnf|unattended-upgrades)/
+  }
+  # Written again with the same contents (or link target) and rights, as many install scripts do; or made again at boot.
+  function open_or_same(f) {
+    if (kind == "changed" && (f ~ /^f/ && substr(f, 13, 1) == "." || f ~ /^(l\.|[sp])/)) return unsure("rewritten", path)
+    return open(path in list ? "unhashed" : "noupdate")
+  }
+  function judge(f, t, p) {
+    t = substr(f, 1, 1)
+    if (kind == "removed") {
+      if (records(path)) return unsure("records", dir(path))
+      # Some images leave documentation out, whatever the package lists.
+      if (path in list) return path ~ /^\/usr\/share\/(doc|man|info|locale)\// ? unsure("removed", path) : open("missing")
+      if (path in was) return (was[path] in updated) ? match_of(was[path]) : open("removed")
+      if (!snapshot && updates) return unsure("removed", path)
+      return open("removed")
+    }
+    if (kind == "changed" && t == "!") return open("type")
+    if (kind == "changed" && rights(f)) return open("rights")
+    if (writable(t)) return open("writable")
+    if (!updates) return open("noupdate")
+    if (t == "l") {
+      p = target[path]
+      if (kind == "changed" && f != "?" && substr(f, 2, 1) != "l" && (path in list)) return match_of(list[path])
+      if ((path in list) && dir(p) == dir(path) && (index(base(p), base(path)) == 1 || index(base(path), base(p)) == 1) && proven(p)) return match_of(list[path])
+      if ((path in list) || generated(path)) return unsure("link", path " -> " p)
+      if (records(path)) return unsure("records", dir(path))
+      return open_or_same(f)
+    }
+    if (path in sum) {
+      if (!proven(path)) return open(conf[path] ? "config" : "differs")
+      if (conf[path]) return unsure("config", path)
+      # A hash covers only the contents, and there is no baseline yet for the rest.
+      if (kind == "added" && (length(mode[path]) == 4 && mode[path] ~ /^[2467]/ || path in capable)) return unsure("setuid", path)
+      if (kind == "added" && user[path] != 0) return unsure("owner", path)
+      return match_of(owner[path])
+    }
+    if (records(path)) return unsure("records", dir(path))
+    if (generated(path)) return unsure("generated", path)
+    if (path ~ /\/__pycache__\/[^\/]*\.pyc$/) {
+      p = dir(dir(path)) "/" base(path); sub(/\.[^.\/]*(\.opt-[12])?\.pyc$/, ".py", p)
+      if (p in sum) return unsure("compiled", dir(path))
+    }
+    return open_or_same(f)
+  }
+  FILENAME == ARGV[1] {to[$1] = $2; next}
+  FILENAME == ARGV[2] {updates++; updated[$1]; updated[$1 ":" $2]; line[updates] = $0; next}
+  FILENAME == ARGV[3] {
+    p = merged($4)
+    if ($1 == "l") list[p] = $2
+    else {sum[p] = $3; owner[p] = $2; conf[p] = $1 == "c"}
+    next
+  }
+  FILENAME == ARGV[4] {was[$1] = $2; next}
+  FILENAME == ARGV[5] {target[$1] = $2; next}
+  FILENAME == ARGV[6] {split($0, c, " "); p = substr($0, length(c[1] c[2]) + 3); mode[p] = c[1]; user[p] = c[2]; next}
+  FILENAME == ARGV[7] {sub(/ (= )?cap_.*$/, ""); capable[$0]; next}
+  FILENAME == ARGV[8] {i = index($0, "  "); disk[substr($0, i + 2)] = substr($0, 1, i - 1); next}
+  {
+    kind = $1; flags = $2; path = $3
+    # Folders last: what changed inside one is listed by itself.
+    if (substr($2, 1, 1) == "d") {folders[++nf] = $0; next}
+    judge($2)
+  }
+  END {
+    for (i = nf; i > 0; i--) { # deepest first, as AIDE sorts them by path
+      split(folders[i], c, "\t"); kind = c[1]; flags = c[2]; path = c[3]
+      if (kind == "changed" && (path in listed || path in list) && !rights(c[2])) {total["m"]++; listed[dir(path)]; continue}
+      # Something came and went in it; what is there now is as it was, or is listed.
+      if (kind == "changed" && updates && !rights(c[2]) && !writable("d")) {unsure("folder", path); continue}
+      if (kind != "changed" && updates && !writable("d")) {
+        if (path in list) {match_of(list[path]); continue}
+        if (path ~ /\/__pycache__$/ && (dir(path) in list)) {unsure("compiled", path); continue}
+        if (kind == "removed" && (path in was) && (was[path] in updated)) {match_of(was[path]); continue}
+      }
+      judge(c[2])
+    }
+    for (i = 1; i <= keys; i++) {split(order[i], c, "\t"); print "u", c[1], many[order[i]], c[2]}
+    for (i = 1; i <= updates; i++) {
+      split(line[i], c, "\t")
+      print "p", c[1], c[2], c[3], c[4], c[5], c[6], hit[c[1] ":" c[2]] + hit[c[1]], c[8]
+    }
+    print "total", total["m"] + 0, total["u"] + 0, total["x"] + 0
+  }' "$t/merged" "$t/packages" "$t/owned" "$t/gone" "$t/targets" "$t/modes" "$t/caps" "$t/hashes" "$t/entries" >"$t/notes"
+
+# What an accept has to find again: the packages, and what no hash or update covers, untouched since. Records, caches and folder times change by themselves.
+id=$({
+  grep -v -e "^total$tab" -e "^u${tab}records$tab" -e "^u${tab}folder$tab" "$t/notes" | cut -f 1-7,9
+  grep -s -v '^/var/cache/' "$t/unhashed" | xargs -r -d '\n' stat -c '%n %s %Y %Z' -- 2>/dev/null
+} | sort | sha256sum | cut -c1-64)
+{
+  echo "Palisade update notes $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  # shellcheck disable=SC1091 # the host's own file
+  . /etc/os-release 2>/dev/null
+  echo "os ${ID:-unknown} ${VERSION_CODENAME:-unknown} ${ID_LIKE:-}"
+  echo "manager $(package_manager)"
+  echo "since $(date -u -d "@$since" +%Y-%m-%dT%H:%M:%SZ)"
+  echo "id $id"
+  echo "state $state"
+  grep '^total' "$t/notes"
+  grep -m 1000 '^p' "$t/notes"
+  grep -m 500 '^u' "$t/notes"
+  # A folder with thousands of new files does not push the others off the list.
+  awk -F '\t' '$1 == "x" {split($4, c, "/"); if (n[c[2] "/" c[3] "/" c[4]]++ < 50) line[++k] = $0; else rest[++m] = $0}
+    END {for (i = 1; i <= k && i <= 500; i++) print line[i]; for (j = 1; i + j <= 501 && j <= m; j++) print rest[j]}' "$t/notes"
+  echo "Palisade update notes done"
+} >"$t/out"
+cat "$t/out" >"$out"
+awk -F '\t' -v OFS='\t' '$1 == "total" {print $2, $3, $4}' "$t/notes"

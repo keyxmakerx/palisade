@@ -17,6 +17,8 @@ pub const RKHUNTER: &str = "rkhunter";
 pub const PACKAGES: &str = "packages";
 const MAX_FINDINGS: usize = 200;
 const TAIL_BYTES: u64 = 2 * 1024 * 1024;
+/// AIDE writes some 500 bytes for each change, and a system update changes thousands of files.
+const AIDE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// One run of one tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +99,21 @@ fn baseline_line(run: &str) -> Option<String> {
     is_sha256(h).then(|| h.to_owned())
 }
 
+/// What the check unit found package updates for, from its `Palisade updates: <matched> <unproven> <unexplained>`.
+fn updates_line(run: &str) -> String {
+    let n: Option<Vec<u64>> = run
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("Palisade updates: "))
+        .and_then(|v| v.split_whitespace().map(|n| n.parse().ok()).collect());
+    match n.as_deref() {
+        Some([m, u, _]) if m + u == 0 => String::new(),
+        Some([_, _, 0]) => "; all from package updates".into(),
+        Some([_, _, x]) => format!("; {x} of them not from package updates"),
+        _ => String::new(),
+    }
+}
+
 /// How a report's baseline hash compares with the one this server keeps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PinCheck {
@@ -137,7 +154,7 @@ pub const ACCEPT_WINDOW_MS: i64 = 48 * 3600 * 1000;
 /// The tool whose baseline a host-check action rebuilds.
 pub fn accept_tool(action: &str) -> Option<&'static str> {
     match action {
-        "aide.accept" => Some(AIDE),
+        "aide.accept" | crate::hostchecks::ACCEPT_UPDATES => Some(AIDE),
         "rkhunter.propupd" => Some(RKHUNTER),
         "drift.accept" => Some(crate::drift::TOOL),
         _ => None,
@@ -207,7 +224,10 @@ pub fn parse_aide(text: &str, ran_at: i64) -> Option<Report> {
         tool: AIDE.into(),
         ran_at,
         ok: false,
-        summary: format!("{added} added, {removed} removed, {changed} changed"),
+        summary: format!(
+            "{added} added, {removed} removed, {changed} changed{}",
+            updates_line(run)
+        ),
         findings,
         baseline: baseline_line(run),
     })
@@ -295,6 +315,14 @@ pub fn parse_packages(text: &str, ran_at: i64) -> Option<Report> {
     let mut changed = 0usize;
     let mut missing = 0usize;
     for l in run.lines() {
+        // dpkg keeps no link targets, so the check unit names what it found itself.
+        if let Some(p) = l.strip_prefix("link: ") {
+            changed += 1;
+            if findings.len() < MAX_FINDINGS {
+                findings.push(format!("changed link: {p}"));
+            }
+            continue;
+        }
         let Some(slash) = l.find(" /") else {
             continue;
         };
@@ -324,6 +352,13 @@ pub fn parse_packages(text: &str, ran_at: i64) -> Option<Report> {
         } else if attrs.len() == 9 && attrs.as_bytes()[2] == b'5' {
             changed += 1;
             format!("changed: {path}")
+        } else if attrs.len() == 9
+            && attrs.as_bytes()[4] == b'L'
+            && (path.contains("bin/") || path.contains(".so"))
+        {
+            // rpm does keep link targets.
+            changed += 1;
+            format!("changed link: {path}")
         } else {
             continue;
         };
@@ -376,14 +411,25 @@ pub fn read(tool: &str, path: &Path) -> Option<Report> {
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|d| i64::try_from(d.as_millis()).ok())?;
+    let cap = if tool == AIDE { AIDE_BYTES } else { TAIL_BYTES };
     let mut f = std::fs::File::open(path).ok()?;
-    f.seek(SeekFrom::Start(meta.len().saturating_sub(TAIL_BYTES)))
+    f.seek(SeekFrom::Start(meta.len().saturating_sub(cap)))
         .ok()?;
     let mut buf = Vec::new();
-    f.take(TAIL_BYTES).read_to_end(&mut buf).ok()?;
+    f.take(cap).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
     match tool {
-        AIDE => parse_aide(&text, ran_at),
+        // Its totals come first: a run longer than this can't be read, and must not go unnoticed.
+        AIDE => parse_aide(&text, ran_at).or_else(|| {
+            (meta.len() > cap).then(|| Report {
+                tool: AIDE.into(),
+                ran_at,
+                ok: false,
+                summary: "too many changes to read; look at the report on the host".into(),
+                findings: Vec::new(),
+                baseline: baseline_line(&text),
+            })
+        }),
         PACKAGES => parse_packages(&text, ran_at),
         _ => parse_rkhunter(&text, ran_at),
     }
@@ -639,6 +685,43 @@ File: /usr/bin/sshd\n  SHA256    : abc | def\n";
         .expect("r");
         assert_eq!(old.findings, vec!["changed: /etc/hosts"]);
         assert!(parse_aide("nothing here", 1).is_none());
+    }
+
+    #[test]
+    fn package_updates_are_named_in_the_summary() {
+        let run = |line: &str| {
+            let text = AIDE_017.to_owned() + line;
+            parse_aide(&text, 1).expect("report").summary
+        };
+        assert_eq!(
+            run("Palisade updates: 1\t2\t0\n"),
+            "1 added, 0 removed, 2 changed; all from package updates"
+        );
+        assert_eq!(
+            run("Palisade updates: 1\t1\t1\n"),
+            "1 added, 0 removed, 2 changed; 1 of them not from package updates"
+        );
+        for none in [
+            "Palisade updates: 0\t0\t3\n",
+            "Palisade updates: x\t1\t0\n",
+            "",
+        ] {
+            assert_eq!(run(none), "1 added, 0 removed, 2 changed", "{none}");
+        }
+    }
+
+    /// A system update changes thousands of files, and AIDE names each one twice.
+    #[test]
+    fn a_long_report_is_read_to_its_start() {
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch file with a random name
+        let p = std::env::temp_dir().join(format!("palisade-long-{}", crate::db::new_id()));
+        let detail =
+            "  SHA256    : aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n";
+        std::fs::write(&p, AIDE_017.to_owned() + &detail.repeat(40_000)).expect("report");
+        assert!(std::fs::metadata(&p).expect("size").len() > TAIL_BYTES);
+        let r = read(AIDE, &p).expect("read");
+        assert_eq!(r.summary, "1 added, 0 removed, 2 changed");
+        std::fs::remove_file(&p).expect("clean");
     }
 
     #[test]

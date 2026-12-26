@@ -113,6 +113,7 @@ struct HostPage {
     enabled: bool,
     agent: Option<AgentView>,
     managed: Vec<Managed>,
+    updates: Vec<super::integrity::Updates>,
     /// The newest run of each check, and the ones before.
     latest: Vec<RunRow>,
     earlier: Vec<RunRow>,
@@ -166,6 +167,7 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth, Path(id): Path<String
         enabled,
         agent: None,
         managed: Vec::new(),
+        updates: Vec::new(),
         latest: Vec::new(),
         earlier: Vec::new(),
         canaries: Vec::new(),
@@ -200,6 +202,10 @@ async fn checks(st: &AppState, host: Option<i64>, p: &mut HostPage) {
         let pins = st.db.integrity_pins().await.unwrap_or_default();
         p.managed =
             vec![super::integrity::managed(st, &pins, host, p.h.name.clone()).on_host_page()];
+    }
+    p.updates = super::integrity::updates(st, &[(host, p.h.name.clone())]).await;
+    for u in &mut p.updates {
+        u.linked = false;
     }
     // Drift runs every few hours, so a weekly check's newest run may be far
     // down the list: the newest of each comes from its own query.

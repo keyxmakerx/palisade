@@ -1,0 +1,33 @@
+#!/bin/sh
+# Make AIDE's current state the baseline, but only if it holds exactly the package updates the admin saw in Palisade.
+set -eu
+. /usr/local/libexec/palisade/aide-lib
+log=/var/log/palisade/aide-accept.log
+notes=/var/log/palisade/aide-updates.txt
+dir=/var/lib/palisade/timers
+want=$dir/aide-updates.want
+
+# One open descriptor, and only a regular file Palisade's user owns: a link to another file is never read.
+owner=$(stat -c %u "$dir")
+[ "$owner" != 0 ] && [ -f "$want" ] && [ ! -L "$want" ] || { echo "Palisade asked for nothing" >&2; exit 1; }
+exec 3<"$want"
+[ "$(stat -L -c '%u %F' /proc/$$/fd/3 2>/dev/null)" = "$owner regular file" ] || exit 1
+seen=$(head -c 64 <&3 | head -n 1)
+exec 3<&-
+
+db=$(database "") || { echo "there is no baseline yet" >&2; exit 1; }
+run_aide --update >"$log" 2>&1 || rc=$?
+rc=${rc:-0}
+[ "$rc" -le 7 ] || { echo "aide --update failed ($rc)" >&2; exit "$rc"; }
+t=$(mktemp -d)
+trap 'rm -rf "$t"' EXIT
+/usr/local/libexec/palisade/aide-updates "$log" "$db" refused "$t/notes" >/dev/null
+if [ "$(sed -n 's/^id //p' "$t/notes")" = "$seen" ] && [ "$(awk '$1 == "total" {print $4; exit}' "$t/notes")" = 0 ] && keep_new; then
+  sed "s/^state refused$/state accepted $(baseline_hash)/" "$t/notes" >"$notes"
+  echo "updates accepted: $dest" >>"$log"
+  exit 0
+fi
+if new=$(database .new); then rm -f "$new"; fi
+cat "$t/notes" >"$notes"
+echo "not accepted: what changed is not what was shown in Palisade, or no update explains it" >&2
+exit 1
