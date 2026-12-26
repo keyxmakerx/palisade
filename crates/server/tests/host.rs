@@ -1268,7 +1268,8 @@ async fn b2_aide_finds_a_new_program_until_it_is_accepted() {
         "accepting is not a check"
     );
     // Palisade writes into its own folders, and has ufw take its lock.
-    check("firewall.snapshot").await;
+    let r = firewall::snapshot(dir()).await;
+    r.unwrap_or_else(|e| panic!("snapshot: {}", e.message));
     check("drift.check").await;
     // Containers that end, start and restart are a host's daily life; a planted unit is not.
     must(&["docker", "rm", "-f", "hc-sleep-1"]);
