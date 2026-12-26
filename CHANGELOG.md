@@ -16,6 +16,7 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 ### Fixed
 
 - `palisade restore` accepts a backup made by an older version whose database lacks newer tables.
+- Relay mode: an agent no longer waits a minute, as if the server were down, when a busy server closes the connection just as the last part of a file is on its way. It tries that file again after a few seconds.
 
 ## [0.3.0] - 2026-12-25
 
