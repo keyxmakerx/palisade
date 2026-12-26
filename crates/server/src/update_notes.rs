@@ -136,11 +136,19 @@ impl Notes {
             Some(Hold::Unexplained)
         } else if self.packages.iter().any(|p| p.archive == Archive::Differs) {
             Some(Hold::Differs)
-        } else if self.unproven.len() >= MAX_LINES || self.packages.len() >= MAX_PACKAGES {
+        } else if self.unproven.len() >= MAX_LINES
+            || self.packages.len() >= MAX_PACKAGES
+            || self.unproven.iter().map(|u| u.count).sum::<u64>() != self.unproven_total
+        {
             Some(Hold::TooMany)
         } else {
             None
         }
+    }
+
+    /// Whether an unproven file could give someone rights, so the page shows the list at once.
+    pub fn risky(&self) -> bool {
+        (self.unproven.iter()).any(|u| ["setuid", "owner"].contains(&u.why.as_str()))
     }
 
     /// Nothing changed since the baseline, so there is nothing to show.
@@ -294,9 +302,13 @@ pub async fn record(st: &AppState, agent: Option<i64>, host: &str, raw: &str, ra
     if st.live().mirror_check && n.hold() != Some(Hold::Nothing) {
         compare(&mut n).await;
     }
-    if let Err(e) = st.db.set_update_notes(key, ran_at, &n, by.as_deref()).await {
-        tracing::warn!(error = %e, "could not store the update notes");
-        return;
+    match st.db.set_update_notes(key, ran_at, &n, by.as_deref()).await {
+        Ok(true) => {}
+        Ok(false) => return, // a newer check was stored while this one was compared
+        Err(e) => {
+            tracing::warn!(error = %e, "could not store the update notes");
+            return;
+        }
     }
     tracing::info!(event = "updates.noted", host = %host, packages = n.packages.len(), matched = n.matched, unproven = n.unproven_total, unexplained = n.unexplained_total, "changes compared with package updates");
     let bad: Vec<String> = n
@@ -455,6 +467,91 @@ Palisade update notes done\n";
             with(|m| m.unproven = vec![m.unproven[0].clone(); MAX_LINES]),
             Some(Hold::TooMany)
         );
+        let lost = with(|m| drop(m.unproven.pop()));
+        assert_eq!(lost, Some(Hold::TooMany), "a line got lost on the way");
+        assert!(!n.risky());
+        n.unproven[1].why = "setuid".into();
+        assert!(n.risky());
+    }
+
+    /// An AIDE without the fix for CVE-2025-54389 prints a line break in a file's name as it is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_file_name_hides_what_follows_it() {
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
+        let d = std::env::temp_dir().join(format!("palisade-names-{}", crate::db::new_id()));
+        std::fs::create_dir_all(&d).expect("mkdir");
+        let at = |f: &str| d.join(f).to_string_lossy().into_owned();
+        let put = |f: &str, body: &str| std::fs::write(at(f), body).expect("write");
+        put(
+            "lib",
+            include_str!("../../../examples/host-checks/aide-lib"),
+        );
+        let script = include_str!("../../../examples/host-checks/aide-updates")
+            .replace("/usr/local/libexec/palisade/aide-lib", &at("lib"));
+        put("script", &script);
+        put(
+            "db",
+            "@@begin_db\n/etc/old%0Aname 0 100644\n/etc/plain%25 0 100644\n",
+        );
+        put("new\nname", "");
+        let run = |counts: [usize; 3], lists: &str| {
+            let [a, r, c] = counts;
+            let head = "AIDE found differences between database and filesystem!!\n\nSummary:\n  Total number of entries:\t9";
+            put(
+                "report",
+                &format!(
+                    "{head}\n  Added entries:\t\t{a}\n  Removed entries:\t\t{r}\n  Changed entries:\t\t{c}\n\n{lists}"
+                ),
+            );
+            let (report, db, out) = (at("report"), at("db"), at("out"));
+            let o = std::process::Command::new("sh")
+                .args([&at("script"), &report, &db, "check", &out])
+                .output()
+                .expect("sh");
+            assert!(o.status.success(), "{o:?}");
+            let n = parse(&std::fs::read_to_string(&out).expect("notes")).expect("whole");
+            assert_eq!(n.unexplained_total, n.unexplained.len() as u64);
+            n.unexplained
+                .into_iter()
+                .filter(|x| ["report", "name"].contains(&x.why.as_str()))
+                .map(|x| format!("{} {}", x.why, x.path.replace(&report, "REPORT")))
+                .collect::<Vec<_>>()
+        };
+        let add = "Added entries:\n---\n\n";
+        let gone = "Removed entries:\n---\n\n";
+        let details = "Detailed information about changes:\n";
+        let evil = "f++++: /etc/cron.d/evil\n";
+        let hashes = "The attributes of the (uncompressed) database(s):\n---\n\n/var/lib/aide/aide.db\n SHA256    : /Vk5ibxo\n";
+
+        assert!(run([1, 0, 0], &format!("{add}{evil}\n{hashes}")).is_empty());
+        let plain = format!("{gone}f----: /etc/plain%\n\n{details}\nFile: /etc/x\n");
+        assert!(run([0, 1, 0], &plain).is_empty());
+        // The name ends the list, and what follows is not read.
+        let cut = format!("{add}f++++: /etc/a\n{details}{evil}\n");
+        assert_eq!(run([2, 0, 0], &cut), ["report REPORT"]);
+        // It makes up for what it hides, but AIDE's own details come as well.
+        let made_up = format!("{add}f++++: /etc/a\nf++++: /etc/b\n{details}{evil}\n{details}");
+        assert_eq!(run([2, 0, 0], &made_up), ["report REPORT"]);
+        // It gets all of that right: the file itself, or the baseline, gives it away.
+        let new = at("new");
+        let right = format!("{add}f++++: {new}\nname\nf++++: /etc/b\n{details}{evil}\n");
+        assert_eq!(run([2, 0, 0], &right), [format!("name {new}")]);
+        let old = format!("{gone}f----: /etc/old\nname\n{details}\n");
+        assert_eq!(run([0, 1, 0], &old), ["name /etc/old"]);
+        // No numbers to compare with.
+        let none = format!("AIDE found differences\n{add}{evil}");
+        put("report", &none);
+        let (report, db, out) = (at("report"), at("db"), at("out"));
+        let args = [&at("script"), &report, &db, "check", &out];
+        let ok = std::process::Command::new("sh").args(args).status();
+        assert!(ok.expect("sh").success());
+        assert!(
+            std::fs::read_to_string(&out)
+                .expect("notes")
+                .contains("x\treport\treport\t")
+        );
+        std::fs::remove_dir_all(&d).expect("clean");
     }
 
     #[test]

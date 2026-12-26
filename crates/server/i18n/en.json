@@ -1749,7 +1749,9 @@
   "The same file was reported before and already had a state": "The same file was reported before and already had a state",
   "Tick": "Tick",
   "Tick all on this page": "Tick all on this page",
+  "a file name here has a line break in it, which can hide other changes from this list": "a file name here has a line break in it, which can hide other changes from this list",
   "carried over": "carried over",
+  "this report lists other changes than it counts, so some may be missing here": "this report lists other changes than it counts, so some may be missing here",
   "ticked": "ticked",
   "to review": "to review"
 }

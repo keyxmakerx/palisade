@@ -1749,7 +1749,9 @@
   "The same file was reported before and already had a state": "Dieselbe Datei wurde schon gemeldet und hatte bereits einen Zustand",
   "Tick": "Anhaken:",
   "Tick all on this page": "Alle auf dieser Seite anhaken",
+  "a file name here has a line break in it, which can hide other changes from this list": "ein Dateiname enthält hier einen Zeilenumbruch, der andere Änderungen vor dieser Liste verbergen kann",
   "carried over": "übernommen",
+  "this report lists other changes than it counts, so some may be missing here": "dieser Bericht listet andere Änderungen auf, als er zählt; hier können also welche fehlen",
   "ticked": "angehakt",
   "to review": "zu prüfen"
 }

@@ -1749,7 +1749,9 @@
   "The same file was reported before and already had a state": "Același fișier a mai fost raportat și avea deja o stare",
   "Tick": "Bifează",
   "Tick all on this page": "Bifează tot pe această pagină",
+  "a file name here has a line break in it, which can hide other changes from this list": "un nume de fișier conține aici un salt de linie, care poate ascunde alte modificări din această listă",
   "carried over": "preluat",
+  "this report lists other changes than it counts, so some may be missing here": "acest raport listează alte modificări decât numără, deci unele pot lipsi aici",
   "ticked": "bifate",
   "to review": "de verificat"
 }

@@ -1749,7 +1749,9 @@
   "The same file was reported before and already had a state": "Le même fichier a déjà été signalé et avait déjà un état",
   "Tick": "Cocher",
   "Tick all on this page": "Tout cocher sur cette page",
+  "a file name here has a line break in it, which can hide other changes from this list": "un nom de fichier contient ici un saut de ligne, qui peut cacher d'autres changements dans cette liste",
   "carried over": "repris",
+  "this report lists other changes than it counts, so some may be missing here": "ce rapport liste d'autres changements qu'il n'en compte ; il peut donc en manquer ici",
   "ticked": "cochées",
   "to review": "à examiner"
 }

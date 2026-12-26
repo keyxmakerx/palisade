@@ -1749,7 +1749,9 @@
   "The same file was reported before and already had a state": "El mismo archivo ya se había notificado y tenía un estado",
   "Tick": "Marcar",
   "Tick all on this page": "Marcar todo en esta página",
+  "a file name here has a line break in it, which can hide other changes from this list": "un nombre de archivo contiene aquí un salto de línea, que puede ocultar otros cambios en esta lista",
   "carried over": "heredado",
+  "this report lists other changes than it counts, so some may be missing here": "este informe enumera otros cambios que los que cuenta, así que aquí pueden faltar algunos",
   "ticked": "marcadas",
   "to review": "por revisar"
 }

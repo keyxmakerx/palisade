@@ -3,7 +3,7 @@
 # usage: aide-updates REPORT DATABASE STATE OUTPUT (STATE: check, accepted or refused)
 # Lines: "p<TAB>package<TAB>arch<TAB>old<TAB>new<TAB>when<TAB>source<TAB>files<TAB>sha256 of its file list",
 #        "u<TAB>why<TAB>count<TAB>path": came with an update, but no package hash proves it,
-#        "x<TAB>added, removed or changed<TAB>why<TAB>path": no update explains it.
+#        "x<TAB>added, removed, changed or report<TAB>why<TAB>path": no update explains it.
 set -u
 export LC_ALL=C
 . /usr/local/libexec/palisade/aide-lib
@@ -14,14 +14,42 @@ trap 'rm -rf "$t"' EXIT
 info=/var/lib/dpkg/info
 
 # kind, flags, path of every entry in the report's lists; the details after them repeat these.
-awk '/^Added entries:/ {k = "added"} /^Removed entries:/ {k = "removed"} /^Changed entries:/ {k = "changed"}
-  /^Detailed information about changes:/ {exit}
-  k && (i = index($0, ": /")) {
-    f = substr($0, 1, i - 1); p = substr($0, i + 2)
+# An AIDE without the fix for CVE-2025-54389 prints a line break in a file's name as it is, so a name can end a list
+# and hide what follows it. So the lists have to hold as many entries as AIDE counted, and each part comes once.
+awk -v unread="$t/unread" -v report="$report" '/^  (Added|Removed|Changed) entries:/ {k = tolower($1); said[k] = $3; seen["  " k]++; k = ""; next}
+  /^Added entries:/ {k = "added"; seen[k]++} /^Removed entries:/ {k = "removed"; seen[k]++} /^Changed entries:/ {k = "changed"; seen[k]++}
+  /^Detailed information about changes:/ {k = ""; seen["details"]++}
+  /^The attributes of the / {k = ""}
+  /^AIDE found NO differences/ {none = 1}
+  k && /^[^ ]/ && (i = index($0, ": /")) {
+    f = substr($0, 1, i - 1); p = substr($0, i + 2); n[k]++
     if (f ~ /^(added|removed|changed)$/) f = "?" # an AIDE that names no attributes
     gsub(/\t/, "?", p) # no package file has this name, so nothing explains it
     printf "%s\t%s\t%s\n", k, f, p
-  }' "$report" >"$t/entries"
+  }
+  END {
+    bad = 0
+    for (s in seen) if (seen[s] > 1) bad = 1
+    if (!(none && !("added" in said) && n["added"] + n["removed"] + n["changed"] == 0)) {
+      if (!("added" in said && "removed" in said && "changed" in said)) bad = 1
+      for (s in said) if (said[s] "" != n[s] + 0 "") bad = 1
+    }
+    if (bad) printf "x\treport\treport\t%s\n", report >unread
+  }' "$report" >"$t/entries" || printf 'x\treport\treport\t%s\n' "$report" >"$t/unread"
+
+# A name made with care could get the numbers right as well. So look for the files themselves: a name with a line
+# break beside an entry on disk, or in the baseline, whose first line is what the report shows.
+{
+  awk -F '\t' '$1 != "removed" {p = $3; sub(/\/[^\/]*$/, "", p); print p == "" ? "/" : p}' "$t/entries" | sort -u |
+    xargs -r -d '\n' sh -c 'find "$@" -mindepth 1 -maxdepth 1 -name "*
+*" -print0' sh 2>/dev/null | tr '\t\n\0' '?\t\n' | cut -f 1
+  zcat -f "$db" 2>/dev/null | awk 'BEGIN {for (i = 1; i < 256; i++) c[sprintf("%02X", i)] = sprintf("%c", i)}
+    /^\// && (i = index(toupper($1), "%0A")) {
+      s = substr($1, 1, i - 1); p = ""
+      while (i = index(s, "%")) {p = p substr(s, 1, i - 1) c[toupper(substr(s, i + 1, 2))]; s = substr(s, i + 3)}
+      gsub(/\t/, "?", p); print p s
+    }'
+} | sort -u | awk -F '\t' 'NR == FNR {broken[$0]; next} $3 in broken && !told[$3]++ {print "x\t" $1 "\tname\t" $3}' - "$t/entries" >>"$t/unread"
 
 # Folders that are links on this host, so that /bin/ls and /usr/bin/ls count as one file.
 for d in /bin /sbin /lib /lib32 /lib64 /libx32 /usr/sbin; do
@@ -156,7 +184,7 @@ awk -F '\t' -v OFS='\t' -v snapshot="$snapshot" -v unhashed="$t/unhashed" '
     if (!updates) return open("noupdate")
     if (t == "l") {
       p = target[path]
-      if (kind == "changed" && f != "?" && substr(f, 2, 1) != "l" && (path in list)) return match_of(list[path])
+      if (kind == "changed" && f != "?" && substr(f, 2, 1) == "." && (path in list)) return match_of(list[path])
       if ((path in list) && dir(p) == dir(path) && (index(base(p), base(path)) == 1 || index(base(path), base(p)) == 1) && proven(p)) return match_of(list[path])
       if ((path in list) || generated(path)) return unsure("link", path " -> " p)
       if (records(path)) return unsure("records", dir(path))
@@ -217,6 +245,12 @@ awk -F '\t' -v OFS='\t' -v snapshot="$snapshot" -v unhashed="$t/unhashed" '
     }
     print "total", total["m"] + 0, total["u"] + 0, total["x"] + 0
   }' "$t/merged" "$t/packages" "$t/owned" "$t/gone" "$t/targets" "$t/modes" "$t/caps" "$t/hashes" "$t/entries" >"$t/notes"
+if [ -s "$t/unread" ]; then # nothing explains what may be missing from the lists
+  {
+    cat "$t/unread"
+    awk -F '\t' -v OFS='\t' -v n="$(wc -l <"$t/unread")" '$1 == "total" {$4 += n} {print}' "$t/notes"
+  } >"$t/all" && mv -f "$t/all" "$t/notes"
+fi
 
 # What an accept has to find again: the packages, and what no hash or update covers, untouched since. Records, caches and folder times change by themselves.
 id=$({

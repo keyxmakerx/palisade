@@ -1169,6 +1169,41 @@ async fn integrity_pins_everywhere() {
 }
 
 #[tokio::test]
+async fn older_update_notes_never_replace_newer_ones() {
+    use palisade::update_notes::{Notes, State};
+    for db in databases().await {
+        let kind = db.kind();
+        let id = 800_000 + i64::from(u16::from_str_radix(&new_id()[..4], 16).expect("hex"));
+        let notes = |matched: u64| Notes {
+            os: "debian".into(),
+            like: String::new(),
+            manager: "dpkg".into(),
+            since: "2026-12-01T00:00:00Z".into(),
+            id: "a".repeat(64),
+            state: State::Check,
+            matched,
+            unproven_total: 0,
+            unexplained_total: 0,
+            packages: vec![],
+            unproven: vec![],
+            unexplained: vec![],
+        };
+        for (ran_at, matched, stored, there) in [
+            (20, 1, true, 1),
+            (10, 2, false, 1),
+            (20, 3, false, 1),
+            (30, 4, true, 4),
+        ] {
+            let new = notes(matched);
+            let set = db.set_update_notes(id, ran_at, &new, None).await;
+            assert_eq!(set.expect("set"), stored, "{kind:?} {ran_at}");
+            let now = db.update_notes(id).await.expect("read").expect("there");
+            assert_eq!(now.notes.matched, there, "{kind:?} {ran_at}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn falco_alerts_everywhere() {
     use palisade::falco::Alert;
     for db in databases().await {

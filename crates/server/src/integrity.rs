@@ -202,6 +202,8 @@ pub fn parse_aide(text: &str, ran_at: i64) -> Option<Report> {
             "Removed entries:" => section = "removed",
             "Changed entries:" => section = "changed",
             "Detailed information about changes:" => section = "",
+            // Hashes of the database follow, and one may start with a slash.
+            _ if t.starts_with("The attributes of the ") => section = "",
             _ => {}
         }
         // 0.16: "changed: /etc/passwd"; 0.17+: "f   ...    .C... : /etc/passwd".
@@ -685,6 +687,12 @@ File: /usr/bin/sshd\n  SHA256    : abc | def\n";
         .expect("r");
         assert_eq!(old.findings, vec!["changed: /etc/hosts"]);
         assert!(parse_aide("nothing here", 1).is_none());
+        let hashes = "AIDE found differences between database and filesystem!!\nAdded entries:\n\n\
+f++++: /etc/new\n\nThe attributes of the (uncompressed) database(s):\n\n/var/lib/aide/aide.db\n SHA256    : /Vk5ibxo\n";
+        assert_eq!(
+            parse_aide(hashes, 1).expect("r").findings,
+            vec!["added: /etc/new"]
+        );
     }
 
     #[test]

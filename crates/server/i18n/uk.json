@@ -1749,7 +1749,9 @@
   "The same file was reported before and already had a state": "Про цей файл уже повідомляли, і він мав стан",
   "Tick": "Позначити",
   "Tick all on this page": "Позначити всі на цій сторінці",
+  "a file name here has a line break in it, which can hide other changes from this list": "назва файлу тут містить розрив рядка, який може приховати інші зміни від цього списку",
   "carried over": "перенесено",
+  "this report lists other changes than it counts, so some may be missing here": "цей звіт перелічує не ті зміни, які рахує, тож деяких тут може бракувати",
   "ticked": "позначено",
   "to review": "на перегляд"
 }

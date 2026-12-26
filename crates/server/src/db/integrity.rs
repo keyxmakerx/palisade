@@ -334,25 +334,34 @@ impl Db {
             .collect()
     }
 
+    /// Keeps newer notes that are already there; says whether these were stored.
     pub async fn set_update_notes(
         &self,
         agent_id: i64,
         ran_at: i64,
         notes: &crate::update_notes::Notes,
         accepted_by: Option<&str>,
-    ) -> Result<(), DbError> {
+    ) -> Result<bool, DbError> {
         let json = serde_json::to_string(notes).map_err(|e| DbError::Encode(e.to_string()))?;
-        let r = sqlx::query(self.sql(
-            "UPDATE update_notes SET ran_at = ?, notes_json = ?, accepted_by = ? WHERE agent_id = ?",
-        ))
-        .bind(ran_at)
-        .bind(&json)
-        .bind(accepted_by)
-        .bind(agent_id)
-        .execute(self.pool())
-        .await?;
-        if r.rows_affected() == 0 {
-            sqlx::query(self.sql(
+        let mut tries = 0;
+        loop {
+            let r = sqlx::query(self.sql(
+                "UPDATE update_notes SET ran_at = ?, notes_json = ?, accepted_by = ? WHERE agent_id = ? AND ran_at < ?",
+            ))
+            .bind(ran_at)
+            .bind(&json)
+            .bind(accepted_by)
+            .bind(agent_id)
+            .bind(ran_at)
+            .execute(self.pool())
+            .await?;
+            if r.rows_affected() > 0 {
+                return Ok(true);
+            }
+            if self.update_notes(agent_id).await?.is_some() {
+                return Ok(false);
+            }
+            let r = sqlx::query(self.sql(
                 "INSERT INTO update_notes (agent_id, ran_at, notes_json, accepted_by) VALUES (?, ?, ?, ?)",
             ))
             .bind(agent_id)
@@ -360,9 +369,14 @@ impl Db {
             .bind(&json)
             .bind(accepted_by)
             .execute(self.pool())
-            .await?;
+            .await;
+            match r {
+                Ok(_) => return Ok(true),
+                // Another check of this host was stored just now: see which one is newer.
+                Err(sqlx::Error::Database(e)) if e.is_unique_violation() && tries == 0 => tries = 1,
+                Err(e) => return Err(e.into()),
+            }
         }
-        Ok(())
     }
 }
 
