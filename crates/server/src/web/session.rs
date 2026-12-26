@@ -155,7 +155,8 @@ pub fn client_ip(parts_ext: &axum::http::Extensions) -> IpAddr {
     peer_ip(parts_ext)
 }
 
-fn peer_ip(parts_ext: &axum::http::Extensions) -> IpAddr {
+/// Who opened the connection: the proxy, when there is one.
+pub(super) fn peer_ip(parts_ext: &axum::http::Extensions) -> IpAddr {
     parts_ext
         .get::<ConnectInfo<SocketAddr>>()
         .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |c| c.0.ip())

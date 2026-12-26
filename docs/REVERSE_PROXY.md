@@ -20,6 +20,13 @@ The proxy must:
 
 With `TRUSTED_PROXIES` set, the client address in the audit log, the sign-in lockout and the logs is the one the proxy reports. Requests from any other peer are judged by their own address, so a client cannot spoof it by sending the headers itself. Keep port 8080 reachable only from the proxy.
 
+A proxy that runs on the host itself, next to Docker, reaches Palisade from Docker's gateway (such as `172.18.0.1`). Docker can hide people who open the published port directly behind that same address, and once it is trusted they can claim any address. So do one of these:
+
+- publish the port on the host only: `- "127.0.0.1:8080:8080"` under `ports:`. Agents on other hosts then connect through the proxy, or on [a port of their own](AGENTS.md#a-port-for-agents-only);
+- run the proxy in Docker on a network it shares with Palisade, drop `ports:`, and trust its address there instead of the gateway.
+
+**Setup > HTTPS > Check this connection** compares what your browser asked for with what reached Palisade: the visitor's address, HTTPS, the host name and passkeys. For each thing that is wrong it shows the line to change here or in the proxy. Open it through the proxy, from another device than the server.
+
 Set HSTS at the proxy, not in the app: `Strict-Transport-Security: max-age=31536000; includeSubDomains`. Start with a short `max-age` until HTTPS works everywhere.
 
 ## Caddy
@@ -71,7 +78,7 @@ server {
 
     location / {
         proxy_pass http://palisade:8080;
-        proxy_set_header Host $host;
+        proxy_set_header Host $host;  # $http_host if users open it with a port in the address
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 120s;

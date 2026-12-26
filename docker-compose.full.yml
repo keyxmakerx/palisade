@@ -19,6 +19,7 @@ services:
       SCAN_ROOTS: /scan  # path scans, schedules and watched folders stay inside these folders
       TLS_SELF_SIGNED: "true"  # HTTPS with a certificate kept in the data volume; agents pin its fingerprint (Admin > Agents)
       # TLS_SELF_SIGNED_NAMES: nas.lan,192.168.1.10  # names and IPs you open Palisade at; changing it makes a new certificate with the same key
+      # AGENT_LISTEN: 0.0.0.0:8444  # a port for agents only, without the pages; publish it below too
       # PUBLIC_URL: https://nas.lan:8080  # the address you open; passkeys are tied to its host name and other host names are refused
       # ALLOWED_HOSTS: 192.168.1.10  # more host names accepted when PUBLIC_URL is set
       QUARANTINE_DIR: /app/data/quarantine  # infected files can be moved here; needs the read-write ./scan mount below
@@ -42,6 +43,7 @@ services:
     # group_add: ["101"]  # extra signatures: the clamav group (docker compose exec clamav id -g clamav); then: docker compose exec -u root clamav chmod g+w /var/lib/clamav
     ports:
       - "8080:8080"  # HTTPS; use "127.0.0.1:8080:8080" to reach it from this machine only
+      # - "8444:8444"  # agents only (AGENT_LISTEN)
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=1777

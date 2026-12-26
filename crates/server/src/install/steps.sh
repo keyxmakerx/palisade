@@ -24,9 +24,14 @@ mkdir_if_missing() { [ -d "$1" ] || { install -d -m 0755 "$1"; ok "created $1"; 
 # auditd closes each new log, and its folder at each start, to all but root where log_group is root: no ACL survives that.
 # Then the group becomes Palisade's, as a number: a name that is gone later would keep auditd from starting.
 audit_group() {
-  local conf=/etc/audit/auditd.conf key='^[[:space:]]*log_group[[:space:]]*='
+  local owner conf=/etc/audit/auditd.conf key='^[[:space:]]*log_group[[:space:]]*='
   [ -f "$conf" ] || return 0
   case "$(sed -n "s/$key//Ip" "$conf" | tail -n 1 | tr -d '[:space:]')" in '' | root | 0) ;; *) return 0 ;; esac
+  owner=$(getent group 10001 | cut -d: -f1) || true
+  case "$owner" in
+    '' | palisade | clamv) ;;
+    *) warn "group 10001 is $owner here, so log_group in $conf stays root: Palisade can't read the audit log once auditd restarts or starts a new file"; return 0 ;;
+  esac
   if grep -qi "$key" "$conf"; then sed -i "s/$key.*/log_group = 10001/I" "$conf"
   else printf '%s\n' 'log_group = 10001' >>"$conf"
   fi

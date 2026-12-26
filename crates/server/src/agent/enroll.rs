@@ -461,7 +461,7 @@ pub fn server_fingerprint(cfg: &crate::config::Config) -> Option<String> {
 }
 
 /// The address agents should use when it is configured: AGENT_PUBLIC_URL, else PUBLIC_URL
-/// (as https:// when this server has TLS). None leaves it to the page's own address.
+/// (as https:// when this server has TLS, and with AGENT_LISTEN's port). None leaves it to the page's own address.
 pub fn configured_url(cfg: &crate::config::Config) -> Option<url::Url> {
     if let Some(u) = &cfg.agent_public_url {
         return Some(u.clone());
@@ -469,6 +469,11 @@ pub fn configured_url(cfg: &crate::config::Config) -> Option<url::Url> {
     let mut u = cfg.public_url.clone()?;
     if cfg.tls_enabled() {
         let _ = u.set_scheme("https");
+    }
+    if let Some(a) = cfg.agent_listen {
+        // Not through a proxy in front of the main port: the scheme is this server's own.
+        let _ = u.set_scheme(if cfg.tls_enabled() { "https" } else { "http" });
+        let _ = u.set_port(Some(a.port()));
     }
     Some(u)
 }

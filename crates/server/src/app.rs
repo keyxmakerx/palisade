@@ -360,6 +360,81 @@ async fn limited(
     next.run(req).await
 }
 
+/// What agents talk to: polls, reports, enrollment, relayed files and extra signatures.
+fn agent_api(state: &Arc<AppState>) -> Router<Arc<AppState>> {
+    // Agents long-poll and send whole reports: own timeout and body limit.
+    let agents = crate::agent::routes()
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(
+            32 * 1024 * 1024,
+        ))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            crate::agent::POLL_HOLD + std::time::Duration::from_secs(30),
+        ));
+    // Relay mode: one file per request, streamed to clamd; capped at RELAY_MAX_FILE_MB.
+    let relay = crate::agent::relay::routes()
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            relay_limit,
+        ))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            crate::agent::relay::TIMEOUT,
+        ));
+    // Extra signatures for agents: whole files, so a longer timeout than polls.
+    let sigs = crate::sigsets::agent_routes().layer(TimeoutLayer::with_status_code(
+        StatusCode::REQUEST_TIMEOUT,
+        std::time::Duration::from_secs(900),
+    ));
+    // Install scripts, fetched once with a code.
+    let install = crate::web::install::fetch_routes()
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(64 * 1024))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            page_timeout,
+        ));
+    agents.merge(relay).merge(sigs).merge(install)
+}
+
+/// The main port once agents have their own (AGENT_PORT_ONLY).
+fn agents_moved() -> Router<Arc<AppState>> {
+    let gone = || async {
+        (
+            StatusCode::NOT_FOUND,
+            "Agents have a port of their own on this server (AGENT_LISTEN).\n",
+        )
+    };
+    Router::new()
+        .route("/agent/{*path}", axum::routing::any(gone))
+        .route("/install/{*path}", axum::routing::any(gone))
+}
+
+/// Everything on the agent port (AGENT_LISTEN): no pages, no API, no sign-in.
+pub fn agent_router(state: Arc<AppState>) -> Router {
+    let app = agent_api(&state)
+        .layer(axum::Extension(crate::agent::OwnPort))
+        .with_state(state.clone())
+        .layer(axum::middleware::from_fn(crate::web::csrf::same_origin))
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            crate::web::session::resolve_client,
+        ));
+    finish(app)
+}
+
+/// Security headers and request logging, on both ports.
+fn finish(mut app: Router) -> Router {
+    for (name, value) in SECURITY_HEADERS {
+        app = app.layer(SetResponseHeaderLayer::overriding(
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        ));
+    }
+    app.layer(TraceLayer::new_for_http())
+}
+
 pub fn router(state: Arc<AppState>, cfg: &Config) -> Router {
     crate::web::menu::set_crowdsec_configured(cfg.crowdsec_lapi_url.is_some());
     let pages = Router::new()
@@ -381,16 +456,11 @@ pub fn router(state: Arc<AppState>, cfg: &Config) -> Router {
             state.clone(),
             upload_limit,
         ));
-    // Agents long-poll and send whole reports: own timeout and body limit.
-    let agents = crate::agent::routes()
-        .layer(axum::extract::DefaultBodyLimit::disable())
-        .layer(tower_http::limit::RequestBodyLimitLayer::new(
-            32 * 1024 * 1024,
-        ))
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            crate::agent::POLL_HOLD + std::time::Duration::from_secs(30),
-        ));
+    let agents = if cfg.agent_port_only {
+        agents_moved()
+    } else {
+        agent_api(&state)
+    };
     // Decoy services: config, events and preflight only; small bodies.
     let decoyd = crate::decoyd::routes()
         .layer(axum::extract::DefaultBodyLimit::disable())
@@ -399,33 +469,15 @@ pub fn router(state: Arc<AppState>, cfg: &Config) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             std::time::Duration::from_secs(30),
         ));
-    // Relay mode: one file per request, streamed to clamd; capped at RELAY_MAX_FILE_MB.
-    let relay = crate::agent::relay::routes()
-        .layer(axum::extract::DefaultBodyLimit::disable())
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            relay_limit,
-        ))
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            crate::agent::relay::TIMEOUT,
-        ));
-    // Extra signatures for agents: whole files, so a longer timeout than polls.
-    let sigs = crate::sigsets::agent_routes().layer(TimeoutLayer::with_status_code(
-        StatusCode::REQUEST_TIMEOUT,
-        std::time::Duration::from_secs(900),
-    ));
     let sig_uploads = crate::web::signatures::upload_routes()
         .layer(axum::extract::DefaultBodyLimit::disable())
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             usize::try_from(crate::web::signatures::upload_limit(cfg)).unwrap_or(usize::MAX),
         ));
-    let mut app = pages
+    let app = pages
         .merge(uploads)
         .merge(agents)
         .merge(decoyd)
-        .merge(relay)
-        .merge(sigs)
         .merge(sig_uploads)
         .with_state(state.clone())
         .layer(axum::middleware::from_fn(crate::web::csrf::same_origin))
@@ -438,13 +490,7 @@ pub fn router(state: Arc<AppState>, cfg: &Config) -> Router {
             state,
             crate::web::session::resolve_client,
         ));
-    for (name, value) in SECURITY_HEADERS {
-        app = app.layer(SetResponseHeaderLayer::overriding(
-            HeaderName::from_static(name),
-            HeaderValue::from_static(value),
-        ));
-    }
-    app.layer(TraceLayer::new_for_http())
+    finish(app)
 }
 
 /// `reset-admin` subcommand: open the database and reset the admin account.
@@ -492,6 +538,21 @@ pub fn preflight(cfg: &Config) -> anyhow::Result<()> {
         })?;
     }
     cfg.bootstrap_admin_password()?;
+    if cfg.agent_port_only && cfg.agent_listen.is_none() {
+        anyhow::bail!(
+            "AGENT_PORT_ONLY needs AGENT_LISTEN, e.g. 0.0.0.0:8444: otherwise no agent could connect"
+        );
+    }
+    // Port 0 lets the system pick, so two of them differ.
+    if let Some(a) = cfg.agent_listen
+        && a.port() != 0
+        && a.port() == cfg.listen.port()
+    {
+        anyhow::bail!(
+            "AGENT_LISTEN uses port {}, the same as LISTEN; give agents another port, e.g. 0.0.0.0:8444, or unset AGENT_LISTEN to serve them on the main port",
+            a.port()
+        );
+    }
     Ok(())
 }
 
@@ -557,6 +618,12 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     seed_endpoint(&db, &cfg).await?;
     // Bound before anything else starts, so a taken port stops the start cleanly.
     let app_listener = crate::appscan::bind(&cfg).await?;
+    let agent_listener = match cfg.agent_listen {
+        Some(addr) => Some(tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+            anyhow::anyhow!("cannot open the agent port {addr} ({e}); free that port or set AGENT_LISTEN to another address")
+        })?),
+        None => None,
+    };
     let state = Arc::new(AppState::new(cfg.clone(), db.clone()));
     state
         .sealer
@@ -603,9 +670,17 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     crate::updates::spawn_local(state.clone());
     crate::sigsets::spawn(state.clone());
     let watched = state.clone();
+    let agent_app = agent_listener.map(|l| {
+        let app = agent_router(state.clone())
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        (l, app)
+    });
     let app = router(state, &cfg).into_make_service_with_connect_info::<std::net::SocketAddr>();
     let scheme = if cfg.tls_enabled() { "https" } else { "http" };
     tracing::info!(listen = %cfg.listen, scheme, clamd = %cfg.clamd_endpoint, data_dir = %cfg.data_dir.display(), version = env!("CARGO_PKG_VERSION"), "started");
+    if let Some(addr) = cfg.agent_listen {
+        tracing::info!(event = "agent_port.ready", listen = %addr, only = cfg.agent_port_only, "agents may connect here; no pages and no API on this port");
+    }
     if cfg.tls_enabled() {
         let (tls, cert) = crate::tls::config(&cfg).await?;
         watched.tls.start(&cfg, tls.clone(), &cert);
@@ -623,6 +698,15 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
         tokio::spawn(async move {
             let _ = axum::serve(hl, health).await;
         });
+        if let Some((l, app)) = agent_app {
+            let acceptor = crate::tls::WatchedAcceptor::new(tls.clone(), watched.clone());
+            let server = axum_server::from_tcp(l.into_std()?)?.acceptor(acceptor);
+            tokio::spawn(async move {
+                if let Err(e) = server.serve(app).await {
+                    tracing::error!(event = "agent_port.failed", error = %e, "the agent port stopped");
+                }
+            });
+        }
         let handle = axum_server::Handle::new();
         let h = handle.clone();
         tokio::spawn(async move {
@@ -636,6 +720,13 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
             .await
             .map_err(|e| listen_error(cfg.listen, &e))?;
     } else {
+        if let Some((l, app)) = agent_app {
+            tokio::spawn(async move {
+                if let Err(e) = axum::serve(l, app).await {
+                    tracing::error!(event = "agent_port.failed", error = %e, "the agent port stopped");
+                }
+            });
+        }
         let listener = tokio::net::TcpListener::bind(cfg.listen)
             .await
             .map_err(|e| listen_error(cfg.listen, &e))?;
@@ -1018,6 +1109,15 @@ mod tests {
         .expect_err("missing")
         .to_string();
         assert!(e.contains("BOOTSTRAP_ADMIN_PASSWORD_FILE"), "{e}");
+        let ports = |agents| cfg(&["--listen", "0.0.0.0:8080", "--agent-listen", agents]);
+        for same in ["0.0.0.0:8080", "127.0.0.1:8080", "[::]:8080"] {
+            let e = preflight(&ports(same)).expect_err(same).to_string();
+            assert!(
+                e.contains("AGENT_LISTEN uses port 8080, the same as LISTEN"),
+                "{e}"
+            );
+        }
+        assert!(preflight(&ports("0.0.0.0:8444")).is_ok());
     }
 
     #[test]

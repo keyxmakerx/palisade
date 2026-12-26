@@ -882,12 +882,19 @@ fn agent_checks(i: &Inputs, now: i64, out: &mut Vec<Check>) {
                     "agent_version",
                     &a.name,
                     Level::Warn,
-                    format!(
-                        "Runs v{v}, this server v{}; update so both match.",
-                        i.server_version
-                    ),
+                    if crate::update::newer(v, &i.server_version) {
+                        format!(
+                            "Runs v{v}, newer than this server's v{}; update this server.",
+                            i.server_version
+                        )
+                    } else {
+                        format!(
+                            "Runs v{v}, this server v{}; update this agent.",
+                            i.server_version
+                        )
+                    },
                 )
-                .fix("/admin/agents"),
+                .fix("/admin/agents#update-agents"),
             );
         }
         if a.last_seen_at.is_some() && !a.checks_only() {

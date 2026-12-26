@@ -761,6 +761,12 @@ fn read(path: &str) -> String {
     s
 }
 
+/// Default gateways as this process sees them: Docker's bridge address in a container.
+pub fn own_gateways() -> Vec<IpAddr> {
+    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
+    parse_gateways(&read("/proc/net/route"), &read("/proc/net/ipv6_route"))
+}
+
 /// This host's own addresses, gateways and DNS resolvers. An error when one of
 /// them can't be read, so the caller blocks nothing new rather than guess.
 pub fn host_addrs() -> Result<Vec<(IpAddr, &'static str)>, String> {

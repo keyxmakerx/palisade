@@ -9,8 +9,10 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 - A backup before every database upgrade. Palisade makes a checked copy of its SQLite database, key and TLS files in `DATA_DIR/backups` and logs how to go back. If the copy fails, nothing is upgraded and Palisade does not start. It keeps the copies of the last three upgrades.
 - **Set up a host** asks what scans the host's files: its own ClamAV (the script checks that 1.5 GB of memory is free first), this server's scanner, a clamd you already run, or nothing, for host checks only. An agent may now run without `SCAN_ROOTS` if its `AGENT_ALLOW` leaves out `scan`; such a host is not reported as missing a scanner.
 - The host script says what it will change and asks before it starts (`--plan`, `--yes`), can turn on Palisade's daily checks so that they survive a reboot, and leaves an uninstaller in `/opt/palisade-agent/uninstall.sh`.
-
 - **Setup > Set up this server**: one script for the machine Palisade itself runs on. It installs AIDE, rkhunter, the firewall page's tools, auditd or Falco as ticked, adds Palisade's host units, backs Palisade up, and gives its container the mounts it needs through a small file of its own next to your compose file, which it never changes. If Palisade is not healthy within 2 minutes, that file is taken away and Palisade starts as before. Where the compose file is not on the host (Portainer, Arcane), it shows the lines to add. Uninstall: `/opt/palisade-server/uninstall.sh`.
+- `AGENT_LISTEN`: a second port that serves only agents and install scripts, so agent networks can't reach the sign-in page. Same certificate, so enrolled agents stay connected. The Agents page lists who still uses the main port; `AGENT_PORT_ONLY=true` then closes it to agents.
+- **Setup > Check this connection** shows whether visitor addresses, HTTPS, the host name and passkeys work through your reverse proxy, and the exact lines to change if not.
+- **Hosts > Agents** marks agents older or newer than the server and shows the update commands.
 
 ### Changed
 

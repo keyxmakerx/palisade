@@ -123,6 +123,8 @@ To have alerts name who touched a canary, add the auditd rule the page shows (`-
 | `TRUSTED_PROXIES` | empty | Reverse proxies (CIDRs) whose `X-Forwarded-For`/`-Proto` are believed; see [REVERSE_PROXY.md](REVERSE_PROXY.md) |
 | `PUBLIC_URL` | unset | The address users open, e.g. `https://clamav.example.com`; passkeys are tied to its host name, and other host names are refused |
 | `ALLOWED_HOSTS` | empty | Extra host names accepted when `PUBLIC_URL` is set (localhost always is) |
+| `AGENT_LISTEN` | unset | A second port that serves only agents and install scripts, e.g. `0.0.0.0:8444`; no pages, API or sign-in, same certificate ([steps](AGENTS.md#a-port-for-agents-only)) |
+| `AGENT_PORT_ONLY` | `false` | `true` refuses agents on the main port, once all of them use `AGENT_LISTEN` |
 | `AGENT_PUBLIC_URL` | unset | The address agents use to reach this server when it differs from `PUBLIC_URL` (say a VPN address); used in the Hosts > Agents commands and the enrollment API |
 | `SECRET_KEY_FILE` | `DATA_DIR/secret.key` | Key that encrypts stored 2FA secrets and alert destinations (works as a Docker secret). Made only for a database without encrypted values. Back it up with the database |
 | `SEALED_KEY_RESET` | `false` | Only after the key is lost for good: start once with a new key and delete the encrypted values, then remove it. See [SECURITY.md](SECURITY.md#lost-secret-key) |

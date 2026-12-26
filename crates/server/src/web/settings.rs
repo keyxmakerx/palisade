@@ -130,6 +130,20 @@ fn deployment(st: &AppState) -> Vec<(&'static str, String)> {
         .collect();
     vec![
         ("Listen address", c.listen.to_string()),
+        (
+            "Agent port",
+            c.agent_listen.map_or_else(
+                || "none; agents use the main port".into(),
+                |a| {
+                    let only = if c.agent_port_only {
+                        " (main port refuses agents)"
+                    } else {
+                        ""
+                    };
+                    format!("{a}{only}")
+                },
+            ),
+        ),
         ("TLS", tls),
         ("Database", db),
         ("Data directory", c.data_dir.display().to_string()),

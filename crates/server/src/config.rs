@@ -261,6 +261,14 @@ pub struct Config {
     )]
     pub migrate_without_backup: Option<i64>,
 
+    /// A second port for agents, e.g. 0.0.0.0:8444. It serves only /agent/ and /install/, with the same certificate.
+    #[arg(long, env = "AGENT_LISTEN", global = true)]
+    pub agent_listen: Option<SocketAddr>,
+
+    /// Refuse agents on the main port, once every agent uses AGENT_LISTEN.
+    #[arg(long, env = "AGENT_PORT_ONLY", default_value_t = false, action = clap::ArgAction::Set, global = true)]
+    pub agent_port_only: bool,
+
     /// Address users open, e.g. https://clamav.example.com; passkeys are bound to its host name.
     #[arg(long, env = "PUBLIC_URL", global = true)]
     pub public_url: Option<url::Url>,
