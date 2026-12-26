@@ -1255,6 +1255,10 @@ async fn b2_aide_finds_a_new_program_until_it_is_accepted() {
     let first = report(integrity::AIDE);
     let added = format!("added: {ADDED}");
     assert!(!first.ok && first.findings.contains(&added));
+    // On the first day after the setup, nothing new is Palisade's own.
+    for f in first.findings.iter().filter(|f| f.starts_with("added: ")) {
+        assert!(*f == added || !f.contains("palisade"), "{f}");
+    }
     let was = first.baseline.expect("the baseline is named");
 
     check("aide.accept").await;
@@ -1263,6 +1267,9 @@ async fn b2_aide_finds_a_new_program_until_it_is_accepted() {
         first.ran_at,
         "accepting is not a check"
     );
+    // Palisade writes into its own folders, and has ufw take its lock.
+    check("firewall.snapshot").await;
+    check("drift.check").await;
     // Containers that end, start and restart are a host's daily life; a planted unit is not.
     must(&["docker", "rm", "-f", "hc-sleep-1"]);
     must(&["docker", "restart", "-t", "0", "hc-sleep-2"]);
@@ -1284,11 +1291,20 @@ async fn b2_aide_finds_a_new_program_until_it_is_accepted() {
             assert!(second.findings.contains(&unit), "no {unit}");
         }
     }
-    // Nor may a check find itself, what accepting left behind, or a container.
-    let mut not = ["palisade", "/var/lib/aide/", "/run/credentials/"]
-        .map(String::from)
-        .to_vec();
-    not.extend(["/run/docker/", "/run/containerd/"].map(String::from));
+    // Nor may a check find what Palisade, the logs it needs or a container write all day.
+    let mut not = [
+        "palisade",
+        "/var/lib/aide",
+        "/run/credentials/",
+        "/run/docker/",
+        "/run/containerd/",
+        "/run/ufw.lock",
+        "/tmp",
+        "/var/log/audit",
+        "/crowdsec",
+    ]
+    .map(String::from)
+    .to_vec();
     not.append(&mut containers);
     let found: Vec<_> = (second.findings.iter())
         .filter(|f| not.iter().any(|n| f.contains(n.as_str())))
