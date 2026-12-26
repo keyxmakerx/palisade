@@ -1320,6 +1320,38 @@ udp UNCONN 0 0 0.0.0.0:68 0.0.0.0:* users:((\"systemd\",pid=1,fd=9))\n",
             assert!(re.is_match(l), "the apply script would refuse {l:?}");
         }
         assert!(!re.is_match("    tcp dport 22 redirect to :2222"));
+        // `add` in an IPv6 address is not a command; as a word of its own it is refused.
+        let words = script
+            .lines()
+            .find_map(|l| l.strip_prefix("words='"))
+            .and_then(|l| l.strip_suffix('\''))
+            .expect("refused words");
+        let words = regex::Regex::new(&format!("(?i){words}")).expect("regex");
+        let v6 = [
+            "add::",
+            "::add",
+            "::1:add",
+            "2001:db8:add::1",
+            "add:add::/32",
+        ];
+        let v6 = check(vec![Rule {
+            port: 22,
+            proto: Proto::Tcp,
+            allow: v6.map(str::to_owned).to_vec(),
+            docker: true,
+        }])
+        .expect("ok");
+        for l in body(&v6).lines().chain(b.lines()) {
+            assert!(re.is_match(l) && !words.is_match(l), "refused: {l:?}");
+        }
+        for l in [
+            "add table ip x",
+            "  ADD rule",
+            "x;add chain",
+            "{ flush ruleset }",
+        ] {
+            assert!(words.is_match(l), "not refused: {l:?}");
+        }
         assert!(!re.is_match("    type nat hook prerouting priority -100; policy accept;"));
         assert!(
             check(vec![Rule {
