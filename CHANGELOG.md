@@ -4,6 +4,14 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
+To upgrade:
+
+1. Update agents along with the server. This version does not change the database.
+2. On every host that has Palisade's units, run `docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host ghcr.io/keyxmakerx/palisade:latest host-setup` again.
+3. On hosts set up with the 0.3.0 script or earlier, make and run a new script (**Hosts > Agents > Set up a host**, with *update this agent* ticked). It leaves data folders out of AIDE, closes `/var/log/audit` to other users again and keeps the audit log readable for Palisade on RPM distros. An AIDE baseline that is already there stays; tick *build a new baseline even if the host has one* to replace it.
+
 ### Added
 
 - A backup before every database upgrade. Palisade makes a checked copy of its SQLite database, key and TLS files in `DATA_DIR/backups` and logs how to go back. If the copy fails, nothing is upgraded and Palisade does not start. It keeps the copies of the last three upgrades.
