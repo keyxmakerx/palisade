@@ -155,7 +155,7 @@
 <div class="card-head"><h2 class="card-title"><i class="fas fa-arrow-circle-up" aria-hidden="true"></i> {{ nav.t("Update agents") }}</h2><span class="card-sub">{{ nav.t("Older than this server") }} (v{{ crate::VERSION }}): <strong>{{ old.join(", ") }}</strong></span></div>
 <div class="card-body">
 <p class="small mb-1">{{ nav.t("On each host, with Docker (use the folder of the agent's compose file if it is another one):") }}</p>
-<div class="code-block mb-3"><pre id="upd-docker"><code>cd /opt/palisade-agent && sudo docker compose pull && sudo docker compose up -d</code></pre><button type="button" class="btn btn-sm code-copy" data-copy="upd-docker"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div>
+<div class="code-block mb-3"><pre id="upd-docker"><code>sudo docker compose --project-directory /opt/palisade-agent pull && sudo docker compose --project-directory /opt/palisade-agent up -d</code></pre><button type="button" class="btn btn-sm code-copy" data-copy="upd-docker"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div>
 <p class="small mb-1">{{ nav.t("Then, if Palisade runs checks or the firewall there, its host units (safe to repeat):") }}</p>
 <div class="code-block mb-3"><pre id="upd-units"><code>sudo docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host ghcr.io/keyxmakerx/palisade:latest host-setup</code></pre><button type="button" class="btn btn-sm code-copy" data-copy="upd-units"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div>
 <p class="small mb-1">{{ nav.t("Without Docker (systemd; the download is checked against its checksum):") }}</p>
@@ -165,8 +165,8 @@
 {% if !to_move.is_empty() %}<section class="card mt-3" id="move-agents">
 <div class="card-head"><h2 class="card-title"><i class="fas fa-route" aria-hidden="true"></i> {{ nav.t("Move agents to their own port") }}</h2><span class="card-sub">{{ nav.t("Still on the main port:") }} <strong>{{ to_move.join(", ") }}</strong></span></div>
 <div class="card-body"><ol class="small mb-0">
-<li>{{ nav.t("On its host, set") }} <code>AGENT_SERVER_URL: {{ server }}</code> {{ nav.t("in the agent's compose file (/opt/palisade-agent/docker-compose.yml), or in /etc/palisade-agent/agent.env without Docker.") }}</li>
-<li>{{ nav.t("Start it again:") }} <code>sudo docker compose up -d</code> {{ nav.t("or") }} <code>sudo systemctl restart palisade-agent</code>. {{ nav.t("Its token stays, and so does the pinned certificate.") }}</li>
+<li>{{ nav.t("On its host, set") }} <code>AGENT_SERVER_URL: {{ server }}</code> {{ nav.t("in the agent's compose file (/opt/palisade-agent/docker-compose.yml), or in /etc/palisade-agent/agent.env without Docker.") }} {{ nav.t("Only root can open these files, so edit them with sudo.") }}</li>
+<li>{{ nav.t("Start it again:") }} <code>sudo docker compose --project-directory /opt/palisade-agent up -d</code> {{ nav.t("or") }} <code>sudo systemctl restart palisade-agent</code>. {{ nav.t("Its token stays, and so does the pinned certificate.") }}</li>
 <li>{{ nav.t("Once this list is gone and all agents are online, set") }} <code>AGENT_PORT_ONLY: "true"</code> {{ nav.t("on this server.") }}</li>
 </ol></div></section>{% endif %}
 {% if !rejections.is_empty() %}<section class="card mt-3" id="refused">

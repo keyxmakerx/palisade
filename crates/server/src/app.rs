@@ -543,6 +543,16 @@ pub fn preflight(cfg: &Config) -> anyhow::Result<()> {
             "AGENT_PORT_ONLY needs AGENT_LISTEN, e.g. 0.0.0.0:8444: otherwise no agent could connect"
         );
     }
+    // Port 0 lets the system pick, so two of them differ.
+    if let Some(a) = cfg.agent_listen
+        && a.port() != 0
+        && a.port() == cfg.listen.port()
+    {
+        anyhow::bail!(
+            "AGENT_LISTEN uses port {}, the same as LISTEN; give agents another port, e.g. 0.0.0.0:8444, or unset AGENT_LISTEN to serve them on the main port",
+            a.port()
+        );
+    }
     Ok(())
 }
 
@@ -1099,6 +1109,15 @@ mod tests {
         .expect_err("missing")
         .to_string();
         assert!(e.contains("BOOTSTRAP_ADMIN_PASSWORD_FILE"), "{e}");
+        let ports = |agents| cfg(&["--listen", "0.0.0.0:8080", "--agent-listen", agents]);
+        for same in ["0.0.0.0:8080", "127.0.0.1:8080", "[::]:8080"] {
+            let e = preflight(&ports(same)).expect_err(same).to_string();
+            assert!(
+                e.contains("AGENT_LISTEN uses port 8080, the same as LISTEN"),
+                "{e}"
+            );
+        }
+        assert!(preflight(&ports("0.0.0.0:8444")).is_ok());
     }
 
     #[test]

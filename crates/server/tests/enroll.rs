@@ -1773,5 +1773,8 @@ async fn old_agents_get_the_update_command() {
     assert_eq!(html.matches("old version</a>").count(), 1);
     assert_eq!(html.matches("newer than this server</span>").count(), 1);
     assert!(html.contains("<strong>old-1</strong></span></div>"));
-    assert!(html.contains("docker compose pull"));
+    // The folder is closed to all but root, so nothing may `cd` into it.
+    let compose = "sudo docker compose --project-directory /opt/palisade-agent";
+    assert!(html.contains(&format!("{compose} pull && {compose} up -d")));
+    assert!(!html.contains("cd /opt/palisade-agent"));
 }

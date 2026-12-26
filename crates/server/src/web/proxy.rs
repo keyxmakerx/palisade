@@ -45,7 +45,7 @@ pub struct Seen {
     /// Where passkeys would be bound: (origin, name).
     pub passkeys: Option<(String, String)>,
     pub public_url: Option<String>,
-    /// Default gateways of this server (Docker's bridge address in a container).
+    /// Default gateways of this container (Docker's bridge address); empty outside one.
     pub gateways: Vec<IpAddr>,
 }
 
@@ -113,7 +113,27 @@ fn host_of(origin: &str) -> &str {
     origin.split_once("://").map_or(origin, |(_, h)| h)
 }
 
+/// What trusting Docker's gateway lets in, and the way out. Empty for any other proxy.
+fn gateway_risk(s: &Seen) -> String {
+    if !s.gateways.contains(&s.peer) {
+        return String::new();
+    }
+    format!(
+        " {} is Docker's own gateway, so your proxy probably runs on this machine, outside Docker. Docker can hide people who open Palisade's published port directly behind that same address, and once it is trusted they can claim any address. So publish the port on this machine only (\"127.0.0.1:8080:8080\" under ports:), or run the proxy in Docker on a network it shares with Palisade and trust its address there instead.",
+        s.peer
+    )
+}
+
 fn visitor(s: &Seen, proxies: &[Cidr]) -> Finding {
+    let mut f = visitor_address(s, proxies);
+    let trusted = proxies.iter().any(|c| c.contains(s.peer));
+    if trusted || f.env.iter().any(|l| l.starts_with("TRUSTED_PROXIES")) {
+        f.text.push_str(&gateway_risk(s));
+    }
+    f
+}
+
+fn visitor_address(s: &Seen, proxies: &[Cidr]) -> Finding {
     let t = "Visitor address";
     let trusted = |ip: IpAddr| proxies.iter().any(|c| c.contains(ip));
     let proxied_https = !s.tls
@@ -431,7 +451,11 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth, req: Request) -> Resp
             .public_url
             .as_ref()
             .map(|u| u.as_str().trim_end_matches('/').to_owned()),
-        gateways: crate::response::own_gateways(),
+        gateways: if crate::updates::in_container() {
+            crate::response::own_gateways()
+        } else {
+            Vec::new()
+        },
     };
     let list = check(&seen, &st.trusted_proxies);
     let (mut env, mut proxy): (Vec<String>, Vec<&str>) = (Vec::new(), Vec::new());
@@ -532,6 +556,52 @@ mod tests {
         assert_eq!(healths(&s, &["10.0.0.0/8"]), [Broken, Broken, Ok, Broken]);
         assert!(r[0].env[0].starts_with("TRUSTED_PROXIES: 10.0.0.0/8,172.18.0.5/32  #"));
         assert!(r[1].proxy.is_empty(), "the header is there already");
+    }
+
+    #[test]
+    fn trusting_dockers_gateway_comes_with_a_warning() {
+        let warns = |s: &Seen, p: &[&str]| {
+            let f = visitor(s, &cidrs(p));
+            assert_eq!(
+                f.text.contains("claim any address"),
+                f.text.contains("\"127.0.0.1:8080:8080\"")
+                    && f.text.contains("run the proxy in Docker"),
+                "never without the way out: {}",
+                f.text
+            );
+            f.text.contains("claim any address")
+        };
+        let gw = Seen {
+            peer: ip("172.18.0.1"),
+            client: ip("172.18.0.1"),
+            https: false,
+            ..good()
+        };
+        // An untrusted proxy on the host, with the header and without.
+        assert!(warns(&gw, &[]));
+        assert!(visitor(&gw, &[]).env[0].contains("172.18.0.1/32"));
+        let silent = Seen {
+            xff: None,
+            xfp: None,
+            ..gw.clone()
+        };
+        assert!(warns(&silent, &[]));
+        // Trusted already: the port may still be open to everyone.
+        assert!(warns(&silent, &["172.18.0.1/32"]));
+        let through = Seen {
+            client: ip("198.51.100.7"),
+            https: true,
+            ..gw
+        };
+        assert!(warns(&through, &["172.18.0.1/32"]));
+        assert_eq!(healths(&through, &["172.18.0.1/32"])[0], Ok);
+        // A proxy with an address of its own, and the gateway with no proxy at all.
+        assert!(!warns(&good(), &["172.18.0.5/32"]) && !warns(&good(), &[]));
+        let direct = Seen {
+            origin: Some("http://192.168.1.10:8080".into()),
+            ..silent
+        };
+        assert!(!warns(&direct, &[]));
     }
 
     #[test]

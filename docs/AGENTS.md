@@ -61,7 +61,7 @@ The page fills in the server address from `AGENT_PUBLIC_URL`, else `PUBLIC_URL`,
 By default agents use the same port as the pages, so every agent network can reach the sign-in page. `AGENT_LISTEN` opens a second port that answers only `/agent/` and `/install/`: no pages, no API, no sign-in. It uses the same certificate and key, so enrolled agents keep their pin.
 
 1. On the server set `AGENT_LISTEN: 0.0.0.0:8444`, publish it (`- "8444:8444"` under `ports:`) and start it again. New install scripts and codes use the new port.
-2. Move the agents: on each host change `AGENT_SERVER_URL` to `https://SERVER:8444` (in `/opt/palisade-agent/docker-compose.yml`, or `/etc/palisade-agent/agent.env` without Docker) and start the agent again. **Hosts > Agents** lists the ones still on the main port. They keep working until step 3.
+2. Move the agents: on each host change `AGENT_SERVER_URL` to `https://SERVER:8444` (in `/opt/palisade-agent/docker-compose.yml`, or `/etc/palisade-agent/agent.env` without Docker; only root can open these files, so edit them with sudo) and start the agent again: `sudo docker compose --project-directory /opt/palisade-agent up -d`, or `sudo systemctl restart palisade-agent`. **Hosts > Agents** lists the ones still on the main port. They keep working until step 3.
 3. When none is left and all are online, set `AGENT_PORT_ONLY: "true"`. The main port then answers 404 to agents.
 4. In your firewall, let agent networks reach only port 8444.
 
@@ -72,7 +72,7 @@ By default agents use the same port as the pages, so every agent network can rea
 
 ### Updating agents
 
-**Hosts > Agents** shows each agent's version, marks the ones older than the server, and lists the commands for their hosts. Update the server first. With Docker: `docker compose pull && docker compose up -d` in the agent's folder (`/opt/palisade-agent`), then `host-setup` again where Palisade's host units are in place. Without Docker: [get the new binary](#get-the-binary) and restart the service. Tokens and settings stay.
+**Hosts > Agents** shows each agent's version, marks the ones older than the server, and lists the commands for their hosts. Update the server first. With Docker: `sudo docker compose --project-directory /opt/palisade-agent pull`, then the same with `up -d` (only root can open that folder), then `host-setup` again where Palisade's host units are in place. Without Docker: [get the new binary](#get-the-binary) and restart the service. Tokens and settings stay.
 
 ## Docker
 
