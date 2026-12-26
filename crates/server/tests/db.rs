@@ -2424,3 +2424,90 @@ async fn triage_follows_a_file_across_scans() {
         assert_eq!(state(h1.id).await.as_deref(), Some(FALSE_POSITIVE));
     }
 }
+
+/// PostgreSQL, MySQL and MariaDB: Palisade can't back them up, so an upgrade waits for the admin.
+#[tokio::test]
+async fn a_server_database_is_not_upgraded_without_a_word_from_the_admin() {
+    use clap::Parser;
+    use palisade::backup::{NoBackup, open_db};
+    let _guard = OPEN.lock().await;
+    for base in database_urls()
+        .into_iter()
+        .filter(|u| !u.starts_with("sqlite"))
+    {
+        // A database of its own, as an older release left it: every migration but the last.
+        let name = format!("t_{}", new_id().replace('-', ""));
+        let server = Db::connect(&base, 1).await.expect("server");
+        let kind = server.kind();
+        // No bind parameters here, and the name is made above.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+            .execute(server.pool())
+            .await
+            .expect("create");
+        let url = format!("{}/{name}", base.rsplit_once('/').expect("a path").0);
+        let folder = if base.starts_with("postgres") {
+            "postgres"
+        } else {
+            "mysql"
+        };
+        let old = Db::connect(&url, 1).await.expect("old");
+        let to = old.latest_migration();
+        let dir = std::env::temp_dir().join(format!("palisade-older-{}", new_id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let all =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("migrations/{folder}"));
+        for e in std::fs::read_dir(all).expect("read") {
+            let e = e.expect("entry");
+            if !e
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{to:04}"))
+            {
+                std::fs::copy(e.path(), dir.join(e.file_name())).expect("copy");
+            }
+        }
+        sqlx::migrate::Migrator::new(dir.as_path())
+            .await
+            .expect("migrator")
+            .run(old.pool())
+            .await
+            .expect("older schema");
+        let from = old.applied_migration().await.expect("version");
+        assert!(from < to, "{kind:?}");
+
+        let data = dir.join("data");
+        std::fs::create_dir(&data).expect("data");
+        let mut cfg = palisade::config::Cli::parse_from([
+            "palisade",
+            "--data-dir",
+            data.to_str().expect("path"),
+            "--database-url",
+            &url,
+        ])
+        .config;
+        for wrong in [None, Some(from), Some(to + 1)] {
+            cfg.migrate_without_backup = wrong;
+            let e = open_db(&cfg, 1).await.expect_err("refused");
+            assert!(e.is::<NoBackup>(), "{kind:?} {wrong:?}: {e:#}");
+            let msg = format!("{e:#}");
+            assert!(
+                msg.contains(&format!("MIGRATE_WITHOUT_BACKUP={to}")),
+                "{msg}"
+            );
+            assert_eq!(old.applied_migration().await.expect("version"), from);
+        }
+        cfg.migrate_without_backup = Some(to);
+        let db = open_db(&cfg, 1).await.expect("the right number");
+        assert_eq!(db.applied_migration().await.expect("version"), to);
+        db.close().await;
+        // Nothing is pending now, so a leftover number does no harm and none is needed.
+        cfg.migrate_without_backup = None;
+        open_db(&cfg, 1).await.expect("up to date").close().await;
+
+        old.close().await;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
+            .execute(server.pool())
+            .await
+            .expect("drop");
+    }
+}

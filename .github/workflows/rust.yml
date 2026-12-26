@@ -32,6 +32,8 @@ jobs:
       - run: cargo test --locked --all-targets
       - name: The release download script is POSIX sh
         run: shellcheck -s sh scripts/get-palisade.sh
+      - name: So are the AIDE scripts
+        run: shellcheck -s sh -e SC1091,SC2154 examples/host-checks/aide-*
 
   migrations:
     runs-on: ubuntu-latest

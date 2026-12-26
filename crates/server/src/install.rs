@@ -21,13 +21,29 @@ pub const CODE_TTL_MIN: i64 = 4 * 60;
 const MAX_PENDING: usize = 20;
 const MAX_PATHS: usize = 10;
 
-/// clamd for the agent.
+/// What scans the host's files.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Clamd {
+pub enum Scanner {
     /// A `clamav/clamav` container next to the agent.
-    Bundled,
-    /// A clamd the host already runs, as `tcp://host:port`.
-    External(String),
+    Own,
+    /// A clamd that already runs, as `tcp://host:port`.
+    Existing(String),
+    /// This server's clamd: the agent sends the files over HTTPS (relay mode).
+    Server,
+    /// Nothing: the host only gets its checks, canaries and firewall page.
+    None,
+}
+
+impl Scanner {
+    /// Its name in the form and the script.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Scanner::Own => "own",
+            Scanner::Existing(_) => "existing",
+            Scanner::Server => "server",
+            Scanner::None => "none",
+        }
+    }
 }
 
 /// What one host gets. Build it with [`Plan::from_form`].
@@ -37,15 +53,21 @@ pub struct Plan {
     pub server: String,
     pub fingerprint: Option<String>,
     pub install_docker: bool,
-    pub clamd: Clamd,
+    pub scanner: Scanner,
     pub scan_roots: Vec<String>,
     pub realtime: Vec<String>,
     pub canary_dirs: Vec<String>,
     pub queue: bool,
     pub quarantine: bool,
     pub aide: bool,
+    /// Folders AIDE leaves out besides the ones the script finds on the host.
+    pub aide_exclude: Vec<String>,
+    /// Build a new AIDE baseline even where there is one.
+    pub aide_rebuild: bool,
     pub rkhunter: bool,
     pub baseline: bool,
+    /// Turn on the daily timers of Palisade's host units.
+    pub timers: bool,
     pub firewall: bool,
     pub auditd: bool,
     pub falco: bool,
@@ -61,7 +83,9 @@ pub struct Form {
     pub server: String,
     pub pin: Option<String>,
     pub docker: Option<String>,
-    pub clamav: Option<String>,
+    /// `own`, `existing`, `server` or `none`.
+    #[serde(default)]
+    pub scanner: String,
     #[serde(default)]
     pub clamd_endpoint: String,
     #[serde(default)]
@@ -73,8 +97,12 @@ pub struct Form {
     pub queue: Option<String>,
     pub quarantine: Option<String>,
     pub aide: Option<String>,
+    #[serde(default)]
+    pub aide_exclude: String,
+    pub aide_rebuild: Option<String>,
     pub rkhunter: Option<String>,
     pub baseline: Option<String>,
+    pub timers: Option<String>,
     pub firewall: Option<String>,
     pub auditd: Option<String>,
     pub falco: Option<String>,
@@ -90,9 +118,10 @@ impl Form {
             server,
             pin: on(),
             docker: on(),
-            clamav: on(),
+            scanner: "own".into(),
             scan_roots: "/data".into(),
             queue: on(),
+            timers: on(),
             ..Self::default()
         }
     }
@@ -117,16 +146,35 @@ impl Plan {
         if server.starts_with("http://") && fingerprint.is_some() {
             return Err("A pinned certificate needs an https:// address.".into());
         }
-        let clamd = if f.clamav.is_some() {
-            Clamd::Bundled
-        } else {
-            Clamd::External(endpoint(&f.clamd_endpoint)?)
+        let scanner = match f.scanner.as_str() {
+            "own" => Scanner::Own,
+            "existing" => Scanner::Existing(endpoint(&f.clamd_endpoint)?),
+            "server" if server.starts_with("http://") => {
+                return Err(
+                    "Files only go to this server's scanner over an https:// address.".into(),
+                );
+            }
+            "server" => Scanner::Server,
+            "none" => Scanner::None,
+            _ => return Err("Pick what scans this host's files.".into()),
         };
-        let scan_roots = paths(&f.scan_roots, "Scan folders")?;
-        if scan_roots.is_empty() {
+        // Without a scanner the folders of a half-filled form mean nothing.
+        let (scan_roots, realtime) = if scanner == Scanner::None {
+            if f.quarantine.is_some() {
+                return Err(
+                    "Quarantine needs a scanner; host checks only find nothing to move.".into(),
+                );
+            }
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                paths(&f.scan_roots, "Scan folders")?,
+                paths(&f.realtime, "Real-time folders")?,
+            )
+        };
+        if scan_roots.is_empty() && scanner != Scanner::None {
             return Err("Give at least one folder to scan.".into());
         }
-        let realtime = paths(&f.realtime, "Real-time folders")?;
         if let Some(p) = realtime.iter().find(|p| !inside_any(p, &scan_roots)) {
             return Err(format!("{p} is not inside a scan folder."));
         }
@@ -140,20 +188,28 @@ impl Plan {
             ));
         }
         let aide = f.aide.is_some();
+        let aide_exclude = if aide {
+            excludes(&f.aide_exclude)?
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             name,
             server,
             fingerprint,
             install_docker: f.docker.is_some(),
-            clamd,
+            scanner,
             scan_roots,
             realtime,
             canary_dirs,
             queue: f.queue.is_some(),
             quarantine: f.quarantine.is_some(),
             aide,
+            aide_exclude,
+            aide_rebuild: aide && f.aide_rebuild.is_some(),
             rkhunter: f.rkhunter.is_some(),
             baseline: aide && f.baseline.is_some(),
+            timers: f.timers.is_some(),
             firewall: f.firewall.is_some(),
             auditd: f.auditd.is_some(),
             falco: f.falco.is_some(),
@@ -163,10 +219,15 @@ impl Plan {
 
     /// What the script installs, for the audit log.
     pub fn components(&self) -> String {
-        let mut v = vec![match self.clamd {
-            Clamd::Bundled => "clamav".to_owned(),
-            Clamd::External(_) => "external clamd".to_owned(),
-        }];
+        let mut v = vec![
+            match self.scanner {
+                Scanner::Own => "clamav",
+                Scanner::Existing(_) => "external clamd",
+                Scanner::Server => "this server's scanner",
+                Scanner::None => "no scanner",
+            }
+            .to_owned(),
+        ];
         for (on, n) in [
             (self.install_docker, "docker"),
             (self.aide, "aide"),
@@ -176,6 +237,7 @@ impl Plan {
             (self.falco, "falco"),
             (self.crowdsec, "crowdsec"),
             (self.quarantine, "quarantine"),
+            (self.managed() && self.timers, "daily checks"),
         ] {
             if on {
                 v.push(n.to_owned());
@@ -196,7 +258,10 @@ impl Plan {
 
     /// What this host lets the server ask for.
     pub fn allow(&self) -> String {
-        let mut v = vec!["scan", "canaries", "checks"];
+        let mut v = vec!["canaries", "checks"];
+        if self.scanner != Scanner::None {
+            v.insert(0, "scan");
+        }
         if self.aide || self.rkhunter {
             v.push("timers");
         }
@@ -230,7 +295,7 @@ impl Plan {
         l("    command: agent");
         l("    restart: unless-stopped");
         l("    mem_limit: 256m  # caps memory if scans spike");
-        if self.clamd == Clamd::Bundled {
+        if self.scanner == Scanner::Own {
             l("    depends_on:");
             l("      clamav:");
             l("        condition: service_healthy  # waits for clamd's signatures");
@@ -254,17 +319,28 @@ impl Plan {
                 "      AGENT_ALLOW_PLAINTEXT: \"true\"  # token and results unencrypted; only on a private VPN or mesh",
             );
         }
-        let endpoint = match &self.clamd {
-            Clamd::Bundled => "tcp://clamav:3310".to_owned(),
-            Clamd::External(e) => e.clone(),
+        let endpoint = match &self.scanner {
+            Scanner::Own => Some("tcp://clamav:3310"),
+            Scanner::Existing(e) => Some(e.as_str()),
+            Scanner::Server => {
+                l(
+                    "      AGENT_RELAY: \"true\"  # no clamd here: files go to the server's, once an admin allows it",
+                );
+                None
+            }
+            Scanner::None => None,
         };
-        l(&format!(
-            "      CLAMD_ENDPOINT: \"{endpoint}\"  # clamd must see the scan folders at the same paths"
-        ));
-        l(&format!(
-            "      SCAN_ROOTS: \"{}\"  # folders this agent may scan",
-            self.scan_roots.join(",")
-        ));
+        if let Some(e) = endpoint {
+            l(&format!(
+                "      CLAMD_ENDPOINT: \"{e}\"  # clamd must see the scan folders at the same paths"
+            ));
+        }
+        if !self.scan_roots.is_empty() {
+            l(&format!(
+                "      SCAN_ROOTS: \"{}\"  # folders this agent may scan",
+                self.scan_roots.join(",")
+            ));
+        }
         if !self.realtime.is_empty() {
             l(&format!(
                 "      REALTIME_PATHS: \"{}\"  # scanned as soon as files are written",
@@ -287,7 +363,7 @@ impl Plan {
         if self.quarantine {
             l("      QUARANTINE_DIR: /quarantine  # detections an admin moves aside");
         }
-        if self.clamd == Clamd::Bundled {
+        if self.scanner == Scanner::Own {
             l("      CLAMD_MAX_STREAM_MB: \"1024\"  # matches the bundled clamd's limits");
         }
         l("      LOG_FORMAT: json  # one JSON object per line");
@@ -349,7 +425,7 @@ impl Plan {
             );
             l("      - /etc/ssh/sshd_config.d:/etc/ssh/sshd_config.d:ro  # Port lines in drop-ins");
         }
-        if self.clamd == Clamd::Bundled {
+        if self.scanner == Scanner::Own {
             l("");
             l("  clamav:");
             l(
@@ -369,18 +445,49 @@ impl Plan {
             l("      CLAMD_CONF_StreamMaxLength: 1024M  # matches CLAMD_MAX_STREAM_MB");
             l("      CLAMD_CONF_MaxScanSize: 1024M  # keep at or above StreamMaxLength");
             l("      CLAMD_CONF_MaxFileSize: 1024M  # keep at or above StreamMaxLength");
+            l(
+                "      CLAMD_CONF_ConcurrentDatabaseReload: \"no\"  # half the memory; scans wait seconds while signatures reload",
+            );
             l("    volumes:");
             l("      - clamav-db:/var/lib/clamav  # signatures survive restarts");
             for p in &self.scan_roots {
                 l(&format!("      - \"{p}:{p}:ro\""));
             }
         }
-        if self.clamd == Clamd::Bundled {
+        if self.scanner == Scanner::Own {
             l("");
             l("volumes:");
             l("  clamav-db:");
         }
         y
+    }
+
+    /// The ticks and folders as bash variables, for the plan and the steps.
+    fn settings(&self) -> String {
+        let list = |v: &[String]| v.iter().map(|p| sq(p)).collect::<Vec<_>>().join(" ");
+        let mut s = format!(
+            "SCANNER={}\nSCAN_ROOTS=({})\nCANARY_DIRS=({})\nAIDE_EXTRA=({})\n",
+            self.scanner.name(),
+            list(&self.scan_roots),
+            list(&self.canary_dirs),
+            list(&self.aide_exclude),
+        );
+        for (name, on) in [
+            ("WITH_DOCKER", self.install_docker),
+            ("WITH_AIDE", self.aide),
+            ("AIDE_REBUILD", self.aide_rebuild),
+            ("WITH_RKHUNTER", self.rkhunter),
+            ("WITH_FIREWALL", self.firewall),
+            ("WITH_AUDITD", self.auditd),
+            ("WITH_FALCO", self.falco),
+            ("WITH_CROWDSEC", self.crowdsec),
+            ("WITH_TIMERS", self.managed() && self.timers),
+            ("MANAGED", self.managed()),
+        ] {
+            s.push_str(&format!("{name}={}\n", u8::from(on)));
+        }
+        s.push_str(&vital());
+        s
     }
 
     /// The whole script.
@@ -415,12 +522,16 @@ impl Plan {
             dir = sq(DIR),
             needs = u8::from(self.needs_packages()),
         ));
+        s.push_str(&self.settings());
         s.push_str(PRELUDE);
         s.push_str(FINISH);
         match cred {
             Cred::Keep => s.push_str(KEEP_CHECK),
             Cred::Code(_) | Cred::Preview => s.push_str(CODE_CHECK),
         }
+        s.push_str(PLAN);
+        s.push_str("aide_plan\nshow_plan\nconfirm\n");
+        s.push_str(STEPS);
         let mut step = |title: &str, body: &str| {
             s.push_str(&format!("step {}\n{body}", sq(title)));
         };
@@ -460,7 +571,7 @@ impl Plan {
         }
         for p in &self.canary_dirs {
             dirs.push_str(&format!(
-                "if {{ command -v setfacl >/dev/null || pkg acl >/dev/null 2>&1; }} && setfacl -m u:10001:rwx {p}; then ok \"uid 10001 may place decoys in {p}\"; else warn \"no ACLs on {p}; decoys there can only be watched\"; fi\n",
+                "if {{ command -v setfacl >/dev/null || pkg acl >/dev/null 2>&1; }} && setfacl -m u:10001:rwx {p}; then record acl {p}; ok \"uid 10001 may place decoys in {p}\"; else warn \"no ACLs on {p}; decoys there can only be watched\"; fi\n",
                 p = sq(p)
             ));
         }
@@ -470,12 +581,20 @@ impl Plan {
                 "install -d -m 0750 \"$DIR\"\n{dirs}\
                  {WRITE_CODE}\
                  cat > \"$DIR/docker-compose.yml\" <<'PALISADE_COMPOSE'\n{}PALISADE_COMPOSE\n\
-                 ok \"wrote $DIR/docker-compose.yml\"\n",
+                 cat > \"$DIR/uninstall.sh\" <<'PALISADE_UNINSTALL'\n{UNINSTALL}PALISADE_UNINSTALL\n\
+                 chmod 0700 \"$DIR/uninstall.sh\"\n\
+                 ok \"wrote $DIR/docker-compose.yml and $DIR/uninstall.sh\"\n",
                 self.compose()
             ),
         );
         step("Start the agent", START);
+        if self.managed() {
+            step("Daily checks and AIDE's baseline", CHECKS);
+        }
         s.push_str("finish\n");
+        if self.scanner == Scanner::Server {
+            s.push_str("note \"Nothing is scanned until you click Allow relay for $AGENT under Hosts > Agents: the server then sees the contents of the files it scans. The agent is not root, so files only root can read are reported as not scanned.\"\n");
+        }
         if self.crowdsec {
             s.push_str("note \"CrowdSec protects this host on its own; Palisade's CrowdSec pages read the one LAPI set in CROWDSEC_LAPI_URL.\"\n");
         }
@@ -574,12 +693,8 @@ pub fn server_url(raw: &str) -> Result<String, String> {
 
 /// `tcp://host:port` for a clamd the host already runs.
 fn endpoint(raw: &str) -> Result<String, String> {
-    let bad = || {
-        Err(
-            "Give the clamd address as tcp://host:3310, or tick Run ClamAV on this host."
-                .to_owned(),
-        )
-    };
+    let bad =
+        || Err("Give the clamd address as tcp://host:3310, or pick another scanner.".to_owned());
     let Some(rest) = raw.trim().strip_prefix("tcp://") else {
         return bad();
     };
@@ -616,8 +731,57 @@ const RESERVED: [&str; 20] = [
     "/opt/palisade-agent",
 ];
 
-/// Absolute folders, one per line or comma-separated.
+/// Folders AIDE is there to watch, so it never leaves them out. `aide-lib` holds the same list.
+pub const VITAL: [&str; 18] = [
+    "/etc",
+    "/usr",
+    "/usr/bin",
+    "/usr/sbin",
+    "/usr/lib",
+    "/usr/lib64",
+    "/usr/local",
+    "/usr/local/bin",
+    "/usr/local/sbin",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/boot",
+    "/root",
+    "/var",
+    "/var/lib",
+    "/etc/palisade",
+];
+
+fn vital() -> String {
+    format!("VITAL=({})\n", VITAL.join(" "))
+}
+
+/// Folders AIDE leaves out, one per line or comma-separated.
+fn excludes(raw: &str) -> Result<Vec<String>, String> {
+    let v = plain_paths(raw, "Folders AIDE leaves out")?;
+    if let Some(p) = v.iter().find(|p| VITAL.contains(&p.as_str())) {
+        return Err(format!(
+            "AIDE is there to watch {p}, so it can't be left out."
+        ));
+    }
+    Ok(v)
+}
+
+/// Absolute folders to mount into the agent, one per line or comma-separated.
 fn paths(raw: &str, what: &str) -> Result<Vec<String>, String> {
+    let v = plain_paths(raw, what)?;
+    if let Some(p) = v
+        .iter()
+        .find(|p| RESERVED.iter().any(|r| inside(p, r) || inside(r, p)))
+    {
+        return Err(format!("{what}: {p} can't be mounted into the agent."));
+    }
+    Ok(v)
+}
+
+/// Absolute folders of plain characters, never `/` itself.
+fn plain_paths(raw: &str, what: &str) -> Result<Vec<String>, String> {
     let mut v: Vec<String> = Vec::new();
     for p in raw
         .split([',', '\n'])
@@ -625,6 +789,9 @@ fn paths(raw: &str, what: &str) -> Result<Vec<String>, String> {
         .filter(|p| !p.is_empty())
     {
         let p = p.trim_end_matches('/');
+        if p.is_empty() {
+            return Err(format!("{what}: / itself is not possible."));
+        }
         if !p.starts_with('/')
             || p.len() > 200
             || p.split('/').any(|c| c == ".." || c == ".")
@@ -635,12 +802,6 @@ fn paths(raw: &str, what: &str) -> Result<Vec<String>, String> {
         {
             return Err(format!(
                 "{what}: {p:?} must be an absolute path of letters, digits and / . _ - + @."
-            ));
-        }
-        if p.is_empty() || RESERVED.iter().any(|r| inside(p, r) || inside(r, p)) {
-            return Err(format!(
-                "{what}: {} can't be mounted into the agent.",
-                if p.is_empty() { "/" } else { p }
             ));
         }
         if !v.iter().any(|x| x == p) {
@@ -711,18 +872,20 @@ impl Pending {
     }
 }
 
-/// The AIDE and rkhunter steps of a script by themselves, for the real-host checks (tests/host.rs).
-#[cfg(feature = "testkit")]
-pub fn tool_steps() -> String {
-    format!(
-        "exec 2>&1\nset -euo pipefail\numask 022\nNEEDS_PACKAGES=1\n{PRELUDE}step AIDE\n{AIDE}step rkhunter\n{RKHUNTER}"
-    )
-}
-
 const HEAD: &str = r#"#!/usr/bin/env bash
 # Palisade host installer: sets up what was ticked in Hosts > Agents > Set up a host, then starts the agent.
-# Safe to run again; it rewrites the agent's files and leaves other settings alone.
+# It says what it will do and asks first; --plan stops there, --yes doesn't ask.
+# Safe to run again; it rewrites the agent's files and leaves other settings alone. /opt/palisade-agent/uninstall.sh takes it all away.
 "#;
+
+/// What it will do: the list for AIDE, the memory check and the question.
+const PLAN: &str = include_str!("install/plan.sh");
+/// Helpers of the steps that change the host.
+const STEPS: &str = include_str!("install/steps.sh");
+/// Timers and AIDE's baseline.
+const CHECKS: &str = include_str!("install/checks.sh");
+/// Kept on the host as `uninstall.sh`; it holds no secret.
+const UNINSTALL: &str = include_str!("install/uninstall.sh");
 
 const PRELUDE: &str = r#"step() { printf '\n==> %s\n' "$1"; }
 ok() { printf '    ok: %s\n' "$1"; }
@@ -742,22 +905,6 @@ fi
 if [ "$NEEDS_PACKAGES" -eq 1 ] && [ "$PM" = none ]; then
   die "the ticked extras need apt, dnf or yum; untick them or install them by hand. Nothing was changed"
 fi
-APT_FRESH=0
-pkg() {
-  case "$PM" in
-    apt)
-      if [ "$APT_FRESH" -eq 0 ]; then apt-get -o DPkg::Lock::Timeout=300 update -qq; APT_FRESH=1; fi
-      DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq --no-install-recommends "$@" ;;
-    dnf|yum) "$PM" install -y -q "$@" ;;
-    *) return 1 ;;
-  esac
-}
-mkdir_if_missing() { [ -d "$1" ] || { install -d -m 0755 "$1"; ok "created $1"; }; }
-acl_read() { # acl_read DIR: lets uid 10001 read DIR and what is written there later.
-  command -v setfacl >/dev/null || pkg acl >/dev/null 2>&1 || true
-  command -v setfacl >/dev/null || return 1
-  setfacl -m u:10001:rx "$1" && setfacl -d -m u:10001:r "$1" && find "$1" -maxdepth 1 -type f -exec setfacl -m u:10001:r {} +
-}
 case "$(getent passwd 10001 | cut -d: -f1)" in
   ""|palisade|clamv) ;;  # clamv: hosts set up before the rename
   *) die "uid 10001 belongs to $(getent passwd 10001 | cut -d: -f1) on this host, and the agent runs as 10001. Nothing was changed" ;;
@@ -800,7 +947,7 @@ else
   systemctl enable --now docker >/dev/null 2>&1 || true
   ok "installed $(docker --version)"
 fi
-docker compose version >/dev/null 2>&1 || die "the docker compose plugin is missing (on Debian, docker.io lacks it: install docker-compose-plugin from Docker's repository)"
+docker compose version >/dev/null 2>&1 || die "the docker compose plugin is missing"
 "#;
 
 const AIDE: &str = r#"if command -v aide >/dev/null && { [ -f /etc/aide/aide.conf ] || [ -f /etc/aide.conf ]; }; then ok "already installed"
@@ -810,19 +957,6 @@ else
   ok "installed"
 fi
 [ -d /var/log/aide ] || install -d -m 0755 /var/log/aide
-if ls /var/lib/aide/aide.db* >/dev/null 2>&1; then
-  ok "baseline already exists"
-else
-  echo "    building the first baseline; this can take several minutes"
-  if command -v aideinit >/dev/null; then aideinit -y -f >/dev/null 2>&1 || warn "aideinit failed; run it by hand"
-  else
-    aide --init >/dev/null 2>&1 || true
-    for f in /var/lib/aide/aide.db.new*; do if [ -e "$f" ]; then mv "$f" "${f/.new/}"; fi; done
-  fi
-  if ls /var/lib/aide/aide.db* >/dev/null 2>&1; then ok "baseline built"
-  else warn "no AIDE baseline; checks will fail until one exists"
-  fi
-fi
 "#;
 
 const RKHUNTER: &str = r#"if command -v rkhunter >/dev/null; then ok "already installed"
@@ -840,13 +974,14 @@ if command -v rkhunter >/dev/null; then
     if ! grep -qs '^# Palisade: hidden-process check on' "$loc"; then
       printf '%s\n' '# Palisade: hidden-process check on (unhide); the default exclusions of other tests kept.' \
         'DISABLE_TESTS=suspscan deleted_files packet_cap_apps apps' >>"$loc"
+      record rkhunter hidden_procs
     fi
     ok "unhide installed; rkhunter now looks for hidden processes"
   else warn "could not install unhide; rkhunter skips its hidden-process check"
   fi
   # Package hooks that rebuild rkhunter's properties would look like tampering; Palisade accepts them instead.
   if [ -f /etc/default/rkhunter ] && grep -qE '^APT_AUTOGEN="?(true|yes)' /etc/default/rkhunter; then
-    sed -i 's/^APT_AUTOGEN=.*/APT_AUTOGEN="false"/' /etc/default/rkhunter && ok "APT_AUTOGEN off: accept new properties from Host checks"
+    sed -i 's/^APT_AUTOGEN=.*/APT_AUTOGEN="false"/' /etc/default/rkhunter && record rkhunter autogen && ok "APT_AUTOGEN off: accept new properties from Host checks"
   fi
 fi
 "#;
@@ -929,13 +1064,15 @@ else warn "could not install a firewall bouncer"
 fi
 "#;
 
-const HOST_SETUP: &str = r#"if docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host ghcr.io/keyxmakerx/palisade:latest host-setup; then ok "units installed"
+const HOST_SETUP: &str = r#"UNITS=0
+docker pull -q ghcr.io/keyxmakerx/palisade:latest >/dev/null 2>&1 || true  # host-setup must match the agent's version
+if docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host ghcr.io/keyxmakerx/palisade:latest host-setup; then UNITS=1; ok "units installed"
 else warn "host-setup failed; Palisade still reads the reports, but cannot run checks or the firewall from the UI"
 fi
 "#;
 
 const START: &str = r#"cd "$DIR"
-docker compose pull -q
+docker compose pull -q || warn "could not fetch newer images; using the ones on this host"
 SINCE=$(date +%s)
 docker compose up -d --remove-orphans
 echo "    waiting up to 2 minutes for the agent to reach the server"
@@ -956,6 +1093,7 @@ const FINISH: &str = r#"finish() {
   if [ "$WARNINGS" -eq 0 ]; then echo "Done. $AGENT shows under Hosts > Agents."
   else echo "Done with $WARNINGS warning(s) above. $AGENT shows under Hosts > Agents."
   fi
+  echo "To take it off this host again: sudo $DIR/uninstall.sh"
   if [ -n "$SELF" ] && [ -f "$SELF" ]; then echo "Delete this script now: $SELF held a one-use enrollment code."; fi
 }
 "#;
@@ -982,7 +1120,7 @@ mod tests {
     #[test]
     fn defaults_build_a_bundled_agent() {
         let p = Plan::from_form(&form(), fp()).expect("plan");
-        assert_eq!(p.clamd, Clamd::Bundled);
+        assert_eq!(p.scanner, Scanner::Own);
         assert_eq!(p.allow(), "scan,canaries,checks");
         let c = p.compose();
         assert!(c.contains("AGENT_SERVER_FINGERPRINT_FILE: /app/data/server_fingerprint"));
@@ -1065,13 +1203,25 @@ mod tests {
             ("endpoint", "tcp://h:99999"),
             ("endpoint", "tcp://h$(x):3310"),
             ("name", "a b"),
+            ("exclude", "/"),
+            ("exclude", "/etc"),
+            ("exclude", "/usr/"),
+            ("exclude", "/srv/$(id)"),
+            ("exclude", "srv"),
+            ("scanner", ""),
+            ("scanner", "sever"),
         ] {
             let mut f = form();
             match field {
                 "server" => f.server = v.into(),
+                "scanner" => f.scanner = v.into(),
+                "exclude" => {
+                    f.aide = Some("1".into());
+                    f.aide_exclude = v.into();
+                }
                 "roots" => f.scan_roots = v.into(),
                 "endpoint" => {
-                    f.clamav = None;
+                    f.scanner = "existing".into();
                     f.clamd_endpoint = v.into();
                 }
                 _ => f.name = v.into(),
@@ -1121,7 +1271,7 @@ mod tests {
             f.crowdsec,
             f.quarantine,
         ) = (on(), on(), on(), on(), on(), on(), on(), on());
-        f.clamav = None;
+        f.scanner = "existing".into();
         f.clamd_endpoint = "tcp://10.0.0.2:3310".into();
         let p = Plan::from_form(&f, fp()).expect("plan");
         assert_eq!(
@@ -1138,7 +1288,9 @@ mod tests {
             "host-setup",
             "falco-modern-bpf",
             "install.crowdsec.net",
-            "aideinit",
+            "/usr/local/libexec/palisade/aide-init",
+            "dailyaidecheck.timer",
+            "PALISADE_UNINSTALL",
             "setfacl -m u:10001:rx",
             "priority: warning",
             "copytruncate",
@@ -1150,24 +1302,97 @@ mod tests {
             assert!(s.contains(want), "{want}");
         }
         assert!(c.contains("/var/log/palisade:/var/log/palisade:ro"));
-        // The whole script parses (bash is on every CI runner).
-        if let Ok(mut child) = std::process::Command::new("bash")
-            .arg("-n")
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-        {
-            use std::io::Write;
-            child
-                .stdin
-                .take()
-                .expect("stdin")
-                .write_all(s.as_bytes())
-                .expect("write");
+        lint(&s);
+    }
+
+    /// The whole script parses, and shellcheck has nothing to say where it is installed (CI has both).
+    fn lint(s: &str) {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        for cmd in [
+            &["bash", "-n"][..],
+            &["shellcheck", "-s", "bash", "-S", "warning", "-"],
+        ] {
+            let Ok(mut child) = Command::new(cmd[0])
+                .args(&cmd[1..])
+                .stdin(Stdio::piped())
+                .spawn()
+            else {
+                continue;
+            };
+            let mut stdin = child.stdin.take().expect("stdin");
+            stdin.write_all(s.as_bytes()).expect("write");
+            drop(stdin);
             assert!(
-                child.wait().expect("bash").success(),
-                "bash -n refused the script"
+                child.wait().expect(cmd[0]).success(),
+                "{} refused the script",
+                cmd[0]
             );
         }
+    }
+
+    #[test]
+    fn each_scanner_gets_its_own_compose_file() {
+        let plan = |scanner: &str| {
+            let mut f = form();
+            f.scanner = scanner.into();
+            f.aide = Some("1".into());
+            f.aide_exclude = "/srv/media, /mnt/x".into();
+            Plan::from_form(&f, fp()).expect("plan")
+        };
+        let own = plan("own");
+        assert!(
+            own.compose()
+                .contains("CLAMD_CONF_ConcurrentDatabaseReload: \"no\"")
+        );
+
+        let server = plan("server");
+        let c = server.compose();
+        assert!(c.contains("AGENT_RELAY: \"true\"") && c.contains("SCAN_ROOTS: \"/data\""));
+        assert!(!c.contains("CLAMD_ENDPOINT") && !c.contains("clamav"));
+        let s = server.script(&Cred::Keep);
+        assert!(s.contains("SCANNER=server\nSCAN_ROOTS=('/data')\n") && s.contains("Allow relay"));
+
+        let none = plan("none");
+        let c = none.compose();
+        assert_eq!(none.allow(), "canaries,checks,timers");
+        assert!(
+            none.scan_roots.is_empty() && !c.contains("SCAN_ROOTS") && !c.contains("/data:/data")
+        );
+        assert!(!c.contains("CLAMD") && !c.contains("AGENT_RELAY"));
+        let s = none.script(&Cred::Keep);
+        assert!(s.contains("AIDE_EXTRA=('/srv/media' '/mnt/x')"));
+        assert!(s.contains("WITH_TIMERS=1") && !s.contains("Allow relay"));
+        for p in [own, server, none] {
+            lint(&p.script(&Cred::Keep));
+        }
+
+        let mut f = form();
+        f.scanner = "none".into();
+        f.quarantine = Some("1".into());
+        assert!(Plan::from_form(&f, fp()).is_err(), "nothing finds files");
+        f.quarantine = None;
+        f.scanner = "server".into();
+        f.server = "http://10.0.0.1:8080".into();
+        f.pin = None;
+        assert!(Plan::from_form(&f, None).is_err(), "files over plain HTTP");
+    }
+
+    #[test]
+    fn aide_lib_watches_the_same_folders() {
+        let lib = include_str!("../../../examples/host-checks/aide-lib");
+        for p in VITAL {
+            assert!(
+                lib.contains(&format!(" {p}/ ")) || lib.contains(&format!(" {p}/)")),
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn uninstall_holds_no_secret() {
+        assert!(!UNINSTALL.contains("PALISADE_UNINSTALL") && !UNINSTALL.contains("CODE"));
+        lint(UNINSTALL);
     }
 
     #[test]

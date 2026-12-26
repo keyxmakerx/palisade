@@ -28,8 +28,9 @@ macro_rules! ex {
     };
 }
 
-const SCRIPTS: [(&str, &str); 13] = [
+const SCRIPTS: [(&str, &str); 14] = [
     ex!("aide-lib"),
+    ex!("aide-init"),
     ex!("mirror-facts"),
     ex!("drift-check"),
     ex!("aide-check"),
@@ -420,6 +421,10 @@ async fn remove(h: &HostSetup, bus: &str) -> anyhow::Result<()> {
                 .join(UNITS)
                 .join(format!("palisade-{t}-check.timer.d/palisade-time.conf")),
         );
+    }
+    // What `systemctl enable` made for the timers.
+    for t in timers() {
+        let _ = std::fs::remove_file(h.root.join(UNITS).join("timers.target.wants").join(t));
     }
     imp::reload(bus).await?;
     if !firewall {

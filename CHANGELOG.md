@@ -7,15 +7,22 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 ### Added
 
 - A backup before every database upgrade. Palisade makes a checked copy of its SQLite database, key and TLS files in `DATA_DIR/backups` and logs how to go back. If the copy fails, nothing is upgraded and Palisade does not start. It keeps the copies of the last three upgrades.
+- **Set up a host** asks what scans the host's files: its own ClamAV (the script checks that 1.5 GB of memory is free first), this server's scanner, a clamd you already run, or nothing, for host checks only. An agent may now run without `SCAN_ROOTS` if its `AGENT_ALLOW` leaves out `scan`; such a host is not reported as missing a scanner.
+- The host script says what it will change and asks before it starts (`--plan`, `--yes`), can turn on Palisade's daily checks so that they survive a reboot, and leaves an uninstaller in `/opt/palisade-agent/uninstall.sh`.
 
 ### Changed
 
+- AIDE leaves data folders out: `/home`, scanned folders, other mounted disks, and Docker's and other container folders. The host script shows the list and lets you change it, checks that it takes effect before and after building the baseline, and keeps no baseline where it does not. The list is `/etc/palisade/aide-exclude`. A baseline that is already there stays until you ask for a new one.
+- AIDE's daily report stays clean on a quiet Docker host. What Docker, containerd and systemd keep for each container under `/run` is left out, and so are Palisade's own folders there. Folders and logs that Palisade, auditd and CrowdSec write to all day are watched for owner, mode and ACL only. Files in `/tmp` and `/var/tmp` are left out: the checks never saw the host's, only the baseline did. On a host with a baseline from before, the next check lists some of these once; accept it.
+- The host script turns off Debian's and Ubuntu's own `dailyaidecheck.timer`, and gives ClamAV half the peak memory by reloading signatures in place.
 - **PostgreSQL, MySQL and MariaDB: an update that changes the database now waits for you.** Palisade can't back these up, so it stops before the change until you have your own backup and set `MIGRATE_WITHOUT_BACKUP` to the number in the log.
 - Bans by hand follow the Response engine's protected list: private ranges (home networks, routers, VPN meshes), this server's gateway and DNS, trusted proxies, agents, decoys, `PUBLIC_URL` and your own entries. A range is refused if it overlaps any of them. To ban a device on your own network, allow private addresses under Traps > Response.
 
 ### Fixed
 
+- An agent on the host's own network (`network_mode: host`) no longer stops when port 8080 is taken there, as it is next to CrowdSec. It works on and says how to give its health check another port.
 - `palisade restore` accepts a backup made by an older version whose database lacks newer tables.
+- An update made with the host script uses the new version's `host-setup` instead of an image left on the host. `host-setup --remove` also takes away timers enabled with `systemctl enable`.
 
 ## [0.3.0] - 2026-12-25
 

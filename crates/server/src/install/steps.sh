@@ -1,0 +1,25 @@
+# What the steps share. Changes start here.
+# Notes for uninstall.sh: what this script added or turned off on this host.
+record() { grep -qsxF -- "$*" "$DIR/installed" || printf '%s\n' "$*" >>"$DIR/installed"; }
+installed() { case "$PM" in apt) [ "$(dpkg-query -W -f '${db:Status-Status}' "$1" 2>/dev/null)" = installed ] ;; *) rpm -q "$1" >/dev/null 2>&1 ;; esac; }
+APT_FRESH=0
+pkg() {
+  local p new=()
+  for p in "$@"; do installed "$p" || new+=("$p"); done
+  case "$PM" in
+    apt)
+      if [ "$APT_FRESH" -eq 0 ]; then apt-get -o DPkg::Lock::Timeout=300 update -qq; APT_FRESH=1; fi
+      DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq --no-install-recommends "$@" >/dev/null ;;
+    dnf | yum) "$PM" install -y -q "$@" >/dev/null ;;
+    *) return 1 ;;
+  esac || return 1
+  for p in "${new[@]}"; do record "package $p"; done
+}
+mkdir_if_missing() { [ -d "$1" ] || { install -d -m 0755 "$1"; ok "created $1"; }; }
+acl_read() { # acl_read DIR: lets uid 10001 read DIR and what is written there later.
+  command -v setfacl >/dev/null || pkg acl >/dev/null 2>&1 || true
+  command -v setfacl >/dev/null || return 1
+  record "acl $1"
+  setfacl -m u:10001:rx "$1" && setfacl -d -m u:10001:r "$1" && find "$1" -maxdepth 1 -type f -exec setfacl -m u:10001:r {} +
+}
+install -d -m 0750 "$DIR"

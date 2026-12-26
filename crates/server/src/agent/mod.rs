@@ -266,6 +266,9 @@ pub fn refuse(a: &Agent, path: &str) -> Option<&'static str> {
     if a.last_seen_at.is_none() {
         return Some("That agent has not connected yet.");
     }
+    if a.checks_only() {
+        return Some("That host only runs host checks; it has no folders to scan.");
+    }
     if !path_in_roots(&a.roots, path) {
         return Some(scan::PATH_REJECTED);
     }

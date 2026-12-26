@@ -106,7 +106,7 @@ Quarantined files are not in the backup; copy the volume while stopped to keep t
 
 ## Agents
 
-The quickest way: **Hosts > Agents > Set up a host**. Tick what the host should run (ClamAV, AIDE, rkhunter, auditd, Falco, CrowdSec, the firewall page, canary folders) and Palisade makes one script that installs it, enrolls the host with a one-use code and starts the agent. Run it with the one-time `curl … | sudo bash` command the page shows, which pins this server's key, or download it. The script prints no secret. Hosts need Docker on x86_64 or aarch64, and apt, dnf or yum for the extras.
+The quickest way: **Hosts > Agents > Set up a host**. Pick what scans its files (its own ClamAV, this server, a clamd you already run, or nothing for host checks only), tick what else it should run (AIDE, rkhunter, auditd, Falco, CrowdSec, the firewall page, canary folders) and Palisade makes one script that installs it, enrolls the host with a one-use code and starts the agent. Run it with the one-time `curl … | sudo bash` command the page shows, which pins this server's key, or download it. The script says what it will change and asks before it starts, prints no secret, can be run again, and leaves `/opt/palisade-agent/uninstall.sh` behind. Hosts need Docker on x86_64 or aarch64, and apt, dnf or yum for the extras.
 
 By hand:
 

@@ -668,6 +668,11 @@ pub(super) async fn agent_host(st: &AppState, f: &Facts, a: &crate::db::agents::
             cell("off", "agent offline")
         },
     ];
+    if a.checks_only() {
+        for i in [0, 1, 3, 4] {
+            cells[i] = cell("off", "host checks only");
+        }
+    }
     cells.push(integrity(&f.reports, id, now));
     cells.push(falco(
         &f.falco30,

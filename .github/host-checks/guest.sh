@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Boot a distro's own cloud image as a throwaway VM under KVM and run the checks in it.
-# usage: guest.sh debian|rocky PORT; needs the images in $GUEST_FILES/images.tar and palisade-host-test installed.
+# usage: guest.sh debian|rocky|ubuntu PORT; needs the images in $GUEST_FILES/images.tar and palisade-host-test installed.
 set -euo pipefail
 : "${GUEST_FILES:?}" "${SERVER_IMAGE:?}"
 name=$1 port=$2
@@ -15,12 +15,15 @@ case "$name" in
   rocky)
     url=https://dl.rockylinux.org/pub/rocky/9/images/x86_64
     img=Rocky-9-GenericCloud-Base.latest.x86_64.qcow2 sums=$img.CHECKSUM tool=sha256sum ;;
+  ubuntu)
+    url=https://cloud-images.ubuntu.com/releases/26.04/release
+    img=ubuntu-26.04-server-cloudimg-amd64.img sums=SHA256SUMS tool=sha256sum ;;
   *) echo "no guest named $name" >&2; exit 2 ;;
 esac
 curl -fsSL --retry 3 -o "$w/$img" "$url/$img"
 curl -fsSL --retry 3 -o "$w/sums" "$url/$sums"
-# "HASH  file" (Debian) or "SHA256 (file) = HASH" (Rocky).
-want=$(awk -v f="$img" '$2 == f {print $1} $2 == "("f")" {print $4}' "$w/sums" | head -n 1)
+# "HASH  file" (Debian), "HASH *file" (Ubuntu) or "SHA256 (file) = HASH" (Rocky).
+want=$(awk -v f="$img" '$2 == f || $2 == "*"f {print $1} $2 == "("f")" {print $4}' "$w/sums" | head -n 1)
 echo "${want:?no checksum for $img}  $w/$img" | "$tool" -c -
 
 ssh-keygen -q -t ed25519 -N '' -f "$w/key"
@@ -35,9 +38,12 @@ EOF
 printf 'instance-id: %s\nlocal-hostname: hc-%s\n' "$name" "$name" > "$w/meta-data"
 cloud-localds "$w/seed.img" "$w/user-data" "$w/meta-data"
 qemu-img resize -q "$w/$img" 20G
+# A data disk far larger than this VM's own, which AIDE must not read.
+qemu-img create -q -f qcow2 "$w/data.qcow2" 400G
 qemu-system-x86_64 -name "$name" -machine q35,accel=kvm -cpu host -smp 2 -m 3072 -display none \
   -serial "file:$w/console" -pidfile "$w/pid" -daemonize \
   -drive "file=$w/$img,if=virtio,cache=unsafe" -drive "file=$w/seed.img,if=virtio,format=raw" \
+  -drive "file=$w/data.qcow2,if=virtio,cache=unsafe" \
   -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$port-:22"
 trap 'kill "$(cat "$w/pid")" 2>/dev/null || true' EXIT
 

@@ -247,6 +247,10 @@ pub async fn plan_agent(st: &AppState, id: i64) -> Plan {
         plan.blocked = "This agent is disabled. Enable it first.".into();
         return plan;
     }
+    if a.checks_only() {
+        plan.blocked = "This host only runs host checks; it has no folders to scan.".into();
+        return plan;
+    }
     if a.roots.is_empty() {
         plan.blocked =
             "This host has not reported its scan roots yet; it does when it first connects.".into();

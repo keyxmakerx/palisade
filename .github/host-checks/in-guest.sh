@@ -5,9 +5,17 @@ cd "$HOME/src"
 . /etc/os-release
 echo "$PRETTY_NAME, kernel $(uname -r), $(systemctl --version | head -n 1)"
 case "$ID" in
+  ubuntu)
+    # A home server as many are: Docker from its own repository, CrowdSec, a big data disk.
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nftables polkitd curl >/dev/null
+    curl -fsSL https://get.docker.com | sudo sh >/dev/null 2>&1
+    curl -fsSL https://install.crowdsec.net | sudo sh >/dev/null
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq crowdsec crowdsec-firewall-bouncer-nftables >/dev/null
+    systemctl is-active crowdsec ;;
   debian)
     sudo apt-get update -qq
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io nftables polkitd curl >/dev/null ;;
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io docker-compose nftables polkitd curl >/dev/null ;;
   rocky)
     echo "SELinux: $(getenforce)"
     test "$(getenforce)" = Enforcing
@@ -16,6 +24,12 @@ case "$ID" in
     sudo dnf install -y -q docker-ce >/dev/null
     sudo systemctl enable --now docker ;;
 esac
+# 300 GB in one file: the baseline would never end if AIDE read it.
+sudo sh -c 'mkfs.ext4 -q /dev/vdc 2>/dev/null || mkfs.xfs -q /dev/vdc'
+export DATA_MOUNT='/srv/big data'
+sudo mkdir "$DATA_MOUNT"
+sudo mount /dev/vdc "$DATA_MOUNT"
+sudo truncate -s 300G "$DATA_MOUNT/archive"
 sudo docker version --format 'Docker {{.Server.Version}}'
 sudo docker load -q -i "$HOME/images.tar"
 sudo install -m 0755 "$HOME/palisade-host-test" /usr/local/bin/palisade-host-test
