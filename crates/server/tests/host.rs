@@ -812,16 +812,18 @@ async fn a8_only_palisades_network_reaches_crowdsec_on_the_host() {
         ];
         sudo(&run)
     };
+    // What systemd and SELinux say when it fails.
+    let words = || {
+        let said = "journalctl -u 'crowdsec-for-docker.*' -n 30 --no-pager; { ausearch -m avc -ts recent || journalctl -k; } 2>/dev/null | grep -i avc | tail -n 20";
+        sudo(&["sh", "-c", said]).1
+    };
     assert!(!from("bridge").0, "nothing listens there yet");
     // Twice: it is safe to repeat.
     for _ in 0..2 {
         let (ok, out) = install(&f.script, &[]);
-        assert!(ok, "{out}");
+        assert!(ok, "{out}\n{}", words());
         let (ok, out) = from("bridge");
-        assert!(ok && out == "ok", "{out}\n{}", {
-            let u = "crowdsec-for-docker.*";
-            sudo(&["journalctl", "-u", u, "-n", "30", "--no-pager"]).1
-        });
+        assert!(ok && out == "ok", "{out}\n{}", words());
     }
     assert!(!from("hostcheck").0, "another Docker network");
     // The visitor routes everything through this host, so it can try the gateway's address too.

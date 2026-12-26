@@ -4,6 +4,10 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Added
+
+- **CrowdSec > Connect CrowdSec** connects a CrowdSec you already run. Palisade makes its own password, registers itself and shows the one `cscli machines validate` command that approves it, with a connection test. For a CrowdSec on the host and Palisade in Docker it shows lines that pass CrowdSec's address on to Palisade's network and nobody else. It only reads unless `CROWDSEC_READ_ONLY=false`.
+
 ## [0.4.0] - 2026-12-26
 
 To upgrade:
@@ -20,7 +24,6 @@ To upgrade:
 - **Setup > Set up this server**: one script for the machine Palisade itself runs on. It installs AIDE, rkhunter, the firewall page's tools, auditd or Falco as ticked, adds Palisade's host units, backs Palisade up, and gives its container the mounts it needs through a small file of its own next to your compose file, which it never changes. If Palisade is not healthy within 2 minutes, that file is taken away and Palisade starts as before. Where the compose file is not on the host (Portainer, Arcane), it shows the lines to add. Uninstall: `/opt/palisade-server/uninstall.sh`.
 - `AGENT_LISTEN`: a second port that serves only agents and install scripts, so agent networks can't reach the sign-in page. Same certificate, so enrolled agents stay connected. The Agents page lists who still uses the main port; `AGENT_PORT_ONLY=true` then closes it to agents.
 - **Setup > Check this connection** shows whether visitor addresses, HTTPS, the host name and passkeys work through your reverse proxy, and the exact lines to change if not.
-- **CrowdSec > Connect CrowdSec** connects a CrowdSec you already run. Palisade makes its own password, registers itself and shows the one `cscli machines validate` command that approves it, with a connection test. For a CrowdSec on the host and Palisade in Docker it shows lines that pass CrowdSec's address on to Palisade's network and nobody else. It only reads unless `CROWDSEC_READ_ONLY=false`.
 - **Hosts > Agents** marks agents older or newer than the server and shows the update commands.
 
 ### Changed

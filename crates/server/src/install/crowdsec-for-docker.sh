@@ -22,8 +22,8 @@ DynamicUser=yes
 IPAddressDeny=any
 IPAddressAllow=localhost
 EOF
-# SELinux (Rocky, Fedora and others) keeps the passing on from connecting until this is on.
-if [ -e /sys/fs/selinux/enforce ]; then sudo setsebool -P systemd_socket_proxyd_connect_any 1; fi
+# SELinux (Rocky, Fedora and others) lets systemd's own forwarder open and reach ports only with these on.
+if [ -e /sys/fs/selinux/enforce ]; then sudo setsebool -P systemd_socket_proxyd_bind_any=1 systemd_socket_proxyd_connect_any=1; fi
 sudo systemctl daemon-reload
 sudo systemctl stop crowdsec-for-docker.socket crowdsec-for-docker.service 2>/dev/null
-sudo systemctl enable -q --now crowdsec-for-docker.socket
+sudo systemctl enable --now crowdsec-for-docker.socket
