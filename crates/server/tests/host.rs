@@ -1170,12 +1170,15 @@ async fn b1_the_installer_sets_the_host_up() {
     assert_eq!(Some(pin), shown.as_deref(), "as the page makes it");
     let script = plan.script(&Cred::Code(code.clone()));
 
+    // App data on the system disk, as many servers have it.
+    must(&["sh", "-c", "mkdir -p /srv/app && echo x >/srv/app/data"]);
     // It says what it would do and changes nothing.
     let (ok, out) = install(&script, &["--plan"]);
     println!("{out}");
     assert!(ok && out.contains("Nothing was changed"));
     for p in [
         "/home",
+        "/srv",
         "/var/lib/docker",
         "/var/lib/containerd",
         "/usr/share/doc",
@@ -1215,6 +1218,7 @@ async fn b1_the_installer_sets_the_host_up() {
     assert!(in_baseline("/etc") > 100);
     for p in [
         "/home",
+        "/srv",
         "/var/lib/docker",
         "/var/lib/containerd",
         "/usr/share/doc",
@@ -1312,10 +1316,11 @@ async fn c1_the_uninstaller_takes_the_agent_away() {
     assert_eq!(crowdsec_there(), crowdsec, "CrowdSec is as it was");
 }
 
-/// Palisade's own container as an admin runs it: a compose project in a folder of its own.
-const PROJECT: &str = "/srv/palisade host check";
-const PROJECT_FILE: &str = "/srv/palisade host check/docker-compose.yml";
-const ADDED_FILE: &str = "/srv/palisade host check/docker-compose.override.yml";
+/// Palisade's own container as an admin runs it: a compose project in a folder of its own. AIDE looks
+/// there, so the scan folder in it has to be left out by name.
+const PROJECT: &str = "/opt/palisade host check";
+const PROJECT_FILE: &str = "/opt/palisade host check/docker-compose.yml";
+const ADDED_FILE: &str = "/opt/palisade host check/docker-compose.override.yml";
 
 /// Where the server's container mounts something, and what AppArmor option it has.
 fn server_mounts() -> String {

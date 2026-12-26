@@ -31,7 +31,7 @@
 <label class="form-check-label"><input class="form-check-input" type="checkbox" name="auditd" value="1"{% if f.auditd.is_some() %} checked{% endif %}> {{ nav.t("auditd, so canary alerts name who touched the file") }}</label>
 <label class="form-check-label"><input class="form-check-input" type="checkbox" name="falco" value="1"{% if f.falco.is_some() %} checked{% endif %}> {{ nav.t("Falco runtime alerts") }} <span class="small muted">{{ nav.t("(modern eBPF, from Falco's repository)") }}</span></label>
 </div>
-<div class="col-md-6"><label class="form-label" for="ix">{{ nav.t("Folders AIDE leaves out") }}</label><textarea class="form-control form-control-sm" id="ix" name="aide_exclude" rows="3" maxlength="2200" placeholder="/srv/media">{{ f.aide_exclude }}</textarea><div class="form-text">{{ nav.t("Data mounts, /home, Docker's folders and the ones Palisade scans are left out anyway. The script shows the whole list first and lets you change it.") }}</div></div>
+<div class="col-md-6"><label class="form-label" for="ix">{{ nav.t("Folders AIDE leaves out") }}</label><textarea class="form-control form-control-sm" id="ix" name="aide_exclude" rows="3" maxlength="2200" placeholder="/srv/media">{{ f.aide_exclude }}</textarea><div class="form-text">{{ nav.t("Data mounts, /home, /srv, Docker's folders and the ones Palisade scans are left out anyway. The script shows the whole list first and lets you change it.") }}</div></div>
 </div></section>
 <div class="d-flex gap-2 mt-3 mb-3">
 <button class="btn btn-outline-secondary" type="submit" name="action" value="preview">{{ nav.t("Preview the script") }}</button>

@@ -81,6 +81,7 @@ skip_find() { # Fill the list for this host.
     if [ -L "$p" ]; then skip_found "$(readlink -f -- "$p")"; fi
   done
   skip_found /home
+  skip_found /srv # often app data, also where it is on the system disk
   # Containers, images and virtual machines.
   skip_found /var/lib/docker
   skip_found /var/lib/containerd
