@@ -28,7 +28,7 @@ macro_rules! ex {
     };
 }
 
-const SCRIPTS: [(&str, &str); 14] = [
+const SCRIPTS: [(&str, &str); 16] = [
     ex!("aide-lib"),
     ex!("aide-init"),
     ex!("mirror-facts"),
@@ -37,6 +37,8 @@ const SCRIPTS: [(&str, &str); 14] = [
     ex!("rkhunter-check"),
     ex!("packages-check"),
     ex!("aide-accept"),
+    ex!("aide-updates"),
+    ex!("aide-accept-updates"),
     ex!("firewall-lib"),
     ex!("timer-set"),
     ex!("firewall-snapshot"),
@@ -45,7 +47,7 @@ const SCRIPTS: [(&str, &str); 14] = [
     ex!("firewall-ban"),
 ];
 
-const UNIT_FILES: [(&str, &str); 16] = [
+const UNIT_FILES: [(&str, &str); 17] = [
     ex!("palisade-mirror-facts.service"),
     ex!("palisade-drift-check.service"),
     ex!("palisade-drift-check.timer"),
@@ -55,6 +57,7 @@ const UNIT_FILES: [(&str, &str); 16] = [
     ex!("palisade-aide-check.service"),
     ex!("palisade-aide-check.timer"),
     ex!("palisade-aide-accept.service"),
+    ex!("palisade-aide-accept-updates.service"),
     ex!("palisade-rkhunter-check.service"),
     ex!("palisade-rkhunter-check.timer"),
     ex!("palisade-rkhunter-propupd.service"),

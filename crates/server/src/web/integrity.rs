@@ -39,6 +39,28 @@ pub(super) async fn parse_host(st: &AppState, raw: &str) -> Result<Option<i64>, 
     }
 }
 
+/// Whether the updates with this id are still the ones this server shows, and fit to accept.
+pub(super) async fn check_updates(
+    st: &AppState,
+    host: Option<i64>,
+    id: &str,
+) -> Result<(), String> {
+    let n = st
+        .db
+        .update_notes(host.unwrap_or(0))
+        .await
+        .map_err(|_| "Service unavailable.".to_owned())?
+        .ok_or_else(|| crate::update_notes::Hold::Nothing.message().to_owned())?
+        .notes;
+    if let Some(h) = n.hold() {
+        return Err(h.message().into());
+    }
+    if n.id != id {
+        return Err("A newer check has other changes. Reload the page and look at them.".into());
+    }
+    Ok(())
+}
+
 /// Start an allow-listed host check on a host. `confirmed` means a passkey was just used.
 pub(super) async fn dispatch(
     st: &Arc<AppState>,
@@ -46,6 +68,7 @@ pub(super) async fn dispatch(
     info: &RequestInfo,
     host: Option<i64>,
     act: &'static Action,
+    item: &str,
     confirmed: bool,
 ) -> Result<String, String> {
     if act.name.starts_with("firewall.") {
@@ -54,6 +77,12 @@ pub(super) async fn dispatch(
     if act.passkey && !confirmed {
         return Err(format!("{} needs your passkey.", act.label));
     }
+    let target = if act.name == crate::hostchecks::ACCEPT_UPDATES {
+        check_updates(st, host, item).await?;
+        crate::hostchecks::updates_target(item)
+    } else {
+        act.name.to_owned()
+    };
     let name = match host {
         None => crate::canary::hostname(),
         Some(id) => st
@@ -66,7 +95,7 @@ pub(super) async fn dispatch(
     };
     match host {
         None => {
-            crate::hostchecks::run_here(st, act, &me.username)
+            crate::hostchecks::run_here(st, act, &target, &me.username)
                 .await
                 .map_err(|_| "Service unavailable.".to_owned())?;
         }
@@ -74,7 +103,7 @@ pub(super) async fn dispatch(
             st.db
                 .create_job(crate::db::jobs::NewJob {
                     kind: crate::hostchecks::KIND,
-                    target: act.name,
+                    target: &target,
                     endpoint_id: None,
                     schedule_id: None,
                     agent_id: Some(id),
@@ -108,7 +137,7 @@ pub(super) async fn dispatch(
     if act.passkey {
         tracing::warn!(event = "hostcheck.baseline", user = %me.username, host = %name, action = act.name, "baseline change confirmed with a passkey");
     }
-    audit(st, me, info, what, format!("{} on {name}", act.name)).await;
+    audit(st, me, info, what, format!("{target} on {name}")).await;
     Ok(format!(
         "{} sent to {name}. Results arrive with its next report.",
         act.label
@@ -150,7 +179,7 @@ async fn run(
     ) {
         (None, _) => Err("Unknown action.".to_owned()),
         (_, Err(m)) => Err(m),
-        (Some(act), Ok(host)) => dispatch(&st, &me, &info, host, act, false).await,
+        (Some(act), Ok(host)) => dispatch(&st, &me, &info, host, act, "", false).await,
     };
     super::ux::back_with(&s, back_to(&f.back), r)
 }
@@ -281,6 +310,59 @@ impl Managed {
     }
 }
 
+/// One host's changes since its AIDE baseline, sorted by whether a package update explains them.
+pub struct Updates {
+    pub host: String,
+    pub href: String,
+    pub linked: bool,
+    pub value: String,
+    pub ran: String,
+    pub since: String,
+    pub notes: crate::update_notes::Notes,
+    /// Packages whose list of hashes is the distribution's own, and those that differ.
+    pub same: usize,
+    pub differ: usize,
+    pub accepted: bool,
+    pub accepted_by: String,
+    pub refused: bool,
+    /// Why there is no accept button.
+    pub hold: Option<crate::update_notes::Hold>,
+}
+
+/// The newest notes of the given hosts, without those that have nothing to say.
+pub(super) async fn updates(st: &AppState, hosts: &[(Option<i64>, String)]) -> Vec<Updates> {
+    use crate::update_notes::{Archive, State};
+    let mut all = st.db.all_update_notes().await.unwrap_or_default();
+    hosts
+        .iter()
+        .filter_map(|(id, name)| {
+            let i = all.iter().position(|(a, _)| *a == id.unwrap_or(0))?;
+            let s = all.swap_remove(i).1;
+            let mut n = s.notes;
+            n.packages.sort_by_key(|p| p.archive != Archive::Differs);
+            if n.is_empty() || n.packages.is_empty() {
+                return None; // AIDE's own run lists changes that have nothing to do with updates
+            }
+            let count = |a: Archive| n.packages.iter().filter(|p| p.archive == a).count();
+            Some(Updates {
+                host: name.clone(),
+                href: super::hosts::href(*id),
+                linked: true,
+                value: id.map(|h| h.to_string()).unwrap_or_default(),
+                ran: fmt_ts(s.ran_at),
+                since: n.since.replace('T', " ").trim_end_matches('Z').to_owned(),
+                same: count(Archive::Same),
+                differ: count(Archive::Differs),
+                accepted: matches!(n.state, State::Accepted(_)),
+                accepted_by: s.accepted_by.unwrap_or_default(),
+                refused: n.state == State::Refused,
+                hold: n.hold(),
+                notes: n,
+            })
+        })
+        .collect()
+}
+
 pub struct PinRow {
     pub tool: String,
     pub short: String,
@@ -375,6 +457,7 @@ struct IntegrityPage {
     /// This server's Falco file is mounted (else the page explains how).
     falco_mounted: bool,
     managed: Vec<Managed>,
+    updates: Vec<Updates>,
 }
 
 async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
@@ -447,6 +530,8 @@ async fn show(st: &AppState, nav: Nav) -> Response {
             .filter(|a| a.enabled)
             .map(|a| managed(st, &pins, Some(a.id), a.name.clone())),
     );
+    let mut hosts = vec![(None, server.clone())];
+    hosts.extend(agents.iter().map(|a| (Some(a.id), a.name.clone())));
     let status = if nav.error.is_some() {
         axum::http::StatusCode::BAD_REQUEST
     } else {
@@ -456,6 +541,7 @@ async fn show(st: &AppState, nav: Nav) -> Response {
         status,
         &IntegrityPage {
             managed: managed_rows,
+            updates: updates(st, &hosts).await,
             nav,
             runs,
             aide: st.cfg.aide_log.display().to_string(),

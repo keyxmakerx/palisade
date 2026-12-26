@@ -294,6 +294,78 @@ impl Db {
     }
 }
 
+/// A host's newest update notes.
+#[derive(Debug, Clone)]
+pub struct StoredNotes {
+    pub ran_at: i64,
+    pub notes: crate::update_notes::Notes,
+    pub accepted_by: Option<String>,
+}
+
+fn notes_row(r: &AnyRow) -> Result<StoredNotes, DbError> {
+    let json: String = r.try_get("notes_json")?;
+    Ok(StoredNotes {
+        ran_at: r.try_get("ran_at")?,
+        notes: serde_json::from_str(&json).unwrap_or_default(),
+        accepted_by: r.try_get("accepted_by")?,
+    })
+}
+
+impl Db {
+    /// `agent_id` 0 is this server.
+    pub async fn update_notes(&self, agent_id: i64) -> Result<Option<StoredNotes>, DbError> {
+        let r = sqlx::query(
+            self.sql("SELECT ran_at, notes_json, accepted_by FROM update_notes WHERE agent_id = ?"),
+        )
+        .bind(agent_id)
+        .fetch_optional(self.pool())
+        .await?;
+        r.as_ref().map(notes_row).transpose()
+    }
+
+    pub async fn all_update_notes(&self) -> Result<Vec<(i64, StoredNotes)>, DbError> {
+        let rows = sqlx::query(self.sql(
+            "SELECT agent_id, ran_at, notes_json, accepted_by FROM update_notes ORDER BY agent_id",
+        ))
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter()
+            .map(|r| Ok((r.try_get("agent_id")?, notes_row(r)?)))
+            .collect()
+    }
+
+    pub async fn set_update_notes(
+        &self,
+        agent_id: i64,
+        ran_at: i64,
+        notes: &crate::update_notes::Notes,
+        accepted_by: Option<&str>,
+    ) -> Result<(), DbError> {
+        let json = serde_json::to_string(notes).map_err(|e| DbError::Encode(e.to_string()))?;
+        let r = sqlx::query(self.sql(
+            "UPDATE update_notes SET ran_at = ?, notes_json = ?, accepted_by = ? WHERE agent_id = ?",
+        ))
+        .bind(ran_at)
+        .bind(&json)
+        .bind(accepted_by)
+        .bind(agent_id)
+        .execute(self.pool())
+        .await?;
+        if r.rows_affected() == 0 {
+            sqlx::query(self.sql(
+                "INSERT INTO update_notes (agent_id, ran_at, notes_json, accepted_by) VALUES (?, ?, ?, ?)",
+            ))
+            .bind(agent_id)
+            .bind(ran_at)
+            .bind(&json)
+            .bind(accepted_by)
+            .execute(self.pool())
+            .await?;
+        }
+        Ok(())
+    }
+}
+
 /// A baseline hash held by the server, so the host cannot quietly replace it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pin {

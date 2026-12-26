@@ -7,12 +7,20 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 ### Added
 
 - **CrowdSec > Connect CrowdSec** connects a CrowdSec you already run. Palisade makes its own password, registers itself and shows the one `cscli machines validate` command that approves it, with a connection test. For a CrowdSec on the host and Palisade in Docker it shows lines that pass CrowdSec's address on to Palisade's network and nobody else. It only reads unless `CROWDSEC_READ_ONLY=false`.
+- **Host Checks > Changes from updates** sorts what AIDE found into files that match an updated package, files an update brought that no hash proves, and files no update explains. On Debian and Ubuntu the server compares each updated package's hashes with the distribution's own. One passkey accepts the updates, and the host does so only if it still finds exactly what you saw. Needs `host-setup` again on each host.
 
 ### Changed
 
 - **Set up a host** and **Set up this server** leave `/srv` out of AIDE like `/home`, also where it is on the system disk, so AIDE no longer sees changed programs or web pages there. Answer `-/srv` when the script shows the list to keep it watched. A host with a baseline keeps its list. To leave `/srv` out there too, run `echo /srv | sudo tee -a /etc/palisade/aide-exclude`; its files show as removed until you accept the change on **Host Checks** or build a new baseline.
 - The `clamctl` tests on macOS run in a workflow of their own (`clamctl-macos.yml`), so a missing Mac at GitHub no longer skips the `clamctl` build.
 - Containers that use the host's system bus get an AppArmor profile of their own, `palisade-container`, instead of `apparmor=unconfined`. Under it Palisade can start no other program, and can only ask systemd to look up, start and stop units. `host-setup` installs and loads it; the setup scripts use it where the host can load it. Existing containers keep working with `unconfined`; [how to switch](docs/CONFIGURATION.md#managed-host-checks-and-firewall).
+- AIDE's daily report stays clean on Ubuntu too: folders its daily jobs write to are watched for owner, mode and ACL only. What each boot writes again (cloud-init, netplan, systemd's generators) is watched for its contents too. Containers started on a host that has been up for long no longer show: Debian's own rules know network interfaces only up to number 99.
+
+### Fixed
+
+- An AIDE report over 2 MB, as after a large system update, was not read at all and raised no alert. Reports up to 32 MB are read now, and a longer one is an alert of its own.
+- The drift check also reads systemd units under `/run/systemd/system` and settings in `system.control`. Units there last until the next reboot, and AIDE does not watch that folder on RPM distros.
+- The package check names links to programs and libraries that were swapped for a file or point to something no package installed. `dpkg --verify` misses those.
 
 ## [0.4.0] - 2026-12-26
 

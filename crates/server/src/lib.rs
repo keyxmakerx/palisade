@@ -52,6 +52,7 @@ pub mod timefmt;
 pub mod timeline;
 pub mod tls;
 pub mod update;
+pub mod update_notes;
 pub mod updates;
 pub mod watch;
 pub mod web;

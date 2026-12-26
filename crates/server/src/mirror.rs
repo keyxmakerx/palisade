@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
+
 use crate::app::AppState;
 use crate::integrity::Report;
 
@@ -38,6 +40,26 @@ pub struct Fact {
     pub db: Option<String>,
 }
 
+/// A package to look up in the archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wanted {
+    pub package: String,
+    pub version: String,
+    pub arch: String,
+    pub source: String,
+}
+
+impl Fact {
+    fn wanted(&self) -> Wanted {
+        Wanted {
+            package: self.package.clone(),
+            version: self.version.clone(),
+            arch: self.arch.clone(),
+            source: self.source.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Facts {
     pub os: String,
@@ -52,7 +74,7 @@ fn md5_hex(s: &str) -> bool {
 }
 
 /// Package names, versions and architectures as Debian policy allows them.
-fn token(s: &str) -> bool {
+pub(crate) fn token(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.bytes()
@@ -107,7 +129,12 @@ pub enum Distro {
 
 impl Distro {
     pub fn of(f: &Facts) -> Option<Self> {
-        let like = |w: &str| f.os == w || f.like.split_whitespace().any(|l| l == w);
+        Self::named(&f.os, &f.like)
+    }
+
+    /// From `ID` and `ID_LIKE` in the host's os-release.
+    pub fn named(os: &str, like: &str) -> Option<Self> {
+        let like = |w: &str| os == w || like.split_whitespace().any(|l| l == w);
         // Ubuntu first: its derivatives also name debian.
         if like("ubuntu") {
             Some(Self::Ubuntu)
@@ -139,7 +166,7 @@ pub const HOSTS: [&str; 8] = [
 ];
 
 /// Where a package may be, most likely first.
-pub fn urls(d: Distro, f: &Fact) -> Vec<String> {
+pub fn urls(d: Distro, f: &Wanted) -> Vec<String> {
     let src = &f.source;
     let prefix = if src.len() > 3 && src.starts_with("lib") {
         &src[..4]
@@ -188,7 +215,7 @@ pub fn urls(d: Distro, f: &Fact) -> Vec<String> {
 }
 
 /// Debian's snapshot archive keeps every version; it names the file by its SHA-1.
-fn snapshot_index(f: &Fact) -> String {
+fn snapshot_index(f: &Wanted) -> String {
     format!(
         "https://snapshot.debian.org/mr/binary/{}/{}/binfiles",
         f.package,
@@ -199,7 +226,7 @@ fn snapshot_index(f: &Fact) -> String {
     )
 }
 
-async fn fetch_snapshot(c: &reqwest::Client, f: &Fact) -> Result<HashMap<String, String>, String> {
+async fn fetch_snapshot(c: &reqwest::Client, f: &Wanted) -> Result<Sums, String> {
     #[derive(serde::Deserialize)]
     struct Bin {
         hash: String,
@@ -237,7 +264,7 @@ pub enum Need {
 
 /// The `md5sums` of a package from its first bytes: `ar` holds debian-binary,
 /// then control.tar(.gz|.xz|.zst), then the files, so the head is enough.
-pub fn md5sums(head: &[u8]) -> Result<HashMap<String, String>, Need> {
+pub fn md5sums(head: &[u8]) -> Result<Sums, Need> {
     let bad = |m: &str| Need::Bad(m.to_owned());
     if head.len() < 8 {
         return Err(Need::More);
@@ -278,7 +305,7 @@ pub fn md5sums(head: &[u8]) -> Result<HashMap<String, String>, Need> {
             };
             let tar = decompress(&name, data).map_err(Need::Bad)?;
             let sums = tar_file(&tar, "md5sums").ok_or_else(|| bad("no md5sums in the package"))?;
-            return Ok(String::from_utf8_lossy(sums)
+            let files = String::from_utf8_lossy(sums)
                 .lines()
                 .filter_map(|l| {
                     let (h, p) = l.split_once("  ")?;
@@ -289,7 +316,14 @@ pub fn md5sums(head: &[u8]) -> Result<HashMap<String, String>, Need> {
                         )
                     })
                 })
-                .collect());
+                .collect();
+            return Ok(Sums {
+                files,
+                sha256: Sha256::digest(sums)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+            });
         }
         at = end
             .checked_add(size % 2)
@@ -373,7 +407,7 @@ fn tar_file<'a>(tar: &'a [u8], want: &str) -> Option<&'a [u8]> {
     None
 }
 
-fn client() -> Result<reqwest::Client, String> {
+pub(crate) fn client() -> Result<reqwest::Client, String> {
     let policy = reqwest::redirect::Policy::custom(|a| {
         let ok = a.previous().len() < 3
             && a.url().scheme() == "https"
@@ -393,7 +427,7 @@ fn client() -> Result<reqwest::Client, String> {
 }
 
 /// The first URL that serves the package, read only as far as its md5sums.
-async fn fetch(c: &reqwest::Client, urls: &[String]) -> Result<HashMap<String, String>, String> {
+async fn fetch(c: &reqwest::Client, urls: &[String]) -> Result<Sums, String> {
     let mut last = "not on the mirror".to_owned();
     for u in urls {
         let mut r = match c.get(u).send().await {
@@ -428,12 +462,37 @@ async fn fetch(c: &reqwest::Client, urls: &[String]) -> Result<HashMap<String, S
     Err(last)
 }
 
-type Sums = HashMap<String, String>;
+/// A package's own list of its files' MD5s.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Sums {
+    pub files: HashMap<String, String>,
+    /// SHA-256 of the list as the package holds it; dpkg keeps the same bytes on the host.
+    pub sha256: String,
+}
 
 /// Packages already read, by (distro, package, version, arch); versions never change.
 fn cache() -> &'static Mutex<HashMap<String, Sums>> {
     static C: OnceLock<Mutex<HashMap<String, Sums>>> = OnceLock::new();
     C.get_or_init(Default::default)
+}
+
+/// The package's list from the archive, fetched once per version.
+pub async fn lookup(c: &reqwest::Client, d: Distro, w: &Wanted) -> Result<Sums, String> {
+    let key = format!("{} {} {} {}", d.name(), w.package, w.version, w.arch);
+    if let Some(s) = cache().lock().ok().and_then(|m| m.get(&key).cloned()) {
+        return Ok(s);
+    }
+    let mut r = fetch(c, &urls(d, w)).await;
+    if r.is_err() && d == Distro::Debian {
+        r = fetch_snapshot(c, w).await;
+    }
+    if let (Ok(s), Ok(mut m)) = (&r, cache().lock()) {
+        if m.len() > 500 {
+            m.clear();
+        }
+        m.insert(key, s.clone());
+    }
+    r
 }
 
 /// Compare what the host reported with what the archive holds.
@@ -456,7 +515,7 @@ pub fn compare(
                 continue;
             }
         };
-        let Some(want) = sums.get(&f.path) else {
+        let Some(want) = sums.files.get(&f.path) else {
             continue;
         };
         if &f.disk != want {
@@ -544,24 +603,7 @@ pub async fn record(st: &AppState, agent: Option<i64>, host: &str, raw: &str, ra
         if got.contains_key(&key) {
             continue;
         }
-        let ck = format!("{} {key}", d.name());
-        let hit = cache().lock().ok().and_then(|m| m.get(&ck).cloned());
-        let r = match hit {
-            Some(s) => Ok(s),
-            None => {
-                let mut r = fetch(&c, &urls(d, f)).await;
-                if r.is_err() && d == Distro::Debian {
-                    r = fetch_snapshot(&c, f).await;
-                }
-                if let (Ok(s), Ok(mut m)) = (&r, cache().lock()) {
-                    if m.len() > 500 {
-                        m.clear();
-                    }
-                    m.insert(ck, s.clone());
-                }
-                r
-            }
-        };
+        let r = lookup(&c, d, &f.wanted()).await;
         if let Err(e) = &r {
             tracing::info!(event = "mirror.unavailable", host = %host, package = %key, error = %e, "package not compared");
         }
@@ -651,12 +693,12 @@ Palisade mirror facts done\n";
         assert_eq!(f.files.len(), 2, "the bad name is dropped");
         assert_eq!(Distro::of(&f), Some(Distro::Ubuntu));
         assert_eq!(f.files[1].db, None);
-        let u = urls(Distro::Ubuntu, &f.files[1]);
+        let u = urls(Distro::Ubuntu, &f.files[1].wanted());
         assert_eq!(
             u[0],
             "https://archive.ubuntu.com/ubuntu/pool/main/s/shadow/login_4.13+dfsg1-4ubuntu3.2_amd64.deb"
         );
-        let mut lib = f.files[0].clone();
+        let mut lib = f.files[0].wanted();
         lib.source = "libpam".into();
         lib.arch = "arm64".into();
         assert!(
@@ -727,7 +769,12 @@ Palisade mirror facts done\n";
             assert_eq!(md5sums(&deb[..n]), Err(Need::More), "{n}");
         }
         let m = md5sums(&deb[..end]).expect("sums");
-        assert_eq!(m["/usr/bin/sudo"], "f0b62a4899afa82761c0da7168c009c3");
+        assert_eq!(m.files["/usr/bin/sudo"], "f0b62a4899afa82761c0da7168c009c3");
+        let list: String = Sha256::digest(sums)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(m.sha256, list);
         assert!(matches!(md5sums(b"<html>oops</html>"), Err(Need::Bad(_))));
         let data_first = ar(&[("debian-binary", b"2.0\n"), ("data.tar.xz", b"x")]);
         assert!(matches!(md5sums(&data_first), Err(Need::Bad(_))));
@@ -737,12 +784,16 @@ Palisade mirror facts done\n";
     fn compares_disk_and_database_with_the_archive() {
         let f = parse(FACTS).expect("facts");
         let mut got = HashMap::new();
-        let sudo: Sums = [(
+        let sums = |files: HashMap<String, String>| Sums {
+            files,
+            sha256: String::new(),
+        };
+        let sudo: HashMap<String, String> = [(
             "/usr/bin/sudo".to_owned(),
             "f0b62a4899afa82761c0da7168c009c3".to_owned(),
         )]
         .into();
-        got.insert("sudo 1.9.15p5-3ubuntu5 amd64".to_owned(), Ok(sudo));
+        got.insert("sudo 1.9.15p5-3ubuntu5 amd64".to_owned(), Ok(sums(sudo)));
         got.insert(
             "login 1:4.13+dfsg1-4ubuntu3.2 amd64".to_owned(),
             Err("not on the mirror".to_owned()),
@@ -752,12 +803,12 @@ Palisade mirror facts done\n";
         assert!(r.summary.starts_with(
             "1 of 2 program(s) match Ubuntu's own packages; 1 package(s) could not be fetched"
         ));
-        let evil: Sums = [(
+        let evil: HashMap<String, String> = [(
             "/usr/bin/sudo".to_owned(),
             "00000000000000000000000000000000".to_owned(),
         )]
         .into();
-        got.insert("sudo 1.9.15p5-3ubuntu5 amd64".to_owned(), Ok(evil));
+        got.insert("sudo 1.9.15p5-3ubuntu5 amd64".to_owned(), Ok(sums(evil)));
         let r = compare(Distro::Ubuntu, &f, &got, 1);
         assert_eq!(
             r.findings,
@@ -781,8 +832,8 @@ Palisade mirror facts done\n";
         for x in &f.files {
             let key = format!("{} {} {}", x.package, x.version, x.arch);
             if let std::collections::hash_map::Entry::Vacant(e) = got.entry(key) {
-                let r = fetch(&c, &urls(d, x)).await;
-                eprintln!("{}: {:?}", e.key(), r.as_ref().map(HashMap::len));
+                let r = fetch(&c, &urls(d, &x.wanted())).await;
+                eprintln!("{}: {:?}", e.key(), r.as_ref().map(|s| s.files.len()));
                 e.insert(r);
             }
         }

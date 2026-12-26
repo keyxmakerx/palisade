@@ -337,6 +337,11 @@ pub enum AgentEvent {
         snapshot: String,
         ran_at: i64,
     },
+    /// Which changes the host's AIDE unit found package updates for, with the file's mtime (unix ms).
+    Updates {
+        notes: String,
+        ran_at: i64,
+    },
     /// What the host's firewall snapshot unit wrote.
     Firewall {
         snapshot: String,

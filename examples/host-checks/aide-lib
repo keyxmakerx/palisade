@@ -31,21 +31,80 @@ excluded_re() {
 # hash is kept off this host), what systemd makes under /run for each service it starts and notes for each
 # timer, the lock ufw takes when asked, what is in /tmp (the units have a private one and never see the host's)
 # and the files beside CrowdSec's database that come and go with it.
-skip='var/log/palisade/[^/]+\.(log|txt)$|var/lib/palisade/(firewall|timers)/|run/palisade-(firewall|mirror|rkhunter|timers)(/|$)|var/lib/aide/aide\.db(\.new|\.old)?(\.gz)?$|run/(credentials|systemd/(propagate|journal/streams))/|run/ufw\.lock$|var/lib/systemd/timers/stamp-palisade-[a-z-]+\.timer$|(var/)?tmp/|var/lib/crowdsec/data/crowdsec\.db-(shm|wal)$'
+skip='var/log/palisade/([^/]+\.(log|txt)|aide-owners\.gz(\.new)?)$|var/lib/palisade/(firewall|timers)/|run/palisade-(firewall|mirror|rkhunter|timers)(/|$)|var/lib/aide/aide\.db(\.new|\.old)?(\.gz)?$|run/credentials(/|$)|run/systemd/(propagate|journal/streams)/|run/ufw\.lock$|var/lib/systemd/timers/stamp-palisade-[a-z-]+\.timer$|(var/)?tmp/|var/lib/crowdsec/data/crowdsec\.db-(shm|wal)$'
 # And what Docker, containerd and systemd keep under /run for each container, which every start and stop changes.
 # Only a container's own scope: any other unit in /run/systemd still shows.
 scope='docker-[0-9a-f]{64}\.scope'
 skip="$skip|run/docker/(containerd|netns|runtime-runc)(/|\$)|run/containerd/(s|fifo|io\.containerd\.[^/]+)(/|\$)"
 skip="$skip|run/systemd/(transient/$scope(\.d(/[0-9]+-[A-Za-z]+\.conf)?)?|units/invocation:$scope)\$"
+# networkd's note for each network interface: Debian's rules stop at number 99, which a Docker host soon passes.
+skip="$skip|run/systemd/netif/(leases|links|lldp)/[0-9]+\$"
 # And the older logs of auditd and CrowdSec: each turn of the log would show as a new file.
 skip="$skip|var/log/(audit/audit\.log\.[0-9]+|crowdsec[a-z_-]*(-[0-9][0-9T.-]+\.log|\.log\.[0-9]+)(\.gz)?)\$"
+# And what Ubuntu's daily jobs and each login write anew: greetings, locks, load statistics, downloaded packages;
+# and what comes and goes with a reboot: the older boot logs, udev's notes, who holds back a shutdown, a socket of Docker's.
+skip="$skip|run/udev/(data|links)(/|\$)|run/systemd/inhibit/|run/docker/libnetwork/[0-9a-f]+\.sock\$|run/reboot-required(\.pkgs)?\$|var/log/dmesg\.[0-9]+(\.gz)?\$|run/(motd\.d|motd\.dynamic(\.new)?|ubuntu-advantage|unattended-upgrades\.[a-z]+)(/|\$)|var/log/(sysstat|sa)/sar?[0-9]+|var/cache/(man/|apt/archives/[^/]+\.deb\$)"
 data=$(excluded_re . '.?') # AIDE may read a path as bytes or as characters
 skip="!/($skip${data:+|($data)(/|\$)})"
 
-# Written to all day by Palisade, auditd and CrowdSec: owner, mode and ACL still count, time and size do not.
-# One rule each, because AIDE prefers the rule with the longest plain start.
+# The database in use: $1 is what follows its name, such as .new.
+database() {
+  for ext in .gz ""; do
+    f=/var/lib/aide/aide.db$1$ext
+    if [ -f "$f" ] && [ ! -L "$f" ]; then echo "$f"; return; fi
+  done
+  return 1
+}
+
+package_manager() {
+  if dpkg-query -W dpkg >/dev/null 2>&1; then echo dpkg
+  elif rpm -q rpm >/dev/null 2>&1; then echo rpm
+  else echo none; fi
+}
+
+# Every package, its version and its files as they were at the baseline: who owned a file that an update removed.
+# Not beside the database: on Debian that folder is the _aide user's, and the check runs without the right to write there.
+owners=/var/log/palisade/aide-owners.gz
+owners() { zcat -- "$owners"; }
+save_owners() (
+  umask 077
+  case "$(package_manager)" in
+    dpkg)
+      dpkg-query -W -f '${binary:Package}\t${Version}\n' | awk -F '\t' -v OFS='\t' '
+        NR == FNR {v[$1] = $2; next}
+        FNR == 1 {p = FILENAME; sub(/.*\//, "", p); sub(/\.list$/, "", p); if (!(p in v)) sub(/:.*/, "", p)}
+        {print p, v[p], $0}' - /var/lib/dpkg/info/*.list ;;
+    rpm) rpm -qa --qf '[%{=NAME}\t%{=VERSION}-%{=RELEASE}\t%{FILENAMES}\n]' ;;
+    *) return 0 ;;
+  esac | gzip -1 >"$owners.new" && mv -f "$owners.new" "$owners"
+)
+
+# Keep the database that aide --update wrote, unless it holds folders $exclude leaves out.
+keep_new() {
+  new=$(database .new) || { echo "aide --update wrote no new database under /var/lib/aide" >&2; return 1; }
+  if found=$(left_in "$new"); then
+    rm -f "$new"
+    echo "not accepted: in the new database although $exclude leaves them out: $(echo "$found" | paste -s -d ' ' -)" >&2
+    return 1
+  fi
+  case "$new" in *.gz) dest=/var/lib/aide/aide.db.gz ;; *) dest=/var/lib/aide/aide.db ;; esac
+  mv -f "$new" "$dest" || return 1
+  save_owners || echo "could not save the list of packages" >&2
+}
+
+# One hash for the database (or both) in use, as Palisade keeps it.
+baseline_hash() {
+  set --
+  for f in /var/lib/aide/aide.db.gz /var/lib/aide/aide.db; do
+    [ -f "$f" ] && [ ! -L "$f" ] && set -- "$@" "$f"
+  done
+  [ "$#" -gt 0 ] && sha256sum "$@" | sha256sum | cut -c1-64
+}
+
+# Written to all day by Palisade, auditd and CrowdSec: owner, mode and ACL still count, time and size do not,
+# and a new file there shows. One rule each, because AIDE prefers the rule with the longest plain start.
 run_aide() {
-  while IFS= read -r p; do set -- --before "$p\$ p+u+g+acl" "$@"; done <<'EOF'
+  while read -r p; do set -- --before "$p\$ p+u+g+acl" "$@"; done <<'EOF'
 /var/lib/palisade(/(firewall|timers))?
 /var/log/palisade
 /var/lib/systemd/timers
@@ -54,8 +113,38 @@ run_aide() {
 /var/lib/crowdsec/data(/crowdsec\.db)?
 /var/log/crowdsec[a-z_-]*\.log
 EOF
+  if [ "$conf" = /etc/aide/aide.conf ]; then debian_rules "$@"; else use_rules "$@"; fi
+}
+use_rules() {
   # A new audit.log takes its ACL from the folder, so only the mode, which holds the ACL's mask, stays the same.
   "$aide" --config "$conf" --before "$skip" --before '/var/log/audit/audit\.log$ p+u+g' "$@"
+}
+
+# The same for what Debian's and Ubuntu's daily jobs write. What each boot makes anew under /run counts by its
+# contents too, as far as it has any. AIDE's config on RPM distros does not watch these, and a rule would change that.
+debian_rules() {
+  while read -r p more; do set -- --before "$p\$ p+u+g+acl$more" "$@"; done <<'EOF'
+/var/log/(sysstat|unattended-upgrades)(/.*)?
+/var/log/(cloud-init(-output)?\.log|dmesg|apport\.log)
+/var/cache(/.*)?
+/var/lib/apt/(lists|periodic)(/.*)?
+/var/lib/(landscape|PackageKit|swcatalog|ubuntu-advantage|update-notifier)(/.*)?
+/var/lib/snapd/state\.json
+/var/lib/snapd(/maintenance\.json)? +l+sha256
+/
+/var/lib/cloud(/.*)? +l+sha256
+/var/lib/cloud/(data/status\.json|instances/[^/]+/(boot-finished|obj\.pkl|[a-z0-9-]+\.txt\.i))
+/run/([^/]+/)?[^/]+\.pid
+/run/cloud-init(/.*)? +l+sha256
+/run/cloud-init/[a-z-]+\.log
+/run/systemd/network(/.*)? +l+sha256
+/run/systemd/generator(\.early|\.late)?(/.*)? +l+sha256
+/run/systemd/units/invocation:[^/]+
+/run/ubuntu-fan(/.*)? +l+sha256
+/run/udev/rules\.d(/.*)? +l+sha256
+/run/user/[0-9]+(/systemd(/.*)?)? +l+sha256
+EOF
+  use_rules --before '/run(/.*)?$ d,s,p p+u+g+acl' "$@"
 }
 
 # Name up to five left-out paths that are in database $1 all the same; fails if there are none.

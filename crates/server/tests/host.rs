@@ -1598,6 +1598,10 @@ async fn b2_aide_finds_a_new_program_until_it_is_accepted() {
     must(&["docker", "rm", "-f", "hc-sleep-1"]);
     must(&["docker", "restart", "-t", "0", "hc-sleep-2"]);
     containers.push(sleeper("hc-sleep-3"));
+    // systemd-networkd notes each interface by its number, which grows with every container start.
+    must(&[
+        "ip", "link", "add", "name", "hc-link", "index", "1234", "type", "bridge",
+    ]);
     for unit in PLANTED {
         must(&[
             "cp",
@@ -1622,6 +1626,7 @@ async fn b2_aide_finds_a_new_program_until_it_is_accepted() {
         "/run/credentials/",
         "/run/docker/",
         "/run/containerd/",
+        "/run/systemd/netif/",
         "/run/ufw.lock",
         "/tmp",
         "/var/log/audit",
@@ -1634,9 +1639,14 @@ async fn b2_aide_finds_a_new_program_until_it_is_accepted() {
         .filter(|f| not.iter().any(|n| f.contains(n.as_str())))
         .collect();
     assert!(found.is_empty(), "{found:?}");
+    // The drift check names the planted unit on every distro.
+    check("drift.check").await;
+    let drift = must(&["cat", "/var/log/palisade/drift.txt"]);
+    assert!(drift.contains(&format!("unit {}\t", PLANTED[0])));
     for unit in PLANTED {
         must(&["rm", unit]);
     }
+    must(&["ip", "link", "del", "hc-link"]);
     must(&["docker", "rm", "-f", "hc-sleep-2", "hc-sleep-3"]);
     assert_ne!(second.baseline.expect("the baseline is named"), was);
     must(&["rm", ADDED]);
@@ -1701,10 +1711,102 @@ async fn b3_rkhunter_finds_a_changed_program() {
 async fn b4_the_package_check_finds_a_changed_program() {
     let changed = format!("changed: {}", program());
     check("packages.check").await;
-    assert!(!report(integrity::PACKAGES).findings.contains(&changed));
+    let r = report(integrity::PACKAGES);
+    let wrong = |f: &String| *f == changed || f.contains("points to");
+    assert!(!r.findings.iter().any(wrong), "{:?}", r.findings);
     alter();
+    // A link its package installs, now a program of its own: dpkg's own check says nothing to that.
+    let link = "/usr/bin/captoinfo";
+    must(&["test", "-L", link]);
+    must(&["mv", link, &format!("{link}.kept")]);
+    must(&["cp", "/bin/true", link]);
     check("packages.check").await;
     let r = report(integrity::PACKAGES);
     restore();
+    must(&["mv", "-f", &format!("{link}.kept"), link]);
     assert!(r.findings.contains(&changed) && !r.ok);
+    assert!(r.findings.iter().any(|f| f.contains(link)));
+}
+
+/// What the AIDE unit says about package updates, read as the server or an agent reads it.
+fn notes() -> palisade::update_notes::Notes {
+    let path = Cli::parse_from(["palisade"]).config.aide_updates;
+    let (raw, _) = palisade::drift::read(&path, palisade::update_notes::DONE).expect("the notes");
+    let n = palisade::update_notes::parse(&raw).expect("whole notes");
+    println!("{raw}");
+    n
+}
+
+/// Ask for the updates with this id, and wait for the host's answer.
+async fn accept(id: &str) -> palisade::update_notes::State {
+    let unit = hostchecks::action(hostchecks::ACCEPT_UPDATES)
+        .expect("the action")
+        .unit;
+    let before = ends(unit).len();
+    hostchecks::accept_updates(id)
+        .await
+        .unwrap_or_else(|e| panic!("{} {}", e.code, e.message));
+    until("the accept", 600, || async { ends(unit).len() > before }).await;
+    println!("{:?}", ends(unit).last());
+    notes().state
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "changes the host; see host-checks.yml"]
+async fn b5_updates_are_told_from_other_changes_and_accepted_as_seen() {
+    use palisade::update_notes::State;
+    const TREE: &str = "/usr/bin/tree";
+    let apt = sudo(&["test", "-x", "/usr/bin/apt-get"]).0;
+    let package = |what: &str| {
+        let tool = if apt { "apt-get" } else { "dnf" };
+        must(&[
+            "env",
+            "DEBIAN_FRONTEND=noninteractive",
+            tool,
+            "-y",
+            "-q",
+            what,
+            "tree",
+        ]);
+    };
+    if Path::new(TREE).exists() {
+        package("remove"); // new to the baseline
+    }
+    check("aide.accept").await;
+    package("install");
+    check("aide.check").await;
+    let r = report(integrity::AIDE);
+    assert!(r.findings.contains(&format!("added: {TREE}")));
+    let n = notes();
+    let tree = n.packages.iter().find(|p| p.name == "tree").expect("tree");
+    assert!(tree.old.is_none() && tree.new.is_some() && tree.files > 0);
+    assert_eq!(tree.list.is_some(), apt, "dpkg keeps a list to compare");
+    assert_eq!(n.hold(), None, "{:?}", n.unexplained);
+    assert!(r.summary.contains("package updates"), "{}", r.summary);
+
+    // Changed after the admin looked: nothing is accepted, and the change is named.
+    must(&["cp", "-a", TREE, "/usr/bin/tree.kept"]);
+    must(&["sh", "-c", &format!("echo >>{TREE}")]);
+    assert_eq!(accept(&n.id).await, State::Refused);
+    let after = notes();
+    for path in [TREE, "/usr/bin/tree.kept"] {
+        assert!(after.unexplained.iter().any(|x| x.path == path), "{path}");
+    }
+    must(&["mv", "-f", "/usr/bin/tree.kept", TREE]);
+
+    let State::Accepted(hash) = accept(&n.id).await else {
+        panic!("not accepted");
+    };
+    check("aide.check").await;
+    let r = report(integrity::AIDE);
+    assert_eq!(r.baseline, Some(hash));
+    assert!(!r.findings.iter().any(|f| f.contains("tree")));
+
+    // Gone with its package: the list kept at the baseline says whose files they were.
+    package("remove");
+    check("aide.check").await;
+    let n = notes();
+    let tree = n.packages.iter().find(|p| p.name == "tree").expect("tree");
+    assert!(tree.old.is_some() && tree.new.is_none() && tree.files > 0);
+    assert!(!n.unexplained.iter().any(|x| x.path.contains("tree")));
 }

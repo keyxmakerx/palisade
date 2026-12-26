@@ -1,15 +1,17 @@
 #!/bin/sh
-# Run AIDE's check, then name its database's hash so Palisade can keep the baseline off this host.
+# Run AIDE's check, note which changes package updates explain, then name its database's hash so Palisade can keep the baseline off this host.
 . /usr/local/libexec/palisade/aide-lib
+report=$(readlink /proc/$$/fd/1) # the unit writes to a file; a copy in /tmp would be one more change to report
 rc=0
 run_aide --check || rc=$?
-dbs=
-for f in /var/lib/aide/aide.db.gz /var/lib/aide/aide.db; do
-  [ -f "$f" ] && [ ! -L "$f" ] && dbs="$dbs $f"
-done
-if [ -n "$dbs" ]; then
-  # shellcheck disable=SC2086 # two fixed paths, no spaces
-  sum=$(sha256sum $dbs | sha256sum | cut -c1-64)
-  echo "Palisade baseline: $sum aide.db"
+if db=$(database ""); then
+  if [ "$rc" = 0 ]; then
+    [ "$owners" -nt "$db" ] || save_owners || echo "aide-check: could not save the list of packages" >&2
+  fi
+  if [ "$rc" -le 7 ] && [ -f "$report" ]; then
+    sums=$(/usr/local/libexec/palisade/aide-updates "$report" "$db" check /var/log/palisade/aide-updates.txt) &&
+      echo "Palisade updates: $sums"
+  fi
 fi
+if sum=$(baseline_hash); then echo "Palisade baseline: $sum aide.db"; fi
 exit "$rc"

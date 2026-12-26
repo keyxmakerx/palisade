@@ -1519,3 +1519,159 @@ async fn parallel_code_guesses_do_not_get_past_the_limit() {
         "the right code after forty wrong ones was accepted"
     );
 }
+
+/// The updates an admin accepts are the ones they saw: nothing else, and nothing unexplained.
+#[tokio::test]
+async fn updates_are_accepted_with_a_passkey_and_only_as_shown() {
+    let origin = "https://clamav.example.com";
+    let rp = "clamav.example.com";
+    let (app, st) = app(&["--public-url", origin, "--mirror-check", "false"]).await;
+    let session = pair(&cookies(&sign_in(&app).await)[0]);
+    let read =
+        async |uri: &str| text(app.clone().oneshot(get(uri, &session)).await.expect("res")).await;
+    let page = read("/account/security").await;
+    let csrf = between(&page, "data-csrf=\"", "\"").to_owned();
+    let (_, opt) = json_of(
+        &app,
+        "/account/passkeys/options",
+        serde_json::json!({"csrf": csrf, "proof": pw()}),
+        &session,
+    )
+    .await;
+    let mut k = SoftKey::new();
+    let (cd, att) = k.register(
+        opt["publicKey"]["challenge"].as_str().expect("c"),
+        origin,
+        rp,
+    );
+    let (code, _) = json_of(
+        &app,
+        "/account/passkeys",
+        serde_json::json!({"csrf": csrf, "handle": opt["handle"], "name": "Key", "clientDataJson": b64u(&cd), "attestationObject": b64u(&att)}),
+        &session,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+
+    let id = "ab".repeat(32);
+    let notes = |state: &str, unexplained: &str| {
+        let n = usize::from(!unexplained.is_empty());
+        format!(
+            "Palisade update notes x\nos debian trixie\nmanager dpkg\nsince 2026-12-20T01:00:00Z\nid {id}\nstate {state}\ntotal\t3\t1\t{n}\n\
+p\topenssl\tamd64\t3.5.1-1\t3.5.4-1\t2026-12-24 06:10:02\topenssl\t3\t{}\nu\tconfig\t1\t/etc/ssl/openssl.cnf\n{unexplained}Palisade update notes done\n",
+            "cd".repeat(32)
+        )
+    };
+    let record = async |ran_at: i64, raw: String| {
+        palisade::update_notes::record(&st, None, "here", &raw, ran_at).await;
+    };
+    let ask = |id: &str| serde_json::json!({"csrf": csrf, "host": "", "action": "aide.accept.updates", "item": id});
+    let options = async |id: &str| {
+        let (code, v) = json_of(&app, "/integrity/confirm/options", ask(id), &session).await;
+        (code, v["error"].as_str().unwrap_or("").to_owned(), v)
+    };
+    st.db
+        .set_integrity_pin(0, "aide", &"0".repeat(64), None)
+        .await
+        .expect("pin");
+
+    assert_eq!(
+        options(&id).await.0,
+        StatusCode::BAD_REQUEST,
+        "no notes yet"
+    );
+    record(
+        1000,
+        notes("check", "x\tadded\tnoupdate\t/etc/cron.d/evil\n"),
+    )
+    .await;
+    let page = read("/integrity").await;
+    assert!(
+        page.contains("/etc/cron.d/evil") && !page.contains("data-stepup=\"aide.accept.updates\"")
+    );
+    let (code, why, _) = options(&id).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(why.contains("not from an update"), "{why}");
+
+    record(2000, notes("check", "")).await;
+    for uri in ["/integrity", "/hosts/server"] {
+        let page = read(uri).await;
+        assert!(
+            page.contains("data-stepup=\"aide.accept.updates\"")
+                && page.contains(&format!("data-item=\"{id}\""))
+                && page.contains("3.5.4-1"),
+            "{uri}"
+        );
+    }
+    let (code, why, _) = options(&"ef".repeat(32)).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(why.contains("Reload the page"), "{why}");
+    // Not from a form either, with or without the id.
+    for action in [
+        "aide.accept.updates".to_owned(),
+        format!("aide.accept.updates {id}"),
+    ] {
+        let body = format!("_csrf={csrf}&host=&action={}", action.replace(' ', "+"));
+        let res = app
+            .clone()
+            .oneshot(form("/integrity/run", &body, &session))
+            .await
+            .expect("res");
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert!(
+            read("/integrity").await.contains("Unknown action."),
+            "{action}"
+        );
+    }
+
+    let (code, _, opt) = options(&id).await;
+    assert_eq!(code, StatusCode::OK);
+    let (cd, ad, sig) = k.sign(
+        opt["publicKey"]["challenge"].as_str().expect("c"),
+        origin,
+        rp,
+    );
+    let (code, v) = json_of(
+        &app,
+        "/integrity/confirm",
+        serde_json::json!({
+            "csrf": csrf, "handle": opt["handle"], "id": b64u(&k.cred_id),
+            "clientDataJson": b64u(&cd), "authenticatorData": b64u(&ad), "signature": b64u(&sig)
+        }),
+        &session,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let pin = async || {
+        st.db
+            .integrity_pin(0, "aide")
+            .await
+            .expect("q")
+            .expect("pin")
+    };
+    assert!(pin().await.accept_until > palisade::db::now_ms());
+
+    // The host found something else: the accept closes, and what it found is shown.
+    record(
+        3000,
+        notes("refused", "x\tchanged\tdiffers\t/usr/bin/openssl\n"),
+    )
+    .await;
+    assert_eq!(pin().await.accept_until, 0);
+    assert!(read("/integrity").await.contains("Not accepted"));
+    // A host that says "accepted" by itself moves nothing.
+    record(4000, notes(&format!("accepted {}", "9".repeat(64)), "")).await;
+    assert_eq!(pin().await.sha256, "0".repeat(64));
+
+    st.db
+        .open_integrity_accept(0, "aide", palisade::db::now_ms() + 60_000, "admin")
+        .await
+        .expect("open");
+    record(5000, notes(&format!("accepted {}", "9".repeat(64)), "")).await;
+    let p = pin().await;
+    assert_eq!((p.sha256, p.accept_until), ("9".repeat(64), 0));
+    assert!(read("/integrity").await.contains("accepted by admin"));
+    // An older report arriving late changes nothing.
+    record(4500, notes("check", "")).await;
+    assert!(read("/integrity").await.contains("accepted by admin"));
+}

@@ -6,10 +6,39 @@ verify() { # verify PROBE CHECK: both are commands without quoting needs
   out=$($2) || [ -n "$out" ] || { echo "failed: $2"; return; }
   printf '%s\n' "$out" | head -n 5000
 }
+# dpkg keeps no hash or target for the links in a package, so its own check can't tell when one is swapped.
+# Names a link to a program or library that is now a file, or that ends at something no package installed.
+links() {
+  if ! cd /var/lib/dpkg/info || ! t=$(mktemp -d); then echo "failed: the check of links"; return; fi
+  {
+    dpkg-query -W -f '${Conffiles}\n' | awk 'NF {print $1}'
+    dpkg-divert --list 2>/dev/null | sed -n 's/^.*diversion of \(.*\) to \(.*\) by .*$/\1\n\2/p'
+    sed 's:^[0-9a-f]*  :/:' ./*.md5sums
+  } >"$t/hashed"
+  # In a package's file list, yet in neither its hashes nor its config files: a folder or a link.
+  awk 'FILENAME == ARGV[1] {hashed[$0]; next}
+    !($0 in hashed) && /^(\/usr)?\/s?bin\/[^\/]+$|^(\/usr)?\/lib.*\.so[^\/]*$/ && !seen[$0]++' "$t/hashed" ./*.list >"$t/links" ||
+    echo "failed: the check of links"
+  while IFS= read -r l; do
+    if [ -L "$l" ]; then
+      case "$(readlink "$l")" in /etc/alternatives/*) continue ;; esac
+      to=$(readlink -m "$l")
+      [ -e "$to" ] || continue # grub-pc ships one that ends nowhere, and such a link runs nothing
+      owned "$to" || printf 'link: %s points to %s, which no package installed\n' "$l" "$to"
+    elif [ -f "$l" ]; then
+      printf 'link: %s is a file, but its package installs a link\n' "$l"
+    fi
+  done <"$t/links"
+  rm -rf "$t"
+}
+# A package may name a file by the path before /bin became a link to /usr/bin.
+owned() { grep -qxF -e "$1" -e "${1#/usr}" ./*.list; }
+
 echo "Palisade package check $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 if command -v dpkg >/dev/null 2>&1; then
   echo "manager: dpkg"
   verify "dpkg-query -W dpkg" "dpkg --verify"
+  links | head -n 200
 elif command -v rpm >/dev/null 2>&1; then
   echo "manager: rpm"
   verify "rpm -q rpm" "rpm -Va"
