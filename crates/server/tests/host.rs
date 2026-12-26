@@ -1069,7 +1069,8 @@ async fn b1_the_installer_sets_the_host_up() {
     .await
     .expect("code");
     let pin = code.split_once('.').expect("the code carries the pin").1;
-    assert_eq!(pin, fp, "as the page makes it");
+    let shown = palisade::db::enrollments::normalise_fingerprint(&fp);
+    assert_eq!(Some(pin), shown.as_deref(), "as the page makes it");
     let script = plan.script(&Cred::Code(code.clone()));
 
     // It says what it would do and changes nothing.
