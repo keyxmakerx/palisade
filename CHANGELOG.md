@@ -4,6 +4,10 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Added
+
+- **CrowdSec > Connect CrowdSec** connects a CrowdSec you already run. Palisade makes its own password, registers itself and shows the one `cscli machines validate` command that approves it, with a connection test. For a CrowdSec on the host and Palisade in Docker it shows lines that pass CrowdSec's address on to Palisade's network and nobody else. It only reads unless `CROWDSEC_READ_ONLY=false`.
+
 ## [0.4.0] - 2026-12-26
 
 To upgrade:

@@ -539,6 +539,9 @@ async fn stepup_options(
         .find(|a| *a == b.action);
     use crate::crowdsec::{BAN, UNBAN, UNBAN_ALL};
     let crowdsec = [BAN, UNBAN, UNBAN_ALL].into_iter().find(|a| *a == b.action);
+    let connect = super::crowdsec_connect::STEPUPS
+        .into_iter()
+        .find(|a| *a == b.action);
     let decoy = (b.action == super::decoys::BAN).then_some(super::decoys::BAN);
     let decoyd = super::decoyd::STEPUPS.into_iter().find(|a| *a == b.action);
     let response = crate::response::STEPUPS
@@ -549,6 +552,7 @@ async fn stepup_options(
         .map(|a| a.name)
         .or(quarantine)
         .or(crowdsec)
+        .or(connect)
         .or(decoy)
         .or(decoyd)
         .or(response)
@@ -594,6 +598,13 @@ async fn stepup_options(
                 return jerr(StatusCode::BAD_REQUEST, "Unknown item.");
             }
             _ => {}
+        }
+    }
+    if let Some(a) = connect {
+        // The address comes from a form, as a ban's does.
+        b.item = b.ban.take().unwrap_or_default().value;
+        if let Err(m) = super::crowdsec_connect::check_stepup(&st, a, &b.item) {
+            return jerr(StatusCode::BAD_REQUEST, &m);
         }
     }
     if decoy.is_some()
@@ -777,6 +788,12 @@ async fn stepup(
     }
     if p.action == super::decoys::BAN {
         return match super::decoys::confirm_ban(&st, &u, &info, &p.item).await {
+            Ok(msg) => jok(json!({ "ok": true, "message": msg, "reload": true })),
+            Err(m) => jerr(StatusCode::BAD_REQUEST, &m),
+        };
+    }
+    if super::crowdsec_connect::STEPUPS.contains(&p.action) {
+        return match super::crowdsec_connect::confirm(&st, &u, &info, p.action, &p.item).await {
             Ok(msg) => jok(json!({ "ok": true, "message": msg, "reload": true })),
             Err(m) => jerr(StatusCode::BAD_REQUEST, &m),
         };

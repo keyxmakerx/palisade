@@ -766,6 +766,87 @@ async fn a6_crowdsec_takes_and_drops_bans() {
     clean();
 }
 
+/// The lines of the Connect page: Palisade's network reaches a CrowdSec on 127.0.0.1, others don't.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "changes the host; see host-checks.yml"]
+async fn a8_only_palisades_network_reaches_crowdsec_on_the_host() {
+    const PORT: u16 = 18483;
+    let l = tokio::net::TcpListener::bind(("127.0.0.1", PORT))
+        .await
+        .expect("listen");
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let mut b = [0u8; 1024];
+            let _ = s.read(&mut b).await;
+            let r = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            let _ = s.write_all(r).await;
+        }
+    });
+    let inspect = |what: &str| {
+        let f = format!("{{{{range .IPAM.Config}}}}{{{{.{what}}}}} {{{{end}}}}");
+        let all = must(&["docker", "network", "inspect", "bridge", "-f", &f]);
+        all.split_whitespace()
+            .find(|a| !a.contains(':'))
+            .map(str::to_owned)
+    };
+    // Docker leaves the gateway out when it chose the address itself.
+    let subnet = inspect("Subnet").expect("a subnet");
+    let gateway = inspect("Gateway").unwrap_or_else(|| "172.17.0.1".into());
+    let f = palisade::crowdsec::Forward::new(gateway.parse().expect("IPv4"), &subnet, PORT);
+    let from = |network: &str| {
+        let url = format!("{}/", f.url);
+        let run = [
+            "docker",
+            "run",
+            "--rm",
+            "--network",
+            network,
+            "busybox",
+            "timeout",
+            "8",
+            "wget",
+            "-qO-",
+            "-T",
+            "5",
+            &url,
+        ];
+        sudo(&run)
+    };
+    // What systemd and SELinux say when it fails.
+    let words = || {
+        let said = "journalctl -u 'crowdsec-for-docker.*' -n 30 --no-pager
+            { ausearch -m avc -ts recent || journalctl -k; } 2>/dev/null | grep -i avc | tail -n 20
+            p=$(systemctl show -p MainPID --value crowdsec-for-docker.service)
+            ps -Z -o user,args -p \"$p\"; grep -E 'NoNewPrivs|CapBnd' \"/proc/$p/status\"
+            getsebool systemd_socket_proxyd_bind_any systemd_socket_proxyd_connect_any 2>/dev/null";
+        sudo(&["sh", "-c", said]).1
+    };
+    assert!(!from("bridge").0, "nothing listens there yet");
+    // Twice: it is safe to repeat.
+    for _ in 0..2 {
+        let (ok, out) = install(&f.script, &[]);
+        assert!(ok, "{out}\n{}", words());
+        let (ok, out) = from("bridge");
+        assert!(ok && out == "ok", "{out}\n{}", words());
+    }
+    assert!(!from("hostcheck").0, "another Docker network");
+    // The visitor routes everything through this host, so it can try the gateway's address too.
+    for at in [HOST4, &gateway] {
+        let url = format!("http://{at}:{PORT}/");
+        assert!(!reaches(V4, &url) && !reaches(LAN, &url), "{url}");
+    }
+    let pid = "systemctl show -p MainPID --value crowdsec-for-docker.service";
+    let user = format!("ps -o user:20= -p $({pid})");
+    let user = must(&["sh", "-c", &user]);
+    assert_eq!(user.trim(), "crowdsec-forward", "never root");
+    let (ok, out) = install(palisade::crowdsec::FORWARD_UNDO, &[]);
+    assert!(ok, "{out}");
+    assert!(!from("bridge").0, "taken away");
+    let left = "ls /etc/systemd/system/crowdsec-for-docker* /etc/systemd/system/*.wants/crowdsec-for-docker*";
+    assert_eq!(sudo(&["sh", "-c", &format!("{left} 2>/dev/null")]).1, "");
+    assert!(!run("getent", &["passwd", "crowdsec-forward"]).0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "changes the host; see host-checks.yml"]
 async fn a7_an_agent_blocks_end_to_end() {

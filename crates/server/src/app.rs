@@ -436,7 +436,9 @@ fn finish(mut app: Router) -> Router {
 }
 
 pub fn router(state: Arc<AppState>, cfg: &Config) -> Router {
-    crate::web::menu::set_crowdsec_configured(cfg.crowdsec_lapi_url.is_some());
+    crate::web::menu::set_crowdsec_configured(
+        cfg.crowdsec_lapi_url.is_some() || state.crowdsec.configured(),
+    );
     let pages = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -655,6 +657,9 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     crate::mirror::spawn(state.clone());
     crate::falco::spawn(state.clone());
     crate::timeline::spawn(state.clone());
+    if let Err(e) = crate::crowdsec::load(&state).await {
+        tracing::error!(event = "crowdsec.saved_unreadable", error = %e, "cannot use the CrowdSec connection made on the Connect page; disconnect and connect it again");
+    }
     crate::crowdsec::check_notice(&state).await;
     crate::crowdsec::spawn(state.clone());
     crate::hostchecks::spawn(state.clone());

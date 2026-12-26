@@ -113,6 +113,23 @@ pub async fn sealed_values(db: &Db) -> Result<Vec<SealedValue>, crate::db::DbErr
             value: r.try_get("bait")?,
         });
     }
+    for r in rows(
+        db,
+        ("settings", "value"),
+        "SELECT name, value FROM settings WHERE name = 'crowdsec.connection'",
+    )
+    .await?
+    {
+        let row: String = r.try_get("value")?;
+        if let Some(value) = crate::crowdsec::sealed_password(&row) {
+            out.push(SealedValue {
+                what: "CrowdSec password",
+                context: Some(crate::crowdsec::PASSWORD_CONTEXT.to_owned()),
+                owner: crate::crowdsec::SAVED.to_owned(),
+                value,
+            });
+        }
+    }
     Ok(out)
 }
 
@@ -397,6 +414,7 @@ async fn wipe(db: &Db, values: &[SealedValue]) -> anyhow::Result<()> {
     for q in [
         "UPDATE decoy_services SET seed_sealed = ''",
         "UPDATE canaries SET bait = NULL WHERE bait IS NOT NULL",
+        "DELETE FROM settings WHERE name = 'crowdsec.connection'",
     ] {
         sqlx::query(db.sql(q)).execute(db.pool()).await?;
     }

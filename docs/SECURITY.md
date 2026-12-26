@@ -10,7 +10,7 @@ A read-only audit of `main` at `5715cd5` covered every file under `auth/` and th
 - Form sign-in, HTTP Basic and password change go through one throttled check. Basic is refused for accounts with a second factor.
 - CSP without inline script or style, `frame-ancestors 'none'`, cookies `HttpOnly; SameSite=Strict`.
 - Every signed-in state-changing UI handler checks the session CSRF token, on top of a same-origin check on every unsafe request.
-- Session ids, API tokens, agent tokens and recovery codes are stored as SHA-256 only. TOTP seeds and the URLs and tokens of alert destinations added in the UI are AES-256-GCM sealed with `SECRET_KEY_FILE` and bound to their row ([details](#sealed-secrets-and-the-secret-key)). No log line carries a secret.
+- Session ids, API tokens, agent tokens and recovery codes are stored as SHA-256 only. TOTP seeds and the URLs and tokens of alert destinations added in the UI and the password of a CrowdSec connected there are AES-256-GCM sealed with `SECRET_KEY_FILE` and bound to their row ([details](#sealed-secrets-and-the-secret-key)). No log line carries a secret.
 - Passkey and OIDC checks: single-use challenges, origin, RP hash, user verification, counter, PKCE, state bound to the browser, nonce, issuer, audience, algorithm list.
 - API tokens act only within the scopes they were given when created, and are stored as SHA-256 only.
 
@@ -203,7 +203,7 @@ After a reported break, keep the output and compare the rows with a forwarded co
 
 ## Sealed secrets and the secret key
 
-- Secrets Palisade must read back (TOTP seeds, alert destination URLs and tokens) are sealed with AES-256-GCM. The key is `DATA_DIR/secret.key` or the file in `SECRET_KEY_FILE` (a Docker secret works), mode 600. A stolen database alone reveals none of them.
+- Secrets Palisade must read back (TOTP seeds, alert destination URLs and tokens, the CrowdSec password made by **Connect CrowdSec**) are sealed with AES-256-GCM. The key is `DATA_DIR/secret.key` or the file in `SECRET_KEY_FILE` (a Docker secret works), mode 600. A stolen database alone reveals none of them.
 - Each sealed value is bound to its row (a user or destination id), so it cannot be copied to another row.
 - Changing a destination's URL to another scheme, host or port removes its stored token unless a new one is entered, so a token never goes to a receiver it was not entered for.
 - Sealed values are never rendered in a page, logged or written to the audit log. The Integrations page shows "set" and a field to replace the value.
@@ -212,4 +212,4 @@ After a reported break, keep the output and compare the rows with a forwarded co
 ### Lost secret key
 
 1. Restore `secret.key` from the backup of `DATA_DIR` (or point `SECRET_KEY_FILE` at it) and start again. Nothing is lost. `palisade restore` checks that a backup's key opens its database before it changes anything ([backup and restore](CONFIGURATION.md#backup-and-restore)).
-2. Only if the key is gone for good: move any wrong key file away, start once with `SEALED_KEY_RESET=1`, then remove the variable. Palisade makes a new key and deletes every sealed value: users with an authenticator app lose it (passkeys stay) and must set it up again, alert destinations added in the UI must be added again, each decoy gets a new persona, and bait files not yet written to a host stay unwritten (replace that kit). Each affected user and the reset are logged and audited. The variable does nothing while a key file is present.
+2. Only if the key is gone for good: move any wrong key file away, start once with `SEALED_KEY_RESET=1`, then remove the variable. Palisade makes a new key and deletes every sealed value: users with an authenticator app lose it (passkeys stay) and must set it up again, alert destinations added in the UI must be added again, a CrowdSec connected in the UI must be connected again, each decoy gets a new persona, and bait files not yet written to a host stay unwritten (replace that kit). Each affected user and the reset are logged and audited. The variable does nothing while a key file is present.

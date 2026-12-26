@@ -10,6 +10,7 @@ pub mod charts;
 pub mod clamdconf;
 pub mod coverage;
 pub mod crowdsec;
+pub mod crowdsec_connect;
 pub mod csrf;
 pub mod decoyd;
 pub mod decoys;
@@ -108,6 +109,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(integrity::routes())
         .merge(timeline::routes())
         .merge(crowdsec::routes())
+        .merge(crowdsec_connect::routes())
         .merge(firewall::routes())
         .merge(quarantine::routes())
         .merge(setup::routes())

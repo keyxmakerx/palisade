@@ -22,6 +22,8 @@ struct Fake {
     deleted: Vec<i64>,
     posted: Vec<Value>,
     logins: usize,
+    /// Machines that registered themselves: (password, approved).
+    machines: std::collections::HashMap<String, (String, bool)>,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -37,7 +39,19 @@ async fn login(
 ) -> (StatusCode, axum::Json<Value>) {
     let mut f = f.lock().expect("lock");
     f.logins += 1;
-    if b["machine_id"] != "palisade" || b["password"] != f.password.as_str() {
+    let name = b["machine_id"].as_str().unwrap_or("");
+    let mut right = name == "palisade" && b["password"] == f.password.as_str();
+    if let Some((password, approved)) = f.machines.get(name) {
+        if !approved {
+            let m = format!("machine {name} not validated");
+            return (
+                StatusCode::UNAUTHORIZED,
+                axum::Json(json!({"code": 401, "message": m})),
+            );
+        }
+        right = b["password"] == password.as_str();
+    }
+    if !right {
         return (
             StatusCode::UNAUTHORIZED,
             axum::Json(json!({"code": 401, "message": "incorrect Username or Password"})),
@@ -47,6 +61,24 @@ async fn login(
         StatusCode::OK,
         axum::Json(json!({"code": 200, "expire": "2099-01-01T00:00:00Z", "token": f.token})),
     )
+}
+
+/// Answers as CrowdSec 1.7 does.
+async fn register(
+    State(f): State<Shared>,
+    axum::Json(b): axum::Json<Value>,
+) -> (StatusCode, axum::Json<Value>) {
+    let mut f = f.lock().expect("lock");
+    let name = b["machine_id"].as_str().expect("name").to_owned();
+    if name == "palisade" {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(json!({"message": "user 'palisade': user already exist"})),
+        );
+    }
+    let password = b["password"].as_str().expect("password").to_owned();
+    f.machines.insert(name, (password, false));
+    (StatusCode::CREATED, axum::Json(Value::Null))
 }
 
 async fn list(
@@ -184,6 +216,7 @@ async fn fake_lapi() -> (String, Shared) {
         ..Fake::default()
     }));
     let app = Router::new()
+        .route("/v1/watchers", post(register))
         .route("/v1/watchers/login", post(login))
         .route("/v1/alerts", get(list).post(add))
         .route("/v1/decisions/{id}", delete(del_one))
@@ -222,6 +255,25 @@ async fn app_with(extra: &[&str]) -> (Router, Arc<AppState>, String) {
         st,
         format!("palisade_session={raw}|{}", s.csrf_token),
     )
+}
+
+/// Press "Test the connection" and read the page it leads to.
+async fn test_connection(app: &Router, cookie: &str) -> String {
+    let r = post_req("/crowdsec/connect/test", "", cookie);
+    let res = app.clone().oneshot(r).await.expect("res");
+    // The result of a POST could neither refresh nor reload itself.
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    let to = res.headers()[header::LOCATION]
+        .to_str()
+        .expect("to")
+        .to_owned();
+    body(
+        app.clone()
+            .oneshot(get_req(&to, cookie))
+            .await
+            .expect("res"),
+    )
+    .await
 }
 
 fn get_req(uri: &str, cookie: &str) -> Request<Body> {
@@ -318,6 +370,12 @@ async fn confirm(
         return (code, opt);
     }
     answer(app, k, &opt, cookie).await
+}
+
+/// Ask for a step-up without having a passkey.
+async fn confirm_none(app: &Router, mut ask: Value, cookie: &str) -> (StatusCode, Value) {
+    ask["csrf"] = json!(cookie.split_once('|').expect("c|t").1);
+    json_post(app, "/integrity/confirm/options", &ask, cookie).await
 }
 
 /// Answer a step-up prompt with the passkey.
@@ -705,6 +763,177 @@ async fn read_only_wrong_password_and_unset() {
     let (app, _st, c) = app_with(&[]).await;
     let page = body(app.oneshot(get_req("/crowdsec", &c)).await.expect("res")).await;
     assert!(page.contains("Not set up yet: CrowdSec") && page.contains("CROWDSEC_LAPI_URL"));
+}
+
+/// From the Connect page: register, wait for `cscli machines validate`, read, disconnect.
+#[tokio::test]
+async fn connects_an_existing_crowdsec_with_a_passkey() {
+    let (url, fake) = fake_lapi().await;
+    let (app, st, c) = app_with(&["--public-url", ORIGIN]).await;
+    let page = |uri: &'static str| {
+        let (app, c) = (app.clone(), c.clone());
+        async move { body(app.oneshot(get_req(uri, &c)).await.expect("res")).await }
+    };
+    assert!(
+        page("/crowdsec")
+            .await
+            .contains("href=\"/crowdsec/connect\"")
+    );
+    assert!(page("/crowdsec/connect").await.contains("cs-connect-form"));
+    let ask = |u: &str| json!({"action": "crowdsec.connect", "ban": {"value": u}});
+
+    // No passkey, no call; and bad addresses are refused before the prompt.
+    let (code, v) = confirm_none(&app, ask(&url), &c).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("needs a passkey")
+    );
+    let mut k = passkey(&st).await;
+    for bad in [
+        "",
+        "ftp://x",
+        "http://u:p@x",
+        "http://x/?a=1",
+        "crowdsec:8080",
+    ] {
+        let (code, _) = confirm(&app, &mut k, ask(bad), &c).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    assert!(fake.lock().expect("lock").machines.is_empty());
+
+    // Nothing there: nothing is kept, and it says what usually is wrong.
+    let (code, v) = confirm(&app, &mut k, ask("http://127.0.0.1:1"), &c).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let why = v["error"].as_str().unwrap_or("").to_owned();
+    assert!(
+        why.contains("can't be reached (Connection refused)")
+            && (why.contains("the lines this page shows") || why.contains("http://127.0.0.1:8080")),
+        "{why}"
+    );
+    assert!(!st.crowdsec.configured());
+
+    let (code, v) = confirm(&app, &mut k, ask(&url), &c).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let (name, (password, _)) = {
+        let f = fake.lock().expect("lock");
+        assert_eq!(f.machines.len(), 1);
+        let (n, m) = f.machines.iter().next().expect("one");
+        (n.clone(), m.clone())
+    };
+    // "palisade" was taken, so it has a name of its own.
+    assert!(
+        name.starts_with("palisade-") && password.len() >= 32,
+        "{name}"
+    );
+    assert!(!v.to_string().contains(&password));
+    let row = st
+        .db
+        .setting(palisade::crowdsec::SAVED)
+        .await
+        .expect("q")
+        .expect("kept");
+    assert!(!row.contains(&password), "sealed");
+    let sealed = palisade::auth::sealed::sealed_values(&st.db)
+        .await
+        .expect("values");
+    assert_eq!(sealed.len(), 1, "a lost secret.key is noticed at start");
+
+    // Waiting is no outage.
+    palisade::crowdsec::tick(&st, false).await;
+    let s = st.crowdsec.status();
+    assert!(s.waiting && !s.up && s.error.is_none(), "{s:?}");
+    let html = page("/crowdsec/connect").await;
+    assert!(html.contains(&format!("sudo cscli machines validate {name}")));
+    assert!(!html.contains(&password));
+    let setup = page("/admin/setup").await;
+    assert!(setup.contains("not approved yet"));
+
+    // Approved: the page notices by itself, and bans stay off.
+    fake.lock()
+        .expect("lock")
+        .machines
+        .get_mut(&name)
+        .expect("m")
+        .1 = true;
+    let html = page("/crowdsec/connect").await;
+    assert!(
+        html.contains("Signed in as") && html.contains("read-only"),
+        "{html}"
+    );
+    let html = page("/crowdsec/alerts").await;
+    assert!(html.contains("198.51.100.4"));
+    let ban = json!({"action": "crowdsec.unban", "item": "11"});
+    assert_eq!(
+        confirm(&app, &mut k, ban, &c).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let test = || test_connection(&app, &c);
+    assert!(test().await.contains("The test passed"));
+    let (code, v) = confirm(&app, &mut k, ask(&url), &c).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "one at a time: {v}");
+
+    // Removed in CrowdSec: the test signs in anew, so it finds out.
+    let kept = fake.lock().expect("lock").machines.remove(&name);
+    let html = test().await;
+    assert!(html.contains("The test failed"));
+    assert!(
+        html.contains(">not working<") && !html.contains(">connected<"),
+        "{html}"
+    );
+    fake.lock()
+        .expect("lock")
+        .machines
+        .insert(name.clone(), kept.expect("m"));
+    assert!(test().await.contains("The test passed"));
+
+    // After a restart it is back.
+    st.crowdsec.forget().await;
+    assert!(!st.crowdsec.configured());
+    palisade::crowdsec::load(&st).await.expect("load");
+    palisade::crowdsec::tick(&st, true).await;
+    assert!(st.crowdsec.status().up);
+
+    let (code, v) = confirm(&app, &mut k, json!({"action": "crowdsec.disconnect"}), &c).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert!(v["message"].as_str().unwrap_or("").contains(&name));
+    assert!(!st.crowdsec.configured() && st.crowdsec.active().is_empty());
+    assert!(
+        st.db
+            .setting(palisade::crowdsec::SAVED)
+            .await
+            .expect("q")
+            .is_none()
+    );
+    for a in ["CROWDSEC_CONNECT", "CROWDSEC_DISCONNECT"] {
+        let n = st.db.audit_by_action(a, 0).await.expect("audit").len();
+        assert_eq!(n, 1, "{a}");
+    }
+}
+
+/// The environment wins: the page tests that connection and changes nothing.
+#[tokio::test]
+async fn the_environment_locks_the_connect_page() {
+    let (url, fake) = fake_lapi().await;
+    let pw = format!(
+        "--crowdsec-password={}",
+        fake.lock().expect("lock").password
+    );
+    let (app, st, c) = app_with(&["--crowdsec-lapi-url", &url, &pw, "--public-url", ORIGIN]).await;
+    let mut k = passkey(&st).await;
+    for ask in [
+        json!({"action": "crowdsec.connect", "ban": {"value": url}}),
+        json!({"action": "crowdsec.disconnect"}),
+    ] {
+        let (code, v) = confirm(&app, &mut k, ask, &c).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(v["error"].as_str().unwrap_or("").contains("environment"));
+    }
+    let html = test_connection(&app, &c).await;
+    assert!(html.contains("The test passed") && html.contains("set in the environment"));
+    assert!(!html.contains("crowdsec.disconnect"));
 }
 
 #[tokio::test]

@@ -74,7 +74,7 @@ These match the items on **Settings > Setup**. Each one is an environment variab
 - **HTTPS**: `TLS_SELF_SIGNED: "true"`, plus `TLS_SELF_SIGNED_NAMES` with the names you browse to. Or use a [reverse proxy](docs/REVERSE_PROXY.md) and set `PUBLIC_URL`.
 - **Passkeys**: HTTPS with a certificate your browser trusts (a reverse proxy is easiest) and `PUBLIC_URL`, since passkeys are tied to its host name.
 - **Alerts**: put your destinations in a file and set `WEBHOOK_URL_FILE` ([formats](docs/CONFIGURATION.md#alerts-webhook-ntfy-gotify-slack-discord)).
-- **CrowdSec**: copy the `crowdsec` and `secrets-init` services from the full file. They register Palisade's watcher for you.
+- **CrowdSec**: copy the `crowdsec` and `secrets-init` services from the full file. They register Palisade's watcher for you. Already running CrowdSec? Use **CrowdSec > Connect CrowdSec** instead.
 - **Quarantine**: `QUARANTINE_DIR: /app/data/quarantine`, and mount the scan folder read-write.
 - **Metrics**: `METRICS_TOKEN_FILE` with a token of 16 or more characters.
 - **Canaries**: add decoy files on the **Canaries** page, or list them in `CANARY_FILES`.
