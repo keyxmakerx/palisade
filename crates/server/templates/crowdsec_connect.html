@@ -1,0 +1,47 @@
+{% extends "shell.html" %}
+{% block title %}{{ nav.t("Connect CrowdSec · Palisade") }}{% endblock %}
+{% block content %}
+<p class="small mb-1"><a href="/crowdsec">CrowdSec</a> /</p>
+<h1 class="h3">{{ nav.t("Connect CrowdSec") }}</h1>
+<p class="muted">{{ nav.t("Shows the alerts and bans of a CrowdSec you already run. Palisade only reads unless you allow more.") }}</p>
+<div id="stepup-ok" class="alert alert-success d-none" role="status"></div>
+<div id="passkey-error" class="alert alert-danger d-none" role="alert"></div>
+{% if !status.configured %}{% if from_env %}<div class="callout callout-warn" role="status"><i class="fas fa-exclamation-triangle callout-icon" aria-hidden="true"></i><div class="callout-body">{{ nav.t("CROWDSEC_LAPI_URL is set in the environment, but the rest is missing or wrong. Complete it there, or remove it to connect here.") }}</div></div>
+{% else %}<section class="card mt-3"><div class="card-body">
+<form method="post" action="/crowdsec/connect" class="form-stack" id="cs-connect-form">
+<input type="hidden" name="_csrf" value="{{ nav.csrf }}">
+<div><label class="form-label" for="cu">{{ nav.t("Address of CrowdSec's Local API") }}</label><input class="form-control mono" id="cu" name="value" type="url" required maxlength="300" placeholder="http://crowdsec:8080" autocomplete="off" aria-describedby="cu-help">
+<div class="form-text" id="cu-help">{% if forward.is_some() %}{{ nav.t("In Docker: the container's name, with both containers on one network. On this host itself: see below. Use https:// if it crosses a network you don't trust.") }}{% else %}{{ nav.t("In Docker: the container's name, with both containers on one network. On the same machine without Docker: http://127.0.0.1:8080. Use https:// if it crosses a network you don't trust.") }}{% endif %}</div></div>
+{% if let Some(f) = &forward %}<details class="mt-3 small" id="cs-host"><summary>{{ nav.t("CrowdSec runs on this host itself, not in a container") }}</summary>
+<p class="mt-2 mb-1">{{ nav.t("It then listens on 127.0.0.1:8080 only, where no container reaches it. These lines add two small systemd units that pass that address on to Palisade's Docker network and to nobody else. CrowdSec's own settings stay as they are. Run them on the host; they are safe to repeat:") }}</p>
+<div class="code-block mb-2"><pre id="cs-forward"><code>{{ f.script }}</code></pre><button type="button" class="btn btn-sm code-copy" data-copy="cs-forward"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div>
+<p class="mb-1">{{ nav.t("Then enter this address above:") }} <code class="user-select-all">{{ f.url }}</code>. {{ nav.t("If listen_uri in CrowdSec's settings has another port, change 8080 in both places. A firewall on the host must let Palisade's Docker network reach that port.") }}</p>
+<p class="mb-1">{{ nav.t("To take them away again:") }}</p>
+<div class="code-block mb-2"><pre id="cs-forward-undo"><code>{{ crate::crowdsec::FORWARD_UNDO }}</code></pre><button type="button" class="btn btn-sm code-copy" data-copy="cs-forward-undo"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div></details>{% endif %}
+<ol class="small mt-3 mb-3">
+<li>{{ nav.t("Palisade makes its own password, registers itself, and keeps the password encrypted. You never see or copy it.") }}</li>
+<li>{{ nav.t("CrowdSec answers it only after you approve it with one command, which this page shows next.") }}</li>
+</ol>
+<div class="form-actions"><button class="btn btn-primary" type="button" data-stepup="crowdsec.connect" data-item="" data-form="cs-connect-form" data-csrf="{{ nav.csrf }}" title="{{ nav.t("Needs your passkey") }}"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Register Palisade") }}</button></div>
+</form></div></section>{% endif %}
+{% else %}<div id="r-cs-connect" data-refresh-region data-refresh="{% if status.waiting %}10{% else %}60{% endif %}">
+{% if let Some((ok, text)) = &tested %}<div class="callout {% if *ok %}callout-ok{% else %}callout-warn{% endif %} mt-3" role="status"><i class="fas {% if *ok %}fa-check-circle{% else %}fa-exclamation-triangle{% endif %} callout-icon" aria-hidden="true"></i><div class="callout-body">{{ text }}</div></div>{% endif %}
+<section class="card mt-3"><div class="card-head"><h2 class="card-title">{{ status.url }}</h2>
+<div class="card-actions">{% if status.waiting %}<span class="badge badge-warn">{{ nav.t("waiting for your approval") }}</span>{% else if status.error.is_some() %}<span class="badge badge-danger">{{ nav.t("not working") }}</span>{% else if status.up %}<span class="badge badge-ok">{{ nav.t("connected") }}</span>{% else %}<span class="badge badge-muted">{{ nav.t("connecting") }}</span>{% endif %}{% if status.read_only %} <span class="badge badge-muted">{{ nav.t("read-only") }}</span>{% endif %}</div></div>
+<div class="card-body">
+{% if status.waiting %}<p class="mb-1">{{ nav.t("Approve Palisade on the CrowdSec host:") }}</p>
+<div class="code-block mb-2"><pre id="cs-validate"><code>sudo cscli machines validate {{ status.machine }}</code></pre><button type="button" class="btn btn-sm code-copy" data-copy="cs-validate"><i class="fas fa-copy" aria-hidden="true"></i> {{ nav.t("Copy") }}</button></div>
+<p class="small muted mb-0">{{ nav.t("CrowdSec in a container:") }} <code>docker exec crowdsec cscli machines validate {{ status.machine }}</code>. {{ nav.t("This page notices it within seconds.") }}</p>
+{% else if let Some(e) = status.error %}<p class="mb-0">{{ e }}</p>
+{% else if status.up %}<p class="mb-0">{{ nav.t("Signed in as") }} <code>{{ status.machine }}</code>. {{ nav.t("Alerts read:") }} {{ nav.n(alerts) }}. {{ nav.t("Active decisions:") }} {{ nav.n(active) }}. <a href="/crowdsec">{{ nav.t("Open the CrowdSec pages") }}</a></p>
+{% endif %}
+</div></section></div>
+<div class="d-flex flex-wrap gap-2 mt-3">
+<form method="post" action="/crowdsec/connect/test"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-outline-secondary" type="submit">{{ nav.t("Test the connection") }}</button></form>
+{% if !from_env %}<details class="confirm"><summary class="btn btn-outline-danger">{{ nav.t("Disconnect") }}</summary><div class="confirm-box"><p>{{ nav.t("Forget this connection and its password? CrowdSec itself keeps running and blocking. Remove the machine there too:") }} <code>sudo cscli machines delete {{ status.machine }}</code></p><button class="btn btn-danger" type="button" data-stepup="crowdsec.disconnect" data-csrf="{{ nav.csrf }}" title="{{ nav.t("Needs your passkey") }}"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Disconnect with passkey") }}</button></div></details>{% endif %}
+</div>
+{% if from_env %}<p class="small muted mt-2">{{ nav.t("This connection is set in the environment (CROWDSEC_LAPI_URL), which wins over this page.") }}</p>{% endif %}
+{% if status.read_only %}<p class="small muted mt-2">{{ nav.t("To ban and unban from Palisade too, set") }} <code>CROWDSEC_READ_ONLY: "false"</code>. {{ nav.t("Then turn on Advanced features under Settings; each change needs your passkey.") }}</p>{% endif %}
+{% endif %}
+<script defer src="/js/passkey.js?v={{ crate::web::asset_v() }}"></script>
+{% endblock %}

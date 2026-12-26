@@ -28,7 +28,7 @@ Problems that do not stop Palisade are logged once at start as `config.warning`,
 `palisade backup [--out DIR] [--without-keys]` makes a new folder (mode 0700, default `DATA_DIR/backups/palisade-<UTC time>`) with:
 
 - `palisade.db`: a consistent snapshot taken with SQLite's `VACUUM INTO`, so the server can keep running.
-- `secret.key`: the key that opens 2FA seeds and alert destinations. The backup checks first that it opens them.
+- `secret.key`: the key that opens 2FA seeds, alert destinations and the CrowdSec password. The backup checks first that it opens them.
 - `tls/cert.pem`, `tls/key.pem`, `tls/names`, `tls/next-key.pem`: the self-signed certificate agents pin and the key after it, when there is one. Make a new backup after changing the server key: agents refuse the replaced one (see [AGENTS.md](AGENTS.md#changing-the-servers-key)).
 - `manifest.json`: version, schema version and the SHA-256 of every file.
 
@@ -126,7 +126,7 @@ To have alerts name who touched a canary, add the auditd rule the page shows (`-
 | `AGENT_LISTEN` | unset | A second port that serves only agents and install scripts, e.g. `0.0.0.0:8444`; no pages, API or sign-in, same certificate ([steps](AGENTS.md#a-port-for-agents-only)) |
 | `AGENT_PORT_ONLY` | `false` | `true` refuses agents on the main port, once all of them use `AGENT_LISTEN` |
 | `AGENT_PUBLIC_URL` | unset | The address agents use to reach this server when it differs from `PUBLIC_URL` (say a VPN address); used in the Hosts > Agents commands and the enrollment API |
-| `SECRET_KEY_FILE` | `DATA_DIR/secret.key` | Key that encrypts stored 2FA secrets and alert destinations (works as a Docker secret). Made only for a database without encrypted values. Back it up with the database |
+| `SECRET_KEY_FILE` | `DATA_DIR/secret.key` | Key that encrypts stored 2FA secrets, alert destinations and the password of a CrowdSec connected in the UI (works as a Docker secret). Made only for a database without encrypted values. Back it up with the database |
 | `SEALED_KEY_RESET` | `false` | Only after the key is lost for good: start once with a new key and delete the encrypted values, then remove it. See [SECURITY.md](SECURITY.md#lost-secret-key) |
 | `MIGRATE_WITHOUT_BACKUP` | unset | You made your own backup: allow the one database upgrade with this number. See [before a database upgrade](#before-a-database-upgrade) |
 
@@ -186,17 +186,27 @@ Health alerts only fire while Palisade runs. To hear when it stops, give it a pu
 
 ## CrowdSec
 
+**To use a CrowdSec you already run**, open **CrowdSec > Connect CrowdSec** and enter the address of its Local API. Palisade makes its own password, registers itself as a machine and shows one command, `sudo cscli machines validate <name>`; run it on the CrowdSec host and the page notices within seconds. The password is never shown and is kept sealed with `secret.key`. **Test the connection** signs in anew and reads. Connecting and disconnecting need your passkey.
+
+- CrowdSec in Docker: use its container name and put both containers on one network.
+- CrowdSec on the host, Palisade in Docker: CrowdSec listens on `127.0.0.1:8080` only, where no container reaches it. The page shows lines for exactly that, under **CrowdSec runs on this host itself**: two small systemd units, `crowdsec-for-docker.socket` and `.service`, that pass the address on to Palisade's Docker network and to nobody else, and the lines that take them away. CrowdSec's own settings stay. With SELinux they also switch on `systemd_socket_proxyd_connect_any`, which stays on afterwards.
+- Leave `listen_uri` alone for this. On `0.0.0.0` every network reaches CrowdSec's API until a firewall stops it, and on Docker's gateway CrowdSec doesn't start again, because its own engine and bouncers use `127.0.0.1`.
+- CrowdSec on another machine: first let only Palisade's address through to port 8080 in that machine's firewall, then set `api.server.listen_uri` to `0.0.0.0:8080` in `/etc/crowdsec/config.yaml.local` there and restart CrowdSec. Palisade can't see whether that port is open to others. Use HTTPS if the way crosses a network you don't trust.
+- After disconnecting, delete the machine in CrowdSec too: `sudo cscli machines delete <name>`.
+
+The variables below do the same without the UI. When `CROWDSEC_LAPI_URL` is set it wins, and the page only tests that connection.
+
 | Variable | Default | Purpose |
 |---|---|---|
-| `CROWDSEC_LAPI_URL` | unset | Local API, e.g. `http://crowdsec:8080`; turns on the CrowdSec pages |
+| `CROWDSEC_LAPI_URL` | unset | Local API, e.g. `http://crowdsec:8080`; turns on the CrowdSec pages. Wins over a connection made in the UI |
 | `CROWDSEC_MACHINE_ID` | `palisade` | Watcher (machine) name Palisade signs in with |
 | `CROWDSEC_PASSWORD(_FILE)` | unset | That watcher's password |
 | `CROWDSEC_CA_FILE` | unset | Extra CA for an https LAPI |
 | `CROWDSEC_INCLUDE_CAPI` | `false` | Also show the community blocklist (large) |
-| `CROWDSEC_READ_ONLY` | `true` | Hide the ban and unban buttons, even with Advanced features on. Set `false` to opt in; each ban and unban then needs a fresh passkey |
+| `CROWDSEC_READ_ONLY` | `true` | Also for a connection made in the UI. Hide the ban and unban buttons, even with Advanced features on. Set `false` to opt in; each ban and unban then needs a fresh passkey |
 | `CROWDSEC_LOOKBACK_HOURS` | `168` | Hours of alerts kept in memory (nothing is stored in the database) |
 
-`docker-compose.full.yml` sets this up for you: a one-shot `secrets-init` service writes a random password into a volume, and the CrowdSec container registers the watcher `palisade` with it on every start (its `AGENT_USERNAME` and `AGENT_PASSWORD` variables). For a CrowdSec you already run, make a password file with `openssl rand -hex 24 > crowdsec_password`, mount it into your CrowdSec container and set `AGENT_USERNAME=palisade` and `AGENT_PASSWORD` from it there (see the `crowdsec` service in `docker-compose.full.yml`), or on a host install run `sudo cscli machines add palisade --password "$(cat crowdsec_password)" -f /dev/null` once (`-f /dev/null` keeps cscli from printing or overwriting credentials), then `sudo chown 10001 crowdsec_password` and point `CROWDSEC_PASSWORD_FILE` at it.
+`docker-compose.full.yml` sets this up for you: a one-shot `secrets-init` service writes a random password into a volume, and the CrowdSec container registers the watcher `palisade` with it on every start (its `AGENT_USERNAME` and `AGENT_PASSWORD` variables). To connect a CrowdSec you already run without the UI, make a password file with `openssl rand -hex 24 > crowdsec_password`, mount it into your CrowdSec container and set `AGENT_USERNAME=palisade` and `AGENT_PASSWORD` from it there (see the `crowdsec` service in `docker-compose.full.yml`), or on a host install run `sudo cscli machines add palisade --password "$(cat crowdsec_password)" -f /dev/null` once (`-f /dev/null` keeps cscli from printing or overwriting credentials), then `sudo chown 10001 crowdsec_password` and point `CROWDSEC_PASSWORD_FILE` at it.
 
 Adding and removing decisions is an [Advanced feature](#advanced-features); with it off, the CrowdSec pages are read-only. Palisade refreshes every minute and re-reads the whole window hourly. Bans are sent the way `cscli decisions add` sends them, so every bouncer applies them. Deleting alerts needs CrowdSec's `trusted_ips`, so Palisade doesn't offer it. A LAPI that stops answering is logged (`crowdsec.lapi_down`) and notified, and so is its recovery.
 
@@ -424,7 +434,7 @@ Each user picks a language under **Account**; otherwise the browser's language i
 - File names in notifications have bidirectional-override characters replaced, so `cv\u202Efdp.exe` cannot pose as a PDF; Slack text is escaped so names cannot carry mentions or links.
 - Webhook delivery pins the resolved address, refuses private and metadata ranges unless allowed, follows no redirects, and never logs the URL.
 - OIDC uses PKCE, state and nonce, and only asymmetric signatures. LDAP requires TLS.
-- The CrowdSec watcher password is never logged. Bans are read-only until `CROWDSEC_READ_ONLY=false`. Then admins add and remove decisions, each with a fresh passkey; their own address, loopback and anything wider than /8 (IPv4) or /32 (IPv6) is refused, checked both before the passkey prompt and again after it.
+- The CrowdSec watcher password is never logged or shown; one made by **Connect CrowdSec** is sealed with `secret.key`. Bans are read-only until `CROWDSEC_READ_ONLY=false`. Then admins add and remove decisions, each with a fresh passkey; their own address, loopback and anything wider than /8 (IPv4) or /32 (IPv6) is refused, checked both before the passkey prompt and again after it.
 - Managed host checks never run as root inside Palisade: systemd starts fixed units on a polkit allow-list, the agent refuses any action outside it too, and a baseline change needs a fresh passkey assertion bound to that action and host.
 - The firewall units accept only the inside of Palisade's own table: the apply script reads the plan only if Palisade's own user owns the file, accepts only the line shapes Palisade generates (one input chain: listed networks reach a port, everyone else is dropped; no NAT, marks or other hooks), refuses table, ruleset, flush, delete and similar keywords, checks the plan in an empty network namespace where it must create exactly `inet palisade`, keeps the previous table, and restores it after 90 s unless the hash is confirmed. Palisade confirms only once a new connection gets through, and every apply or removal is logged (`firewall.apply`, `firewall.removed`), audited and needs a passkey.
 - Agents act only on what their own host allows (`AGENT_ALLOW`), which the server cannot change, and rate-limit each kind of job.

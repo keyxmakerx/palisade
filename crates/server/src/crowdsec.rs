@@ -1,10 +1,11 @@
 //! CrowdSec console. Palisade signs in to a Local API as a watcher (a machine
-//! added with `cscli machines add`), keeps the last week of alerts and every
-//! active decision in memory, and adds or removes bans when an admin asks.
-//! Nothing is stored in the database, so a restart re-reads the LAPI.
+//! added with `cscli machines add`, or one it registered itself from the Connect
+//! page), keeps the last week of alerts and every active decision in memory, and
+//! adds or removes bans when an admin asks. Alerts and decisions are never stored,
+//! so a restart re-reads the LAPI.
 
 use std::collections::{BTreeMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -77,6 +78,10 @@ pub struct Status {
     pub url: String,
     /// Show admins the one-time "bans are read-only now" notice.
     pub notice: bool,
+    /// The name Palisade signs in with.
+    pub machine: String,
+    /// Registered, but nobody ran `cscli machines validate` for it yet.
+    pub waiting: bool,
 }
 
 #[derive(Default)]
@@ -97,14 +102,31 @@ struct Lapi {
     include_capi: bool,
     lookback_h: u32,
     client: reqwest::Client,
+    /// The session, and when it ends.
+    token: Mutex<Option<(String, i64)>>,
 }
+
+/// The LAPI knows this machine but nobody approved it.
+#[derive(Debug)]
+struct NotValidated(String);
+
+impl std::fmt::Display for NotValidated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "CrowdSec knows Palisade as {0} but nobody approved it; run: cscli machines validate {0}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for NotValidated {}
 
 #[derive(Default)]
 pub struct Console {
-    lapi: Option<Lapi>,
+    lapi: RwLock<Option<Arc<Lapi>>>,
     read_only: bool,
     snap: RwLock<Snapshot>,
-    token: Mutex<Option<(String, i64)>>,
     /// Serialises refreshes so a ban and the timer don't race.
     busy: tokio::sync::Mutex<u32>,
     notice: std::sync::atomic::AtomicBool,
@@ -380,26 +402,188 @@ pub fn check_ban(
     })
 }
 
+/// A LAPI address, ending in a slash so that paths join onto it.
+fn parse_base(raw: &str) -> Result<url::Url, String> {
+    let mut base = url::Url::parse(raw.trim()).map_err(|e| format!("is not a URL: {e}"))?;
+    if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none() {
+        return Err("must be http:// or https:// with a host".into());
+    }
+    if !base.username().is_empty() || base.password().is_some() {
+        return Err("must not carry credentials; use CROWDSEC_PASSWORD".into());
+    }
+    if base.query().is_some() || base.fragment().is_some() {
+        return Err("must end after the address".into());
+    }
+    if !base.path().ends_with('/') {
+        let p = format!("{}/", base.path());
+        base.set_path(&p);
+    }
+    Ok(base)
+}
+
+/// The LAPI's own words about a refusal.
+async fn message(r: reqwest::Response) -> String {
+    // The address may be anything an admin typed, so read only a little.
+    let mut r = r;
+    let mut body = Vec::new();
+    while let Ok(Some(c)) = r.chunk().await {
+        body.extend_from_slice(&c);
+        if body.len() > 16 * 1024 {
+            return String::new();
+        }
+    }
+    let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+    text(&v["message"], 200)
+}
+
+fn client(cfg: &Config) -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("palisade/", env!("CARGO_PKG_VERSION")))
+        .tls_backend_preconfigured(crate::webhook::client_tls(cfg.crowdsec_ca_file.as_deref())?)
+        .build()?)
+}
+
+impl Lapi {
+    fn new(
+        cfg: &Config,
+        base: url::Url,
+        machine: String,
+        password: String,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            base,
+            machine,
+            password,
+            include_capi: cfg.crowdsec_include_capi,
+            lookback_h: cfg.crowdsec_lookback_hours.clamp(1, 720),
+            client: client(cfg)?,
+            token: Mutex::default(),
+        })
+    }
+
+    fn url(&self, path: &str) -> anyhow::Result<url::Url> {
+        Ok(self.base.join(path)?)
+    }
+
+    async fn login(&self) -> anyhow::Result<String> {
+        let r = self
+            .client
+            .post(self.url("v1/watchers/login")?)
+            .json(&json!({"machine_id": self.machine, "password": self.password, "scenarios": []}))
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("CrowdSec {}", failure(&e)))?;
+        let code = r.status();
+        if code == reqwest::StatusCode::UNAUTHORIZED || code == reqwest::StatusCode::FORBIDDEN {
+            if message(r).await.contains("not validated") {
+                return Err(NotValidated(self.machine.clone()).into());
+            }
+            anyhow::bail!(
+                "the LAPI refused machine {:?}; its password is wrong, or it was removed there",
+                self.machine
+            );
+        }
+        if !code.is_success() {
+            anyhow::bail!("login: HTTP {}", code.as_u16());
+        }
+        let v: Value = r.json().await.map_err(|e| anyhow::anyhow!("login: {e}"))?;
+        let token = v["token"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("login: no token in the answer"))?
+            .to_owned();
+        let exp = v["expire"]
+            .as_str()
+            .and_then(crate::timefmt::parse_rfc3339)
+            .unwrap_or_else(|| crate::db::now_ms() + 30 * 60_000);
+        if let Ok(mut g) = self.token.lock() {
+            *g = Some((token.clone(), exp));
+        }
+        Ok(token)
+    }
+
+    async fn token(&self) -> anyhow::Result<String> {
+        let now = crate::db::now_ms();
+        let cached = self
+            .token
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|(_, exp)| *exp > now + 60_000);
+        match cached {
+            Some((t, _)) => Ok(t),
+            None => self.login().await,
+        }
+    }
+
+    fn forget_token(&self) {
+        if let Ok(mut g) = self.token.lock() {
+            *g = None;
+        }
+    }
+
+    /// One authenticated call; a 401 signs in again once.
+    async fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&Value>,
+    ) -> anyhow::Result<Value> {
+        for attempt in 0..2 {
+            let token = self.token().await?;
+            let mut u = self.url(path)?;
+            if !query.is_empty() {
+                u.query_pairs_mut()
+                    .extend_pairs(query.iter().map(|(k, v)| (*k, v.as_str())));
+            }
+            let mut req = self.client.request(method.clone(), u).bearer_auth(&token);
+            if let Some(b) = body {
+                req = req.json(b);
+            }
+            let r = req
+                .send()
+                .await
+                .map_err(|e| anyhow::anyhow!("CrowdSec {}", failure(&e)))?;
+            let code = r.status();
+            if code == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
+                self.forget_token();
+                continue;
+            }
+            if code == reqwest::StatusCode::FORBIDDEN {
+                anyhow::bail!("the LAPI refused this ({path}): HTTP 403");
+            }
+            if !code.is_success() {
+                anyhow::bail!("{path}: HTTP {}", code.as_u16());
+            }
+            let bytes = r
+                .bytes()
+                .await
+                .map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+            if bytes.is_empty() {
+                return Ok(Value::Null);
+            }
+            return serde_json::from_slice(&bytes).map_err(|e| anyhow::anyhow!("{path}: {e}"));
+        }
+        anyhow::bail!("{path}: signed out twice")
+    }
+}
+
 impl Console {
     pub fn from_config(cfg: &Config) -> anyhow::Result<Self> {
-        let Some(raw) = cfg.crowdsec_lapi_url.as_deref().map(str::trim) else {
-            return Ok(Self::default());
+        // Also for a connection made later, on the Connect page.
+        let me = Self {
+            read_only: cfg.crowdsec_read_only,
+            ..Self::default()
         };
+        let raw = cfg.crowdsec_lapi_url.as_deref().unwrap_or("").trim();
         if raw.is_empty() {
-            return Ok(Self::default());
+            return Ok(me);
         }
-        let mut base = url::Url::parse(raw)
-            .map_err(|e| anyhow::anyhow!("CROWDSEC_LAPI_URL is not a URL: {e}"))?;
-        if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none() {
-            anyhow::bail!("CROWDSEC_LAPI_URL must be http:// or https:// with a host");
-        }
-        if !base.username().is_empty() || base.password().is_some() {
-            anyhow::bail!("CROWDSEC_LAPI_URL must not carry credentials; use CROWDSEC_PASSWORD");
-        }
-        if !base.path().ends_with('/') {
-            let p = format!("{}/", base.path());
-            base.set_path(&p);
-        }
+        let base = parse_base(raw).map_err(|e| anyhow::anyhow!("CROWDSEC_LAPI_URL {e}"))?;
         let password = match &cfg.crowdsec_password_file {
             Some(p) => std::fs::read_to_string(p).map_err(|e| {
                 anyhow::anyhow!("cannot read CROWDSEC_PASSWORD_FILE {}: {e}", p.display())
@@ -412,38 +596,58 @@ impl Console {
         if machine.is_empty() || password.is_empty() {
             anyhow::bail!("CROWDSEC_LAPI_URL needs CROWDSEC_MACHINE_ID and CROWDSEC_PASSWORD");
         }
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("palisade/", env!("CARGO_PKG_VERSION")))
-            .tls_backend_preconfigured(crate::webhook::client_tls(cfg.crowdsec_ca_file.as_deref())?)
-            .build()?;
-        Ok(Self {
-            lapi: Some(Lapi {
-                base,
-                machine,
-                password,
-                include_capi: cfg.crowdsec_include_capi,
-                lookback_h: cfg.crowdsec_lookback_hours.clamp(1, 720),
-                client,
-            }),
-            read_only: cfg.crowdsec_read_only,
-            snap: RwLock::new(Snapshot {
-                status: Status {
-                    configured: true,
-                    read_only: cfg.crowdsec_read_only,
-                    url: raw.to_owned(),
-                    ..Status::default()
-                },
+        me.put(Some(Lapi::new(cfg, base, machine, password)?));
+        Ok(me)
+    }
+
+    /// Start over with this LAPI, or none.
+    fn put(&self, lapi: Option<Lapi>) {
+        let status = lapi.as_ref().map(|l| Status {
+            configured: true,
+            read_only: self.read_only,
+            url: l.base.as_str().trim_end_matches('/').to_owned(),
+            machine: l.machine.clone(),
+            ..Status::default()
+        });
+        crate::web::menu::set_crowdsec_configured(lapi.is_some());
+        if let (Ok(mut l), Ok(mut s)) = (self.lapi.write(), self.snap.write()) {
+            *l = lapi.map(Arc::new);
+            *s = Snapshot {
+                status: status.unwrap_or_default(),
                 ..Snapshot::default()
-            }),
-            ..Self::default()
-        })
+            };
+        }
+    }
+
+    /// As `put`, once no refresh is under way that would write the old LAPI's answers.
+    async fn switch(&self, lapi: Option<Lapi>) {
+        let mut n = self.busy.lock().await;
+        *n = 0;
+        self.put(lapi);
+    }
+
+    /// Drop the connection from memory only.
+    pub async fn forget(&self) {
+        self.switch(None).await;
+    }
+
+    fn lapi(&self) -> anyhow::Result<Arc<Lapi>> {
+        self.lapi
+            .read()
+            .ok()
+            .and_then(|l| l.clone())
+            .ok_or_else(|| anyhow::anyhow!("CrowdSec is not configured"))
+    }
+
+    /// Sign in again before the next call: a session outlives a machine deleted in CrowdSec.
+    pub fn drop_session(&self) {
+        if let Ok(l) = self.lapi() {
+            l.forget_token();
+        }
     }
 
     pub fn configured(&self) -> bool {
-        self.lapi.is_some()
+        self.lapi().is_ok()
     }
 
     pub fn status(&self) -> Status {
@@ -461,7 +665,7 @@ impl Console {
     }
 
     pub fn lookback_ms(&self) -> i64 {
-        self.lapi.as_ref().map_or(168, |l| i64::from(l.lookback_h)) * 3_600_000
+        self.lapi().map_or(168, |l| i64::from(l.lookback_h)) * 3_600_000
     }
 
     /// Alerts since `since`, newest first, that `keep` accepts.
@@ -518,136 +722,15 @@ impl Console {
         v
     }
 
-    fn url(&self, path: &str) -> anyhow::Result<url::Url> {
-        let l = self
-            .lapi
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("CrowdSec is not configured"))?;
-        Ok(l.base.join(path)?)
-    }
-
-    async fn login(&self) -> anyhow::Result<String> {
-        let l = self
-            .lapi
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("CrowdSec is not configured"))?;
-        let r = l
-            .client
-            .post(self.url("v1/watchers/login")?)
-            .json(&json!({"machine_id": l.machine, "password": l.password, "scenarios": []}))
-            .send()
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e.without_url()))?;
-        let code = r.status();
-        if code == reqwest::StatusCode::UNAUTHORIZED || code == reqwest::StatusCode::FORBIDDEN {
-            anyhow::bail!(
-                "the LAPI refused machine {:?}; check CROWDSEC_PASSWORD and run cscli machines validate",
-                l.machine
-            );
-        }
-        if !code.is_success() {
-            anyhow::bail!("login: HTTP {}", code.as_u16());
-        }
-        let v: Value = r.json().await.map_err(|e| anyhow::anyhow!("login: {e}"))?;
-        let token = v["token"]
-            .as_str()
-            .filter(|t| !t.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("login: no token in the answer"))?
-            .to_owned();
-        let exp = v["expire"]
-            .as_str()
-            .and_then(crate::timefmt::parse_rfc3339)
-            .unwrap_or_else(|| crate::db::now_ms() + 30 * 60_000);
-        if let Ok(mut g) = self.token.lock() {
-            *g = Some((token.clone(), exp));
-        }
-        Ok(token)
-    }
-
-    async fn token(&self) -> anyhow::Result<String> {
-        let now = crate::db::now_ms();
-        let cached = self
-            .token
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .filter(|(_, exp)| *exp > now + 60_000);
-        match cached {
-            Some((t, _)) => Ok(t),
-            None => self.login().await,
-        }
-    }
-
-    fn forget_token(&self) {
-        if let Ok(mut g) = self.token.lock() {
-            *g = None;
-        }
-    }
-
-    /// One authenticated call; a 401 signs in again once.
-    async fn call(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-        query: &[(&str, String)],
-        body: Option<&Value>,
-    ) -> anyhow::Result<Value> {
-        let l = self
-            .lapi
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("CrowdSec is not configured"))?;
-        for attempt in 0..2 {
-            let token = self.token().await?;
-            let mut u = self.url(path)?;
-            if !query.is_empty() {
-                u.query_pairs_mut()
-                    .extend_pairs(query.iter().map(|(k, v)| (*k, v.as_str())));
-            }
-            let mut req = l.client.request(method.clone(), u).bearer_auth(&token);
-            if let Some(b) = body {
-                req = req.json(b);
-            }
-            let r = req
-                .send()
-                .await
-                .map_err(|e| anyhow::anyhow!("{}", e.without_url()))?;
-            let code = r.status();
-            if code == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
-                self.forget_token();
-                continue;
-            }
-            if code == reqwest::StatusCode::FORBIDDEN {
-                anyhow::bail!("the LAPI refused this ({path}): HTTP 403");
-            }
-            if !code.is_success() {
-                anyhow::bail!("{path}: HTTP {}", code.as_u16());
-            }
-            let bytes = r
-                .bytes()
-                .await
-                .map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
-            if bytes.is_empty() {
-                return Ok(Value::Null);
-            }
-            return serde_json::from_slice(&bytes).map_err(|e| anyhow::anyhow!("{path}: {e}"));
-        }
-        anyhow::bail!("{path}: signed out twice")
-    }
-
     async fn fetch_alerts(&self, extra: &[(&str, String)]) -> anyhow::Result<Vec<Alert>> {
-        let l = self
-            .lapi
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("CrowdSec is not configured"))?;
+        let l = self.lapi()?;
         let mut q: Vec<(&str, String)> = vec![
             ("limit", MAX_ALERTS.to_string()),
             ("simulated", "true".into()),
             ("include_capi", l.include_capi.to_string()),
         ];
         q.extend_from_slice(extra);
-        let v = self
-            .call(reqwest::Method::GET, "v1/alerts", &q, None)
-            .await?;
+        let v = l.call(reqwest::Method::GET, "v1/alerts", &q, None).await?;
         let now = crate::db::now_ms();
         Ok(v.as_array()
             .into_iter()
@@ -658,7 +741,7 @@ impl Console {
 
     /// Read new alerts and every active decision. `full` re-reads the whole window.
     async fn sync(&self, full: bool) -> anyhow::Result<()> {
-        let lookback_h = self.lapi.as_ref().map_or(168, |l| l.lookback_h);
+        let lookback_h = self.lapi()?.lookback_h;
         let now = crate::db::now_ms();
         let last_ok = self.status().last_ok;
         let since = match (full, last_ok) {
@@ -699,8 +782,8 @@ impl Console {
 
     /// Refresh now and record the outcome. Returns whether the LAPI just went down or came back.
     pub async fn refresh(&self, full: bool) -> Option<bool> {
-        self.lapi.as_ref()?;
         let mut n = self.busy.lock().await;
+        self.lapi().ok()?;
         let full = full || *n % FULL_EVERY == 0;
         *n = n.wrapping_add(1);
         let r = self.sync(full).await;
@@ -711,6 +794,7 @@ impl Console {
             Ok(()) => {
                 s.failures = 0;
                 s.status.up = true;
+                s.status.waiting = false;
                 s.status.error = None;
                 s.status.last_ok = Some(crate::db::now_ms());
                 if s.told_down {
@@ -720,6 +804,12 @@ impl Console {
                 None
             }
             Err(e) => {
+                s.status.waiting = e.is::<NotValidated>();
+                if s.status.waiting && s.status.last_ok.is_none() {
+                    // Expected until an admin approves it: no alert.
+                    s.status.error = None;
+                    return None;
+                }
                 s.failures = s.failures.saturating_add(1);
                 s.status.error = Some(e.to_string());
                 if s.failures >= DOWN_AFTER || s.status.last_ok.is_none() {
@@ -735,7 +825,7 @@ impl Console {
     }
 
     fn writable(&self) -> anyhow::Result<()> {
-        if self.lapi.is_none() {
+        if !self.configured() {
             anyhow::bail!("CrowdSec is not configured.");
         }
         if self.read_only {
@@ -772,7 +862,8 @@ impl Console {
                 "value": b.value,
             }],
         }]);
-        self.call(reqwest::Method::POST, "v1/alerts", &[], Some(&body))
+        self.lapi()?
+            .call(reqwest::Method::POST, "v1/alerts", &[], Some(&body))
             .await?;
         Ok(())
     }
@@ -781,6 +872,7 @@ impl Console {
     pub async fn unban(&self, id: i64) -> anyhow::Result<u64> {
         self.writable()?;
         let v = self
+            .lapi()?
             .call(
                 reqwest::Method::DELETE,
                 &format!("v1/decisions/{id}"),
@@ -824,6 +916,7 @@ impl Console {
             "ip"
         };
         let v = self
+            .lapi()?
             .call(
                 reqwest::Method::DELETE,
                 "v1/decisions",
@@ -880,9 +973,7 @@ pub async fn tick(st: &AppState, full: bool) {
 }
 
 pub fn spawn(st: Arc<AppState>) {
-    if !st.crowdsec.configured() {
-        return;
-    }
+    // Always running: a connection can be made on the Connect page at any time.
     tokio::spawn(async move {
         let mut t = tokio::time::interval(TICK);
         t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -893,9 +984,272 @@ pub fn spawn(st: Arc<AppState>) {
     });
 }
 
+// ---- a connection made on the Connect page ----
+
+/// The settings row that holds it. The environment wins over it.
+pub const SAVED: &str = "crowdsec.connection";
+/// What its password is sealed for (secret.key).
+pub const PASSWORD_CONTEXT: &str = "crowdsec:password";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Saved {
+    url: String,
+    machine: String,
+    /// Sealed with secret.key.
+    password: String,
+}
+
+/// The sealed password in a [`SAVED`] row, for the check that secret.key still opens it.
+pub fn sealed_password(row: &str) -> Option<String> {
+    Some(serde_json::from_str::<Saved>(row).ok()?.password)
+}
+
+/// Whether the environment names a LAPI, which the page can't change.
+pub fn from_env(cfg: &Config) -> bool {
+    cfg.crowdsec_lapi_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty())
+}
+
+/// At start: use the saved connection, unless the environment has one.
+pub async fn load(st: &AppState) -> Result<(), String> {
+    if from_env(&st.cfg) {
+        return Ok(());
+    }
+    let row = st.db.setting(SAVED).await.map_err(|e| e.to_string())?;
+    let Some(row) = row else { return Ok(()) };
+    let s: Saved = serde_json::from_str(&row).map_err(|e| e.to_string())?;
+    let password = String::from_utf8(st.sealer.open(&s.password, PASSWORD_CONTEXT)?)
+        .map_err(|_| "the saved password is damaged".to_owned())?;
+    let lapi =
+        Lapi::new(&st.cfg, parse_base(&s.url)?, s.machine, password).map_err(|e| e.to_string())?;
+    st.crowdsec.switch(Some(lapi)).await;
+    Ok(())
+}
+
+/// Check the address of the Connect form: (what to call, how it is shown).
+pub fn check_url(st: &AppState, raw: &str) -> Result<url::Url, String> {
+    if from_env(&st.cfg) {
+        return Err(
+            "CROWDSEC_LAPI_URL is set in the environment, which wins over this page.".into(),
+        );
+    }
+    if st.crowdsec.configured() {
+        return Err("CrowdSec is connected already. Disconnect it first.".into());
+    }
+    if raw.len() > 300 {
+        return Err("That address is too long.".into());
+    }
+    parse_base(raw).map_err(|e| format!("The address {e}."))
+}
+
+/// What went wrong on the way to a LAPI, with the deepest cause and without the address.
+fn failure(e: &reqwest::Error) -> String {
+    let what = if e.is_timeout() {
+        "did not answer in time"
+    } else if e.is_connect() {
+        "can't be reached"
+    } else {
+        "gave no usable answer"
+    };
+    let mut cause = std::error::Error::source(e);
+    while let Some(deeper) = cause.and_then(std::error::Error::source) {
+        cause = Some(deeper);
+    }
+    match cause {
+        Some(c) => {
+            let c = text(&Value::from(c.to_string()), 200);
+            format!("{what} ({})", c.split(" (os error").next().unwrap_or(&c))
+        }
+        None => what.to_owned(),
+    }
+}
+
+/// A warning when `base` is the container Palisade runs in.
+fn own_container(base: &url::Url) -> &'static str {
+    let here = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if here && crate::updates::in_container() {
+        " Inside Palisade's container that address is the container itself."
+    } else {
+        ""
+    }
+}
+
+/// Why a call to a new LAPI failed, with what to do about the usual causes.
+fn unreachable(e: &reqwest::Error, base: &url::Url) -> String {
+    let at = base.as_str().trim_end_matches('/');
+    let mut m = format!("{at} {}.{}", failure(e), own_container(base));
+    if base.scheme() == "https" {
+        m.push_str(
+            " CrowdSec speaks plain HTTP unless you gave it a certificate; try http:// then.",
+        );
+    }
+    if crate::updates::in_container() {
+        m.push_str(" CrowdSec in Docker: use its container name and put both on one Docker network. CrowdSec on the host itself: containers can't reach it until you run the lines this page shows for that.");
+    } else {
+        m.push_str(" CrowdSec on this machine listens on http://127.0.0.1:8080 unless it was changed. On another machine: first let only this one through to port 8080 in its firewall, then set listen_uri to 0.0.0.0:8080 in /etc/crowdsec/config.yaml.local there and restart CrowdSec.");
+    }
+    m
+}
+
+// ---- a CrowdSec on the host, for a Palisade in Docker ----
+
+/// The lines that take [`Forward`]'s units away again.
+pub const FORWARD_UNDO: &str = "sudo systemctl disable --now crowdsec-for-docker.socket\nsudo systemctl stop crowdsec-for-docker.service\nsudo rm /etc/systemd/system/crowdsec-for-docker.socket /etc/systemd/system/crowdsec-for-docker.service\nsudo systemctl daemon-reload";
+
+/// How a container reaches a CrowdSec that listens on the host's 127.0.0.1 only. Its own
+/// settings stay: with `listen_uri` on Docker's gateway its engine and bouncers lose it, and
+/// with 0.0.0.0 every network reaches it.
+pub struct Forward {
+    /// What to enter on the Connect page afterwards.
+    pub url: String,
+    /// What the admin runs on the host.
+    pub script: String,
+}
+
+impl Forward {
+    pub fn new(gateway: Ipv4Addr, network: &str, port: u16) -> Self {
+        Self {
+            url: format!("http://{gateway}:{port}"),
+            script: include_str!("install/crowdsec-for-docker.sh")
+                .replace("@GATEWAY@", &gateway.to_string())
+                .replace("@NETWORK@", network)
+                .replace("@PORT@", &port.to_string()),
+        }
+    }
+
+    /// For the Docker network this container is on. None outside one, and in the host's network,
+    /// where 127.0.0.1 is the host's own.
+    pub fn here() -> Option<Self> {
+        let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
+        if !crate::updates::in_container() || read("/proc/net/dev").contains("docker0:") {
+            return None;
+        }
+        let (gateway, network) = docker_network(&read("/proc/net/route"))?;
+        Some(Self::new(gateway, &network, 8080))
+    }
+}
+
+/// The default gateway and the network it is in, from /proc/net/route (little-endian hex).
+fn docker_network(route: &str) -> Option<(Ipv4Addr, String)> {
+    // (destination, gateway, mask)
+    let rows: Vec<(u32, u32, u32)> = route
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let n = |i: usize| Some(u32::from_str_radix(f.get(i)?, 16).ok()?.swap_bytes());
+            Some((n(1)?, n(2)?, n(7)?))
+        })
+        .collect();
+    let gw = rows.iter().find(|r| r.0 == 0 && r.2 == 0 && r.1 != 0)?.1;
+    let (net, _, mask) = rows
+        .iter()
+        .find(|(net, via, mask)| *via == 0 && *mask != 0 && gw & mask == *net)?;
+    let network = format!("{}/{}", Ipv4Addr::from(*net), mask.leading_ones());
+    Some((Ipv4Addr::from(gw), network))
+}
+
+/// Register Palisade as a new machine at `base` and keep the connection. CrowdSec answers
+/// it only once its admin validates the machine. Returns the machine's name.
+pub async fn connect(st: &AppState, base: url::Url, by: &str) -> Result<String, String> {
+    let http = client(&st.cfg).map_err(|e| e.to_string())?;
+    let password = crate::auth::token::random_secret();
+    let to = base.join("v1/watchers").map_err(|e| e.to_string())?;
+    let mut machine = "palisade".to_owned();
+    for attempt in 0..3 {
+        let r = http
+            .post(to.clone())
+            .json(&json!({"machine_id": machine, "password": password}))
+            .send()
+            .await
+            .map_err(|e| unreachable(&e, &base))?;
+        let code = r.status().as_u16();
+        match code {
+            201 | 202 => {
+                let sealed = st.sealer.seal(password.as_bytes(), PASSWORD_CONTEXT)?;
+                let row = Saved {
+                    url: base.as_str().to_owned(),
+                    machine: machine.clone(),
+                    password: sealed,
+                };
+                let row = serde_json::to_string(&row).map_err(|e| e.to_string())?;
+                let lapi = Lapi::new(&st.cfg, base, machine.clone(), password)
+                    .map_err(|e| e.to_string())?;
+                st.db
+                    .set_setting(SAVED, &row, Some(by))
+                    .await
+                    .map_err(|_| "The database is not available.".to_owned())?;
+                st.crowdsec.switch(Some(lapi)).await;
+                tick(st, true).await;
+                return Ok(machine);
+            }
+            // An older registration has the name; ours is a new one.
+            403 if attempt < 2 && message(r).await.contains("already exist") => {
+                let id = crate::db::new_id().replace('-', "");
+                machine = format!("palisade-{}", &id[id.len().saturating_sub(6)..]);
+            }
+            _ => {
+                return Err(format!(
+                    "{} answered, but not as a CrowdSec Local API that takes new machines (HTTP {code}).{}",
+                    base.as_str().trim_end_matches('/'),
+                    own_container(&base)
+                ));
+            }
+        }
+    }
+    Err("CrowdSec has machines with every name tried; try again.".into())
+}
+
+/// Forget the saved connection. Returns the machine's name, to delete it in CrowdSec.
+pub async fn disconnect(st: &AppState) -> Result<String, String> {
+    if from_env(&st.cfg) {
+        return Err(
+            "CROWDSEC_LAPI_URL is set in the environment, which wins over this page.".into(),
+        );
+    }
+    let machine = st.crowdsec.status().machine;
+    st.db
+        .delete_setting(SAVED)
+        .await
+        .map_err(|_| "The database is not available.".to_owned())?;
+    st.crowdsec.forget().await;
+    Ok(machine)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_forward_is_for_palisades_own_network() {
+        let head =
+            "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
+        let other = "eth1\t000015AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
+        let route = format!(
+            "{head}eth0\t00000000\t014D1EAC\t0003\t0\t0\t0\t00000000\t0\t0\t0\n{other}eth0\t004D1EAC\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"
+        );
+        let (gw, net) = docker_network(&route).expect("a network");
+        assert_eq!(
+            (gw.to_string().as_str(), net.as_str()),
+            ("172.30.77.1", "172.30.77.0/24")
+        );
+        assert!(
+            docker_network(&format!("{head}{other}")).is_none(),
+            "no way out"
+        );
+        assert!(docker_network("").is_none());
+        let f = Forward::new(gw, &net, 8080);
+        assert_eq!(f.url, "http://172.30.77.1:8080");
+        for line in [
+            "ListenStream=172.30.77.1:8080",
+            "IPAddressDeny=any\nIPAddressAllow=172.30.77.0/24",
+            "systemd-socket-proxyd 127.0.0.1:8080",
+        ] {
+            assert!(f.script.contains(line), "{line}");
+        }
+        assert!(!f.script.contains('@') && !f.script.contains("0.0.0.0"));
+    }
 
     #[test]
     fn go_durations() {

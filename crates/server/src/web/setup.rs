@@ -392,7 +392,11 @@ pub const GUIDES: &[Guide] = &[
         volumes: &["./secrets/crowdsec_pw:/run/secrets/crowdsec_pw:ro  # readable by UID 10001"],
         steps: &[
             (
-                "Easiest: start from docker-compose.full.yml, which runs CrowdSec and registers the watcher for you.",
+                "Easiest, for a CrowdSec you already run: open Connect CrowdSec. Palisade makes its own password and registers itself; you approve it with one command. The lines above aren't needed then.",
+                "",
+            ),
+            (
+                "No CrowdSec yet: start from docker-compose.full.yml, which runs CrowdSec and registers the watcher for you.",
                 "",
             ),
             (
@@ -404,7 +408,7 @@ pub const GUIDES: &[Guide] = &[
                 "CROWDSEC_READ_ONLY: \"false\"",
             ),
         ],
-        page: Some(("/crowdsec", "CrowdSec")),
+        page: Some(("/crowdsec/connect", "Connect CrowdSec")),
         docs: "CONFIGURATION.md#crowdsec",
     },
     Guide {
@@ -1374,17 +1378,25 @@ fn crowdsec(st: &AppState) -> (Health, String) {
                 "CROWDSEC_LAPI_URL is set but the rest is missing or invalid (it needs CROWDSEC_PASSWORD_FILE); the server log says which (crowdsec.config_invalid).".into(),
             )
         } else {
-            (Health::Off, "CROWDSEC_LAPI_URL is not set.".into())
+            (Health::Off, "Not connected.".into())
         };
     }
     let s = st.crowdsec.status();
     if s.up {
         (Health::Ok, format!("The LAPI at {} answers.", s.url))
+    } else if s.waiting {
+        (
+            Health::Attention,
+            format!(
+                "Registered at {}, not approved yet. On the CrowdSec host run: sudo cscli machines validate {}",
+                s.url, s.machine
+            ),
+        )
     } else if let Some(e) = s.error {
         (
             Health::Broken,
             format!(
-                "The LAPI at {} failed: {e}. Check the URL and that the watcher password matches cscli machines add.",
+                "The LAPI at {} failed: {e}. Check the address, and with cscli machines list that Palisade's machine is still there.",
                 s.url
             ),
         )

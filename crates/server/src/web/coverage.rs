@@ -435,9 +435,12 @@ fn crowdsec(
     by_machine: &std::collections::HashMap<String, usize>,
 ) -> Cell {
     if !st.crowdsec.configured() {
-        return cell("off", "CROWDSEC_LAPI_URL not set");
+        return cell("off", "CrowdSec not connected");
     }
     let s = st.crowdsec.status();
+    if s.waiting {
+        return cell("off", "CrowdSec has not approved Palisade yet");
+    }
     if !s.up {
         return cell("off", "LAPI unreachable");
     }
