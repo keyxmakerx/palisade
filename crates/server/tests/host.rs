@@ -814,7 +814,11 @@ async fn a8_only_palisades_network_reaches_crowdsec_on_the_host() {
     };
     // What systemd and SELinux say when it fails.
     let words = || {
-        let said = "journalctl -u 'crowdsec-for-docker.*' -n 30 --no-pager; { ausearch -m avc -ts recent || journalctl -k; } 2>/dev/null | grep -i avc | tail -n 20";
+        let said = "journalctl -u 'crowdsec-for-docker.*' -n 30 --no-pager
+            { ausearch -m avc -ts recent || journalctl -k; } 2>/dev/null | grep -i avc | tail -n 20
+            p=$(systemctl show -p MainPID --value crowdsec-for-docker.service)
+            ps -Z -o user,args -p \"$p\"; grep -E 'NoNewPrivs|CapBnd' \"/proc/$p/status\"
+            getsebool systemd_socket_proxyd_bind_any systemd_socket_proxyd_connect_any 2>/dev/null";
         sudo(&["sh", "-c", said]).1
     };
     assert!(!from("bridge").0, "nothing listens there yet");
@@ -831,11 +835,16 @@ async fn a8_only_palisades_network_reaches_crowdsec_on_the_host() {
         let url = format!("http://{at}:{PORT}/");
         assert!(!reaches(V4, &url) && !reaches(LAN, &url), "{url}");
     }
+    let pid = "systemctl show -p MainPID --value crowdsec-for-docker.service";
+    let user = format!("ps -o user:20= -p $({pid})");
+    let user = must(&["sh", "-c", &user]);
+    assert_eq!(user.trim(), "crowdsec-forward", "never root");
     let (ok, out) = install(palisade::crowdsec::FORWARD_UNDO, &[]);
     assert!(ok, "{out}");
     assert!(!from("bridge").0, "taken away");
     let left = "ls /etc/systemd/system/crowdsec-for-docker* /etc/systemd/system/*.wants/crowdsec-for-docker*";
     assert_eq!(sudo(&["sh", "-c", &format!("{left} 2>/dev/null")]).1, "");
+    assert!(!run("getent", &["passwd", "crowdsec-forward"]).0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1,4 +1,6 @@
 # Two small systemd units pass CrowdSec's Local API on to Palisade's Docker network, and to nobody else.
+# They run as a system user of their own, which can do nothing else.
+getent passwd crowdsec-forward >/dev/null || sudo useradd --system --no-create-home --shell /usr/sbin/nologin crowdsec-forward
 sudo tee /etc/systemd/system/crowdsec-for-docker.socket >/dev/null <<'EOF'
 [Unit]
 Description=CrowdSec's Local API, for Palisade's Docker network
@@ -18,7 +20,9 @@ Description=Pass CrowdSec's Local API on to Palisade's Docker network
 
 [Service]
 ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:@PORT@
-DynamicUser=yes
+# No DynamicUser= or other option that sets NoNewPrivileges: SELinux then refuses the way to CrowdSec.
+User=crowdsec-forward
+CapabilityBoundingSet=
 IPAddressDeny=any
 IPAddressAllow=localhost
 EOF

@@ -1095,7 +1095,7 @@ fn unreachable(e: &reqwest::Error, base: &url::Url) -> String {
 // ---- a CrowdSec on the host, for a Palisade in Docker ----
 
 /// The lines that take [`Forward`]'s units away again.
-pub const FORWARD_UNDO: &str = "sudo systemctl disable --now crowdsec-for-docker.socket\nsudo systemctl stop crowdsec-for-docker.service\nsudo rm /etc/systemd/system/crowdsec-for-docker.socket /etc/systemd/system/crowdsec-for-docker.service\nsudo systemctl daemon-reload\n# With SELinux, and if nothing else needs them: sudo setsebool -P systemd_socket_proxyd_bind_any=0 systemd_socket_proxyd_connect_any=0";
+pub const FORWARD_UNDO: &str = "sudo systemctl disable --now crowdsec-for-docker.socket\nsudo systemctl stop crowdsec-for-docker.service\nsudo rm /etc/systemd/system/crowdsec-for-docker.socket /etc/systemd/system/crowdsec-for-docker.service\nsudo systemctl daemon-reload\nsudo userdel crowdsec-forward\n# With SELinux, and if nothing else needs them: sudo setsebool -P systemd_socket_proxyd_bind_any=0 systemd_socket_proxyd_connect_any=0";
 
 /// How a container reaches a CrowdSec that listens on the host's 127.0.0.1 only. Its own
 /// settings stay: with `listen_uri` on Docker's gateway its engine and bouncers lose it, and
