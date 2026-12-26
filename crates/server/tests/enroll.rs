@@ -1631,3 +1631,147 @@ async fn install_checks_its_files_before_spending_the_code() {
     assert!(root.join("etc/palisade-agent/host_secret").is_file());
     let _ = std::fs::remove_dir_all(&srv.dir);
 }
+
+/// The agent port has agents and install links, and nothing to sign in to.
+#[tokio::test]
+async fn the_agent_port_serves_agents_only() {
+    let t = setup_with(
+        Db::open("sqlite::memory:", 1).await.expect("db"),
+        &["--agent-listen", "0.0.0.0:8444"],
+    )
+    .await;
+    let agents = palisade::app::agent_router(t.st.clone());
+    for uri in [
+        "/",
+        "/login",
+        "/admin/agents",
+        "/api/v1/health",
+        "/healthz",
+        "/metrics",
+        "/static/app.css",
+        "/decoy/v1/enroll",
+        "/install/x/script",
+        "/agent",
+        "/agent/v1/../../login",
+    ] {
+        for m in ["GET", "POST"] {
+            let r = Request::builder().method(m).uri(uri);
+            let (status, body) = page(&agents, r.body(Body::empty()).expect("req")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{m} {uri}: {body}");
+        }
+    }
+    let (status, _) = page(
+        &agents,
+        form("/login", &format!("username=admin&password={}", pw()), ""),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // An agent enrolls and polls there; its token is no way in anywhere else.
+    let c = code(&t.st, 1).await;
+    let (status, made) = call(
+        &agents,
+        enroll_req(
+            "10.0.0.9",
+            &json!({"code": c, "name": "own-port", "host_id": host(1)}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let tok = made["token"].as_str().expect("token").to_owned();
+    assert_eq!(call(&agents, poll_req(&tok)).await.0, StatusCode::OK);
+    let id = t.st.db.list_agents().await.expect("agents")[0].id;
+    assert!(!t.st.agents.on_main_port(id));
+    let (status, _) = call(
+        &agents,
+        api("GET", "/api/v1/agents", &format!("Bearer {tok}"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // No install script waits under this code, and the route is there to say so.
+    let install = Request::post("/install/none").body(Body::empty());
+    let (_, body) = page(&agents, install.expect("req")).await;
+    assert!(!body.is_empty(), "the install route answers");
+
+    // The main port still takes it, and the pages say so.
+    assert_eq!(call(&t.app, poll_req(&tok)).await.0, StatusCode::OK);
+    assert!(t.st.agents.on_main_port(id));
+    let admin =
+        t.st.db
+            .user_by_username("admin")
+            .await
+            .expect("q")
+            .expect("admin");
+    let (raw, _) =
+        t.st.db
+            .create_session(&admin.id, 3_600_000, None, None)
+            .await
+            .expect("session");
+    let cookie = format!("palisade_session={raw}");
+    let (_, html) = page(&t.app, get("/admin/agents", &cookie)).await;
+    assert!(html.contains("id=\"move-agents\"") && html.contains("<strong>own-port</strong>"));
+    assert!(html.contains("AGENT_SERVER_URL: http://nas:8444"), "{html}");
+    let (_, html) = page(&t.app, get("/admin/setup", &cookie)).await;
+    assert!(html.contains("0.0.0.0:8444 speaks plain HTTP"));
+
+    // Moved for good: the main port refuses agents and keeps its pages.
+    let mut cfg = t.st.cfg.clone();
+    cfg.agent_port_only = true;
+    let main = router(t.st.clone(), &cfg);
+    assert_eq!(call(&main, poll_req(&tok)).await.0, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &main,
+        enroll_req("10.0.0.9", &json!({"code": "x", "name": "y"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = page(&main, get("/admin/agents", &cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(call(&agents, poll_req(&tok)).await.0, StatusCode::OK);
+    assert!(!t.st.agents.on_main_port(id));
+    let (_, html) = page(&main, get("/admin/agents", &cookie)).await;
+    assert!(!html.contains("id=\"move-agents\""));
+}
+
+/// Old agents are flagged, with what to run on their hosts.
+#[tokio::test]
+async fn old_agents_get_the_update_command() {
+    let t = setup().await;
+    let admin =
+        t.st.db
+            .user_by_username("admin")
+            .await
+            .expect("q")
+            .expect("admin");
+    let (raw, _) =
+        t.st.db
+            .create_session(&admin.id, 3_600_000, None, None)
+            .await
+            .expect("session");
+    let cookie = format!("palisade_session={raw}");
+    for (name, version) in [
+        ("old-1", "0.0.9"),
+        ("same-1", palisade::VERSION),
+        ("ahead-1", "999.0.0"),
+    ] {
+        let (a, _) = t.st.db.create_agent(name, "admin").await.expect("agent");
+        t.st.db
+            .heartbeat_agent(
+                a.id,
+                &palisade::db::agents::Heartbeat {
+                    ip: "10.0.0.9",
+                    version,
+                    clamd_version: None,
+                    roots: &[],
+                    slots: 1,
+                },
+            )
+            .await
+            .expect("seen");
+    }
+    let (_, html) = page(&t.app, get("/admin/agents", &cookie)).await;
+    assert_eq!(html.matches("old version</a>").count(), 1);
+    assert_eq!(html.matches("newer than this server</span>").count(), 1);
+    assert!(html.contains("<strong>old-1</strong></span></div>"));
+    assert!(html.contains("docker compose pull"));
+}

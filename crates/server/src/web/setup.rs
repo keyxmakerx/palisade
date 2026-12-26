@@ -304,7 +304,7 @@ pub const GUIDES: &[Guide] = &[
             "Behind a reverse proxy instead: let the proxy do HTTPS and set PUBLIC_URL and TRUSTED_PROXIES (see Public address).",
             "",
         )],
-        page: None,
+        page: Some(("/admin/setup/proxy", "Check this connection")),
         docs: "REVERSE_PROXY.md#what-the-app-needs",
     },
     Guide {
@@ -315,11 +315,11 @@ pub const GUIDES: &[Guide] = &[
         env: &[
             "PUBLIC_URL: https://palisade.example.com  # the address users open",
             "ALLOWED_HOSTS: palisade.lan  # other names that may open it; passkeys still use PUBLIC_URL's",
-            "TRUSTED_PROXIES: 172.16.0.0/12  # your reverse proxy, so its X-Forwarded-Proto is believed",
+            "TRUSTED_PROXIES: 172.18.0.5/32  # your reverse proxy's address; Check this connection shows it",
         ],
         volumes: &[],
         steps: &[],
-        page: None,
+        page: Some(("/admin/setup/proxy", "Check this connection")),
         docs: "REVERSE_PROXY.md#what-the-app-needs",
     },
     Guide {
@@ -562,6 +562,33 @@ pub const GUIDES: &[Guide] = &[
         steps: &[("Add an agent; the page shows what to run on that host.", "")],
         page: Some(("/admin/agents", "Add an agent")),
         docs: "CONFIGURATION.md#agents",
+    },
+    Guide {
+        key: "agent-port",
+        title: "A port for agents only",
+        gives: "Agent networks reach a port with no pages, no API and no sign-in, so a taken-over host can't try passwords here.",
+        service: "palisade",
+        env: &[
+            "AGENT_LISTEN: 0.0.0.0:8444  # agents and install links; same certificate as the pages",
+            "AGENT_PORT_ONLY: \"false\"  # true once every agent moved: the main port then refuses them",
+        ],
+        volumes: &[],
+        steps: &[
+            (
+                "Publish it too. Under ports: add",
+                "- \"8444:8444\"  # agents only",
+            ),
+            (
+                "In your firewall, let agent networks reach only that port.",
+                "",
+            ),
+            (
+                "Move the agents: the Agents page lists the ones left and what to change on their hosts. Decoy services stay on the main port.",
+                "",
+            ),
+        ],
+        page: Some(("/admin/agents", "See which agents still use the main port")),
+        docs: "AGENTS.md#a-port-for-agents-only",
     },
     Guide {
         key: "backups",
@@ -821,6 +848,8 @@ pub async fn evaluate(st: &AppState, ctx: &Ctx) -> Report {
     rows.push(row("sso", Optional, s, d));
     let (s, d) = agents(st, ctx, now).await;
     rows.push(row("agents", Optional, s, d));
+    let (s, d) = agent_port(st).await;
+    rows.push(row("agent-port", Optional, s, d));
     Report { rows }
 }
 
@@ -1598,6 +1627,44 @@ async fn agents(st: &AppState, ctx: &Ctx, now: i64) -> (Health, String) {
             ),
         )
     }
+}
+
+async fn agent_port(st: &AppState) -> (Health, String) {
+    let Some(addr) = st.cfg.agent_listen else {
+        return (
+            Health::Off,
+            "Agents use the same port as these pages.".into(),
+        );
+    };
+    if !st.cfg.tls_enabled() && st.trusted_proxies.is_empty() {
+        return (
+            Health::Attention,
+            format!(
+                "{addr} speaks plain HTTP, which agents refuse. Set TLS_SELF_SIGNED: \"true\", or put a proxy with HTTPS in front."
+            ),
+        );
+    }
+    if st.cfg.agent_port_only {
+        return (
+            Health::Ok,
+            format!("Agents connect on {addr} only; the main port refuses them."),
+        );
+    }
+    let left: Vec<String> = st
+        .db
+        .list_agents()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| a.enabled && st.agents.on_main_port(a.id))
+        .map(|a| a.name)
+        .collect();
+    let next = if left.is_empty() {
+        "No agent has used the main port since this server started. Once all are online, set AGENT_PORT_ONLY: \"true\" so that it refuses them.".to_owned()
+    } else {
+        format!("Still on the main port: {}.", left.join(", "))
+    };
+    (Health::Note, format!("Open on {addr}. {next}"))
 }
 
 // ---- dismissal and landing ----

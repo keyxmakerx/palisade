@@ -26,6 +26,7 @@ pub mod mfa;
 pub mod oidc;
 pub mod passkeys;
 pub mod protect;
+pub mod proxy;
 pub mod quarantine;
 pub mod response;
 pub mod scan;
@@ -111,6 +112,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(quarantine::routes())
         .merge(setup::routes())
         .merge(protect::routes())
+        .merge(proxy::routes())
         .merge(apps::routes())
         .merge(since::routes())
         .merge(approvals::routes())

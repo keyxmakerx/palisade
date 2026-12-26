@@ -66,6 +66,8 @@ pub struct Hub {
     /// Enrollment attempts per address, and from everywhere together.
     pub enroll_per_ip: crate::auth::ratelimit::RateLimit,
     pub enroll_all: crate::auth::ratelimit::RateLimit,
+    /// Agents whose latest poll came in on the main port while there is an agent port.
+    main_port: std::sync::Mutex<std::collections::HashSet<i64>>,
     /// Relay mode caps and counters.
     pub relay: relay::Relay,
     /// Approvals being signed: handle (passkey) or nonce (offline key) to what is signed.
@@ -84,7 +86,26 @@ pub struct PendingApproval {
 /// Payloads waiting to be signed, from all admins together.
 const MAX_PENDING_APPROVALS: usize = 200;
 
+/// Marks a request that came in on the agent port (AGENT_LISTEN).
+#[derive(Debug, Clone, Copy)]
+pub struct OwnPort;
+
 impl Hub {
+    fn note_port(&self, agent_id: i64, own: bool) {
+        if let Ok(mut g) = self.main_port.lock() {
+            if own {
+                g.remove(&agent_id);
+            } else {
+                g.insert(agent_id);
+            }
+        }
+    }
+
+    /// Whether this agent's latest poll since the start came in on the main port.
+    pub fn on_main_port(&self, agent_id: i64) -> bool {
+        self.main_port.lock().is_ok_and(|g| g.contains(&agent_id))
+    }
+
     /// Keep a payload until it is signed; false when too many are waiting.
     pub fn hold_approval(&self, key: String, p: PendingApproval) -> bool {
         let Ok(mut g) = self.approvals.lock() else {
@@ -145,6 +166,7 @@ impl Default for Hub {
                 enroll::PER_IP_PER_MIN,
                 Duration::from_secs(60),
             ),
+            main_port: std::sync::Mutex::default(),
             enroll_all: crate::auth::ratelimit::RateLimit::new(
                 enroll::ALL_PER_MIN,
                 Duration::from_secs(60),
@@ -374,9 +396,11 @@ fn clip(s: &str, n: usize) -> String {
 async fn poll(
     State(st): State<Arc<AppState>>,
     c: Caller,
+    own_port: Option<axum::Extension<OwnPort>>,
     headers: axum::http::HeaderMap,
     Json(req): Json<PollRequest>,
 ) -> Response {
+    st.agents.note_port(c.agent.id, own_port.is_some());
     if !(proto::MIN_PROTOCOL..=proto::PROTOCOL).contains(&req.protocol) {
         let version = clip(&req.version, 64);
         tracing::warn!(event = "agent.protocol_mismatch", agent = %c.agent.name, theirs = req.protocol, ours = proto::PROTOCOL, agent_version = %version, "agent speaks another protocol version; update the older side");

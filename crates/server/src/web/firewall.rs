@@ -600,6 +600,7 @@ fn lockout(
     }
     if host.is_none() {
         let mut ports = vec![st.cfg.listen.port()];
+        ports.extend(st.cfg.agent_listen.map(|a| a.port()));
         ports.extend(ui_port);
         ports.extend(
             st.cfg

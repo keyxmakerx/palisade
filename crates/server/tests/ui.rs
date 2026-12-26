@@ -3141,3 +3141,88 @@ async fn the_timeline_filters_and_pages() {
     add_detections(&st, 700, now - 7_200_000, "Win.Test.A").await;
     assert!(page("/timeline").await.contains(">1,321<"));
 }
+
+/// The connection check reads the real request: what the proxy sent, and what the browser asked for.
+#[tokio::test]
+async fn the_proxy_check_names_what_to_change() {
+    let ask = |cookie: String, peer: &str, headers: &[(&str, &str)]| {
+        let mut b = Request::get("/admin/setup/proxy")
+            .header(header::COOKIE, cookie)
+            .extension(axum::extract::ConnectInfo(
+                format!("{peer}:40000")
+                    .parse::<std::net::SocketAddr>()
+                    .expect("peer"),
+            ));
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        b.body(Body::empty()).expect("req")
+    };
+    let proxied = [
+        ("host", "av.example.com"),
+        ("referer", "https://av.example.com/admin/setup"),
+        ("x-forwarded-for", "198.51.100.7"),
+        ("x-forwarded-proto", "https"),
+    ];
+
+    // Not trusted yet: the exact line to add, once.
+    let (app, st) = app().await;
+    let (c, _) = session_as(&st, palisade::auth::Role::Admin).await;
+    let res = app
+        .clone()
+        .oneshot(ask(c.clone(), "172.18.0.5", &proxied))
+        .await
+        .expect("res");
+    let html = body(res).await;
+    assert_eq!(html.matches("TRUSTED_PROXIES: 172.18.0.5/32").count(), 1);
+    assert!(!html.contains("id=\"fix-proxy\""), "it sends every header");
+    assert_eq!(
+        html.matches("badge-danger align-self-start").count(),
+        3,
+        "{html}"
+    );
+
+    // Opened by typing its address: half is unknown. Nothing sent is put into the page as HTML.
+    let odd = [
+        ("host", "x\"<b>y"),
+        ("x-forwarded-for", "<script>1</script>"),
+    ];
+    let res = app
+        .clone()
+        .oneshot(ask(c, "10.0.0.5", &odd))
+        .await
+        .expect("res");
+    let html = body(res).await;
+    assert_eq!(html.matches("not checked yet").count(), 3);
+    assert!(!html.contains("<b>y") && !html.contains("<script>1"));
+
+    // Admins only.
+    let (c, _) = session_as(&st, palisade::auth::Role::Operator).await;
+    let res = app
+        .clone()
+        .oneshot(ask(c, "10.0.0.5", &[]))
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // Set up right: nothing to change.
+    let (app, st) = app_with(&[
+        "--trusted-proxies",
+        "172.18.0.5/32",
+        "--public-url",
+        "https://av.example.com",
+    ])
+    .await;
+    let (c, _) = session_as(&st, palisade::auth::Role::Admin).await;
+    let res = app
+        .oneshot(ask(c, "172.18.0.5", &proxied))
+        .await
+        .expect("res");
+    let html = body(res).await;
+    assert_eq!(
+        html.matches("badge-ok align-self-start").count(),
+        4,
+        "{html}"
+    );
+    assert!(!html.contains("id=\"fix-env\"") && html.contains("You arrive as 198.51.100.7"));
+}

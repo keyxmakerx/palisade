@@ -33,8 +33,12 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/admin/setup/server",
             get(server_page).post(server_generate),
         )
-        // POST only: link previewers and mail scanners fetch with GET and would use it up.
-        .route("/install/{code}", axum::routing::post(fetch))
+}
+
+/// The host's one-time fetch, on the ports agents use.
+pub fn fetch_routes() -> Router<Arc<AppState>> {
+    // POST only: link previewers and mail scanners fetch with GET and would use it up.
+    Router::new().route("/install/{code}", axum::routing::post(fetch))
 }
 
 /// Shown once, after the script is made.

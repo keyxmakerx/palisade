@@ -46,6 +46,7 @@ if [ -n "$OTHERS" ]; then
     if [ "$a" = /var/log/audit ]; then KEPT+=("Palisade's access to $a"); else OURS+=("$a"); fi
   done
   ACLS=("${OURS[@]}")
+  if [ -n "$(notes auditd)" ]; then KEPT+=("log_group in /etc/audit/auditd.conf, which stays 10001 (Palisade)"); fi
   if [ -n "$(notes rkhunter)" ]; then KEPT+=("rkhunter's settings"); fi
   if [ -e /etc/falco/config.d/palisade.yaml ]; then KEPT+=("Falco's alert file and its rotation"); fi
 fi
@@ -56,7 +57,7 @@ if [ "$FOR" = agent ]; then
   WHAT="the agent's token and settings"
 else
   echo "This takes what the server setup added off $(uname -n); Palisade itself stays:"
-  if [ -n "$OVERRIDE" ]; then will "delete $OVERRIDE and start $(notes container) again without it (offline for a few seconds)"; fi
+  if [ -n "$OVERRIDE" ]; then will "delete $OVERRIDE and start $(notes container) again without it (offline for a few seconds; if a newer image was pulled since, with that one)"; fi
   WHAT="this script's notes"
 fi
 if [ "$UNITS" -eq 1 ]; then will "remove Palisade's host units, timers and polkit rule, and the firewall rules it added"; fi

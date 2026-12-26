@@ -44,6 +44,11 @@ pub struct AgentRow {
     last_seen: String,
     ip: String,
     version: String,
+    /// Its version is older, or newer, than this server's.
+    old: bool,
+    ahead: bool,
+    /// It still connects on the main port, though there is an agent port.
+    main_port: bool,
     clamd: String,
     roots: Vec<String>,
     slots: i64,
@@ -129,6 +134,10 @@ const DEFAULT_FOLDER: &str = "/data";
 struct AgentsPage {
     nav: Nav,
     rows: Vec<AgentRow>,
+    /// Agents older than this server, by name.
+    old: Vec<String>,
+    /// Agents still on the main port, by name, when there is an agent port.
+    to_move: Vec<String>,
     enroll: Option<Enroll>,
     /// Set when the self-signed certificate was replaced recently: pinned agents need the new fingerprint.
     cert_changed: Option<crate::tls::Replaced>,
@@ -262,6 +271,13 @@ pub(super) fn problem(st: &AppState, a: &crate::db::agents::Agent) -> String {
         .unwrap_or_default()
 }
 
+fn names(rows: &[AgentRow], pick: impl Fn(&AgentRow) -> bool) -> Vec<String> {
+    rows.iter()
+        .filter(|r| pick(r))
+        .map(|r| r.name.clone())
+        .collect()
+}
+
 async fn show(
     st: &AppState,
     h: &HeaderMap,
@@ -300,6 +316,7 @@ async fn show(
         let state = state(&a, &hint, now);
         let problem = problem(st, &a);
         let checks_only = a.checks_only();
+        let version = a.version.unwrap_or_default();
         rows.push(AgentRow {
             id: a.id,
             name: a.name,
@@ -309,7 +326,10 @@ async fn show(
             last_seen: a.last_seen_at.map_or_else(|| "never".into(), fmt_ts),
             problem,
             ip: a.last_ip.unwrap_or_default(),
-            version: a.version.unwrap_or_default(),
+            old: a.enabled && crate::update::newer(crate::VERSION, &version),
+            ahead: a.enabled && crate::update::newer(&version, crate::VERSION),
+            main_port: a.enabled && st.cfg.agent_listen.is_some() && st.agents.on_main_port(a.id),
+            version,
             checks_only,
             clamd: a.clamd_version.unwrap_or_else(|| "unknown".into()),
             roots: a.roots,
@@ -356,6 +376,8 @@ async fn show(
         &AgentsPage {
             confirm: super::mfa::confirm_view(st, sess, me, "/admin/agents").await,
             nav,
+            old: names(&rows, |r| r.old),
+            to_move: names(&rows, |r| r.main_port),
             rows,
             enroll,
             cert_changed,
@@ -446,6 +468,12 @@ pub(super) fn server_url_at(st: &AppState, h: &HeaderMap, uri: Option<&Uri>) -> 
                     .all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c))
         })
         .unwrap_or("SERVER:8080");
+    if let Some(a) = st.cfg.agent_listen
+        && let Ok(mut u) = url::Url::parse(&format!("{scheme}://{host}"))
+        && u.set_port(Some(a.port())).is_ok()
+    {
+        return u.as_str().trim_end_matches('/').to_owned();
+    }
     format!("{scheme}://{host}")
 }
 
