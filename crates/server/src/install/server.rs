@@ -150,11 +150,13 @@ impl Plan {
              SCAN_ROOTS=() CANARY_DIRS=() WITH_CROWDSEC=0\n\
              AIDE_EXTRA=({})\n\
              VOLUMES=({})\n\
-             APPARMOR={}\n",
+             APPARMOR={}\n\
+             UNCONFINED={}\n",
             sq(DIR),
             quoted(&extra),
             quoted(&self.volumes()),
             sq(crate::hostchecks::APPARMOR_OPT),
+            sq(crate::hostchecks::APPARMOR_UNCONFINED),
         ));
         for (name, on) in [
             ("WITH_AIDE", self.aide),

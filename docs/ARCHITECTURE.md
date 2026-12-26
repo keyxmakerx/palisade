@@ -66,7 +66,7 @@ Every option is a flag or an environment variable (`crates/server/src/config.rs`
 | `crates/server/tests` | Integration tests against a fake clamd, on SQLite and, in CI, the other three databases |
 | `cli/` | `clamctl`, a Go CLI and MCP server over `/api/v1` |
 | `dashboards/` | Grafana dashboard, Prometheus scrape and alert examples |
-| `examples/host-checks/` | The systemd units, scripts and polkit rule `host-setup` installs |
+| `examples/host-checks/` | The systemd units, scripts, polkit rule and AppArmor profile `host-setup` installs |
 | `docker-compose*.yml` | Server with bundled clamd, server with an existing clamd, and an agent |
 
 ### Server modules

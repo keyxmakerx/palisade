@@ -1290,6 +1290,7 @@
   "for": "für",
   "for each. After changing the compose file run": "für jeden Punkt einzutragen ist. Nach dem Ändern der Compose-Datei führen Sie",
   "from": "von",
+  "host-setup installs that profile, and says so if this host needs unconfined instead.": "host-setup installiert dieses Profil und sagt es, falls dieser Host stattdessen unconfined braucht.",
   "https:// and public addresses only; a redirect is checked the same way. Leave it empty to upload a file.": "Nur https:// und öffentliche Adressen; eine Weiterleitung wird genauso geprüft. Leer lassen, um eine Datei hochzuladen.",
   "in": "in",
   "in 24 h": "in 24 h",

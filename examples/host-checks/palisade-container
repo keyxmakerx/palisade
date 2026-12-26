@@ -1,0 +1,47 @@
+# Palisade: AppArmor profile for its containers that use the host's system bus. host-setup installs and loads it.
+# Compared with docker-default they may also ask systemd to start and stop units (polkit still decides which),
+# but may start no program except Palisade itself, use no capability but the few below, and mount nothing.
+#include <tunables/global>
+
+profile palisade-container flags=(attach_disconnected,mediate_deleted) {
+  network inet,
+  network inet6,
+  network netlink raw,
+  network unix,
+  unix,
+
+  # What is mounted into the container decides what there is to read.
+  / r,
+  /** rwlk,
+  /app/palisade mrix,
+  /{usr/,}{s,}bin/docker-init mrix,
+  /dev/init mrix,
+
+  # Only if a container is given them (reading every file to scan it); Docker drops them by default here.
+  capability dac_read_search,
+  capability dac_override,
+  capability chown,
+  capability fowner,
+
+  # Palisade changes nothing in the kernel's own files.
+  deny /proc/** wlk,
+  deny /proc/kcore rwlk,
+  deny /proc/sysrq-trigger rwlk,
+  deny /proc/kmem rwlk,
+  deny /proc/mem rwlk,
+  deny /sys/** wlk,
+  deny /sys/firmware/** rwlk,
+  deny /sys/kernel/security/** rwlk,
+  deny /sys/devices/virtual/powercap/** rwlk,
+
+  signal (receive) peer=unconfined,
+  signal (receive) peer=runc,
+  signal (receive) peer=crun,
+  signal (send, receive) peer=palisade-container,
+  ptrace (read, readby) peer=palisade-container,
+
+  # Host Checks and the Firewall page.
+  dbus send bus=system path=/org/freedesktop/DBus interface=org.freedesktop.DBus member={Hello,GetNameOwner,NameHasOwner,AddMatch,RemoveMatch} peer=(name=org.freedesktop.DBus),
+  dbus send bus=system path=/org/freedesktop/systemd1 interface=org.freedesktop.systemd1.Manager member={StartUnit,StopUnit,LoadUnit} peer=(name=org.freedesktop.systemd1),
+  dbus send bus=system path=/org/freedesktop/systemd1/unit/* interface=org.freedesktop.DBus.Properties member=Get peer=(name=org.freedesktop.systemd1),
+}

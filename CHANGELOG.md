@@ -12,6 +12,7 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 - **Set up a host** and **Set up this server** leave `/srv` out of AIDE like `/home`, also where it is on the system disk, so AIDE no longer sees changed programs or web pages there. Answer `-/srv` when the script shows the list to keep it watched. A host with a baseline keeps its list. To leave `/srv` out there too, run `echo /srv | sudo tee -a /etc/palisade/aide-exclude`; its files show as removed until you accept the change on **Host Checks** or build a new baseline.
 - The `clamctl` tests on macOS run in a workflow of their own (`clamctl-macos.yml`), so a missing Mac at GitHub no longer skips the `clamctl` build.
+- Containers that use the host's system bus get an AppArmor profile of their own, `palisade-container`, instead of `apparmor=unconfined`. Under it Palisade can start no other program, and can only ask systemd to look up, start and stop units. `host-setup` installs and loads it; the setup scripts use it where the host can load it. Existing containers keep working with `unconfined`; [how to switch](docs/CONFIGURATION.md#managed-host-checks-and-firewall).
 
 ## [0.4.0] - 2026-12-26
 

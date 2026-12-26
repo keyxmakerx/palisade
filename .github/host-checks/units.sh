@@ -19,6 +19,11 @@ setup
 sums | diff "$tmp/first" -
 ls examples/host-checks | grep -E '^palisade-.*\.(service|timer)$' | sort | diff - <(units)
 test "$(id -u palisade)" = 10001
+# Palisade's AppArmor profile, on every Ubuntu and wherever else its own service loads profiles.
+if [ "$(. /etc/os-release; echo "$ID")" = ubuntu ]; then
+  sudo grep '^palisade-container (enforce)' /sys/kernel/security/apparmor/profiles
+  test -f /etc/apparmor.d/palisade-container
+fi
 # aide and rkhunter are not installed yet, so only their missing programs may be named.
 sudo systemd-analyze verify /etc/systemd/system/palisade-*.service /etc/systemd/system/palisade-*.timer > "$tmp/verify" 2>&1 || true
 cat "$tmp/verify"

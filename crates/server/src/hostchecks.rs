@@ -19,9 +19,12 @@ fn bus_address(own: Option<&str>) -> &str {
         .unwrap_or("unix:path=/run/dbus/system_bus_socket")
 }
 
-/// The compose line a container that mounts the system bus needs under security_opt.
-pub const APPARMOR_OPT: &str =
-    "- apparmor=unconfined  # Ubuntu's AppArmor keeps confined containers off the system bus";
+/// The compose line a container that mounts the system bus needs under security_opt: Docker's
+/// own profile keeps it off the bus on Ubuntu.
+pub const APPARMOR_OPT: &str = "- apparmor=palisade-container  # lets it start Palisade's host units and little else; host-setup installs it";
+/// The same where that profile can't be loaded; a container that names it would not start.
+pub const APPARMOR_UNCONFINED: &str =
+    "- apparmor=unconfined  # the palisade-container profile is not loaded on this host";
 pub const NO_BUS: &str = "HOSTCHECK_NO_BUS";
 pub const DENIED: &str = "HOSTCHECK_DENIED";
 pub const NOT_INSTALLED: &str = "HOSTCHECK_NOT_INSTALLED";
@@ -358,7 +361,7 @@ pub struct RunError {
 pub fn message(code: &str) -> &'static str {
     match code {
         NO_BUS => {
-            "No system D-Bus here; mount /run/dbus/system_bus_socket into the container and, on Ubuntu, add apparmor=unconfined to its security_opt."
+            "No system D-Bus here; mount /run/dbus/system_bus_socket into the container and, on Ubuntu, add apparmor=palisade-container to its security_opt (host-setup installs that profile)."
         }
         DENIED => {
             "systemd refused; run host-setup on the host and run Palisade as the palisade user (uid 10001)."

@@ -64,6 +64,11 @@ const UNIT_FILES: [(&str, &str); 16] = [
     ex!("palisade-firewall-ban.service"),
 ];
 
+/// The AppArmor profile for containers that mount the system bus, and its name.
+const APPARMOR: &str = include_str!("../../../examples/host-checks/palisade-container");
+const APPARMOR_FILE: &str = "etc/apparmor.d/palisade-container";
+pub const APPARMOR_NAME: &str = "palisade-container";
+
 const RULES: &str = include_str!("../../../examples/host-checks/50-palisade-host-checks.rules");
 
 /// Every file this installs, relative to the host's /, with its mode.
@@ -286,13 +291,126 @@ pub async fn run(h: &HostSetup) -> anyhow::Result<()> {
         }
         println!("Added the palisade user with systemd-sysusers.");
     }
+    let opt = apparmor(&h.root, &bus).await;
     println!(
-        "Done. Mount /run/dbus/system_bus_socket (read-only), /{FIREWALL_DIR} and /{TIMER_DIR} (read-write) into Palisade and its agents, with apparmor=unconfined under security_opt (the commented lines in the compose files), then recreate the container."
+        "Done. Mount /run/dbus/system_bus_socket (read-only), /{FIREWALL_DIR} and /{TIMER_DIR} (read-write) into Palisade and its agents, with apparmor={opt} under security_opt (the commented lines in the compose files), then recreate the container."
     );
     for n in notes(&h.root) {
         println!("Note: {n}");
     }
     Ok(())
+}
+
+/// Whether this host can use the profile: AppArmor is on, its parser is here, and its service
+/// loads /etc/apparmor.d at boot. Docker refuses to start a container whose profile is not
+/// loaded, so one that would be gone after a reboot must not be offered.
+fn apparmor_usable(root: &Path) -> Result<String, &'static str> {
+    if !std::fs::read_to_string(root.join("sys/module/apparmor/parameters/enabled"))
+        .is_ok_and(|v| v.trim() == "Y")
+    {
+        return Err("AppArmor is not in use on this host");
+    }
+    let parser = host_tool(root, "apparmor_parser").ok_or("this host has no apparmor_parser")?;
+    let wanted = |dir: &str| {
+        std::fs::read_dir(root.join(dir)).is_ok_and(|d| {
+            d.flatten().any(|e| {
+                e.file_name().to_string_lossy().ends_with(".target.wants")
+                    && e.path().join("apparmor.service").symlink_metadata().is_ok()
+            })
+        })
+    };
+    if !wanted(UNITS) && !wanted("usr/lib/systemd/system") && !wanted("lib/systemd/system") {
+        return Err("apparmor.service is not enabled, so nothing would load the profile at boot");
+    }
+    let off = Path::new("etc/apparmor.d/disable").join(APPARMOR_NAME);
+    if root.join(off).symlink_metadata().is_ok() {
+        return Err("the profile is switched off in /etc/apparmor.d/disable");
+    }
+    Ok(parser)
+}
+
+/// Install and load the profile where the host can use it. Says which value the containers'
+/// `apparmor=` option takes; without the profile they need `unconfined`, as before.
+async fn apparmor(root: &Path, bus: &str) -> &'static str {
+    const NO: &str = "unconfined";
+    let parser = match apparmor_usable(root) {
+        Ok(p) => p,
+        Err(why) => {
+            println!("No AppArmor profile was installed: {why}.");
+            return NO;
+        }
+    };
+    let file = Path::new(APPARMOR_FILE);
+    let before = std::fs::read_to_string(root.join(file)).ok();
+    let why = match write(root, file, APPARMOR, 0o644) {
+        Ok(_) => {
+            let load = vec![parser, "--replace".into(), format!("/{APPARMOR_FILE}")];
+            let what = "Palisade host-setup: load the AppArmor profile";
+            match imp::run_on_host(bus, "palisade-host-setup-apparmor", what, &[load]).await {
+                Ok(r) if r == "done" => {
+                    println!("Loaded the AppArmor profile {APPARMOR_NAME}.");
+                    return APPARMOR_NAME;
+                }
+                Ok(r) => format!("{r}; see journalctl -u palisade-host-setup-apparmor"),
+                Err(e) => format!("{e:#}"),
+            }
+        }
+        Err(e) => format!("{e:#}"),
+    };
+    println!("Could not load the AppArmor profile {APPARMOR_NAME} ({why}).");
+    // The one a container may use already stays loaded, and must still be there after a reboot.
+    match before {
+        Some(old) => {
+            let _ = write(root, file, &old, 0o644);
+            APPARMOR_NAME
+        }
+        None => {
+            let _ = std::fs::remove_file(root.join(file));
+            NO
+        }
+    }
+}
+
+/// Whether a process on the host runs under the profile.
+fn apparmor_used(root: &Path) -> bool {
+    std::fs::read_dir(root.join("proc")).is_ok_and(|d| {
+        d.flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+            })
+            .any(|e| {
+                std::fs::read_to_string(e.path().join("attr/current"))
+                    .is_ok_and(|l| l.split_whitespace().next() == Some(APPARMOR_NAME))
+            })
+    })
+}
+
+/// Unload and delete the profile, unless a container still runs under it: that one could not
+/// be started again.
+async fn remove_apparmor(root: &Path, bus: &str) {
+    let file = root.join(APPARMOR_FILE);
+    if !file.is_file() {
+        return;
+    }
+    if apparmor_used(root) {
+        println!(
+            "Kept /{APPARMOR_FILE}: a running container uses it (apparmor={APPARMOR_NAME} in its compose file) and could not start without it. Take that line out, recreate the container and run this again."
+        );
+        return;
+    }
+    if let Some(parser) = host_tool(root, "apparmor_parser") {
+        let unload = vec![parser, "--remove".into(), format!("/{APPARMOR_FILE}")];
+        let what = "Palisade host-setup: unload the AppArmor profile";
+        // Not loaded is as good; what is left of it ends with the next reboot.
+        let _ = imp::run_on_host(bus, "palisade-host-setup-apparmor", what, &[unload]).await;
+    }
+    match std::fs::remove_file(&file) {
+        Ok(()) => println!("  /{APPARMOR_FILE}"),
+        Err(e) => println!("  could not remove /{APPARMOR_FILE}: {e}"),
+    }
 }
 
 /// The first of `tool` in the host's usual sbin/bin folders, as a host path.
@@ -443,6 +561,7 @@ async fn remove(h: &HostSetup, bus: &str) -> anyhow::Result<()> {
                 .join(format!("palisade-{t}-check.timer.d/palisade-time.conf")),
         );
     }
+    remove_apparmor(&h.root, bus).await;
     // What `systemctl enable` made for the timers.
     for t in timers() {
         let _ = std::fs::remove_file(h.root.join(UNITS).join("timers.target.wants").join(t));
@@ -892,7 +1011,7 @@ mod imp {
                 Err(e) if format!("{e:#}").contains("NoSuchUnit") => {}
                 Err(e) => println!("  could not stop {t}: {e:#}"),
             }
-            if let Err(e) = c
+            match c
                 .call_method(
                     Some(DEST),
                     PATH,
@@ -902,7 +1021,9 @@ mod imp {
                 )
                 .await
             {
-                println!("  could not disable {t}: {e}");
+                Ok(_) => {}
+                Err(e) if e.to_string().contains("NoSuchUnit") => {} // removed before
+                Err(e) => println!("  could not disable {t}: {e}"),
             }
         }
     }
@@ -966,6 +1087,9 @@ mod tests {
         }
         assert_eq!(SHARED_DIR_MODE & 0o007, 0, "nobody else may look in");
         let script = include_str!("../../../examples/host-checks/install.sh");
+        for (name, _) in SCRIPTS {
+            assert!(script.contains(&format!(" {name}")), "{name}");
+        }
         assert!(script.contains(&format!(
             "install -d -m {SHARED_DIR_MODE:04o} -o palisade -g root /{FIREWALL_DIR} /{TIMER_DIR}\n"
         )));
@@ -998,6 +1122,77 @@ mod tests {
         );
         assert!(e.to_string().contains("--security-opt apparmor=unconfined"));
         assert!(!bus_refused("no such file").to_string().contains("apparmor"));
+    }
+
+    /// Docker won't start a container whose profile is not loaded, so it must also be back
+    /// after a reboot before a compose file may name it.
+    #[test]
+    fn the_profile_is_offered_only_where_it_stays() {
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch folder with a random name
+        let d = std::env::temp_dir().join(format!("palisade-aa-{}", crate::db::new_id()));
+        let put = |f: &str, body: &str| {
+            let p = d.join(f);
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            std::fs::write(p, body).expect("write");
+        };
+        put("etc/os-release", "");
+        assert!(apparmor_usable(&d).is_err(), "no AppArmor");
+        put("sys/module/apparmor/parameters/enabled", "N\n");
+        put("usr/sbin/apparmor_parser", "");
+        put(
+            "etc/systemd/system/sysinit.target.wants/apparmor.service",
+            "",
+        );
+        assert!(apparmor_usable(&d).is_err(), "off");
+        put("sys/module/apparmor/parameters/enabled", "Y\n");
+        assert_eq!(
+            apparmor_usable(&d).as_deref(),
+            Ok("/usr/sbin/apparmor_parser")
+        );
+        let wants = d.join("etc/systemd/system/sysinit.target.wants/apparmor.service");
+        std::fs::remove_file(&wants).expect("rm");
+        assert!(apparmor_usable(&d).is_err(), "gone after a reboot");
+        put(
+            "etc/systemd/system/sysinit.target.wants/apparmor.service",
+            "",
+        );
+        put("etc/apparmor.d/disable/palisade-container", "");
+        assert!(apparmor_usable(&d).is_err(), "the admin switched it off");
+
+        assert!(!apparmor_used(&d));
+        put("proc/12/attr/current", "docker-default (enforce)\n");
+        put("proc/self/attr/current", "palisade-container (enforce)\n");
+        assert!(!apparmor_used(&d), "processes only");
+        put("proc/13/attr/current", "palisade-container (enforce)\n");
+        assert!(apparmor_used(&d));
+        std::fs::remove_dir_all(&d).expect("clean");
+    }
+
+    /// The profile names itself where its rules point at its own processes, and starts only
+    /// Palisade (and Docker's own init, with `init: true`).
+    #[test]
+    fn the_profile_starts_palisade_only() {
+        assert!(APPARMOR.contains(&format!("\nprofile {APPARMOR_NAME} flags=(")));
+        assert!(crate::hostchecks::APPARMOR_OPT.contains(&format!("apparmor={APPARMOR_NAME} ")));
+        let exec: Vec<&str> = APPARMOR
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with('/') && l.ends_with("x,"))
+            .collect();
+        assert_eq!(
+            exec,
+            [
+                "/app/palisade mrix,",
+                "/{usr/,}{s,}bin/docker-init mrix,",
+                "/dev/init mrix,"
+            ]
+        );
+        // Every call hostchecks.rs makes.
+        for m in ["StartUnit", "StopUnit", "LoadUnit"] {
+            assert!(APPARMOR.contains(m), "{m}");
+        }
+        let mut rules = APPARMOR.lines().map(str::trim);
+        assert!(!rules.any(|l| l.starts_with("capability sys_") || l.starts_with("mount")));
     }
 
     #[test]

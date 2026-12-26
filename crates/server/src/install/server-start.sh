@@ -22,6 +22,11 @@ go_back() {
 server_exit() { set +e; trap '' INT TERM HUP PIPE; [ "$SWITCHING" -eq 0 ] || go_back; rm -rf "$TMP"; }
 trap server_exit EXIT
 trap 'exit 130' INT TERM HUP
+if [ "$MANAGED" -eq 1 ]; then
+  apparmor_line "$TMP/override.yml"
+  # The same as last time after all: it runs with it already.
+  if [ "$MODE" = compose ] && [ -n "$OURS" ] && [ -f "$OURS" ] && [ "$PENDING" -eq 0 ] && cmp -s "$OURS" "$TMP/override.yml"; then MODE=none; fi
+fi
 if [ "$MODE" = compose ]; then
   # Before anything of Palisade's is touched.
   if docker exec "$C" /app/palisade backup >"$TMP/backup" 2>&1; then ok "$(head -n 1 "$TMP/backup")"

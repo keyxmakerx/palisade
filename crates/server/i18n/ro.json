@@ -1290,6 +1290,7 @@
   "for": "pentru",
   "for each. After changing the compose file run": "pentru fiecare. După modificarea fișierului compose rulați",
   "from": "de la",
+  "host-setup installs that profile, and says so if this host needs unconfined instead.": "host-setup instalează acest profil și spune dacă gazda are nevoie în schimb de unconfined.",
   "https:// and public addresses only; a redirect is checked the same way. Leave it empty to upload a file.": "Doar https:// și adrese publice; o redirecționare este verificată la fel. Lăsați gol pentru a încărca un fișier.",
   "in": "în",
   "in 24 h": "în 24 h",

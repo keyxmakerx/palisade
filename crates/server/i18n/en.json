@@ -1290,6 +1290,7 @@
   "for": "for",
   "for each. After changing the compose file run": "for each. After changing the compose file run",
   "from": "from",
+  "host-setup installs that profile, and says so if this host needs unconfined instead.": "host-setup installs that profile, and says so if this host needs unconfined instead.",
   "https:// and public addresses only; a redirect is checked the same way. Leave it empty to upload a file.": "https:// and public addresses only; a redirect is checked the same way. Leave it empty to upload a file.",
   "in": "in",
   "in 24 h": "in 24 h",
