@@ -252,6 +252,15 @@ pub struct Config {
     #[arg(long, env = "SEALED_KEY_RESET", default_value_t = false, global = true)]
     pub sealed_key_reset: bool,
 
+    /// You made your own backup: run the database upgrade up to this migration number without Palisade's.
+    #[arg(
+        long,
+        env = "MIGRATE_WITHOUT_BACKUP",
+        value_name = "NUMBER",
+        global = true
+    )]
+    pub migrate_without_backup: Option<i64>,
+
     /// Address users open, e.g. https://clamav.example.com; passkeys are bound to its host name.
     #[arg(long, env = "PUBLIC_URL", global = true)]
     pub public_url: Option<url::Url>,

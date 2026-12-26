@@ -44,7 +44,7 @@
 <option value="7d"{% if ceiling_7d %} selected{% endif %}>{{ nav.t("7 days (4 h, then 24 h, then 7 days)") }}</option>
 <option value="24h"{% if !ceiling_7d %} selected{% endif %}>{{ nav.t("24 hours (4 h, then 24 h)") }}</option></select></div>
 </div>
-<div class="form-check small mt-2"><input class="form-check-input" type="checkbox" id="priv" name="private_ok" value="1"{% if private_ok %} checked{% endif %}><label class="form-check-label" for="priv">{{ nav.t("Also block private, CGNAT and ULA addresses automatically (off: they get the Ban button)") }}</label></div>
+<div class="form-check small mt-2"><input class="form-check-input" type="checkbox" id="priv" name="private_ok" value="1"{% if private_ok %} checked{% endif %}><label class="form-check-label" for="priv">{{ nav.t("Allow blocks of private, CGNAT and ULA addresses, automatic and by hand (off: always refused)") }}</label></div>
 <p class="small text-muted mt-2 mb-0">{{ nav.t("Tier 3 (port and banner hits) is only ever an alert. At most 10 new blocks a minute, 200 in force and 20 an hour from one decoy; past a cap the engine pauses for an hour.") }}</p>
 <p class="small text-muted mt-2 mb-0">{{ nav.t("A block covers one IPv4 address or one IPv6 /64. It also reaches the agent host whose decoy tripped, and fleet-wide every opted-in agent host, only where that host sets AUTOBLOCK.") }}</p>
 <div class="form-actions"><button class="btn btn-primary" type="submit">{{ nav.t("Save") }}</button></div>
@@ -52,7 +52,7 @@
 </form>
 </div></details>
 <section class="card mt-3">
-<div class="card-head"><h2 class="card-title"><i class="fas fa-user-shield" aria-hidden="true"></i> {{ nav.t("Protected") }}</h2><p class="card-sub">{{ nav.t("Never blocked automatically, as well as this server, its gateway and DNS, your agents and decoys, TRUSTED_PROXIES, PUBLIC_URL and any address an admin signed in from in the last 24 hours.") }}</p></div>
+<div class="card-head"><h2 class="card-title"><i class="fas fa-user-shield" aria-hidden="true"></i> {{ nav.t("Protected") }}</h2><p class="card-sub">{{ nav.t("Never blocked, automatically or by hand, as well as this server, its gateway and DNS, your agents and decoys, TRUSTED_PROXIES and PUBLIC_URL. Automatic blocks also spare any address an admin signed in from in the last 24 hours.") }}</p></div>
 <div class="card-body">
 <form method="post" action="/admin/response/protect" class="form-stack">
 <input type="hidden" name="_csrf" value="{{ nav.csrf }}">

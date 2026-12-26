@@ -16,11 +16,11 @@ Traps > Response (`/admin/response`) decides what happens when a decoy trips. It
 7. **Apply** (live only). The address goes into `inet palisade_ban` with a kernel timeout through the `palisade-firewall-ban` unit, so it lapses even if Palisade stops. Agent hosts that opted in get it on their next poll, at once when they are connected. `fleet` also adds a CrowdSec decision when Palisade may write there.
 8. **Check.** Every 5 minutes each host's sets are read back and compared with the decisions in force ([drift check](#drift-check)).
 
-## Protected (never blocked automatically)
+## Protected (never blocked)
 
 Loopback, link-local, multicast and reserved space; private, CGNAT and ULA ranges unless you allow them; this server's own addresses, default gateway and DNS resolvers; `PUBLIC_URL`'s address; every agent's and decoy service's last address; `TRUSTED_PROXIES`; any address an admin had a session or signed in from in the last 24 hours; and your own entries (an address or range, with an optional expiry). An IPv6 /64 is protected when any address in it is.
 
-The Ban button can still ban some of these, after a passkey, except the admin's own address, loopback, trusted proxies and agents.
+Bans by hand (the CrowdSec page and every **Ban** button) follow the same list, before the passkey prompt and again after it. A range is refused when it overlaps anything protected, and the message names the rule. If the list can't be read, nothing can be banned. The one difference: addresses other admins signed in from are not protected from a ban by hand, so someone using a stolen admin account can be banned. In a container the default gateway is Docker's, so your router is protected by its private range: allowing private ranges also allows banning the router unless you add it to the list.
 
 ## Scope and duration
 

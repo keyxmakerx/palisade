@@ -4,6 +4,19 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Added
+
+- A backup before every database upgrade. Palisade makes a checked copy of its SQLite database, key and TLS files in `DATA_DIR/backups` and logs how to go back. If the copy fails, nothing is upgraded and Palisade does not start. It keeps the copies of the last three upgrades.
+
+### Changed
+
+- **PostgreSQL, MySQL and MariaDB: an update that changes the database now waits for you.** Palisade can't back these up, so it stops before the change until you have your own backup and set `MIGRATE_WITHOUT_BACKUP` to the number in the log.
+- Bans by hand follow the Response engine's protected list: private ranges (home networks, routers, VPN meshes), this server's gateway and DNS, trusted proxies, agents, decoys, `PUBLIC_URL` and your own entries. A range is refused if it overlaps any of them. To ban a device on your own network, allow private addresses under Traps > Response.
+
+### Fixed
+
+- `palisade restore` accepts a backup made by an older version whose database lacks newer tables.
+
 ## [0.3.0] - 2026-12-25
 
 To upgrade:

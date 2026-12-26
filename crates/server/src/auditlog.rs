@@ -897,10 +897,10 @@ pub async fn cli(cfg: &Config, action: AuditAction) -> ExitCode {
             }
         }
         AuditAction::Reanchor => {
-            let db = match Db::open(&url, 1).await {
+            let db = match crate::backup::open_db(cfg, 1).await {
                 Ok(db) => db,
                 Err(e) => {
-                    eprintln!("cannot open the database {}: {e}", redact_url(&url));
+                    eprintln!("cannot open the database {}: {e:#}", redact_url(&url));
                     return ExitCode::from(2);
                 }
             };

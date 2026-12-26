@@ -7,7 +7,7 @@
 <div id="stepup-ok" class="alert alert-success d-none" role="status"></div>
 {% if writable %}<section class="card">
 <div class="card-head"><h2 class="card-title">{{ nav.t("Add a decision") }}</h2>
-<p class="card-sub">{{ nav.t("Every bouncer on this LAPI applies it within its next pull. Your own address and anything wider than /8 (IPv4) or /32 (IPv6) is refused.") }}</p></div>
+<p class="card-sub">{{ nav.t("Every bouncer on this LAPI applies it within its next pull. Refused: your own address, everything the Response page protects (private ranges, the router, trusted proxies, agents, your own list), and anything wider than /8 (IPv4) or /32 (IPv6).") }}</p></div>
 <div class="card-body">
 <form method="post" action="/crowdsec/decisions" class="cs-add-form" id="cs-add-form">
 <input type="hidden" name="_csrf" value="{{ nav.csrf }}">

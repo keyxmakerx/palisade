@@ -786,6 +786,17 @@ pub(super) fn editable(st: &AppState) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuse a ban that would hit what the Response engine protects.
+pub(super) async fn guard(st: &AppState, ban: &crate::crowdsec::Ban) -> Result<(), String> {
+    match crate::response::manual_shield(st)
+        .await?
+        .manual_reason(&ban.value)
+    {
+        Some(m) => Err(m),
+        None => Ok(()),
+    }
+}
+
 /// A ban or unban, called after a passkey confirmation.
 pub(super) async fn confirm(
     st: &Arc<AppState>,
@@ -808,6 +819,8 @@ pub(super) async fn confirm(
                 &b.reason,
                 Some(info.ip),
             )?;
+            // And what is protected may have changed too.
+            guard(st, &ban).await?;
             st.crowdsec
                 .ban(&ban, &me.username)
                 .await

@@ -33,6 +33,9 @@ struct Manifest {
     created_at: String,
     schema_version: i64,
     sealed_values: usize,
+    /// Set on the copies [`open_db`] makes; only those are ever pruned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before_migration: Option<i64>,
     files: Vec<Entry>,
 }
 
@@ -224,7 +227,7 @@ async fn run_backup(cfg: &Config, args: &BackupArgs) -> anyhow::Result<PathBuf> 
     }
     // A new folder only: never write into one that exists.
     private_dir(&out, false).with_context(|| format!("cannot create {}", out.display()))?;
-    let r = write_backup(cfg, args, &url, &out).await;
+    let r = write_backup(cfg, args.without_keys, None, &url, &out).await;
     if r.is_err() {
         // Only the folder this run created, never anything else.
         let _ = std::fs::remove_dir_all(&out);
@@ -234,7 +237,8 @@ async fn run_backup(cfg: &Config, args: &BackupArgs) -> anyhow::Result<PathBuf> 
 
 async fn write_backup(
     cfg: &Config,
-    args: &BackupArgs,
+    without_keys: bool,
+    before_migration: Option<i64>,
     url: &str,
     out: &Path,
 ) -> anyhow::Result<()> {
@@ -256,7 +260,7 @@ async fn write_backup(
         .context("cannot open the copy")?;
     let schema = check_copy(&db).await;
     let key = key_path(cfg);
-    let sealed = if args.without_keys {
+    let sealed = if without_keys {
         crate::auth::sealed::sealed_values(&db)
             .await
             .map(|v| v.len())
@@ -277,7 +281,7 @@ async fn write_backup(
             sha256,
         }
     }];
-    if !args.without_keys {
+    if !without_keys {
         if key.is_file() {
             let (size, sha256) = copy_private(&key, &out.join(KEY_NAME))
                 .with_context(|| format!("cannot copy {}", key.display()))?;
@@ -309,6 +313,7 @@ async fn write_backup(
         created_at: jiff::Timestamp::now().to_string(),
         schema_version: schema,
         sealed_values: sealed,
+        before_migration,
         files,
     };
     let tmp = out.join(format!("{MANIFEST}.tmp"));
@@ -323,6 +328,293 @@ async fn write_backup(
     }
     sync_dir(out)?;
     Ok(())
+}
+
+// ---- before a migration ----
+
+/// Copies made before a migration: how many are kept.
+const KEEP_BEFORE: usize = 3;
+const BEFORE: &str = "before-migration-";
+const PARTIAL: &str = ".partial";
+/// Room asked for beyond the database's own size.
+const HEADROOM: u64 = 32 * 1024 * 1024;
+
+/// The migration was not run because there is no backup of the data it would change.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct NoBackup(String);
+
+/// Connect and bring the schema up to date. Data an upgrade would change is backed up
+/// first; when that fails nothing is migrated, unless MIGRATE_WITHOUT_BACKUP names
+/// exactly this upgrade.
+pub async fn open_db(cfg: &Config, max_connections: u32) -> anyhow::Result<Db> {
+    let url = cfg.database_url()?;
+    let db = Db::connect(&url, max_connections).await?;
+    let r = migrate_safely(cfg, &url, &db).await;
+    if let Err(e) = r {
+        db.close().await;
+        return Err(e);
+    }
+    Ok(db)
+}
+
+async fn migrate_safely(cfg: &Config, url: &str, db: &Db) -> anyhow::Result<()> {
+    let pending = db.pending_on_existing().await?;
+    let from = if pending.is_empty() {
+        0
+    } else {
+        db.applied_migration().await?
+    };
+    let to = db.latest_migration();
+    // A database newer than this build is refused by migrate() itself.
+    if pending.is_empty() || from > to {
+        return Ok(db.migrate().await?);
+    }
+    let made = if cfg.migrate_without_backup == Some(to) {
+        tracing::warn!(
+            event = "db.migrate_without_backup",
+            from,
+            to,
+            "MIGRATE_WITHOUT_BACKUP={to}: upgrading the database without a backup by Palisade; remove the variable now"
+        );
+        None
+    } else {
+        Some(before_migration(cfg, url, db, from, to).await.map_err(|e| {
+            let stale = cfg.migrate_without_backup.map_or_else(String::new, |v| {
+                format!(" (it is {v} now, which does not name this upgrade)")
+            });
+            anyhow::Error::new(NoBackup(format!(
+                "the database was not upgraded from schema {from} to {to}, and nothing was changed: {e:#}. \
+                 Fix that and start again, or go back to the image you ran before. If you have made your own backup, \
+                 set MIGRATE_WITHOUT_BACKUP={to}{stale}"
+            )))
+        })?)
+    };
+    db.migrate().await.with_context(|| match &made {
+        Some(p) => format!(
+            "the upgrade from schema {from} to {to} failed; the data as it was is in {}",
+            p.display()
+        ),
+        None => format!("the upgrade from schema {from} to {to} failed"),
+    })?;
+    if let Some(p) = made {
+        tracing::info!(
+            event = "db.migrated",
+            from,
+            to,
+            backup = %p.display(),
+            "database upgraded. To go back: stop Palisade, set the image to the version you ran before, then: docker compose run --rm palisade restore --yes {}",
+            p.display()
+        );
+        db.audit(crate::db::audit::AuditEntry {
+            action: "BACKUP_CREATED",
+            outcome: "OK",
+            details: Some(format!(
+                "before the database upgrade from schema {from} to {to}: {}",
+                p.display()
+            )),
+            transport: Some("SYSTEM"),
+            ..Default::default()
+        })
+        .await;
+    }
+    Ok(())
+}
+
+/// A checked copy of the database as it is now, in DATA_DIR/backups.
+async fn before_migration(
+    cfg: &Config,
+    url: &str,
+    db: &Db,
+    from: i64,
+    to: i64,
+) -> anyhow::Result<PathBuf> {
+    let Some(src) = sqlite_path(url) else {
+        bail!(
+            "Palisade can only back up SQLite itself, and DATABASE_URL is {}. Back it up with pg_dump or mysqldump, together with {KEY_NAME}",
+            redact_url(url)
+        );
+    };
+    let dir = cfg.data_dir.join("backups");
+    private_dir(&dir, true).with_context(|| format!("cannot create {}", dir.display()))?;
+    let link = std::fs::symlink_metadata(&dir)?.file_type().is_symlink();
+    if !link {
+        // What an interrupted start left behind.
+        for (p, n) in own_dirs(&dir) {
+            if n.partial {
+                remove_own(&p);
+            }
+        }
+    }
+    let need = db_size(db, &src).await?.saturating_add(HEADROOM);
+    let free = free_bytes(&dir).with_context(|| format!("cannot check {}", dir.display()))?;
+    if free < need {
+        bail!(
+            "the backup needs {} MiB free in {} and there are {} MiB",
+            need.div_ceil(1024 * 1024),
+            dir.display(),
+            free / (1024 * 1024)
+        );
+    }
+    let name = format!("{BEFORE}{from}-to-{to}-{}", stamp());
+    let tmp = dir.join(format!("{name}{PARTIAL}"));
+    private_dir(&tmp, false).with_context(|| format!("cannot create {}", tmp.display()))?;
+    // A key lost for good can't open the old values, and this start is about to delete them.
+    let lost = cfg.sealed_key_reset && !key_path(cfg).exists();
+    let r = write_backup(cfg, lost, Some(to), url, &tmp).await;
+    let out = dir.join(name);
+    let r = r.and_then(|()| {
+        read_manifest(&tmp).context("the backup does not match its own manifest")?;
+        std::fs::rename(&tmp, &out).with_context(|| format!("cannot name {}", out.display()))?;
+        sync_dir(&dir)?;
+        Ok(())
+    });
+    if let Err(e) = r {
+        remove_own(&tmp);
+        return Err(e.context("the backup before the upgrade failed"));
+    }
+    tracing::info!(event = "db.backup", from, to, path = %out.display(), "backed up the database before upgrading it");
+    if !link {
+        prune(&dir, &out);
+    }
+    Ok(out)
+}
+
+/// What the database takes now, with changes still in its -wal file.
+async fn db_size(db: &Db, src: &Path) -> anyhow::Result<u64> {
+    let pages: i64 = sqlx::query_scalar("SELECT page_count FROM pragma_page_count()")
+        .fetch_one(db.pool())
+        .await
+        .context("cannot read the database's size")?;
+    let size: i64 = sqlx::query_scalar("SELECT page_size FROM pragma_page_size()")
+        .fetch_one(db.pool())
+        .await
+        .context("cannot read the database's size")?;
+    let file = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+    let used = u64::try_from(pages.saturating_mul(size)).unwrap_or(0);
+    Ok(used.max(file))
+}
+
+/// Bytes this process may still write in `dir`.
+#[cfg(unix)]
+fn free_bytes(dir: &Path) -> std::io::Result<u64> {
+    let s = rustix::fs::statvfs(dir)?;
+    Ok(s.f_bavail.saturating_mul(s.f_frsize))
+}
+
+#[cfg(not(unix))]
+fn free_bytes(_: &Path) -> std::io::Result<u64> {
+    Ok(u64::MAX)
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+struct OwnName {
+    from: i64,
+    to: i64,
+    at: String,
+    partial: bool,
+}
+
+/// `before-migration-<from>-to-<to>-<time>[.partial]`, exactly.
+fn own_name(name: &str) -> Option<OwnName> {
+    let (name, partial) = match name.strip_suffix(PARTIAL) {
+        Some(n) => (n, true),
+        None => (name, false),
+    };
+    let mut parts = name.strip_prefix(BEFORE)?.split('-');
+    let (from, word, to, at) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let time = at.len() == 16
+        && at.as_bytes()[8] == b'T'
+        && at.ends_with('Z')
+        && digits(&at[..8])
+        && digits(&at[9..15]);
+    if parts.next().is_some() || word != "to" || !digits(from) || !digits(to) || !time {
+        return None;
+    }
+    Some(OwnName {
+        from: from.parse().ok()?,
+        to: to.parse().ok()?,
+        at: at.to_owned(),
+        partial,
+    })
+}
+
+/// Real folders in `dir` named by [`before_migration`].
+fn own_dirs(dir: &Path) -> Vec<(PathBuf, OwnName)> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| Some((e.path(), own_name(e.file_name().to_str()?)?)))
+        .collect()
+}
+
+/// Delete a copy this module made: only the files it writes, and the folder once empty.
+/// A folder that holds anything else is left alone.
+fn remove_own(dir: &Path) {
+    let ours = |p: &Path, names: &[&str]| {
+        std::fs::read_dir(p).is_ok_and(|mut l| {
+            l.all(|e| e.is_ok_and(|e| e.file_name().to_str().is_some_and(|n| names.contains(&n))))
+        })
+    };
+    let tmp = format!("{MANIFEST}.tmp");
+    let journal = format!("{DB_NAME}-journal");
+    let top = [DB_NAME, &journal, KEY_NAME, MANIFEST, &tmp];
+    let tls = dir.join("tls");
+    let has_tls = std::fs::symlink_metadata(&tls).is_ok_and(|m| m.is_dir());
+    let mut names = top.to_vec();
+    if has_tls {
+        names.push("tls");
+    }
+    if !ours(dir, &names) || (has_tls && !ours(&tls, &TLS_FILES)) {
+        tracing::warn!(event = "db.backup_kept", path = %dir.display(), "an old backup folder holds other files too; it was left alone");
+        return;
+    }
+    if has_tls {
+        for f in TLS_FILES {
+            let _ = std::fs::remove_file(tls.join(f));
+        }
+        let _ = std::fs::remove_dir(&tls);
+    }
+    for f in top {
+        let _ = std::fs::remove_file(dir.join(f));
+    }
+    if let Err(e) = std::fs::remove_dir(dir) {
+        tracing::warn!(event = "db.backup_kept", path = %dir.display(), error = %e, "could not delete an old backup");
+    }
+}
+
+/// Keep `newest` and the last few of other upgrades. One per upgrade: a start that fails
+/// again and again after its backup must not fill the disk.
+fn prune(dir: &Path, newest: &Path) {
+    let marked = |p: &Path| {
+        std::fs::read(p.join(MANIFEST))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Manifest>(&b).ok())
+            .is_some_and(|m| m.before_migration.is_some())
+    };
+    let mut old: Vec<(PathBuf, OwnName)> = own_dirs(dir)
+        .into_iter()
+        .filter(|(p, n)| !n.partial && p != newest && marked(p))
+        .collect();
+    old.sort_by(|a, b| b.1.at.cmp(&a.1.at));
+    let mut seen: Vec<(i64, i64)> = newest
+        .file_name()
+        .and_then(|n| own_name(n.to_str()?))
+        .map(|n| (n.from, n.to))
+        .into_iter()
+        .collect();
+    for (p, n) in old {
+        let upgrade = (n.from, n.to);
+        if seen.contains(&upgrade) || seen.len() >= KEEP_BEFORE {
+            tracing::info!(event = "db.backup_pruned", path = %p.display(), "deleted an older backup Palisade made before an upgrade");
+            remove_own(&p);
+        } else {
+            seen.push(upgrade);
+        }
+    }
 }
 
 pub async fn restore(cfg: &Config, args: &RestoreArgs) -> ExitCode {
@@ -623,6 +915,26 @@ async fn run_restore(cfg: &Config, args: &RestoreArgs) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_our_own_folder_names_count() {
+        let n = own_name("before-migration-27-to-28-20261226T020437Z").expect("ours");
+        assert_eq!((n.from, n.to, n.partial), (27, 28, false));
+        assert!(
+            own_name("before-migration-27-to-28-20261226T020437Z.partial")
+                .is_some_and(|n| n.partial)
+        );
+        for other in [
+            "palisade-20261226T020437Z",
+            "before-migration-27-to-28",
+            "before-migration-27-to-28-20261226T020437Z-mine",
+            "before-migration-x-to-28-20261226T020437Z",
+            "before-migration-27-to-28-20261226T020437Z.bak",
+            "before-migration-27-to-28-2026-12-26",
+        ] {
+            assert_eq!(own_name(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn sqlite_paths() {

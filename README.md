@@ -84,6 +84,8 @@ These match the items on **Settings > Setup**. Each one is an environment variab
 
 ### Backups
 
+Palisade makes a backup by itself before an update changes its SQLite database, and doesn't update the database if that fails ([how to go back](docs/CONFIGURATION.md#before-a-database-upgrade)).
+
 `palisade backup` writes a consistent copy of the database, `secret.key` (it encrypts 2FA secrets) and the TLS certificate that agents pin to a new private folder. It is safe while Palisade runs:
 
 ```sh

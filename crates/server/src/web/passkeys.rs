@@ -578,7 +578,12 @@ async fn stepup_options(
                     &f.reason,
                     Some(info.ip),
                 ) {
-                    Ok(x) => ban = Some(x),
+                    Ok(x) => {
+                        if let Err(m) = super::crowdsec::guard(&st, &x).await {
+                            return jerr(StatusCode::BAD_REQUEST, &m);
+                        }
+                        ban = Some(x);
+                    }
                     Err(m) => return jerr(StatusCode::BAD_REQUEST, &m),
                 }
             }

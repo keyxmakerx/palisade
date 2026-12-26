@@ -40,6 +40,18 @@ async fn migrations_are_idempotent_and_settings_upsert() {
     for db in databases().await {
         let kind = db.kind();
         db.migrate().await.expect("second migrate is a no-op");
+        assert!(db.pending_on_existing().await.expect("pending").is_empty());
+        for (table, column, there) in [
+            ("users", "username", true),
+            ("users", "nope", false),
+            ("nope", "username", false),
+        ] {
+            assert_eq!(
+                db.has_column(table, column).await.expect("column"),
+                there,
+                "{kind:?} {table}.{column}"
+            );
+        }
         let key = format!("test.{}", new_id());
         assert_eq!(db.setting(&key).await.expect("get"), None, "{kind:?}");
         db.set_setting(&key, "a", Some("tester"))

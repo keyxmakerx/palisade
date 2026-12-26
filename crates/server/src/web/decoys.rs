@@ -490,26 +490,11 @@ pub fn clean_label(s: &str) -> String {
 // ---- bans ----
 
 /// Why `ip` can't be banned from a trip, if it can't.
-pub fn refuse(st: &AppState, ip: IpAddr, me: IpAddr, agent_ips: &[String]) -> Option<String> {
-    if let Err(m) =
-        crate::crowdsec::check_ban(&ip.to_string(), "ban", BAN_DURATION, "honeytoken", Some(me))
-    {
-        return Some(m);
-    }
-    if st.trusted_proxies.iter().any(|c| c.contains(ip)) {
-        return Some(format!(
-            "{ip} is one of your TRUSTED_PROXIES; banning it would cut everyone off."
-        ));
-    }
-    if agent_ips
-        .iter()
-        .any(|a| a.parse::<IpAddr>().ok() == Some(ip))
-    {
-        return Some(format!(
-            "{ip} is where one of your agents connects from; remove or fix that agent first."
-        ));
-    }
-    None
+pub fn refuse(sh: &crate::response::Shield, ip: IpAddr, me: IpAddr) -> Option<String> {
+    let ip = ip.to_canonical().to_string();
+    crate::crowdsec::check_ban(&ip, "ban", BAN_DURATION, "honeytoken", Some(me))
+        .err()
+        .or_else(|| sh.manual_reason(&ip))
 }
 
 /// Where a trip ban goes right now: "crowdsec" or "nft".
@@ -535,15 +520,8 @@ pub async fn check_trip_ban(st: &AppState, trip: &str, me: IpAddr) -> Result<IpA
     let ip: IpAddr =
         t.ip.parse()
             .map_err(|_| "That use has no address.".to_owned())?;
-    let agents: Vec<String> = st
-        .db
-        .list_agents()
-        .await
-        .map_err(|_| "Service unavailable.".to_owned())?
-        .into_iter()
-        .filter_map(|a| a.last_ip)
-        .collect();
-    match refuse(st, ip, me, &agents) {
+    let sh = crate::response::manual_shield(st).await?;
+    match refuse(&sh, ip, me) {
         Some(m) => Err(m),
         None => Ok(ip),
     }
@@ -698,14 +676,19 @@ async fn show(st: &AppState, nav: Nav, info: &RequestInfo, minted: Vec<Minted>) 
             .find(|x| x.id == id)
             .map_or_else(|| format!("agent {id}"), |x| x.name.clone()),
     };
-    let agent_ips: Vec<String> = agents.iter().filter_map(|a| a.last_ip.clone()).collect();
+    let sh = if trips.is_empty() {
+        Ok(crate::response::Shield::default())
+    } else {
+        crate::response::manual_shield(st).await
+    };
     let trip_rows = trips
         .into_iter()
         .map(|t| {
             let tok = list.iter().find(|h| h.id == t.token_id);
-            let refused = match t.ip.parse::<IpAddr>() {
-                Ok(ip) => refuse(st, ip, info.ip, &agent_ips).unwrap_or_default(),
-                Err(_) => "no address".into(),
+            let refused = match (t.ip.parse::<IpAddr>(), &sh) {
+                (Ok(ip), Ok(sh)) => refuse(sh, ip, info.ip).unwrap_or_default(),
+                (Ok(_), Err(m)) => m.clone(),
+                (Err(_), _) => "no address".into(),
             };
             TripRow {
                 id: t.id,

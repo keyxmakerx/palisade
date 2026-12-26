@@ -42,11 +42,15 @@ pub struct SealedValue {
 
 /// Every sealed value in the database. A new sealed column must be added here,
 /// so a lost key is caught at start instead of breaking that feature later.
+/// Works on the schema of any release: a backup made before a migration has the old one.
 pub async fn sealed_values(db: &Db) -> Result<Vec<SealedValue>, crate::db::DbError> {
     let mut out = Vec::new();
-    for r in sqlx::query(db.sql("SELECT user_id, secret FROM user_totp"))
-        .fetch_all(db.pool())
-        .await?
+    for r in rows(
+        db,
+        ("user_totp", "secret"),
+        "SELECT user_id, secret FROM user_totp",
+    )
+    .await?
     {
         let user: String = r.try_get("user_id")?;
         out.push(SealedValue {
@@ -56,9 +60,12 @@ pub async fn sealed_values(db: &Db) -> Result<Vec<SealedValue>, crate::db::DbErr
             value: r.try_get("secret")?,
         });
     }
-    for r in sqlx::query(db.sql("SELECT id, url_sealed, token_sealed FROM alert_destinations"))
-        .fetch_all(db.pool())
-        .await?
+    for r in rows(
+        db,
+        ("alert_destinations", "token_sealed"),
+        "SELECT id, url_sealed, token_sealed FROM alert_destinations",
+    )
+    .await?
     {
         let id: String = r.try_get("id")?;
         out.push(SealedValue {
@@ -76,10 +83,12 @@ pub async fn sealed_values(db: &Db) -> Result<Vec<SealedValue>, crate::db::DbErr
             });
         }
     }
-    for r in
-        sqlx::query(db.sql("SELECT id, seed_sealed FROM decoy_services WHERE seed_sealed <> ''"))
-            .fetch_all(db.pool())
-            .await?
+    for r in rows(
+        db,
+        ("decoy_services", "seed_sealed"),
+        "SELECT id, seed_sealed FROM decoy_services WHERE seed_sealed <> ''",
+    )
+    .await?
     {
         let id: String = r.try_get("id")?;
         out.push(SealedValue {
@@ -89,9 +98,12 @@ pub async fn sealed_values(db: &Db) -> Result<Vec<SealedValue>, crate::db::DbErr
             value: r.try_get("seed_sealed")?,
         });
     }
-    for r in sqlx::query(db.sql("SELECT id, bait FROM canaries WHERE bait IS NOT NULL"))
-        .fetch_all(db.pool())
-        .await?
+    for r in rows(
+        db,
+        ("canaries", "bait"),
+        "SELECT id, bait FROM canaries WHERE bait IS NOT NULL",
+    )
+    .await?
     {
         let id: String = r.try_get("id")?;
         out.push(SealedValue {
@@ -102,6 +114,18 @@ pub async fn sealed_values(db: &Db) -> Result<Vec<SealedValue>, crate::db::DbErr
         });
     }
     Ok(out)
+}
+
+/// The rows of `query`, or none when this schema does not have `needs` yet.
+async fn rows(
+    db: &Db,
+    needs: (&'static str, &'static str),
+    query: &'static str,
+) -> Result<Vec<sqlx::any::AnyRow>, crate::db::DbError> {
+    if !db.has_column(needs.0, needs.1).await? {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query(db.sql(query)).fetch_all(db.pool()).await?)
 }
 
 /// Sign-in provider secrets the Java version kept in `auth_provider_settings.encrypted_secret`.

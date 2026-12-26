@@ -452,9 +452,9 @@ pub async fn reset_admin(cfg: &Config) -> anyhow::Result<std::path::PathBuf> {
     prepare_data_dir(&cfg.data_dir)?;
     adopt_legacy_database(cfg)?;
     let url = cfg.database_url()?;
-    let db = Db::open(&url, 1)
+    let db = crate::backup::open_db(cfg, 1)
         .await
-        .map_err(|e| anyhow::anyhow!("database {}: {e}", redact_url(&url)))?;
+        .map_err(|e| anyhow::anyhow!("database {}: {e:#}", redact_url(&url)))?;
     crate::auth::bootstrap::reset_admin(&db, &cfg.data_dir).await
 }
 
@@ -522,15 +522,19 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     }
     adopt_legacy_database(&cfg)?;
     let url = cfg.database_url()?;
-    let db = Db::open(&url, cfg.database_max_connections)
+    let db = crate::backup::open_db(&cfg, cfg.database_max_connections)
         .await
         .map_err(|e| {
+            // A refused migration says what to do itself.
+            if e.is::<crate::backup::NoBackup>() {
+                return e;
+            }
             let fix = if url.starts_with("sqlite:") {
                 "DATA_DIR must be writable (a named volume, or chown the host folder to the app's uid)"
             } else {
                 "check DATABASE_URL and that the database server is up and reachable from this container"
             };
-            anyhow::anyhow!("database {}: {e}; {fix}", redact_url(&url))
+            anyhow::anyhow!("database {}: {e:#}; {fix}", redact_url(&url))
         })?;
     tracing::info!(database = %redact_url(&url), "database ready");
     crate::auth::oidc::Oidc::from_config(&cfg)?;
