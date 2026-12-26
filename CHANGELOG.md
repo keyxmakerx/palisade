@@ -24,6 +24,7 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 ### Fixed
 
 - An agent on the host's own network (`network_mode: host`) no longer stops when port 8080 is taken there, as it is next to CrowdSec. It works on and says how to give its health check another port.
+- On Rocky and other RPM distros, alerts for canaries stopped naming who touched the file once auditd restarted or its log was full: auditd closed the new log to everyone but root. The setup scripts now set `log_group` in `/etc/audit/auditd.conf` to Palisade's group, 10001, where it is root. On a host set up before, run a new script.
 - The host script no longer lets every user list `/var/log/audit` (it set the folder to 0755; the logs in it stayed closed). Running a new script closes it again on a host set up before; so does `sudo chmod o= /var/log/audit`.
 - `palisade restore` accepts a backup made by an older version whose database lacks newer tables.
 - Firewall page: a plan that allows an IPv6 address with `add` in it, such as `2001:db8:add::1`, is no longer refused by the host. Run `host-setup` again on each host.

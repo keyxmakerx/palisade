@@ -63,6 +63,7 @@ if [ "$UNITS" -eq 1 ]; then will "remove Palisade's host units, timers and polki
 for t in "${DISTRO_TIMERS[@]}"; do will "turn the distribution's own $t back on"; done
 for a in "${ACLS[@]}"; do will "take Palisade's access to $a away"; done
 if [ -z "$OTHERS" ]; then
+  if [ -n "$(notes auditd)" ]; then will "give auditd's logs back to root alone (log_group)"; fi
   if [ -n "$(notes rkhunter)" ]; then will "take back Palisade's changes to rkhunter's settings"; fi
   for f in /etc/palisade /etc/falco/config.d/palisade.yaml /etc/logrotate.d/palisade-falco; do
     if [ -e "$f" ]; then will "delete $f"; fi
@@ -129,6 +130,11 @@ if [ -z "$OTHERS" ]; then
     systemctl try-restart falco-modern-bpf.service >/dev/null 2>&1 || true
   fi
   rm -f /etc/logrotate.d/palisade-falco
+  if grep -qsx "auditd log_group" "$DIR/installed" && grep -qs '^log_group = 10001$' /etc/audit/auditd.conf; then
+    sed -i 's/^log_group = 10001$/log_group = root/' /etc/audit/auditd.conf
+    find /var/log/audit -maxdepth 1 -group 10001 -exec chgrp root {} + -exec chmod g= {} + || true
+    pkill -HUP -x auditd || true
+  fi
   if grep -qsx "rkhunter hidden_procs" "$DIR/installed" && [ -f /etc/rkhunter.conf.local ]; then
     sed -i '/^# Palisade: hidden-process check on/,+1d' /etc/rkhunter.conf.local
     [ -s /etc/rkhunter.conf.local ] || rm -f /etc/rkhunter.conf.local

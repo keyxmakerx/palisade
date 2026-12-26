@@ -149,7 +149,7 @@ plan_tools() { # The lines about packages, services and units.
   [ "$WITH_CROWDSEC" -eq 0 ] || missing cscli "crowdsec and its firewall bouncer (from CrowdSec's repository)"
   for p in "${TO_INSTALL[@]}"; do will "install $p"; done
   if [ "$WITH_RKHUNTER" -eq 1 ]; then will "turn on rkhunter's hidden-process check in /etc/rkhunter.conf.local, and its APT_AUTOGEN off"; fi
-  if [ "$WITH_AUDITD" -eq 1 ]; then will "start auditd and let Palisade (uid 10001) read /var/log/audit"; fi
+  if [ "$WITH_AUDITD" -eq 1 ]; then will "start auditd and let Palisade (uid 10001) read /var/log/audit; where auditd keeps its logs for root alone, its log_group becomes 10001"; fi
   if [ "$WITH_FALCO" -eq 1 ]; then will "start Falco, writing alerts to /var/log/falco/events.json"; fi
   if [ "$MANAGED" -eq 1 ]; then will "add Palisade's host units: the user palisade, palisade-* services and timers, one polkit rule"; fi
   if [ "$WITH_AIDE" -eq 1 ] && [ "$(systemctl is-enabled dailyaidecheck.timer 2>/dev/null)" = enabled ]; then

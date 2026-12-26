@@ -104,7 +104,7 @@ Canary files: add them per host on the **Canaries** page (this server and each a
 
 Bait kits (**Traps > Bait kits**) plant a whole folder of canaries at once: an app's `.env` with an API token, a compose override with an agent token, security review notes and a database dump with a sign-in and an export link. Every secret in them is a fresh honeytoken for that host (see the **Decoys** page), so reading a file trips its canary and using what it holds trips the honeytoken. Pick an empty or new folder outside scanned folders and backup or indexing jobs; the kit never overwrites a file. On an agent the folder must be inside `CANARY_DIRS`.
 
-To have alerts name who touched a canary, add the auditd rule the page shows (`-w <file> -p rwxa -k palisade_canary`) on the host and mount `/var/log/audit` read-only into the container; the alert then reads, for example, "opened by /usr/bin/cat (uid 1000, login uid 1000, pid 4242)".
+To have alerts name who touched a canary, add the auditd rule the page shows (`-w <file> -p rwxa -k palisade_canary`) on the host and mount `/var/log/audit` read-only into the container; the alert then reads, for example, "opened by /usr/bin/cat (uid 1000, login uid 1000, pid 4242)". Uid 10001 has to be able to read the log. The setup scripts see to that. By hand, set `log_group = 10001` in `/etc/audit/auditd.conf` and restart auditd; an ACL alone lasts only until auditd starts the next log where `log_group` is root, as on RPM distros.
 
 ## Web, sessions and TLS
 

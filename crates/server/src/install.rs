@@ -1007,6 +1007,7 @@ systemctl enable auditd >/dev/null 2>&1 || true
 systemctl start auditd >/dev/null 2>&1 || service auditd start >/dev/null 2>&1 || warn "start auditd by hand"
 # Up to 0.3.0 this script opened the folder to every user.
 if [ -d /var/log/audit ]; then chmod o= /var/log/audit; else install -d -m 0750 /var/log/audit; fi
+audit_group
 if acl_read /var/log/audit; then ok "uid 10001 (Palisade) may read the audit log"
 else warn "no setfacl, so Palisade cannot read the audit log; canary alerts will not name who touched a file"
 fi

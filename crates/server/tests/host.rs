@@ -1212,6 +1212,8 @@ async fn c1_the_uninstaller_takes_the_agent_away() {
     let out = must(&[script, "--yes"]);
     println!("{out}");
     assert!(!audit_acl() && !hidden());
+    let group = ["grep", "-q", "^log_group = 10001", "/etc/audit/auditd.conf"];
+    assert!(!sudo(&group).0, "auditd's logs are root's again");
     assert_eq!(
         must(&["ls", "-A", "/opt/palisade-agent"]).trim(),
         "quarantine"
@@ -1280,8 +1282,8 @@ async fn d1_the_server_setup_connects_its_own_container() {
     assert!(!sudo(&["test", "-e", "/opt/palisade-server"]).0);
 
     // A Docker that says Palisade is ill as soon as the file is there, and one whose backup fails.
-    let shim = "/run/palisade-host-check";
-    let no_backup = "/run/palisade-host-check/no-backup";
+    let shim = "/opt/palisade-host-check"; // Debian runs nothing from /run
+    let no_backup = "/opt/palisade-host-check/no-backup";
     must(&[
         "sh",
         "-c",
@@ -1291,6 +1293,8 @@ async fn d1_the_server_setup_connects_its_own_container() {
     ]);
     let quick = script.replace("$(seq 1 60)", "$(seq 1 5)");
     let env = format!("PATH={shim}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    let found = must(&["env", &env, "bash", "-c", "command -v docker"]);
+    assert_eq!(found.trim(), format!("{shim}/docker"));
     let id = || must(&["docker", "inspect", "-f", "{{.Id}}", "palisade"]);
 
     // Without a backup the container is not touched.
@@ -1472,8 +1476,23 @@ async fn b2_aide_finds_a_new_program_until_it_is_accepted() {
     let r = firewall::snapshot(dir()).await;
     r.unwrap_or_else(|e| panic!("snapshot: {}", e.message));
     check("drift.check").await;
-    // A full audit log is turned over, where auditd runs.
-    let _ = sudo(&["pkill", "-USR1", "-x", "auditd"]);
+    // Where auditd runs, a full log is turned over. Palisade has to read the new one too.
+    const LOG: &str = "/var/log/audit/audit.log";
+    let inode = || sudo(&["stat", "-c", "%i", LOG]);
+    let full = inode();
+    if sudo(&["pkill", "-USR1", "-x", "auditd"]).0 {
+        until("uid 10001 reads the new audit log", 30, || async {
+            let new = inode();
+            let read = [
+                "setpriv",
+                "--reuid=10001",
+                "--regid=10001",
+                "--clear-groups",
+            ];
+            new.0 && new != full && sudo(&[&read[..], &["head", "-c1", LOG]].concat()).0
+        })
+        .await;
+    }
     // Containers that end, start and restart are a host's daily life; a planted unit is not.
     must(&["docker", "rm", "-f", "hc-sleep-1"]);
     must(&["docker", "restart", "-t", "0", "hc-sleep-2"]);
