@@ -13,6 +13,7 @@ Back to the [README](../README.md). How the parts fit together: [ARCHITECTURE.md
 - `DATA_DIR /app/data is not writable`: use the named volume from `docker-compose.yml`, or run `sudo chown -R 10001:10001 <data folder>` on the host.
 - `cannot read METRICS_TOKEN_FILE ...`: the file is not mounted at that path, or UID 10001 cannot read it.
 - `cannot listen on 0.0.0.0:8080`: another program has the port; free it or set `LISTEN_ADDR`.
+- `the database was not upgraded from schema ...`: the backup before the upgrade failed, or the database is not SQLite. Nothing was changed; see [before a database upgrade](#before-a-database-upgrade).
 - `the secret key ... is missing, but the database holds ...`: restore `secret.key` from your `DATA_DIR` backup (or point `SECRET_KEY_FILE` at it). Lost for good: see [SECURITY.md](SECURITY.md#lost-secret-key).
 
 Problems that do not stop Palisade are logged once at start as `config.warning`, such as a `SCAN_ROOTS` folder that is not mounted. A browser that gets "Palisade does not answer to this host name" is using a name outside `PUBLIC_URL`; open that address or add the name to `ALLOWED_HOSTS`.
@@ -36,6 +37,14 @@ Files are mode 0600 and nothing secret is printed. `--without-keys` leaves out `
 `palisade restore DIR [--yes]` runs with Palisade stopped (it refuses when a server answers on `LISTEN_ADDR`). It first checks every file against the manifest, runs `integrity_check`, refuses a schema newer than this release, and checks that the backup's key (or, for `--without-keys`, the current one) opens the sealed values. Without `--yes` it stops there and changes nothing. With `--yes` it copies the files next to their targets, renames the current database (with its `-wal` and `-shm`), key and TLS files to `<name>.pre-restore-<time>` (never deletes them), moves the copies in place, runs migrations and the key check as a start would, ends every sign-in session and audits `BACKUP_RESTORED`. A restored file takes the owner of the file it replaced (else of its folder), so run it as root with `--user 0` in Docker when the copied-in files belong to root.
 
 After a restore, API tokens, agent tokens and users removed after the backup was made exist again: revoke or remove them again (Hosts > Agents, and the users and API tokens pages).
+
+#### Before a database upgrade
+
+When a new version changes the database, Palisade first makes a checked copy in `DATA_DIR/backups/before-migration-<old>-to-<new>-<UTC time>`, in the same format as `palisade backup`, and logs its path as `db.backup`. If the copy fails (for example, too little free space), Palisade changes nothing and does not start. The log says what to fix. It keeps the newest copy of the last three upgrades and never deletes a folder you made. A new database needs no copy.
+
+To go back, stop Palisade, set the image to the version you ran before (`ghcr.io/keyxmakerx/palisade:0.3.0`, not `:latest`), then run `docker compose run --rm palisade restore --yes <the folder from the log>` and start it.
+
+Palisade can't copy PostgreSQL, MySQL or MariaDB, so there it stops before the change until you have made your own backup. Then set `MIGRATE_WITHOUT_BACKUP` to the number in the log. It allows only that upgrade, so remove it afterwards. The same number lets SQLite upgrade without a copy.
 
 Both commands work with SQLite only. For PostgreSQL, MySQL or MariaDB use `pg_dump` or `mysqldump`, and back up `secret.key` (or `SECRET_KEY_FILE`) with the dump.
 
@@ -117,6 +126,7 @@ To have alerts name who touched a canary, add the auditd rule the page shows (`-
 | `AGENT_PUBLIC_URL` | unset | The address agents use to reach this server when it differs from `PUBLIC_URL` (say a VPN address); used in the Hosts > Agents commands and the enrollment API |
 | `SECRET_KEY_FILE` | `DATA_DIR/secret.key` | Key that encrypts stored 2FA secrets and alert destinations (works as a Docker secret). Made only for a database without encrypted values. Back it up with the database |
 | `SEALED_KEY_RESET` | `false` | Only after the key is lost for good: start once with a new key and delete the encrypted values, then remove it. See [SECURITY.md](SECURITY.md#lost-secret-key) |
+| `MIGRATE_WITHOUT_BACKUP` | unset | You made your own backup: allow the one database upgrade with this number. See [before a database upgrade](#before-a-database-upgrade) |
 
 ## Alerts (webhook, ntfy, Gotify, Slack, Discord)
 

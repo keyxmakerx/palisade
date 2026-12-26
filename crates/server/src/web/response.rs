@@ -655,15 +655,8 @@ async fn check_ban(st: &AppState, item: &str, me: IpAddr) -> Result<(Decision, I
     let ip: IpAddr =
         d.ip.parse()
             .map_err(|_| "That decision has no address.".to_owned())?;
-    let agents: Vec<String> = st
-        .db
-        .list_agents()
-        .await
-        .map_err(|_| "Service unavailable.".to_owned())?
-        .into_iter()
-        .filter_map(|a| a.last_ip)
-        .collect();
-    if let Some(m) = super::decoys::refuse(st, ip, me, &agents) {
+    let sh = engine::manual_shield(st).await?;
+    if let Some(m) = super::decoys::refuse(&sh, ip, me) {
         return Err(m);
     }
     Ok((d, ip))

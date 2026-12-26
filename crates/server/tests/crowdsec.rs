@@ -317,6 +317,17 @@ async fn confirm(
     if code != StatusCode::OK {
         return (code, opt);
     }
+    answer(app, k, &opt, cookie).await
+}
+
+/// Answer a step-up prompt with the passkey.
+async fn answer(
+    app: &Router,
+    k: &mut palisade::auth::webauthn::testkit::SoftKey,
+    opt: &Value,
+    cookie: &str,
+) -> (StatusCode, Value) {
+    let csrf = cookie.split_once('|').expect("c|t").1;
     let (cd, ad, sig) = k.sign(
         opt["publicKey"]["challenge"].as_str().expect("c"),
         ORIGIN,
@@ -499,6 +510,54 @@ async fn console_reads_alerts_and_manages_decisions() {
     );
     let (code, _) = confirm(&app, &mut k, ban("10.0.0.0/7"), &c).await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
+    // So does the Response engine's protected list, by overlap, naming the rule.
+    let prot = st
+        .db
+        .add_protected("203.0.113.64/26", "office line", "admin", None)
+        .await
+        .expect("protect");
+    for (v, rule) in [
+        ("203.0.113.70", "office line"),
+        ("203.0.113.96/27", "office line"),
+        ("192.168.1.1", "192.168.0.0/16"),
+        ("100.0.0.0/8", "100.64.0.0/10"),
+    ] {
+        let (code, r) = confirm(&app, &mut k, ban(v), &c).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{v}: {r}");
+        assert!(r["error"].as_str().unwrap_or("").contains(rule), "{v}: {r}");
+    }
+    // An address protected between the prompt and the passkey is refused too.
+    let mut ask = ban("203.0.113.200");
+    ask["csrf"] = json!(c.split_once('|').expect("c|t").1);
+    let (code, opt) = json_post(&app, "/integrity/confirm/options", &ask, &c).await;
+    assert_eq!(code, StatusCode::OK, "{opt}");
+    let late = st
+        .db
+        .add_protected("203.0.113.200/32", "late", "admin", None)
+        .await
+        .expect("protect");
+    let (code, r) = answer(&app, &mut k, &opt, &c).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{r}");
+    assert!(r["error"].as_str().unwrap_or("").contains("late"), "{r}");
+    // A list that can't be read stops every ban.
+    sqlx::query("ALTER TABLE response_protected RENAME TO response_protected_gone")
+        .execute(st.db.pool())
+        .await
+        .expect("rename");
+    let (code, r) = confirm(&app, &mut k, ban("192.0.2.44"), &c).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{r}");
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Could not read the protected list"),
+        "{r}"
+    );
+    sqlx::query("ALTER TABLE response_protected_gone RENAME TO response_protected")
+        .execute(st.db.pool())
+        .await
+        .expect("rename back");
+    let _ = (prot, late);
     let (code, _) = confirm(
         &app,
         &mut k,

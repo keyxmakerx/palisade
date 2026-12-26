@@ -136,12 +136,16 @@ impl Db {
         })
     }
 
-    pub async fn migrate(&self) -> Result<(), DbError> {
-        let m = match self.kind {
+    fn migrator(&self) -> &'static Migrator {
+        match self.kind {
             Kind::Sqlite => &MIGRATE_SQLITE,
             Kind::Postgres => &MIGRATE_POSTGRES,
             Kind::MySql => &MIGRATE_MYSQL,
-        };
+        }
+    }
+
+    pub async fn migrate(&self) -> Result<(), DbError> {
+        let m = self.migrator();
         // A second instance starting at the same moment can race on the
         // bookkeeping table (seen on MariaDB); the retry then sees it applied.
         if let Err(first) = m.run(&self.pool).await {
@@ -154,12 +158,53 @@ impl Db {
 
     /// The newest migration this build knows for this backend.
     pub fn latest_migration(&self) -> i64 {
-        let m = match self.kind {
-            Kind::Sqlite => &MIGRATE_SQLITE,
-            Kind::Postgres => &MIGRATE_POSTGRES,
-            Kind::MySql => &MIGRATE_MYSQL,
+        self.migrator().iter().map(|x| x.version).max().unwrap_or(0)
+    }
+
+    /// Migrations [`Db::migrate`] would run on a database that already holds data.
+    /// None pending, or a new database: empty. Any doubt is an error, never "new".
+    pub async fn pending_on_existing(&self) -> Result<Vec<i64>, DbError> {
+        if !self.has_column("_sqlx_migrations", "version").await? {
+            return Ok(Vec::new());
+        }
+        let applied: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success = TRUE")
+                .fetch_all(&self.pool)
+                .await?;
+        if applied.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .migrator()
+            .iter()
+            .map(|m| m.version)
+            .filter(|v| !applied.contains(v))
+            .collect())
+    }
+
+    /// Whether this database has `table.column` (an older schema may not).
+    pub async fn has_column(
+        &self,
+        table: &'static str,
+        column: &'static str,
+    ) -> Result<bool, DbError> {
+        let q = match self.kind {
+            Kind::Sqlite => "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?",
+            Kind::Postgres => {
+                "SELECT COUNT(*) FROM information_schema.columns \
+                 WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?"
+            }
+            Kind::MySql => {
+                "SELECT COUNT(*) FROM information_schema.columns \
+                 WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?"
+            }
         };
-        m.iter().map(|x| x.version).max().unwrap_or(0)
+        let n: i64 = sqlx::query_scalar(self.sql(q))
+            .bind(table)
+            .bind(column)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(n > 0)
     }
 
     /// The newest migration applied to this database (0 when none are).

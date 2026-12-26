@@ -592,6 +592,34 @@ fn in_v4(a: Ipv4Addr, net: [u8; 4], bits: u32) -> bool {
     u32::from(a) & mask == u32::from(Ipv4Addr::from(net)) & mask
 }
 
+/// The same rules for a whole range an admin types: (range, what it is, whether the
+/// private-ranges setting lifts it).
+const RANGE_RULES: [(&str, &str, bool); 17] = [
+    ("0.0.0.0/8", "unspecified addresses", false),
+    ("127.0.0.0/8", "loopback", false),
+    ("169.254.0.0/16", "link-local addresses", false),
+    ("224.0.0.0/3", "multicast and reserved addresses", false),
+    ("10.0.0.0/8", PRIVATE, true),
+    ("172.16.0.0/12", PRIVATE, true),
+    ("192.168.0.0/16", PRIVATE, true),
+    (
+        "100.64.0.0/10",
+        "CGNAT addresses, which VPN meshes use",
+        true,
+    ),
+    ("::/64", "loopback and reserved addresses", false),
+    ("64:ff9b::/32", "NAT64 addresses", false),
+    ("fe80::/10", "link-local addresses", false),
+    ("ff00::/8", "multicast addresses", false),
+    ("fc00::/7", "private (ULA) addresses", true),
+    // The same IPv4 ranges once more, as 6to4 writes them.
+    ("2002:a00::/24", PRIVATE, true),
+    ("2002:ac10::/28", PRIVATE, true),
+    ("2002:c0a8::/32", PRIVATE, true),
+    ("2002:7f00::/24", "loopback", false),
+];
+const PRIVATE: &str = "private addresses, where home networks and routers are";
+
 /// Everything the engine must not block, gathered once per decision.
 #[derive(Debug, Default, Clone)]
 pub struct Shield {
@@ -623,6 +651,36 @@ impl Shield {
             });
         }
         None
+    }
+
+    /// Why an admin may not ban `value`, an address or a range, naming the rule.
+    pub fn manual_reason(&self, value: &str) -> Option<String> {
+        let Ok(me) = Cidr::parse(value) else {
+            return Some(format!("{value:?} is not an address or range."));
+        };
+        for (range, what, lifted) in RANGE_RULES {
+            if lifted && self.private_ok {
+                continue;
+            }
+            if Cidr::parse(range).is_ok_and(|r| r.overlaps(&me)) {
+                let how = if lifted {
+                    " Traps > Response has a setting that allows them."
+                } else {
+                    ""
+                };
+                return Some(format!("{value} is in or overlaps {range}: {what}.{how}"));
+            }
+        }
+        if !value.contains('/') {
+            return Net::parse(value).and_then(|n| self.reason(n));
+        }
+        if let Some((a, why)) = self.addrs.iter().find(|(a, _)| me.contains(*a)) {
+            return Some(format!("{value} holds {a}, {why}."));
+        }
+        self.ranges
+            .iter()
+            .find(|(c, _)| c.overlaps(&me))
+            .map(|(_, why)| format!("{value} overlaps {why}."))
     }
 }
 
@@ -728,8 +786,35 @@ pub fn host_addrs() -> Result<Vec<(IpAddr, &'static str)>, String> {
     Ok(own.chain(gateways).chain(dns).collect())
 }
 
+/// What an admin's own ban is checked against. As for automatic blocks, but without the
+/// addresses admins signed in from: someone using a stolen admin account must stay
+/// bannable. The admin's own address is checked with the form (`crowdsec::check_ban`).
+pub async fn manual_shield(st: &AppState) -> Result<Shield, String> {
+    let refused = |what: &str| format!("Could not read {what}, so nothing can be banned now.");
+    let cfg = try_config(st).await.map_err(|_| refused("the policy"))?;
+    base_shield(st, cfg.private_ok).await.map_err(refused)
+}
+
 /// Gather the [`Shield`]; an error names what could not be read, and then nothing may be blocked.
 pub async fn shield(st: &AppState, private_ok: bool) -> Result<Shield, &'static str> {
+    let mut sh = base_shield(st, private_ok).await?;
+    for s in st
+        .db
+        .admin_ips_since(now_ms() - DAY_MS)
+        .await
+        .map_err(|_| "the admins' addresses")?
+    {
+        if let Ok(ip) = s.parse() {
+            sh.addrs.push((
+                ip,
+                "an address an admin signed in from in the last 24 hours",
+            ));
+        }
+    }
+    Ok(sh)
+}
+
+async fn base_shield(st: &AppState, private_ok: bool) -> Result<Shield, &'static str> {
     let mut sh = Shield {
         private_ok,
         ..Default::default()
@@ -775,19 +860,6 @@ pub async fn shield(st: &AppState, private_ok: bool) -> Result<Shield, &'static 
         if let Some(ip) = d.last_ip.and_then(|s| s.parse().ok()) {
             sh.addrs
                 .push((ip, "where one of your decoy services connects from"));
-        }
-    }
-    for s in st
-        .db
-        .admin_ips_since(now_ms() - DAY_MS)
-        .await
-        .map_err(|_| "the admins' addresses")?
-    {
-        if let Ok(ip) = s.parse() {
-            sh.addrs.push((
-                ip,
-                "an address an admin signed in from in the last 24 hours",
-            ));
         }
     }
     for c in &st.trusted_proxies {
@@ -1593,6 +1665,56 @@ mod tests {
         );
         assert!(sh.reason(Net::scope(ip("192.0.2.1"))).is_none());
         assert!(sh.reason(Net::scope(ip("10.0.0.1"))).is_some());
+    }
+
+    #[test]
+    fn manual_bans_are_checked_by_overlap() {
+        let mut sh = Shield {
+            private_ok: false,
+            addrs: vec![(ip("198.51.100.7"), "where one of your agents connects from")],
+            ranges: vec![(
+                Cidr::parse("203.0.113.0/28").expect("c"),
+                "your protected list (office)".into(),
+            )],
+        };
+        for (v, rule) in [
+            ("192.168.1.1", "192.168.0.0/16"),
+            ("192.168.1.0/24", "192.168.0.0/16"),
+            ("192.0.0.0/8", "192.168.0.0/16"),
+            ("172.0.0.0/8", "172.16.0.0/12"),
+            ("100.82.0.5", "100.64.0.0/10"),
+            ("fd00:1::/32", "fc00::/7"),
+            ("2002:7f00::/32", "loopback"),
+            ("198.51.100.0/24", "198.51.100.7, where one of your agents"),
+            ("198.51.100.7", "agents"),
+            ("203.0.113.0/24", "office"),
+            ("203.0.113.9", "office"),
+            ("203.0.113.14/31", "office"),
+            ("127.0.0.0/8", "loopback"),
+            ("240.0.0.0/8", "reserved"),
+            ("nonsense", "not an address"),
+        ] {
+            let why = sh.manual_reason(v);
+            assert!(
+                why.as_deref().is_some_and(|w| w.contains(rule)),
+                "{v}: {why:?}"
+            );
+        }
+        for v in [
+            "203.0.113.16",
+            "203.0.113.128/25",
+            "192.0.2.0/24",
+            "2001:db8::/32",
+            "8.0.0.0/8",
+        ] {
+            assert_eq!(sh.manual_reason(v), None, "{v}");
+        }
+        // The engine's own setting lifts the private ranges, and only those.
+        sh.private_ok = true;
+        assert_eq!(sh.manual_reason("192.168.1.0/24"), None);
+        assert_eq!(sh.manual_reason("10.1.2.3"), None);
+        assert!(sh.manual_reason("169.254.169.254").is_some());
+        assert!(sh.manual_reason("203.0.113.9").is_some());
     }
 
     #[test]
