@@ -19,6 +19,7 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 ### Fixed
 
+- An agent on the host's own network (`network_mode: host`) no longer stops when port 8080 is taken there, as it is next to CrowdSec. It works on and says how to give its health check another port.
 - `palisade restore` accepts a backup made by an older version whose database lacks newer tables.
 - An update made with the host script uses the new version's `host-setup` instead of an image left on the host. `host-setup --remove` also takes away timers enabled with `systemctl enable`.
 

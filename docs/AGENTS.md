@@ -74,6 +74,8 @@ The image runs on `amd64` and `arm64` hosts alike.
 
 The agent waits for the clamav service's healthcheck, which passes once signatures are loaded (a few minutes on the first start). To use a clamd you already run, remove the clamav service and its `depends_on`, and set `CLAMD_ENDPOINT`. That clamd must see the scanned folders by the same paths.
 
+With `network_mode: host`, the agent's own health check uses port 8080 on the host's loopback. If another program has it (CrowdSec listens there by default), the agent works all the same and logs `agent.health_port_taken`, but Docker shows its container as unhealthy; set `LISTEN_ADDR: 127.0.0.1:18080` or another free port.
+
 ## Without Docker
 
 ### Get the binary

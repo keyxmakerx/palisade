@@ -271,7 +271,7 @@ pub async fn run(mut cfg: Config) -> anyhow::Result<()> {
         tracing::warn!(event = "config.warning", "{w}");
     }
     let a = Arc::new(build(cfg)?);
-    spawn_health(a.clone()).await?;
+    spawn_health(a.clone()).await;
     let clamd = if a.relay.is_some() {
         "relay".to_owned()
     } else if a.cfg.scan_roots.is_empty() {
@@ -319,7 +319,9 @@ async fn shutdown() {
 }
 
 /// `/healthz` on loopback at the LISTEN_ADDR port, so the image HEALTHCHECK works unchanged.
-async fn spawn_health(a: Arc<Agent>) -> anyhow::Result<()> {
+/// On the host's own network another program may have that port (CrowdSec listens on
+/// 127.0.0.1:8080): the agent runs on, and only its container shows as unhealthy.
+async fn spawn_health(a: Arc<Agent>) {
     let port = a.cfg.listen.port();
     let app = Router::new().route(
         "/healthz",
@@ -334,11 +336,16 @@ async fn spawn_health(a: Arc<Agent>) -> anyhow::Result<()> {
             }
         }),
     );
-    let l = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-    tokio::spawn(async move {
-        let _ = axum::serve(l, app).await;
-    });
-    Ok(())
+    match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await {
+        Ok(l) => {
+            tokio::spawn(async move {
+                let _ = axum::serve(l, app).await;
+            });
+        }
+        Err(e) => {
+            tracing::warn!(event = "agent.health_port_taken", port, error = %e, "the port for this agent's own health check is not free; the agent works, but Docker shows it as unhealthy. Set LISTEN_ADDR to a free one, such as 127.0.0.1:18080");
+        }
+    }
 }
 
 async fn poll_loop(a: Arc<Agent>) {

@@ -284,6 +284,8 @@ impl Server {
             "/tmp",
             "--data-dir",
             data.to_str().expect("path"),
+            // As the container is started, so codes made here carry its fingerprint.
+            "--tls-self-signed",
         ]);
         let db = Db::open(&cli.config.database_url().expect("url"), 2)
             .await
@@ -828,11 +830,23 @@ async fn a7_an_agent_blocks_end_to_end() {
         must(&args);
     };
     start_agent("fleet");
-    until("the agent says it takes fleet blocks", 60, || async {
-        let a = db.agent(agent.id).await.expect("q").expect("agent");
-        a.autoblock == palisade::agent::autoblock::Autoblock::Fleet
-    })
-    .await;
+    // Also where CrowdSec has the port of the agent's own health check.
+    let began = Instant::now();
+    while db
+        .agent(agent.id)
+        .await
+        .expect("q")
+        .expect("agent")
+        .autoblock
+        != palisade::agent::autoblock::Autoblock::Fleet
+    {
+        assert!(
+            began.elapsed() < Duration::from_secs(60),
+            "the agent does not say that it takes fleet blocks:\n{}",
+            log_of("hc-agent")
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 
     // The header comes from a file, so the credential is in no command line.
     let header = srv.data.join("header");
@@ -1054,6 +1068,8 @@ async fn b1_the_installer_sets_the_host_up() {
     )
     .await
     .expect("code");
+    let pin = code.split_once('.').expect("the code carries the pin").1;
+    assert_eq!(pin, fp, "as the page makes it");
     let script = plan.script(&Cred::Code(code.clone()));
 
     // It says what it would do and changes nothing.
@@ -1244,16 +1260,24 @@ async fn b2_aide_finds_a_new_program_until_it_is_accepted() {
     must(&["rm", ADDED]);
 }
 
-/// A packaged program the checks change and put back.
-const PROGRAM: &str = "/usr/bin/uniq";
+/// The packaged program the checks change and put back. On Ubuntu 26.04 its name is a link to
+/// one of the many names of a single file, so the file behind it is meant.
+fn program() -> String {
+    must(&["readlink", "-e", "/usr/bin/uniq"]).trim().to_owned()
+}
 
+/// Swapped by renaming, as an upgrade or an intruder would: it may be running.
 fn alter() {
-    must(&["cp", "-p", PROGRAM, "/root/uniq"]);
-    must(&["sh", "-c", &format!("echo >>{PROGRAM}")]);
+    let p = program();
+    must(&["ln", &p, &format!("{p}.kept")]);
+    must(&["cp", "-a", &p, &format!("{p}.new")]);
+    must(&["sh", "-c", &format!("echo >>{p}.new")]);
+    must(&["mv", "-f", &format!("{p}.new"), &p]);
 }
 
 fn restore() {
-    must(&["cp", "-p", "/root/uniq", PROGRAM]);
+    let p = program();
+    must(&["mv", "-f", &format!("{p}.kept"), &p]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1293,7 +1317,7 @@ async fn b3_rkhunter_finds_a_changed_program() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "changes the host; see host-checks.yml"]
 async fn b4_the_package_check_finds_a_changed_program() {
-    let changed = format!("changed: {PROGRAM}");
+    let changed = format!("changed: {}", program());
     check("packages.check").await;
     assert!(!report(integrity::PACKAGES).findings.contains(&changed));
     alter();

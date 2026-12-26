@@ -40,7 +40,7 @@ services:
       - agent_token
       # - enroll_code  # with an enrollment code instead of a token
     # group_add: ["101"]  # extra signatures: the clamav group (docker compose exec clamav id -g clamav); then: docker compose exec -u root clamav chmod g+w /var/lib/clamav
-    # network_mode: host  # an external clamd on this host's loopback; drop the clamav service then
+    # network_mode: host  # an external clamd on this host's loopback; drop the clamav service then, and set LISTEN_ADDR: 127.0.0.1:18080 if port 8080 is taken here
     read_only: true
     cap_drop:
       - ALL
