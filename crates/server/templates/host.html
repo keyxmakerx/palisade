@@ -12,7 +12,7 @@
 <dt>{{ nav.t("State") }}</dt><dd>{% if a.state == "online" %}<span class="badge badge-ok">{{ nav.t("online") }}</span>{% else if a.state == "offline" %}<span class="badge badge-danger">{{ nav.t("offline") }}</span>{% else if a.state == "version mismatch" %}<span class="badge badge-warn">{{ nav.t("version mismatch") }}</span> <span class="small">{{ a.hint }}</span>{% else if a.state == "never connected" %}<span class="badge badge-muted">{{ nav.t("never connected") }}</span>{% else %}<span class="badge badge-muted">{{ nav.t("disabled") }}</span>{% endif %}</dd>
 {% if !a.problem.is_empty() %}<dt>{{ nav.t("Last problem") }}</dt><dd class="text-danger">{{ a.problem }}</dd>{% endif %}
 {% if !a.ip.is_empty() %}<dt>{{ nav.t("Address") }}</dt><dd><code>{{ a.ip }}</code></dd>{% endif %}
-<dt>clamd</dt><dd>{% if a.relay %}{{ nav.t("relay") }}{% else if a.clamd.is_empty() %}<span class="text-muted">{{ nav.t("unknown") }}</span>{% else %}{{ a.clamd }}{% endif %}</dd>
+<dt>clamd</dt><dd>{% if a.relay %}{{ nav.t("relay") }}{% else if a.checks_only %}<span class="text-muted">{{ nav.t("none, host checks only") }}</span>{% else if a.clamd.is_empty() %}<span class="text-muted">{{ nav.t("unknown") }}</span>{% else %}{{ a.clamd }}{% endif %}</dd>
 <dt>{{ nav.t("Jobs") }}</dt><dd>{{ a.running }}/{{ a.slots }} {{ nav.t("running") }}{% if a.queued > 0 %} · {{ a.queued }} {{ nav.t("queued") }}{% endif %}{% if a.waiting > 0 %} · <a href="/admin/agents/{{ a.id }}/approvals">{{ a.waiting }} {{ nav.t("waiting for approval") }}</a>{% endif %}</dd>
 </dl></div></section>{% endif %}
 <section class="ops-section" id="host-protections" aria-labelledby="host-protections-title">

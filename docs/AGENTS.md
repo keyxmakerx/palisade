@@ -74,6 +74,8 @@ The image runs on `amd64` and `arm64` hosts alike.
 
 The agent waits for the clamav service's healthcheck, which passes once signatures are loaded (a few minutes on the first start). To use a clamd you already run, remove the clamav service and its `depends_on`, and set `CLAMD_ENDPOINT`. That clamd must see the scanned folders by the same paths.
 
+With `network_mode: host`, the agent's own health check uses port 8080 on the host's loopback. If another program has it (CrowdSec listens there by default), the agent works all the same and logs `agent.health_port_taken`, but Docker shows its container as unhealthy; set `LISTEN_ADDR: 127.0.0.1:18080` or another free port.
+
 ## Without Docker
 
 ### Get the binary
@@ -193,6 +195,7 @@ A clamd needs 1 to 2 GiB of memory, too much for a Raspberry Pi or a 1 GB VM. Su
 
 How it works:
 
+- In a container the agent runs as uid 10001 without capabilities, so files only root can read are reported as not scanned. The systemd install below can read them.
 - The agent still checks every path against its own `SCAN_ROOTS` and `AGENT_ALLOW`. For a path scan or a schedule it walks the folder itself and sends one regular file at a time. It does not follow symlinks, never opens devices or pipes, and checks that each file it opens really lies inside `SCAN_ROOTS`; for that it needs `/proc`, and without it every file is reported as not scanned. Real-time folders (`REALTIME_PATHS`), the EICAR self-test and the check before a quarantine move go the same way.
 - Kernel file systems are skipped: `/proc`, `/sys`, cgroups, `/dev/pts`, debugfs, tracefs, securityfs, pstore, bpf, configfs, efivarfs, selinuxfs, mqueue and hugetlbfs. `/dev` itself only holds devices, which are skipped; files in `/dev/shm` and `/run` are scanned.
 - A folder with no files is reported as not scanned, never as clean. A file that changes while it is sent is sent once more, then reported as not scanned. If relay is refused or the server stays away in the middle of a scan, the job keeps what it found (malware found still counts) and names the reason.

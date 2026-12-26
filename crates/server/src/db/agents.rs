@@ -36,6 +36,13 @@ pub struct Agent {
     pub autoblock: Autoblock,
 }
 
+impl Agent {
+    /// The host said it has no folders to scan: it only runs host checks, so no clamd is missing there.
+    pub fn checks_only(&self) -> bool {
+        self.last_seen_at.is_some() && !self.relay_mode && self.roots.is_empty()
+    }
+}
+
 /// How an agent last enrolled (all empty for agents made by hand or before 0008).
 #[derive(Debug, Clone, Default)]
 pub struct EnrollState {

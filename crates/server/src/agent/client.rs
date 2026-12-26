@@ -75,7 +75,9 @@ struct Agent {
 }
 
 /// Check the agent settings and build the HTTP client, without connecting.
-fn build(cfg: Config) -> anyhow::Result<Agent> {
+fn build(mut cfg: Config) -> anyhow::Result<Agent> {
+    // SCAN_ROOTS= sets one empty folder.
+    cfg.scan_roots.retain(|r| !r.as_os_str().is_empty());
     let Some(base) = cfg.agent_server_url.clone() else {
         anyhow::bail!("set AGENT_SERVER_URL to the server's address");
     };
@@ -104,9 +106,6 @@ fn build(cfg: Config) -> anyhow::Result<Agent> {
             crate::db::agents::SECRET_PREFIX
         );
     }
-    if cfg.scan_roots.is_empty() {
-        anyhow::bail!("set SCAN_ROOTS to the folders this agent may scan");
-    }
     for p in &cfg.realtime_paths {
         if !super::path_in_roots(&roots_text(&cfg), &p.to_string_lossy()) {
             anyhow::bail!(
@@ -124,6 +123,11 @@ fn build(cfg: Config) -> anyhow::Result<Agent> {
         };
     let policy =
         super::policy::Policy::new(super::policy::parse(&allow).map_err(|e| anyhow::anyhow!(e))?);
+    if cfg.scan_roots.is_empty() && policy.allows(super::policy::Perm::Scan) {
+        anyhow::bail!(
+            "set SCAN_ROOTS to the folders this agent may scan, or leave scan out of AGENT_ALLOW for host checks only"
+        );
+    }
     tracing::info!(event = "agent.allow", allow = %policy.names(), "actions this host allows; set AGENT_ALLOW to change");
     let signing = super::approval::Signing::from_config(&cfg, &token)?;
     if let Some(s) = &signing {
@@ -267,9 +271,11 @@ pub async fn run(mut cfg: Config) -> anyhow::Result<()> {
         tracing::warn!(event = "config.warning", "{w}");
     }
     let a = Arc::new(build(cfg)?);
-    spawn_health(a.clone()).await?;
+    spawn_health(a.clone()).await;
     let clamd = if a.relay.is_some() {
         "relay".to_owned()
+    } else if a.cfg.scan_roots.is_empty() {
+        "none, host checks only".to_owned()
     } else {
         a.cfg.clamd_endpoint.to_string()
     };
@@ -313,7 +319,9 @@ async fn shutdown() {
 }
 
 /// `/healthz` on loopback at the LISTEN_ADDR port, so the image HEALTHCHECK works unchanged.
-async fn spawn_health(a: Arc<Agent>) -> anyhow::Result<()> {
+/// On the host's own network another program may have that port (CrowdSec listens on
+/// 127.0.0.1:8080): the agent runs on, and only its container shows as unhealthy.
+async fn spawn_health(a: Arc<Agent>) {
     let port = a.cfg.listen.port();
     let app = Router::new().route(
         "/healthz",
@@ -328,11 +336,16 @@ async fn spawn_health(a: Arc<Agent>) -> anyhow::Result<()> {
             }
         }),
     );
-    let l = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-    tokio::spawn(async move {
-        let _ = axum::serve(l, app).await;
-    });
-    Ok(())
+    match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await {
+        Ok(l) => {
+            tokio::spawn(async move {
+                let _ = axum::serve(l, app).await;
+            });
+        }
+        Err(e) => {
+            tracing::warn!(event = "agent.health_port_taken", port, error = %e, "the port for this agent's own health check is not free; the agent works, but Docker shows it as unhealthy. Set LISTEN_ADDR to a free one, such as 127.0.0.1:18080");
+        }
+    }
 }
 
 async fn poll_loop(a: Arc<Agent>) {
@@ -1217,7 +1230,8 @@ fn forget_code(path: &std::path::Path) -> bool {
 
 /// clamd's version string, refreshed at most once a minute.
 async fn clamd_version(a: &Agent) -> Option<String> {
-    if a.relay.is_some() {
+    // Relayed to the server's clamd, or host checks only.
+    if a.relay.is_some() || a.cfg.scan_roots.is_empty() {
         return None;
     }
     let mut g = a.clamd_version.lock().await;

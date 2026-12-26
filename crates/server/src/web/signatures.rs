@@ -170,7 +170,7 @@ fn hosts(st: &AppState, agents: &[crate::db::agents::Agent], want: Option<&str>)
         detail,
         at,
     });
-    for a in agents.iter().filter(|a| a.enabled) {
+    for a in agents.iter().filter(|a| a.enabled && !a.checks_only()) {
         let (state, detail, at) = if a.relay_mode {
             ("relay", String::new(), String::new())
         } else {

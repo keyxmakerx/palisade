@@ -99,7 +99,7 @@ pub(crate) async fn agent_choices(st: &AppState) -> Vec<AgentChoice> {
         .await
         .unwrap_or_default()
         .into_iter()
-        .filter(|a| a.enabled && a.last_seen_at.is_some())
+        .filter(|a| a.enabled && a.last_seen_at.is_some() && !a.checks_only())
         .map(|a| AgentChoice {
             online: crate::agent::is_online(&a, now),
             roots: a.roots.join(", "),
