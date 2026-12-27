@@ -4,6 +4,16 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
+To upgrade:
+
+1. If a host runs AIDE through Palisade, run its AIDE check once more before you update, and look at what it finds. Step 4 accepts everything there is by then.
+2. Update agents along with the server. The database gets one new table (migration 0028). SQLite is backed up first. PostgreSQL, MySQL and MariaDB wait until you have your own backup and set `MIGRATE_WITHOUT_BACKUP` to the number in the log.
+3. On every host that has Palisade's units, run `docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host ghcr.io/keyxmakerx/palisade:latest host-setup` again.
+4. Run the AIDE check on those hosts, then **Accept baseline** once. It lists places AIDE now leaves out as removed (nothing was deleted; about 220 on an Ubuntu test host) and Palisade's own new files.
+5. Optional: change `apparmor=unconfined` to `apparmor=palisade-container` on the Palisade and agent containers ([how](docs/CONFIGURATION.md#managed-host-checks-and-firewall)).
+
 ### Added
 
 - **CrowdSec > Connect CrowdSec** connects a CrowdSec you already run. Palisade makes its own password, registers itself and shows the one `cscli machines validate` command that approves it, with a connection test. For a CrowdSec on the host and Palisade in Docker it shows lines that pass CrowdSec's address on to Palisade's network and nobody else. It only reads unless `CROWDSEC_READ_ONLY=false`.
