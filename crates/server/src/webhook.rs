@@ -789,7 +789,7 @@ fn discord_text(e: &Event) -> String {
             clean(&e.endpoint)
         ),
         ("incident.correlated", _) => format!(
-            "**Incident** on `{}`: {} saw activity within an hour. {}",
+            "**Incident** on `{}`: {} saw something. {}",
             clean(&e.endpoint),
             e.kind.to_ascii_lowercase().replace('+', " and "),
             clean(&e.target)

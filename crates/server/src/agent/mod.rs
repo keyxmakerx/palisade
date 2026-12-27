@@ -836,7 +836,7 @@ async fn events(
             let path = proto::clean(&path, 4096);
             let what = proto::clean(&what, 200);
             let _ = st.db.canary_tripped(Some(c.agent.id), &path).await;
-            crate::canary::tripped(&st, &c.agent.name, &path, &what).await;
+            crate::canary::tripped(&st, Some(c.agent.id), &c.agent.name, &path, &what).await;
         }
         AgentEvent::Falco { alerts } => {
             let alerts: Vec<_> = alerts

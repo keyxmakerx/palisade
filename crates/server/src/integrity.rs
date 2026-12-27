@@ -526,6 +526,7 @@ pub async fn record_as(st: &AppState, agent: Option<i64>, host: &str, mut r: Rep
     }
     tracing::warn!(event = "integrity.findings", host = %host, tool = %r.tool, summary = %r.summary, first = r.findings.first().map_or("", String::as_str), "integrity check found changes");
     if !notify {
+        crate::cases::integrity(st, agent, host, &r, false).await;
         return;
     }
     // A changed system file: check the host's key programs against the distro's own packages too.
@@ -564,6 +565,7 @@ pub async fn record_as(st: &AppState, agent: Option<i64>, host: &str, mut r: Rep
         ),
         finished_at: crate::timefmt::rfc3339(r.ran_at),
     });
+    crate::cases::integrity(st, agent, host, &r, true).await;
 }
 
 /// Move the pin after a stored run, and leave a trail of every pin change.

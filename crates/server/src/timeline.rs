@@ -1,15 +1,13 @@
 //! One timeline across sensors: ClamAV detections, canary hits, AIDE and
 //! rkhunter findings, Falco alerts and CrowdSec alerts. Events on the same host from two or
-//! more different sensors within an hour of each other form an incident,
-//! which is logged and notified once.
+//! more different sensors within an hour of each other form an incident.
+//! Alerts for them come from [`crate::cases`], or from here when CrowdSec is one of the two.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::app::AppState;
-use crate::db::audit::AuditEntry;
-use crate::webhook::Event;
 
 pub const WINDOW_MS: i64 = 3_600_000;
 
@@ -51,11 +49,6 @@ impl Incident {
     /// on its host between its first and last.
     pub fn holds(&self, i: &Item) -> bool {
         i.host == self.host && (self.first..=self.last).contains(&i.at)
-    }
-
-    /// Stable id: host and first event time.
-    pub fn key(&self) -> String {
-        format!("{}|{}", self.host, self.first)
     }
 
     pub fn summary(&self) -> String {
@@ -257,7 +250,7 @@ pub fn incidents(items: &[Item]) -> Vec<Incident> {
     out
 }
 
-/// Every 5 minutes: find new incidents in the last few hours, log and notify once.
+/// Every 5 minutes: look for incidents that need CrowdSec to be one.
 pub fn spawn(st: Arc<AppState>) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(300));
@@ -268,49 +261,51 @@ pub fn spawn(st: Arc<AppState>) {
     });
 }
 
+/// Whether an earlier INCIDENT row (`<host>|<id> <sensors>`) already told of this one: written
+/// during it, in the last day, and naming every sensor but CrowdSec.
+fn told(inc: &Incident, rows: &[(i64, String)], now: i64) -> bool {
+    let since = inc.first.max(now - 24 * WINDOW_MS);
+    rows.iter().any(|(at, d)| {
+        // A host name may hold spaces and bars.
+        let Some((key, sensors)) = d.rsplit_once(' ') else {
+            return false;
+        };
+        let named: Vec<&str> = sensors.split('+').collect();
+        *at >= since
+            && key.rsplit_once('|').is_some_and(|(h, _)| h == inc.host)
+            && inc
+                .sensors
+                .iter()
+                .all(|s| *s == "CrowdSec" || named.contains(s))
+    })
+}
+
+/// Alert on incidents that CrowdSec is part of. The others are told of as their events arrive,
+/// see [`crate::cases`]; CrowdSec names its machines itself, so it can't be tied to a host's id.
 pub async fn check(st: &AppState) {
     let now = crate::db::now_ms();
     let items = collect(st, now - 4 * WINDOW_MS).await;
-    let seen: Vec<String> = st
+    let Ok(rows) = st
         .db
-        .audit_by_action("INCIDENT", now - 30 * 86_400_000)
+        .audit_by_action("INCIDENT", now - 24 * WINDOW_MS)
         .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(_, d)| d.split(' ').next().unwrap_or_default().to_owned())
-        .collect();
+    else {
+        return; // Without them every incident would look new. Look again in five minutes.
+    };
     for inc in incidents(&items) {
-        let key = inc.key();
-        if seen.contains(&key) {
+        if !inc.sensors.contains(&"CrowdSec") || told(&inc, &rows, now) {
             continue;
         }
-        let summary = inc.summary();
-        tracing::error!(event = "incident.correlated", host = %inc.host, sensors = %inc.sensors.join("+"), events = inc.items.len(), summary = %summary, "events from several sensors on one host within an hour");
-        st.db
-            .audit(AuditEntry {
-                action: "INCIDENT",
-                outcome: "ALERT",
-                details: Some(format!("{key} {}", inc.sensors.join("+"))),
-                transport: Some("TIMELINE"),
-                ..Default::default()
-            })
-            .await;
-        st.notifier.notify(Event {
-            event: "incident.correlated",
-            job_id: String::new(),
-            kind: inc.sensors.join("+").to_ascii_uppercase(),
-            target: summary,
-            endpoint: inc.host.clone(),
-            submitted_by: None,
-            verdict: "ALERT".into(),
-            found_viruses: Vec::new(),
-            detections: Default::default(),
-            files_scanned: 0,
-            file_errors: 0,
-            error_code: None,
-            error: None,
-            finished_at: crate::timefmt::rfc3339(inc.last),
-        });
+        crate::cases::incident(
+            st,
+            &inc.host,
+            &inc.first.to_string(),
+            &inc.sensors.join("+"),
+            inc.summary(),
+            inc.items.len(),
+            inc.last,
+        )
+        .await;
     }
 }
 
@@ -347,7 +342,6 @@ mod tests {
         assert_eq!(inc[0].host, "nas");
         assert_eq!(inc[0].sensors, vec!["ClamAV", "Falco"]);
         assert_eq!(inc[0].items.len(), 3);
-        assert_eq!(inc[0].key(), "nas|0");
         for i in &items {
             assert_eq!(inc[0].holds(i), inc[0].items.contains(i), "{i:?}");
         }
@@ -366,5 +360,23 @@ mod tests {
         assert_eq!(inc.len(), 1);
         assert_eq!(inc[0].host, "nas");
         assert_eq!(inc[0].sensors, vec!["ClamAV", "CrowdSec"]);
+    }
+
+    #[test]
+    fn an_incident_with_crowdsec_is_told_once() {
+        let (m, h) = (60_000, 60 * 60_000);
+        let now = 100 * h;
+        let inc = &incidents(&[
+            item(now - 3 * h, "nas 2|b", "CrowdSec"),
+            item(now - 3 * h + 5 * m, "nas 2|b", "ClamAV"),
+        ])[0];
+        let row = |ago: i64, d: &str| [(now - ago, d.to_owned())];
+        assert!(!told(inc, &[], now));
+        // The first event moves as the window does, so only the time of telling counts.
+        assert!(told(inc, &row(2 * h, "nas 2|b|123 ClamAV+CrowdSec"), now));
+        assert!(told(inc, &row(2 * h, "nas 2|b|c1 ClamAV+Falco"), now));
+        assert!(!told(inc, &row(2 * h, "nas 2|b|c1 Canary+Falco"), now));
+        assert!(!told(inc, &row(4 * h, "nas 2|b|1 ClamAV+CrowdSec"), now));
+        assert!(!told(inc, &row(2 * h, "nas 2|1 ClamAV+CrowdSec"), now));
     }
 }

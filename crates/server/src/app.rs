@@ -61,6 +61,8 @@ pub struct AppState {
     pub decoyd: crate::decoyd::Hub,
     pub response: crate::response::Engine,
     pub falco_throttle: crate::falco::Throttle,
+    /// Held while an event is put into a case, so two at once can't open two.
+    pub cases: tokio::sync::Mutex<()>,
     pub crowdsec: crate::crowdsec::Console,
     pub host_units: crate::hostchecks::States,
     pub firewalls: crate::firewall::Snapshots,
@@ -179,6 +181,7 @@ impl AppState {
             decoys: crate::web::decoys::Registry::default(),
             decoyd: crate::decoyd::Hub::default(),
             response: crate::response::Engine::default(),
+            cases: tokio::sync::Mutex::new(()),
             falco_throttle: crate::falco::Throttle::default(),
             host_units: crate::hostchecks::States::default(),
             firewalls: crate::firewall::Snapshots::default(),
@@ -658,6 +661,9 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     crate::update_notes::spawn(state.clone());
     crate::falco::spawn(state.clone());
     crate::timeline::spawn(state.clone());
+    if let Err(e) = crate::cases::name_hosts(&state).await {
+        tracing::warn!(error = %e, "could not give every host an id yet; each gets one with its first alarm");
+    }
     if let Err(e) = crate::crowdsec::load(&state).await {
         tracing::error!(event = "crowdsec.saved_unreadable", error = %e, "cannot use the CrowdSec connection made on the Connect page; disconnect and connect it again");
     }
@@ -957,7 +963,7 @@ fn spawn_housekeeping(state: Arc<AppState>) {
                     Ok(_) => {}
                     Err(e) => tracing::warn!(error = %e, "audit prune failed"),
                 }
-                // Integrity runs and Falco alerts follow the audit retention.
+                // Integrity runs, Falco alerts and cases follow the audit retention.
                 let _ = state
                     .db
                     .prune_integrity(crate::db::now_ms().saturating_sub(ms))
@@ -966,6 +972,17 @@ fn spawn_housekeeping(state: Arc<AppState>) {
                     .db
                     .prune_falco(crate::db::now_ms().saturating_sub(ms))
                     .await;
+                match state
+                    .db
+                    .prune_cases(crate::db::now_ms().saturating_sub(ms))
+                    .await
+                {
+                    Ok(n) if n > 0 => {
+                        tracing::info!(event = "cases.pruned", removed = n, "old cases deleted")
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e, "case prune failed"),
+                }
             }
         }
     });

@@ -306,6 +306,7 @@ async fn record(st: &AppState, h: Hit) {
             ..Default::default()
         })
         .await;
+    crate::cases::honeytoken(st, h.entry.agent_id, &host, &h.entry.label, what, &ip).await;
     if !first_in(&st.decoys.told, key, NOTIFY_EVERY) {
         return;
     }

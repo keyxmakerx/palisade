@@ -1,0 +1,26 @@
+{% extends "shell.html" %}
+{% block title %}{{ nav.t("Cases · Palisade") }}{% endblock %}
+{% block content %}<div class="ops-page">
+<div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Cases") }}</h1>
+<p class="page-sub">{{ nav.t("Alarms on one host that belong together. A case takes in new alarms until its host has been quiet for a day; after that a new case starts. Only you close one, and an open case never holds back an alert.") }}</p></div>
+<div class="page-actions"><nav class="seg" aria-label="{{ nav.t("State") }}">{% let opts = [("open", nav.t("Open")), ("closed", nav.t("Closed")), ("all", nav.t("All"))] %}{% for (v, l) in opts %}<a class="seg-btn{% if state == *v %} active{% endif %}" href="{{ self.link(v, 0) }}"{% if state == *v %} aria-current="page"{% endif %}>{{ l }}{% if *v == "open" %} ({{ nav.n(open) }}){% else if *v == "closed" %} ({{ nav.n(closed) }}){% endif %}</a>{% endfor %}</nav></div></div>
+<form method="get" action="/cases" class="filter-bar"><input type="hidden" name="state" value="{{ state }}"><div class="filter-chips">
+<select class="form-select form-select-sm" name="host" aria-label="{{ nav.t("Host") }}"><option value="">{{ nav.t("Any host") }}</option>{% for h in hosts %}<option value="{{ h.id }}"{% if h.id == host %} selected{% endif %}>{{ h.name }}</option>{% endfor %}</select>
+<button class="btn btn-sm btn-primary" type="submit">{{ nav.t("Apply") }}</button></div></form>
+{% if !limited.is_empty() %}<div class="callout callout-warn callout-sm" role="status"><i class="fas fa-exclamation-triangle callout-icon" aria-hidden="true"></i><div class="callout-body">{{ nav.t("Too many cases in one day, so new alarms there open no more for now. Alerts still go out:") }} {{ limited }} ({{ per_day }})</div></div>{% endif %}
+<section class="card"><div class="table-responsive"><table class="table table-sm align-top mb-0 ops-table">
+<thead><tr><th>{{ nav.t("Latest alarm") }}</th><th>{{ nav.t("Host") }}</th><th>{{ nav.t("Severity") }}</th><th>{{ nav.t("Sensors") }}</th><th>{{ nav.t("State") }}</th><th></th></tr></thead>
+<tbody>{% for r in rows %}<tr>
+<td class="small text-nowrap tabular">{{ r.last }}</td>
+<td class="text-break">{{ r.host }}</td>
+<td class="small text-nowrap">{{ r.severity }}/5{% if r.strong %} <span class="badge badge-danger">{{ nav.t("strong") }}</span>{% endif %}</td>
+<td>{% for x in r.sensors %}<span class="badge {{ self.sensor_class(x) }}">{{ x }}</span> {% endfor %}</td>
+<td class="small">{% include "_case_state.html" %}</td>
+<td class="text-end"><a class="btn btn-sm btn-outline-secondary" href="/cases/{{ r.id }}">{{ nav.t("Open case") }}</a></td>
+</tr>{% else %}<tr><td colspan="6"><div class="empty-state empty-state-sm"><i class="fas fa-check-circle empty-state-icon" aria-hidden="true"></i><p class="empty-state-text">{{ nav.t("No cases here.") }}</p></div></td></tr>{% endfor %}</tbody></table></div>
+{% if pages > 1 %}<nav aria-label="{{ nav.t("Pages") }}" class="pager">
+{% if page > 0 %}<a class="btn btn-sm btn-outline-secondary" href="{{ self.link(state, page - 1) }}"><i class="fas fa-chevron-left" aria-hidden="true"></i> {{ nav.t("Newer") }}</a>{% endif %}
+<span class="small muted">{{ nav.t("Page") }} {{ page + 1 }} {{ nav.t("of") }} {{ nav.n(pages) }}</span>
+{% if page + 1 < pages %}<a class="btn btn-sm btn-outline-secondary" href="{{ self.link(state, page + 1) }}">{{ nav.t("Older") }} <i class="fas fa-chevron-right" aria-hidden="true"></i></a>{% endif %}
+</nav>{% endif %}</section>
+</div>{% endblock %}

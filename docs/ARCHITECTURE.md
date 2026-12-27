@@ -76,7 +76,7 @@ Every option is a flag or an environment variable (`crates/server/src/config.rs`
 | HTTP | `app` (state, router, security headers), `web/*` (pages), `api` and `api/agents` (JSON API), `agent` (agent endpoints), `metrics` |
 | Auth | `auth/*`: `login` (the one password check), `lockout`, `ratelimit`, `password` (Argon2id; bcrypt verify-and-rehash), `totp`, `webauthn`, `oidc`, `ldap`, `external`, `sealed` (AES-256-GCM for stored seeds), `token`, `bootstrap`; `web/session` and `web/csrf` |
 | Scanning | `scan` (path policy, runner, results), `cancel`, `schedule` + `cron`, `watch` + `fsevents` (inotify), `clamdconf` (ExcludePath), `quarantine`, `appscan` (clamd-protocol listener for apps, [APPS.md](APPS.md)), `sigsets` (extra signature sets, [SIGNATURES.md](SIGNATURES.md)) |
-| Host sensors | `canary`, `integrity` (AIDE, rkhunter), `hostchecks` (managed units), `falco`, `crowdsec`, `firewall`, `timeline` (incidents) |
+| Host sensors | `canary`, `integrity` (AIDE, rkhunter), `hostchecks` (managed units), `falco`, `crowdsec`, `firewall`, `timeline`, `cases` |
 | Plumbing | `db/*`, `settings`, `config`, `tls`, `webhook`, `logging`, `i18n`, `timefmt`, `update` |
 
 ## A request, front to back
@@ -139,7 +139,8 @@ These read what the host already produces and feed the Timeline, Coverage page a
 - **Falco**: follows the JSON alert file; Error and worse notify, throttled per rule and host.
 - **CrowdSec**: signs in to a Local API as a watcher and keeps alerts and decisions in memory (in the database only the address and sealed password of a connection made in the UI). Admins add or remove bans; very wide ranges and their own address are refused.
 - **Firewall**: reads each host's nftables through a snapshot unit and writes only its own table through an apply unit. The unit tests the plan in an empty network namespace and rolls back after 90 s unless Palisade reconnects. On agents that reconnect is the agent's own outgoing connection, which inbound rules never block, so the agent checks plans against its SSH port and `AGENT_FIREWALL_PROTECT` instead. Firewall writes need Advanced features on.
-- **Timeline**: merges all of the above with detections. Two different sensors on one host within an hour make an incident, logged and notified once.
+- **Timeline**: merges all of the above with detections, and marks two different sensors on one host within an hour as an incident. It is worked out from the stored events each time.
+- **Cases** (`cases.rs`): the stored form. Sensors hand over each event as it arrives, with the host it signed in as; the arrival time decides, never the time a host claims. An event joins the host's open case unless that has been quiet for a day or is a week old, opens a new one (severity comes from a fixed table), or waits an hour for a second sensor. Findings a tool repeats on every run (a file still there, an unaccepted change) fold into the open case that has them. A new kind of sensor on a case sends `incident.correlated`; sensors' own alerts never depend on cases. CrowdSec names its own machines, so it joins no case; the timeline check still alerts when it agrees with another sensor. `host_ids` holds a random id per host, kept when the agent is renamed or deleted. Facts are stored as separate fields (`Fact`), so a reader can be given some and not others.
 
 ## Alerts and observability
 

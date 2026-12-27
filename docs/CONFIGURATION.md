@@ -84,7 +84,7 @@ Both commands work with SQLite only. For PostgreSQL, MySQL or MariaDB use `pg_du
 | `WATCH_REALTIME` | `true` | Scan files in watched folders as soon as they are written |
 | `CANARY_FILES` | empty | Comma-separated decoy files; any access logs `canary.tripped` at ERROR, adds a `CANARY_TRIPPED` audit entry and calls the webhook |
 | `JOB_RETENTION_DAYS` | `90` | `0` keeps jobs forever |
-| `AUDIT_RETENTION_DAYS` | `365` | `0` keeps audit events forever; the hash chain stays verifiable ([Audit log](#audit-log)) |
+| `AUDIT_RETENTION_DAYS` | `365` | Also how long host check runs, Falco alerts and cases are kept. `0` keeps them forever; the hash chain stays verifiable ([Audit log](#audit-log)) |
 | `DETECTION_RETENTION_DAYS` | `365` | Jobs that found malware are kept at least this long; `0` keeps them forever |
 | `HIDE_VIRUSTOTAL_LINKS` | `false` | Hide the "Look up on VirusTotal" link next to a detection's SHA-256 (see below). Can also be switched under Settings, which applies at once |
 

@@ -6,6 +6,7 @@ pub mod approvals;
 pub mod apps;
 pub mod baitkits;
 pub mod canaries;
+pub mod cases;
 pub mod charts;
 pub mod clamdconf;
 pub mod coverage;
@@ -108,6 +109,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .merge(hosts::routes())
         .merge(integrity::routes())
         .merge(timeline::routes())
+        .merge(cases::routes())
         .merge(crowdsec::routes())
         .merge(crowdsec_connect::routes())
         .merge(firewall::routes())
