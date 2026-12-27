@@ -262,11 +262,13 @@ Then mount `/run/dbus/system_bus_socket` read-only and `/var/lib/palisade/firewa
 
 Files that change by themselves would keep the last group from ever being empty, so AIDE watches less of them, in Palisade's own runs only:
 
-- **Owner, mode and ACL, and new files:** package lists and caches, the logs of auditd, CrowdSec, sysstat and unattended-upgrades, files that hold a process id.
+- **Owner, mode and ACL, and new files:** package lists and caches, the logs of auditd, CrowdSec, sysstat, unattended-upgrades, cloud-init and Azure's agent, files that hold a process id.
 - **The same and the contents, but not the time:** what each boot writes again under `/run` (cloud-init, netplan, systemd's generators, udev rules) and `/var/lib/cloud`. Folders, sockets and pipes there count by owner, mode and ACL.
 - **Nothing:** login greetings, load statistics, downloaded `.deb` files, older logs of auditd, CrowdSec and the boot, udev's notes about devices, systemd's list of who holds back a shutdown, `/tmp`.
 
 These are for Debian and Ubuntu, except the parts about Palisade, auditd, CrowdSec and `/tmp`. On RPM distros AIDE's config does not watch most of these places to begin with.
+
+If AIDE keeps naming a log of your own, add that file to `/etc/palisade/aide-exclude` (one full path per line, folder or file) and accept the change once. AIDE then no longer looks at that file at all; its rotated copies need lines of their own.
 
 **Baselines kept off the host.** After each run, the check units add one line with the SHA-256 of AIDE's database or rkhunter's `rkhunter.dat`. The server stores that hash per host the first time it sees one. If a later run names a different hash and nobody accepted a new baseline in Palisade (with a passkey) during the 48 hours before, the run becomes an alert ("baseline replaced outside Palisade"), and it stays an alert on every run until you accept a baseline here. Each pin and each replacement is an audit row, so a forwarded audit log keeps a copy off this server too. Run `aide --update` and `rkhunter --propupd` only from Palisade, and leave rkhunter's `APT_AUTOGEN` and AIDE's `COPYNEWDB` off, or each package upgrade looks like tampering. This makes a quiet baseline swap visible. It cannot stop a rootkit with kernel access from lying about what the host reads.
 

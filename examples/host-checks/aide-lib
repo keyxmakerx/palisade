@@ -125,7 +125,7 @@ use_rules() {
 debian_rules() {
   while read -r p more; do set -- --before "$p\$ p+u+g+acl$more" "$@"; done <<'EOF'
 /var/log/(sysstat|unattended-upgrades)(/.*)?
-/var/log/(cloud-init(-output)?\.log|dmesg|apport\.log)
+/var/log/(cloud-init(-output)?\.log|waagent\.log|dmesg|apport\.log)
 /var/cache(/.*)?
 /var/lib/apt/(lists|periodic)(/.*)?
 /var/lib/(landscape|PackageKit|swcatalog|ubuntu-advantage|update-notifier)(/.*)?

@@ -1795,16 +1795,20 @@ async fn b5_updates_are_told_from_other_changes_and_accepted_as_seen() {
     must(&["mv", "-f", "/usr/bin/tree.kept", TREE]);
 
     let State::Accepted(hash) = accept(&n.id).await else {
-        panic!("not accepted");
+        panic!("not accepted: {:?}", notes().unexplained);
     };
+
+    // Gone with its package: the list kept at the baseline says whose files they were.
+    // AIDE names a file as removed only if the accepted baseline has it.
+    package("remove");
     check("aide.check").await;
     let r = report(integrity::AIDE);
     assert_eq!(r.baseline, Some(hash));
-    assert!(!r.findings.iter().any(|f| f.contains("tree")));
-
-    // Gone with its package: the list kept at the baseline says whose files they were.
-    package("remove");
-    check("aide.check").await;
+    assert!(
+        r.findings.contains(&format!("removed: {TREE}")),
+        "{:?}",
+        r.findings
+    );
     let n = notes();
     let tree = n.packages.iter().find(|p| p.name == "tree").expect("tree");
     assert!(tree.old.is_some() && tree.new.is_none() && tree.files > 0);

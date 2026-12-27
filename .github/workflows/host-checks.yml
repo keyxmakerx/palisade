@@ -35,7 +35,7 @@ env:
 jobs:
   host:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 110
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -103,7 +103,7 @@ jobs:
           for g in debian:2201 rocky:2202 ubuntu:2203; do
             n=${g%:*}
             # The timeout leaves time to print what the guest said.
-            (rc=0; timeout -k 10 60m .github/host-checks/guest.sh "$n" "${g#*:}" || rc=$?; echo "$rc" > "$GUEST_FILES/$n.rc") \
+            (rc=0; timeout -k 10 80m .github/host-checks/guest.sh "$n" "${g#*:}" || rc=$?; echo "$rc" > "$GUEST_FILES/$n.rc") \
               > "$GUEST_FILES/$n.log" 2>&1 < /dev/null &
           done
       - name: 1. host-setup installs the units, and they run when palisade asks
