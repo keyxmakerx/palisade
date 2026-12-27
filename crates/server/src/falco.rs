@@ -216,7 +216,9 @@ pub async fn record(st: &AppState, agent: Option<i64>, host: &str, alerts: Vec<A
         } else {
             tracing::warn!(event = "falco.alert", host = %host, priority = %a.priority, rule = %a.rule, container = a.container.as_deref().unwrap_or("-"), output = %a.output, "Falco alert");
         }
-        if loud && st.falco_throttle.allow(agent, &a.rule) {
+        let news = crate::cases::falco(st, agent, host, &a).await.news;
+        // The throttle never holds back something new to a case.
+        if loud && (st.falco_throttle.allow(agent, &a.rule) || news) {
             st.notifier.notify(Event {
                 event: "falco.alert",
                 job_id: String::new(),

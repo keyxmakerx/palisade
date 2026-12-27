@@ -16,8 +16,8 @@ use crate::app::AppState;
 use crate::db::audit::AuditEntry;
 use crate::webhook::Event;
 
-/// Report a touched canary. `where_` is this host or the agent's name.
-pub async fn tripped(st: &AppState, where_: &str, path: &str, what: &str) {
+/// Report a touched canary. `agent` None is this server; `where_` is its name or the agent's.
+pub async fn tripped(st: &AppState, agent: Option<i64>, where_: &str, path: &str, what: &str) {
     tracing::error!(
         event = "canary.tripped",
         endpoint = %where_,
@@ -50,6 +50,7 @@ pub async fn tripped(st: &AppState, where_: &str, path: &str, what: &str) {
         error: Some(what.into()),
         finished_at: crate::timefmt::rfc3339(crate::db::now_ms()),
     });
+    crate::cases::canary(st, agent, where_, path, what).await;
 }
 
 /// Warn about canaries that scans would open (and so trip).
@@ -438,7 +439,7 @@ pub fn spawn(st: Arc<AppState>) {
         reload(&st).await;
         while let Some((p, what)) = r.hits.recv().await {
             let _ = st.db.canary_tripped(None, &p).await;
-            tripped(&st, &host, &p, &what).await;
+            tripped(&st, None, &host, &p, &what).await;
         }
     });
 }

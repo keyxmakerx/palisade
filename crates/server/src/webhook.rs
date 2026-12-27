@@ -789,7 +789,7 @@ fn discord_text(e: &Event) -> String {
             clean(&e.endpoint)
         ),
         ("incident.correlated", _) => format!(
-            "**Incident** on `{}`: {} saw activity within an hour. {}",
+            "**Incident** on `{}`: {} saw something. {}",
             clean(&e.endpoint),
             e.kind.to_ascii_lowercase().replace('+', " and "),
             clean(&e.target)
@@ -1209,6 +1209,14 @@ impl Notifier {
                 "webhook queue full; event dropped"
             );
         }
+    }
+
+    /// The events waiting to be sent, taken out of the queue.
+    #[cfg(test)]
+    pub(crate) fn drain(&self) -> Vec<Event> {
+        let mut g = self.rx.lock().expect("queue");
+        let rx = g.as_mut().expect("no worker took the queue");
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
     }
 
     /// Count a test send for `who`; false when over the limit.

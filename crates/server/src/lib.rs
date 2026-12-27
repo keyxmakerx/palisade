@@ -17,6 +17,7 @@ pub mod bait;
 pub mod banset;
 pub mod canary;
 pub mod cancel;
+pub mod cases;
 pub mod clamdconf;
 pub mod config;
 pub mod cron;

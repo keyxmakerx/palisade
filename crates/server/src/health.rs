@@ -1464,6 +1464,7 @@ async fn emit(
         );
     }
     st.notifier.notify(ev);
+    crate::cases::health(st, name, key, subject, detail).await;
     let at = now_ms();
     st.health.remember(Sent {
         at,

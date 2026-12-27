@@ -453,6 +453,9 @@ pub async fn finish_from(st: &AppState, job: &Job, status: &str, ep: &str, o: Ou
         st.metrics.record(job, &o, secs);
     }
     crate::health::notify_job(st, job, ep, event("scan.finished", job, ep, &o)).await;
+    if stored == Stored::Saved && !o.detections.is_empty() {
+        crate::cases::malware(st, job, ep).await;
+    }
     // An app's file never touched this server's disk: nothing to quarantine.
     if stored == Stored::Saved
         && !o.detections.is_empty()

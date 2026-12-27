@@ -92,6 +92,7 @@ pub static SECTIONS: &[Section] = &[
         admin_group: false,
         pages: &[
             p("timeline", "/timeline", "Timeline", "fa-stream", Operator),
+            p("cases", "/cases", "Cases", "fa-folder-open", Operator),
             p("jobs", "/jobs", "Jobs", "fa-tasks", Operator),
             p(
                 "audit",
@@ -431,6 +432,7 @@ mod tests {
             "scan",
             "jobs",
             "timeline",
+            "cases",
             "integrity",
             "crowdsec",
             "detections",

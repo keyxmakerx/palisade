@@ -123,6 +123,9 @@ struct HostPage {
     events: Vec<EventRow>,
     more_events: usize,
     timeline_href: String,
+    /// The id this server gave the host, and its open cases.
+    host_id: String,
+    open_cases: i64,
 }
 
 async fn page(State(st): State<Arc<AppState>>, auth: Auth, Path(id): Path<String>) -> Response {
@@ -180,9 +183,15 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth, Path(id): Path<String
         more_events: 0,
         timeline_href: format!("/timeline?host={}", super::timeline::enc(&h.name)),
         nav,
+        host_id: String::new(),
+        open_cases: 0,
         h,
     };
     if p.nav.is_operator {
+        if let Ok(id) = st.db.host_id(host, &p.h.name).await {
+            p.open_cases = st.db.count_cases(Some(&id)).await.map_or(0, |(n, _)| n);
+            p.host_id = id;
+        }
         checks(&st, host, &mut p).await;
         events(&st, now, &mut p).await;
     }

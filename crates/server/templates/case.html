@@ -1,0 +1,24 @@
+{% extends "shell.html" %}
+{% block title %}{{ nav.t("Case on") }} {{ c.host }} · Palisade{% endblock %}
+{% block content %}<div class="ops-page">
+<div class="page-head"><div class="page-head-text"><p class="back-link"><a href="/cases">{{ nav.t("← All cases") }}</a></p>
+<h1 class="page-title text-break">{{ nav.t("Case on") }} {{ c.host }}</h1>
+<p class="page-sub">{% let r = c %}{% include "_case_state.html" %} {{ nav.t("Severity") }} {{ c.severity }}/5{% if c.strong %} <span class="badge badge-danger" title="{{ nav.t("A trap was touched, or different sensors agree") }}">{{ nav.t("strong") }}</span>{% endif %}</p></div></div>
+{% if incomplete %}<div class="callout callout-warn callout-sm" role="status"><i class="fas fa-exclamation-triangle callout-icon" aria-hidden="true"></i><div class="callout-body">{{ nav.t("More alarms came in than a case keeps. The Timeline has the rest.") }}</div></div>{% endif %}
+<section class="card"><div class="card-head"><h2 class="card-title">{{ nav.t("What happened") }}</h2><p class="card-sub">{{ nav.t("Times are when this server heard of it. Names and texts come from the host, and a hacked host can make them up.") }}</p></div>
+<div class="card-body"><ol class="tl-list">{% for e in events %}<li class="tl-item"><span class="tl-when">{{ e.at }}</span><span class="badge {{ self.sensor_class(e.sensor) }}">{{ e.sensor }}</span><span class="tl-what"><a href="{{ e.href }}">{{ e.title }}</a> <span class="muted text-break">{{ e.detail }}</span>{% if e.times > 1 %} <span class="small muted">{{ nav.n(e.times) }}×, {{ nav.t("last") }} {{ e.last }}</span>{% endif %}{% if !e.claimed.is_empty() %} <span class="small muted">{{ nav.t("The host says it happened at") }} {{ e.claimed }}</span>{% endif %}</span></li>{% endfor %}</ol></div></section>
+<section class="card"><div class="card-body"><dl class="kv">
+<dt>{{ nav.t("Host") }}</dt><dd>{% if host_href.is_empty() %}{{ c.host }} <span class="badge badge-muted">{{ nav.t("agent deleted") }}</span>{% else %}<a href="{{ host_href }}">{{ c.host }}</a>{% endif %}</dd>
+<dt>{{ nav.t("Host ID") }}</dt><dd><code>{{ host_id }}</code></dd>
+<dt>{{ nav.t("Case ID") }}</dt><dd><code>{{ c.id }}</code></dd>
+<dt>{{ nav.t("Opened") }}</dt><dd>{{ opened }}</dd>
+{% if !previous.is_empty() %}<dt>{{ nav.t("Before this one") }}</dt><dd><a href="/cases/{{ previous }}">{{ nav.t("Earlier case on this host") }}</a></dd>{% endif %}
+{% if !closed_at.is_empty() %}<dt>{{ nav.t("Closed") }}</dt><dd>{{ closed_at }}{% if !closed_by.is_empty() %} · {{ closed_by }}{% endif %}</dd>{% endif %}
+</dl></div></section>
+<section class="card"><div class="card-head"><h2 class="card-title">{% if closed_at.is_empty() %}{{ nav.t("Close this case") }}{% else %}{{ nav.t("Correct the verdict") }}{% endif %}</h2></div>
+<div class="card-body"><form class="form-stack" method="post" action="/cases/{{ c.id }}"><input type="hidden" name="_csrf" value="{{ nav.csrf }}">
+<div class="field"><label class="form-label" for="case-outcome">{{ nav.t("What was it?") }}</label><select class="form-select" id="case-outcome" name="outcome" required><option value="">{{ nav.t("Choose…") }}</option>{% let opts = [("real", nav.t("Real problem")), ("expected", nav.t("Expected")), ("false_alarm", nav.t("False alarm")), ("unclear", nav.t("Unclear"))] %}{% for (v, l) in opts %}<option value="{{ v }}"{% if c.outcome == *v %} selected{% endif %}>{{ l }}</option>{% endfor %}</select></div>
+<div class="field mt-3"><label class="form-label" for="case-enough">{{ nav.t("Was what is shown here enough to tell?") }}</label><select class="form-select" id="case-enough" name="enough"><option value="">{{ nav.t("No answer") }}</option><option value="yes"{% if enough == "yes" %} selected{% endif %}>{{ nav.t("Yes") }}</option><option value="no"{% if enough == "no" %} selected{% endif %}>{{ nav.t("No, I had to look on the host") }}</option></select></div>
+<div class="field mt-3"><label class="form-label" for="case-note">{{ nav.t("Note (optional)") }}</label><textarea class="form-control" id="case-note" name="note" rows="2" maxlength="500">{{ note }}</textarea></div>
+<button class="btn btn-primary mt-3" type="submit">{% if closed_at.is_empty() %}{{ nav.t("Close case") }}{% else %}{{ nav.t("Save") }}{% endif %}</button></form></div></section>
+</div>{% endblock %}
