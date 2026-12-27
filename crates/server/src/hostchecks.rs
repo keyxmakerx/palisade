@@ -41,7 +41,9 @@ pub struct Action {
     pub label: &'static str,
 }
 
-pub const ACTIONS: [Action; 21] = [
+pub const ACCEPT_UPDATES: &str = "aide.accept.updates";
+
+pub const ACTIONS: [Action; 22] = [
     Action {
         name: "aide.check",
         unit: "palisade-aide-check.service",
@@ -62,6 +64,14 @@ pub const ACTIONS: [Action; 21] = [
         stop: false,
         passkey: true,
         label: "Accept AIDE baseline",
+    },
+    // Started only through `accept_updates`, which names the updates the admin saw first.
+    Action {
+        name: ACCEPT_UPDATES,
+        unit: "palisade-aide-accept-updates.service",
+        stop: false,
+        passkey: true,
+        label: "Accept these updates",
     },
     Action {
         name: "rkhunter.propupd",
@@ -197,7 +207,9 @@ pub const ACTIONS: [Action; 21] = [
 
 /// An action a host-check job or the Host Checks page may ask for.
 pub fn check_action(name: &str) -> Option<&'static Action> {
-    action(name).filter(|a| !a.name.starts_with("firewall.") && a.name != "timers.set")
+    action(name).filter(|a| {
+        !a.name.starts_with("firewall.") && !["timers.set", ACCEPT_UPDATES].contains(&a.name)
+    })
 }
 
 /// Shared with the host's timer-set unit, which uses this fixed path too.
@@ -233,6 +245,18 @@ pub fn parse_timer_target(t: &str) -> Option<(&'static str, String)> {
     valid_time(time).then(|| (tool, time.to_owned()))
 }
 
+/// Leave a value for one of the host's units to read when it starts.
+fn ask(name: &str, value: &str) -> Result<(), RunError> {
+    let dir = std::path::Path::new(TIMER_DIR);
+    let io = |e: std::io::Error| RunError {
+        code: NOT_INSTALLED,
+        message: format!("cannot write to {TIMER_DIR}: {e}"),
+    };
+    let tmp = dir.join(format!(".{name}.want.tmp"));
+    std::fs::write(&tmp, format!("{value}\n")).map_err(io)?;
+    std::fs::rename(&tmp, dir.join(format!("{name}.want"))).map_err(io)
+}
+
 /// Ask the host's timer-set unit for a new daily time.
 pub async fn set_time(tool: &str, time: &str) -> Result<(), RunError> {
     if !valid_time(time) || !matches!(tool, "aide" | "rkhunter") {
@@ -241,18 +265,32 @@ pub async fn set_time(tool: &str, time: &str) -> Result<(), RunError> {
             message: "not a time".into(),
         });
     }
-    let dir = std::path::Path::new(TIMER_DIR);
-    let io = |e: std::io::Error| RunError {
-        code: NOT_INSTALLED,
-        message: format!("cannot write to {TIMER_DIR}: {e}"),
-    };
-    let tmp = dir.join(format!(".{tool}.want.tmp"));
-    std::fs::write(&tmp, format!("{time}\n")).map_err(io)?;
-    std::fs::rename(&tmp, dir.join(format!("{tool}.want"))).map_err(io)?;
+    ask(tool, time)?;
     let a = action("timers.set").ok_or_else(|| RunError {
         code: FAILED,
         message: "no timer unit".into(),
     })?;
+    run(a).await
+}
+
+/// The job target that accepts the updates in the notes with this id.
+pub fn updates_target(id: &str) -> String {
+    format!("{ACCEPT_UPDATES} {id}")
+}
+
+pub fn parse_updates_target(t: &str) -> Option<&str> {
+    let id = t.strip_prefix(ACCEPT_UPDATES)?.strip_prefix(' ')?;
+    crate::integrity::is_sha256(id).then_some(id)
+}
+
+/// Ask the host to take its updates into AIDE's baseline, if they still are the ones with this id.
+pub async fn accept_updates(id: &str) -> Result<(), RunError> {
+    let a = action(ACCEPT_UPDATES).filter(|_| crate::integrity::is_sha256(id));
+    let a = a.ok_or_else(|| RunError {
+        code: FAILED,
+        message: "not an id".into(),
+    })?;
+    ask("aide-updates", id)?;
     run(a).await
 }
 
@@ -558,12 +596,18 @@ pub async fn probe() -> UnitStates {
 }
 
 /// Run an action on this server as a job, so it shows in Jobs and the audit trail.
-pub async fn run_here(st: &Arc<AppState>, a: &'static Action, by: &str) -> anyhow::Result<String> {
+/// `target` is the action's name, or the target that carries its value.
+pub async fn run_here(
+    st: &Arc<AppState>,
+    a: &'static Action,
+    target: &str,
+    by: &str,
+) -> anyhow::Result<String> {
     let job = st
         .db
         .create_job(crate::db::jobs::NewJob {
             kind: KIND,
-            target: a.name,
+            target,
             endpoint_id: None,
             schedule_id: None,
             agent_id: None,
@@ -574,9 +618,14 @@ pub async fn run_here(st: &Arc<AppState>, a: &'static Action, by: &str) -> anyho
         .await?;
     let id = job.id.clone();
     let st = st.clone();
+    let updates = parse_updates_target(target).map(str::to_owned);
     tokio::spawn(async move {
         let host = crate::canary::hostname();
-        let o = match run(a).await {
+        let r = match &updates {
+            Some(id) => accept_updates(id).await,
+            None => run(a).await,
+        };
+        let o = match r {
             Ok(()) => {
                 tracing::info!(event = "hostcheck.started", host = %host, action = a.name, unit = a.unit, "host check started");
                 crate::db::jobs::Outcome {

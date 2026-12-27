@@ -91,6 +91,9 @@ pub fn classify(kind: &str, target: &str) -> Option<Perm> {
         crate::hostchecks::KIND if crate::hostchecks::parse_timer_target(target).is_some() => {
             Some(Perm::Timers)
         }
+        crate::hostchecks::KIND if crate::hostchecks::parse_updates_target(target).is_some() => {
+            Some(Perm::Baseline)
+        }
         crate::hostchecks::KIND => Some(match crate::hostchecks::check_action(target) {
             Some(a) if a.passkey => Perm::Baseline,
             Some(a) if a.name.contains(".timer") => Perm::Timers,
@@ -168,6 +171,8 @@ mod tests {
         assert_eq!(classify("HOSTCHECK", "aide.check"), Some(Perm::Checks));
         assert_eq!(classify("HOSTCHECK", "aide.accept"), Some(Perm::Baseline));
         assert_eq!(classify("HOSTCHECK", "drift.accept"), Some(Perm::Baseline));
+        let updates = crate::hostchecks::updates_target(&"a".repeat(64));
+        assert_eq!(classify("HOSTCHECK", &updates), Some(Perm::Baseline));
         assert_eq!(classify("HOSTCHECK", "drift.check"), Some(Perm::Checks));
         assert_eq!(
             classify("HOSTCHECK", "packages.timer.on"),

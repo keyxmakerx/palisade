@@ -863,6 +863,14 @@ async fn events(
                 });
             }
         }
+        AgentEvent::Updates { notes, ran_at } => {
+            if notes.len() <= crate::drift::MAX_REPORT && ran_at > 0 {
+                let (st, id, name) = (st.clone(), c.agent.id, c.agent.name.clone());
+                tokio::spawn(async move {
+                    crate::update_notes::record(&st, Some(id), &name, &notes, ran_at).await;
+                });
+            }
+        }
         AgentEvent::Integrity { report } => {
             if let Some(r) = report.cleaned() {
                 crate::integrity::record(&st, Some(c.agent.id), &c.agent.name, r).await;

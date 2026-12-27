@@ -6,6 +6,7 @@ polkit.addRule(function (action, subject) {
   var unit = action.lookup("unit");
   var verb = action.lookup("verb");
   var run = ["palisade-aide-check.service", "palisade-aide-accept.service",
+             "palisade-aide-accept-updates.service",
              "palisade-rkhunter-check.service", "palisade-rkhunter-propupd.service",
              "palisade-firewall-snapshot.service", "palisade-firewall-apply.service",
              "palisade-firewall-remove.service", "palisade-firewall-ban.service",

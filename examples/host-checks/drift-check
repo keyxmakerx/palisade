@@ -48,7 +48,8 @@ if [ -s /etc/ld.so.preload ]; then
 fi
 
 # Units and timers. Local ones by content; packaged ones by name, so upgrades stay quiet.
-find /etc/systemd/system /etc/systemd/user /usr/local/lib/systemd -xdev \( -type f -o -type l \) 2>/dev/null | sort | while IFS= read -r f; do
+# Those under /run are gone after a reboot, but run until then. system.control holds what "systemctl set-property" wrote.
+find /etc/systemd/system /etc/systemd/system.control /etc/systemd/user /usr/local/lib/systemd /run/systemd/system /run/systemd/system.control -xdev \( -type f -o -type l \) 2>/dev/null | sort | while IFS= read -r f; do
   odd "$f" && continue
   if [ -L "$f" ]; then item "" "unit $f" "-> $(readlink "$f")"; else item "" "unit $f" "$(h "$f")"; fi
 done

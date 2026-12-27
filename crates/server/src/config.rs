@@ -502,6 +502,15 @@ pub struct Config {
     )]
     pub mirror_facts: std::path::PathBuf,
 
+    /// Which changes AIDE found that package updates explain, as this host's AIDE unit wrote it.
+    #[arg(
+        long,
+        env = "AIDE_UPDATES",
+        default_value = "/var/log/palisade/aide-updates.txt",
+        global = true
+    )]
+    pub aide_updates: std::path::PathBuf,
+
     /// Compare hosts' key programs with Debian's and Ubuntu's own packages, fetched over HTTPS (on demand and after AIDE or rkhunter alerts).
     #[arg(long, env = "MIRROR_CHECK", default_value_t = true, action = clap::ArgAction::Set, global = true)]
     pub mirror_check: bool,

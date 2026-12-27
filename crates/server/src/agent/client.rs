@@ -1413,6 +1413,22 @@ async fn host_check(a: &Agent, j: &Assignment) -> ResultRequest {
             }
         };
     }
+    if let Some(id) = crate::hostchecks::parse_updates_target(&j.target) {
+        return match crate::hostchecks::accept_updates(id).await {
+            Ok(()) => {
+                tracing::info!(
+                    event = "hostcheck.started",
+                    action = crate::hostchecks::ACCEPT_UPDATES,
+                    "host check started"
+                );
+                ok(Report::default())
+            }
+            Err(e) => {
+                tracing::warn!(event = "hostcheck.failed", action = crate::hostchecks::ACCEPT_UPDATES, code = e.code, error = %e.message, "host check could not start");
+                fail(e.code)
+            }
+        };
+    }
     let Some(act) = crate::hostchecks::check_action(&j.target) else {
         tracing::error!(event = "hostcheck.refused", job_id = %j.id, action = %crate::agent::proto::clean(&j.target, 64), "unknown host check");
         return fail(crate::hostchecks::FAILED);
@@ -2030,7 +2046,16 @@ fn spawn_drift(a: Arc<Agent>) {
         let a = a2.clone();
         async move { send_event(&a, AgentEvent::Drift { snapshot, ran_at }) }
     });
-    // The server fetches the packages and compares; the agent only passes the facts on.
+    // The server fetches the packages and compares; the agent only passes these on.
+    let a2 = a.clone();
+    crate::drift::watch(
+        a.cfg.aide_updates.clone(),
+        crate::update_notes::DONE,
+        move |notes, ran_at| {
+            let a = a2.clone();
+            async move { send_event(&a, AgentEvent::Updates { notes, ran_at }) }
+        },
+    );
     crate::drift::watch(
         a.cfg.mirror_facts.clone(),
         crate::mirror::DONE,

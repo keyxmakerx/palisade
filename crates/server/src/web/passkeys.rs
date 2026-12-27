@@ -629,6 +629,11 @@ async fn stepup_options(
         Ok(h) => h,
         Err(m) => return jerr(StatusCode::BAD_REQUEST, &m),
     };
+    if act_name == crate::hostchecks::ACCEPT_UPDATES
+        && let Err(m) = super::integrity::check_updates(&st, host, &b.item).await
+    {
+        return jerr(StatusCode::BAD_REQUEST, &m);
+    }
     let Some((_, rp_id)) = relying_party(&st, &headers) else {
         return jerr(StatusCode::BAD_REQUEST, "Set PUBLIC_URL to use passkeys.");
     };
@@ -839,7 +844,7 @@ async fn stepup(
             Err(m) => jerr(StatusCode::BAD_REQUEST, &m),
         };
     }
-    match super::integrity::dispatch(&st, &u, &info, p.host, act, true).await {
+    match super::integrity::dispatch(&st, &u, &info, p.host, act, &p.item, true).await {
         Ok(msg) => jok(json!({ "ok": true, "message": msg })),
         Err(m) => jerr(StatusCode::BAD_REQUEST, &m),
     }
