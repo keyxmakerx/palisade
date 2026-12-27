@@ -14,7 +14,9 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 - This version adds tables to the database (migration 0029).
 - An incident (several sensors on one host) alerts as its events arrive, once per case and again for each new kind of sensor, instead of within five minutes. Long activity or a renamed host no longer alerts twice for the same one. A Falco rule that is held back for 10 minutes still alerts if it is something new for its case.
 
-## [0.5.0] - 2026-12-27
+## [0.5.1] - 2026-12-27
+
+0.5.0 was tagged but never published: its build stopped at a new security warning about the D-Bus library, fixed here.
 
 To upgrade:
 
@@ -38,6 +40,7 @@ To upgrade:
 
 ### Fixed
 
+- Another program on the host could cut off Palisade's connection to systemd with one malformed D-Bus message (RUSTSEC-2026-0724), so that starting a check or applying a firewall plan failed. The D-Bus library, zbus, is now 6.9.0.
 - An AIDE report over 2 MB, as after a large system update, was not read at all and raised no alert. Reports up to 32 MB are read now, and a longer one is an alert of its own.
 - The drift check also reads systemd units under `/run/systemd/system` and settings in `system.control`. Units there last until the next reboot, and AIDE does not watch that folder on RPM distros.
 - The package check names links to programs and libraries that were swapped for a file or point to something no package installed. `dpkg --verify` misses those.
