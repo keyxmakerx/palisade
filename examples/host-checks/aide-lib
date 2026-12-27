@@ -129,6 +129,7 @@ debian_rules() {
 /var/cache(/.*)?
 /var/lib/apt/(lists|periodic)(/.*)?
 /var/lib/(landscape|PackageKit|swcatalog|ubuntu-advantage|update-notifier)(/.*)?
+/var/lib/systemd/timers/stamp-[^/]+\.timer
 /var/lib/snapd/state\.json
 /var/lib/snapd(/maintenance\.json)? +l+sha256
 /

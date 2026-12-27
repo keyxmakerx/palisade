@@ -262,7 +262,7 @@ Then mount `/run/dbus/system_bus_socket` read-only and `/var/lib/palisade/firewa
 
 Files that change by themselves would keep the last group from ever being empty, so AIDE watches less of them, in Palisade's own runs only:
 
-- **Owner, mode and ACL, and new files:** package lists and caches, the logs of auditd, CrowdSec, sysstat, unattended-upgrades, cloud-init and Azure's agent, files that hold a process id.
+- **Owner, mode and ACL, and new files:** package lists and caches, the logs of auditd, CrowdSec, sysstat, unattended-upgrades, cloud-init and Azure's agent, systemd's note of when each timer last ran, files that hold a process id.
 - **The same and the contents, but not the time:** what each boot writes again under `/run` (cloud-init, netplan, systemd's generators, udev rules) and `/var/lib/cloud`. Folders, sockets and pipes there count by owner, mode and ACL.
 - **Nothing:** login greetings, load statistics, downloaded `.deb` files, older logs of auditd, CrowdSec and the boot, udev's notes about devices, systemd's list of who holds back a shutdown, `/tmp`.
 

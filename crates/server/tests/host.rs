@@ -1604,6 +1604,8 @@ async fn b2_aide_finds_a_new_program_until_it_is_accepted() {
     must(&[
         "ip", "link", "add", "name", "hc-link", "index", "1234", "type", "bridge",
     ]);
+    // systemd notes when each daily timer last ran.
+    must(&["sh", "-c", "touch /var/lib/systemd/timers/stamp-*.timer"]);
     for unit in PLANTED {
         must(&[
             "cp",
@@ -1629,6 +1631,7 @@ async fn b2_aide_finds_a_new_program_until_it_is_accepted() {
         "/run/docker/",
         "/run/containerd/",
         "/run/systemd/netif/",
+        "/var/lib/systemd/timers",
         "/run/ufw.lock",
         "/tmp",
         "/var/log/audit",
