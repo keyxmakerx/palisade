@@ -14,10 +14,11 @@ use super::session::Auth;
 use super::{Nav, RequestInfo, error_page, render};
 use crate::app::AppState;
 use crate::auth::Role;
+use crate::db::cases::HostId;
 use crate::db::endpoints::Endpoint;
 use crate::db::now_ms;
 use crate::db::sessions::Session;
-use crate::db::tokens::{ASSISTANT_SCOPES, NewToken, SCOPES};
+use crate::db::tokens::{ASSISTANT_SCOPES, INCIDENTS, INCIDENTS_DAYS, NewToken, SCOPES};
 use crate::db::users::User;
 
 const CONFIRM_FIRST: &str = "Confirm it's you first, then issue the token.";
@@ -48,7 +49,8 @@ struct TokensPage {
     nav: Nav,
     tokens: Vec<TokenRow>,
     endpoints: Vec<Endpoint>,
-    scopes: [&'static str; 9],
+    scopes: [&'static str; 10],
+    hosts: Vec<HostId>,
     roots: String,
     secret: Option<String>,
     confirm: super::mfa::ConfirmView,
@@ -63,9 +65,32 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
     show(&st, &s, &u, Nav::new("tokens", &s, &u), None).await
 }
 
+/// Every host under the id and name it has now, this server first; deleted agents last.
+async fn hosts(st: &AppState) -> Result<Vec<HostId>, crate::db::DbError> {
+    let here = crate::canary::hostname();
+    let mut out = vec![HostId {
+        id: st.db.host_id(None, &here).await?,
+        agent_id: Some(0),
+        name: here,
+    }];
+    for a in st.db.list_agents().await? {
+        out.push(HostId {
+            id: st.db.host_id(Some(a.id), &a.name).await?,
+            agent_id: Some(a.id),
+            name: a.name,
+        });
+    }
+    let gone = st.db.host_ids().await?;
+    out.extend(gone.into_iter().filter(|h| h.agent_id.is_none()));
+    Ok(out)
+}
+
 async fn show(st: &AppState, s: &Session, u: &User, nav: Nav, secret: Option<String>) -> Response {
-    let (Ok(list), Ok(endpoints)) = (st.db.list_tokens().await, st.db.list_endpoints().await)
-    else {
+    let (Ok(list), Ok(endpoints), Ok(hosts)) = (
+        st.db.list_tokens().await,
+        st.db.list_endpoints().await,
+        hosts(st).await,
+    ) else {
         return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
     };
     let now = now_ms();
@@ -95,6 +120,21 @@ async fn show(st: &AppState, s: &Session, u: &User, nav: Nav, secret: Option<Str
             }
             if let Some(r) = &t.path_roots {
                 limits.push(format!("paths: {}", r.join(", ")));
+            }
+            if let Some(ids) = &t.host_ids {
+                let l: Vec<&str> = ids
+                    .iter()
+                    .map(|id| {
+                        hosts
+                            .iter()
+                            .find(|h| h.id == *id)
+                            .map_or(id.as_str(), |h| h.name.as_str())
+                    })
+                    .collect();
+                limits.push(format!("hosts: {}", l.join(", ")));
+            }
+            if let Some(l) = &t.allow_from {
+                limits.push(format!("only from: {}", l.join(", ")));
             }
             TokenRow {
                 id: t.id,
@@ -134,6 +174,7 @@ async fn show(st: &AppState, s: &Session, u: &User, nav: Nav, secret: Option<Str
             tokens,
             endpoints,
             scopes: SCOPES,
+            hosts: hosts.into_iter().filter(|h| h.agent_id.is_some()).collect(),
             roots: st
                 .cfg
                 .scan_roots
@@ -184,12 +225,16 @@ async fn create(
     }
     // The assistant preset ignores the ticked scopes and path roots: read-only, nothing else.
     let assistant = get1("preset").as_deref() == Some("assistant");
+    // The Responder preset too: it reads cases, always expires, and can do nothing else.
+    let responder = get1("preset").as_deref() == Some("responder");
     let mut label = get1("label").unwrap_or_default();
-    if assistant && label.trim().is_empty() {
-        label = "assistant".into();
+    if (assistant || responder) && label.trim().is_empty() {
+        label = if assistant { "assistant" } else { "responder" }.into();
     }
     let scopes: Vec<String> = if assistant {
         ASSISTANT_SCOPES.iter().map(|s| (*s).to_owned()).collect()
+    } else if responder {
+        vec![INCIDENTS.to_owned()]
     } else {
         f.iter()
             .filter(|(k, _)| k == "scope")
@@ -197,7 +242,7 @@ async fn create(
             .collect()
     };
     let mut endpoint_ids = Vec::new();
-    for (_, v) in f.iter().filter(|(k, _)| k == "endpoint") {
+    for (_, v) in f.iter().filter(|(k, _)| k == "endpoint" && !responder) {
         match v.parse::<i64>() {
             Ok(id) => endpoint_ids.push(id),
             Err(_) => {
@@ -205,14 +250,27 @@ async fn create(
             }
         }
     }
-    let roots: Vec<String> = get1("roots")
-        .filter(|_| !assistant)
-        .unwrap_or_default()
-        .split([',', '\n'])
-        .map(|r| r.trim().to_owned())
-        .filter(|r| !r.is_empty())
+    let list = |k: &str| -> Vec<String> {
+        get1(k)
+            .unwrap_or_default()
+            .split([',', '\n'])
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty())
+            .collect()
+    };
+    let roots = if assistant || responder {
+        Vec::new()
+    } else {
+        list("roots")
+    };
+    let from = list("from");
+    let host_ids: Vec<String> = f
+        .iter()
+        .filter(|(k, _)| k == "host" && !assistant)
+        .map(|(_, v)| v.clone())
         .collect();
     let expires_at = match get1("days").as_deref().map(str::trim) {
+        None | Some("") | Some("0") if responder => Some(now_ms() + INCIDENTS_DAYS * 86_400_000),
         None | Some("") | Some("0") => None,
         Some(d) => match d.parse::<i64>() {
             Ok(n) if (1..=3650).contains(&n) => Some(now_ms() + n * 86_400_000),
@@ -229,23 +287,22 @@ async fn create(
             }
         },
     };
-    let eps = (!endpoint_ids.is_empty()).then_some(endpoint_ids.as_slice());
-    let rts = (!roots.is_empty()).then_some(roots.as_slice());
-    if let Err(m) = crate::api::validate_token(&st, &label, &scopes, eps, rts).await {
+    let some = |l: &'_ [String]| (!l.is_empty()).then(|| l.to_vec());
+    let (roots, from, host_ids) = (some(&roots), some(&from), some(&host_ids));
+    let new = NewToken {
+        label: label.trim(),
+        scopes: &scopes,
+        endpoint_ids: (!endpoint_ids.is_empty()).then_some(endpoint_ids.as_slice()),
+        path_roots: roots.as_deref(),
+        host_ids: host_ids.as_deref(),
+        allow_from: from.as_deref(),
+        created_by: &me.username,
+        expires_at,
+    };
+    if let Err(m) = crate::api::validate_token(&st, &new).await {
         return result(&st, &s, &me, Some(m), None, None).await;
     }
-    match st
-        .db
-        .create_token(NewToken {
-            label: label.trim(),
-            scopes: &scopes,
-            endpoint_ids: eps,
-            path_roots: rts,
-            created_by: &me.username,
-            expires_at,
-        })
-        .await
-    {
+    match st.db.create_token(new).await {
         Ok((secret, t)) => {
             audit(
                 &st,

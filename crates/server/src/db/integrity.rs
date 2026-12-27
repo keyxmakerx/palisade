@@ -75,6 +75,28 @@ impl Db {
         Ok(true)
     }
 
+    /// One stored run. Findings that can't be read are an error here, never an empty list.
+    pub async fn integrity_report(
+        &self,
+        agent_id: Option<i64>,
+        tool: &str,
+        ran_at: i64,
+    ) -> Result<Option<Report>, DbError> {
+        let r = sqlx::query(self.sql(
+            "SELECT agent_id, tool, ran_at, ok, summary, findings_json, received_at FROM integrity_reports \
+             WHERE COALESCE(agent_id, 0) = ? AND tool = ? AND ran_at = ? LIMIT 1",
+        ))
+        .bind(agent_id.unwrap_or(0))
+        .bind(tool)
+        .bind(ran_at)
+        .fetch_optional(self.pool())
+        .await?;
+        let Some(r) = r else { return Ok(None) };
+        let raw: String = r.try_get("findings_json")?;
+        serde_json::from_str::<Vec<String>>(&raw).map_err(|e| DbError::Encode(e.to_string()))?;
+        Ok(Some(from_row(&r)?.report))
+    }
+
     /// The newest run per host and tool.
     pub async fn latest_integrity(&self) -> Result<Vec<StoredReport>, DbError> {
         let rows = sqlx::query(self.sql(

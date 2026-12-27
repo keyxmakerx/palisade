@@ -48,7 +48,7 @@ A stolen session cookie alone cannot add its own sign-in method or make a new ad
 `POST /api/v1/tokens` with HTTP Basic needs no separate confirmation: the password on that request is the proof, and Basic is refused for accounts with a second factor anyway.
 - adding, changing or removing an alert destination (it receives detection details).
 - adding, changing or removing an app for the shared clamd (listing a network lets whatever runs there use the scanner).
-- in Settings, a change that lowers protection or deletes data: keeping history for less time, a smaller scan size limit, more muted signatures or allowed networks, later health alerts, a higher Falco priority, turning off the pending-updates check, later warnings about security updates, old extra signatures or silent apps (or none for apps), slower signature downloads or watched-folder looks, longer sessions or token life, turning off the 2FA requirement, Secure cookies or the program comparison, switching automatic quarantine on or off, and turning on Advanced features. The password or code is asked for on the review page. The opposite changes need no confirmation.
+- in Settings, a change that lowers protection or deletes data: keeping history for less time, a smaller scan size limit, more muted signatures or allowed networks, later health alerts, a higher Falco priority, turning off the pending-updates check, later warnings about security updates, old extra signatures or silent apps (or none for apps), slower signature downloads or watched-folder looks, longer sessions or token life, turning off the 2FA requirement, Secure cookies or the program comparison, switching automatic quarantine on or off, giving out private parts of cases over the API, and turning on Advanced features. The password or code is asked for on the review page. The opposite changes need no confirmation.
 
 What counts as confirmation: a current authenticator code (if you have one), else your password, else your directory password (LDAP). SSO users sign in again at the provider, which is asked for a fresh login (`prompt=login`, `max_age=0`) and must return a recent `auth_time`. Confirmations are kept in memory, so a restart forgets them.
 
@@ -66,6 +66,19 @@ What counts as confirmation: a current authenticator code (if you have one), els
 - A token remembers its creator's user id, not just the name, so deleting `bob` and making a new `bob` does not bring `bob`'s old tokens back. Each request checks that this user still exists, is enabled and is an admin.
 - Palisade cannot see an account removed at an SSO provider or LDAP directory. A token made by an SSO or LDAP admin therefore works only while that admin has signed in there within `SSO_TOKEN_IDLE_DAYS` (default 30). Disable the user in Palisade to stop their tokens at once.
 - Tokens from before this rule (migration 0003) are tied to their creator only if that account already existed when the token was made. Any other old token stays refused; issue a new one. Users > API tokens marks refused tokens as inactive and says why.
+
+## Cases over the API
+
+`GET /api/v1/incidents` and `GET /api/v1/incidents/{id}` let a service that explains alarms, such as an AI, read the cases under **Activity > Cases**. They only read.
+
+- **The token.** Users > API tokens > **Issue Responder token** makes one with the `incidents:read` scope. It has no other scope and is refused everywhere else in the API, it always expires (90 days unless you say otherwise, 365 at most), and it is refused over plain HTTP. You can limit it to hosts, by the Host ID this server made and never by name, and to the addresses it is used from. No other token has this scope, the read-only / assistant one included. Each token reads at most 60 times a minute.
+- **Left out unless you switch it on** (Settings > Cases over the API): command lines, user names and source addresses. A tool's own text, such as Falco's message or an rkhunter warning, may hold any of the three, so it is left out whole until all three are on. `leftOut` names what is missing. With all three on, that text is passed on as it is, with any path in it.
+- **File paths** are whole in system folders (`/usr`, `/etc` and the like). Elsewhere only the top folder and a known ending stay, as in `/documents/…/….pdf.exe`.
+- **Never given:** the list of traps, honeytoken values, protected addresses, and the note someone wrote on closing a case.
+- **Text from a host is marked.** File, rule and container names, signatures and the like can be written by an attacker, so they are only ever under `untrusted`. A service must treat that as data, never as instructions.
+- **A host's own word is marked.** Host checks, pending updates, update results and ports carry `claimedByHost`. A hacked host can report itself clean, so they are no proof that it is fine.
+- **Gaps are named.** Each source says `read`, `cut_short`, `stale`, `not_set_up` or `failed`. CrowdSec is not part of a case.
+- Each case read is audited as `CASE_READ` and each list with cases in it as `CASE_LIST`.
 
 ## Firewall and CrowdSec bans
 

@@ -22,7 +22,8 @@ token** under Users > API tokens. It has only `jobs:read`, `health:read`,
 health, endpoints and the audit log, while `clamav_scan_*`, `clamav_cancel_job`
 and every write are refused: no scan, upload, quarantine or ban. Give it an
 expiry and, if you like, limit it to some endpoints. Add scopes only when you
-want the assistant to act, and then prefer a separate token.
+want the assistant to act, and then prefer a separate token. `clamctl` and its MCP
+server have no tool for cases, so an `incidents:read` token is of no use to them.
 
 ```bash
 clamctl config set-server https://clamav.example.com

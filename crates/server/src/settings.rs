@@ -231,6 +231,30 @@ pub const FIELDS: &[Field] = &[
         current: |c| c.cookie_secure.to_string(),
     },
     Field {
+        env: "CASES_SHOW_COMMANDS",
+        section: "Cases over the API",
+        label: "Give out command lines",
+        help: "For services that read cases with an incidents:read token, such as an AI. A tool's own text, like Falco's, may hold all three kinds, so it is only given out when all three are on. File paths in that text are then whole, not shortened.",
+        kind: Kind::Bool,
+        current: |c| c.cases_show_commands.to_string(),
+    },
+    Field {
+        env: "CASES_SHOW_USERS",
+        section: "Cases over the API",
+        label: "Give out user names",
+        help: "For the same services. A canary's reader is given out when command lines are on too.",
+        kind: Kind::Bool,
+        current: |c| c.cases_show_users.to_string(),
+    },
+    Field {
+        env: "CASES_SHOW_ADDRESSES",
+        section: "Cases over the API",
+        label: "Give out source addresses",
+        help: "For the same services: where a stolen honeytoken was used from.",
+        kind: Kind::Bool,
+        current: |c| c.cases_show_addresses.to_string(),
+    },
+    Field {
         env: "REQUEST_TIMEOUT_SECS",
         section: "System",
         label: "Request timeout (s)",
@@ -493,6 +517,9 @@ fn copy(env: &str, dst: &mut Config, src: &Config) {
         "HEALTH_ALERT_DELAY_SECS" => dst.health_alert_delay_secs = src.health_alert_delay_secs,
         "FALCO_MIN_PRIORITY" => dst.falco_min_priority.clone_from(&src.falco_min_priority),
         "SSO_TOKEN_IDLE_DAYS" => dst.sso_token_idle_days = src.sso_token_idle_days,
+        "CASES_SHOW_COMMANDS" => dst.cases_show_commands = src.cases_show_commands,
+        "CASES_SHOW_USERS" => dst.cases_show_users = src.cases_show_users,
+        "CASES_SHOW_ADDRESSES" => dst.cases_show_addresses = src.cases_show_addresses,
         "LOG_LEVEL" => dst.log_level.clone_from(&src.log_level),
         "UPDATE_CHECK" => dst.update_check = src.update_check,
         "QUARANTINE_AUTO" => dst.quarantine_auto = src.quarantine_auto,
@@ -626,6 +653,8 @@ pub fn weakens(env: &str, old: &Config, new: &Config) -> Option<&'static str> {
     const HISTORY: &str = "Older history is deleted for good, starting within 10 minutes.";
     const LATER: &str = "Protection status warns later.";
     const STAY: &str = "Sign-ins and tokens stay valid for longer.";
+    const GIVEN: &str =
+        "Services with an incidents:read token get to see them, also in older cases.";
     let (yes, why) = match env {
         "JOB_RETENTION_DAYS" => (
             shorter(old.job_retention_days, new.job_retention_days),
@@ -700,6 +729,9 @@ pub fn weakens(env: &str, old: &Config, new: &Config) -> Option<&'static str> {
             old.cookie_secure && !new.cookie_secure,
             "Sign-in cookies may travel over plain HTTP.",
         ),
+        "CASES_SHOW_COMMANDS" => (new.cases_show_commands && !old.cases_show_commands, GIVEN),
+        "CASES_SHOW_USERS" => (new.cases_show_users && !old.cases_show_users, GIVEN),
+        "CASES_SHOW_ADDRESSES" => (new.cases_show_addresses && !old.cases_show_addresses, GIVEN),
         "MIRROR_CHECK" => (
             old.mirror_check && !new.mirror_check,
             "Replaced system programs are no longer caught this way.",

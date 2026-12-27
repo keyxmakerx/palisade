@@ -118,6 +118,7 @@ To have alerts name who touched a canary, add the auditd rule the page shows (`-
 | `ADVANCED_FEATURES` | `false` | Firewall changes and CrowdSec ban editing; see [below](#advanced-features). Can also be switched under Settings, which applies at once |
 | `REQUIRE_ADMIN_2FA` | `false` | Admins with a local password must add an authenticator app or passkey first |
 | `API_BASIC_HTTPS_ONLY` | `false` | Refuse HTTP Basic on the API over plain HTTP (tokens still work) |
+| `CASES_SHOW_COMMANDS` / `CASES_SHOW_USERS` / `CASES_SHOW_ADDRESSES` | `false` | Give command lines, user names or source addresses to services that read cases over the API ([what is left out](SECURITY.md#cases-over-the-api)) |
 | `REQUEST_TIMEOUT_SECS` | `60` | Per-request timeout for UI and API calls |
 | `TLS_CERT_FILE` / `TLS_KEY_FILE` | unset | Serve HTTPS with your certificate |
 | `TLS_SELF_SIGNED` / `TLS_SELF_SIGNED_NAMES` | `false` / unset | Generate a certificate in `DATA_DIR/tls` for the listed names or IPs. Changing the names makes a new certificate with the same key, so agents that learned the key stay connected |
@@ -440,6 +441,7 @@ Syslog messages carry `id`, `seq`, `action`, `outcome`, `hash` and `prev` as str
 | History | `JOB_RETENTION_DAYS`, `AUDIT_RETENTION_DAYS`, `DETECTION_RETENTION_DAYS` |
 | Notifications | `WEBHOOK_EVENTS`, `WEBHOOK_IGNORE_SIGNATURES`, `WEBHOOK_ALLOWED_CIDRS`, `WEBHOOK_ALLOW_PRIVATE`, `HEALTH_ALERT_DELAY_SECS`, `FALCO_MIN_PRIORITY` (this server only) |
 | Sessions | `SESSION_IDLE_MINUTES`, `SESSION_MAX_HOURS`, `SSO_SESSION_MINUTES`, `SSO_TOKEN_IDLE_DAYS`, `REQUIRE_ADMIN_2FA`, `COOKIE_SECURE` |
+| Cases over the API | `CASES_SHOW_COMMANDS`, `CASES_SHOW_USERS`, `CASES_SHOW_ADDRESSES` |
 | System | `REQUEST_TIMEOUT_SECS`, `LOG_LEVEL`, `UPDATE_CHECK` |
 | Detections | `HIDE_VIRUSTOTAL_LINKS`, `QUARANTINE_AUTO` |
 | Protection status | `MIRROR_CHECK`, `UPDATES_CHECK_MINUTES`, `UPDATES_SECURITY_WARN_DAYS`, `SIGNATURES_STALE_DAYS`, `APP_CLAMD_SILENT_DAYS` |

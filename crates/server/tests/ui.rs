@@ -641,6 +641,29 @@ async fn admin_issues_and_revokes_tokens() {
         .await
         .expect("res");
     assert!(!body(res).await.contains("New token secret"), "shown once");
+    // The Responder preset reads cases on the picked host only, and always expires.
+    let host = st.db.host_id(None, "x").await.expect("host");
+    let ask = |rest: &str| {
+        let b = format!(
+            "_csrf={t}&label=&scope=jobs%3Aread&endpoint=1&roots=%2Fx&host={host}{rest}&preset=responder"
+        );
+        send(app.clone(), form("/admin/api-tokens", &b, Some(&c)))
+    };
+    let res = ask("&from=nowhere").await.expect("res");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let res = ask("&days=400").await.expect("res");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let res = ask("&from=192.0.2.1,+192.0.2.2").await.expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let list = st.db.list_tokens().await.expect("list");
+    let r: Vec<_> = list.iter().filter(|t| t.label == "responder").collect();
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].scopes, ["incidents:read"]);
+    assert_eq!(r[0].host_ids.as_deref(), Some(&[host.clone()][..]));
+    assert_eq!(r[0].allow_from.as_ref().map(Vec::len), Some(2));
+    assert!(r[0].endpoint_ids.is_none() && r[0].path_roots.is_none());
+    let days = (r[0].expires_at.expect("expires") - r[0].created_at) / 86_400_000;
+    assert!((89..=90).contains(&days), "{days}");
     // The assistant preset is read-only whatever is ticked, and takes no path roots.
     let res = send(
         app.clone(),

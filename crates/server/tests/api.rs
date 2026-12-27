@@ -191,6 +191,7 @@ async fn tokens_are_scoped_and_restricted() {
                 path_roots: None,
                 created_by: "admin",
                 expires_at: None,
+                ..Default::default()
             })
             .await
             .expect("token");
@@ -367,6 +368,7 @@ async fn token_for(t: &T, creator: &str) -> String {
             path_roots: None,
             created_by: creator,
             expires_at: None,
+            ..Default::default()
         })
         .await
         .expect("token")

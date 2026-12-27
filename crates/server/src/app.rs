@@ -40,6 +40,8 @@ pub struct AppState {
     pub runner: crate::scan::Runner,
     /// Scan submissions per credential (Java `api.v1.scan-rate-limit-per-minute`).
     pub scan_rate: crate::auth::ratelimit::RateLimit,
+    /// Case reads over the API per credential per minute.
+    pub case_rate: crate::auth::ratelimit::RateLimit,
     /// Events per agent per minute (real-time scans and canary hits).
     pub agent_events: crate::auth::ratelimit::RateLimit,
     /// Passkey sign-in challenges per address per minute; each one is a database row and needs no login.
@@ -112,6 +114,10 @@ impl AppState {
             runner: crate::scan::Runner::default(),
             scan_rate: crate::auth::ratelimit::RateLimit::new(
                 30,
+                std::time::Duration::from_secs(60),
+            ),
+            case_rate: crate::auth::ratelimit::RateLimit::new(
+                60,
                 std::time::Duration::from_secs(60),
             ),
             agent_events: crate::auth::ratelimit::RateLimit::new(
