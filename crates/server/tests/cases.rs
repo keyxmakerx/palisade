@@ -9,7 +9,7 @@ use axum::http::{Request, StatusCode, header};
 use clap::Parser;
 use palisade::app::{AppState, router};
 use palisade::auth::Role;
-use palisade::cases::{self, Alarm, Fact, Recorded};
+use palisade::cases::{self, Alarm, Fact, Origin, Recorded};
 use palisade::config::Cli;
 use palisade::db::cases::{Case, CaseFilter, Closing};
 use palisade::db::jobs::{NewJob, Outcome};
@@ -272,6 +272,32 @@ async fn a_flood_stays_within_its_limits_and_still_alerts() {
         let e = st.db.case_events(&c.id).await.expect("events");
         assert_eq!(e.len() as i64, cases::PER_SENSOR + 2);
         assert!(e.iter().any(|e| e.sensor == "Canary"), "others still fit");
+        // Weak events leave room for the same sensor's worst, though the case is at 5 already.
+        let worst = |key: &str| alarm(cases::FALCO, 5, true, key);
+        h.send(t + 101, worst("critical")).await;
+        h.send(t + 102, weak("one more")).await;
+        let e = st.db.case_events(&c.id).await.expect("events");
+        assert_eq!(e.len() as i64, cases::PER_SENSOR + 3);
+        assert!(e.iter().any(|e| e.sensor == "Falco" && e.severity == 5));
+        // The worst have a limit too, and use up the weak ones' room.
+        for i in 0..cases::PER_SENSOR + 5 {
+            h.send(t + 200 + i, worst(&format!("critical {i}"))).await;
+        }
+        let e = st.db.case_events(&c.id).await.expect("events");
+        assert_eq!(e.len() as i64, 2 * cases::PER_SENSOR + 2);
+
+        // The same before there is a case.
+        let h = Host::new(&st).await;
+        for i in 0..cases::PER_SENSOR + 5 {
+            h.send(t + i, weak(&format!("rule {i}"))).await;
+        }
+        h.send(t + 100, alarm(cases::FALCO, 4, false, "error"))
+            .await;
+        h.send(t + 101, canary("/x")).await;
+        let c = h.cases().await.remove(0);
+        let e = st.db.case_events(&c.id).await.expect("events");
+        assert_eq!(e.len() as i64, cases::PER_SENSOR + 2);
+        assert!(e.iter().any(|e| e.severity == 4));
 
         // New cases per day.
         let h = Host::new(&st).await;
@@ -398,6 +424,22 @@ async fn only_malware_that_needs_a_look_opens_a_case() {
     scan(&st, h.agent, &h.name, "PATH", &[("/data/x", "Win.Trojan")]).await;
     let c = h.cases().await.remove(0);
     assert_eq!((c.severity, c.sensors.len()), (4, 1));
+    // An upload of the same name joins as what it is: a file that was not on the host.
+    for kind in ["UPLOAD", "APP"] {
+        scan(&st, h.agent, &h.name, kind, &[("/data/x", "Win.Trojan")]).await;
+    }
+    let origins: Vec<Origin> = st
+        .db
+        .case_events(&c.id)
+        .await
+        .expect("events")
+        .into_iter()
+        .filter_map(|e| match e.fact {
+            Some(Fact::Malware { origin, path, .. }) if path == "/data/x" => Some(origin),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(origins, [Origin::Host, Origin::Upload, Origin::App]);
     // Acknowledged, and the case is closed: the nightly report of it stays quiet.
     let ids: Vec<i64> = st
         .db

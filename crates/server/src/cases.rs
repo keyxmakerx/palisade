@@ -34,6 +34,8 @@ const MAX_AGE_MS: i64 = 7 * DAY;
 /// New cases per host in 24 hours. Alerts still go out past it.
 pub const PER_DAY: i64 = 10;
 /// Different events kept per sensor in one case, so a noisy sensor can't push out the others.
+/// Only events at least as severe count against a new one, so weak ones can't push out its
+/// own worst either.
 pub const PER_SENSOR: i64 = 50;
 /// The audit action for a host at [`PER_DAY`].
 pub const LIMIT_ACTION: &str = "CASE_LIMIT";
@@ -41,6 +43,18 @@ pub const LIMIT_ACTION: &str = "CASE_LIMIT";
 /// What someone may say a case was.
 pub const OUTCOMES: [&str; 4] = ["real", "expected", "false_alarm", "unclear"];
 pub const NOTE_MAX: usize = 500;
+
+/// How a file reached the scanner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    /// Found on the host itself.
+    Host,
+    /// Someone uploaded it to be scanned.
+    Upload,
+    /// An app passed it on to be scanned.
+    App,
+}
 
 /// What a sensor saw, in separate fields, so a reader can be given some and not others.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +65,8 @@ pub enum Fact {
         path: String,
         sha256: Option<String>,
         job_id: String,
+        /// Only `Host` says the file was on the host.
+        origin: Origin,
     },
     Canary {
         path: String,
@@ -90,8 +106,19 @@ impl Fact {
                 signature,
                 path,
                 job_id,
+                origin,
                 ..
-            } => (signature.clone(), path.clone(), format!("/jobs/{job_id}")),
+            } => (
+                signature.clone(),
+                match origin {
+                    Origin::Host => path.clone(),
+                    Origin::Upload => {
+                        format!("{path} (uploaded to be scanned, not found on the host)")
+                    }
+                    Origin::App => format!("{path} (passed on by an app, not found on the host)"),
+                },
+                format!("/jobs/{job_id}"),
+            ),
             Self::Canary { path, what, who } => (
                 "canary touched".into(),
                 match who {
@@ -279,7 +306,7 @@ async fn place(
         let full = repeat.is_none()
             && st
                 .db
-                .count_case_events(&host_id, Some(&c.id), a.sensor)
+                .count_case_events(&host_id, Some(&c.id), a.sensor, a.severity)
                 .await?
                 >= PER_SENSOR;
         c.incomplete |= full;
@@ -351,7 +378,10 @@ async fn place(
     match repeat {
         Some(id) => st.db.repeat_event(&id, now).await?,
         None => {
-            let n = st.db.count_case_events(&host_id, None, a.sensor).await?;
+            let n = st
+                .db
+                .count_case_events(&host_id, None, a.sensor, a.severity)
+                .await?;
             if n < PER_SENSOR {
                 st.db.add_loose_event(&new).await?;
             }
@@ -497,7 +527,12 @@ pub async fn malware(st: &AppState, job: &crate::db::jobs::Job, host: &str) {
         crate::canary::hostname()
     };
     // Someone's upload, or a file passed on by an app, was never on this host.
-    let here = job.kind != crate::scan::KIND_UPLOAD && job.kind != crate::appscan::KIND;
+    let origin = match job.kind.as_str() {
+        crate::scan::KIND_UPLOAD => Origin::Upload,
+        crate::appscan::KIND => Origin::App,
+        _ => Origin::Host,
+    };
+    let here = origin == Origin::Host;
     let ignored = st.notifier.ignored();
     let quiet = |sig: &str| {
         let sig = sig.to_lowercase();
@@ -519,7 +554,7 @@ pub async fn malware(st: &AppState, job: &crate::db::jobs::Job, host: &str) {
                 opens: here && !quiet && d.triage.is_none(),
                 standing: here,
                 happened_at: d.found_at,
-                key: format!("{}\n{}\n{sha}", d.signature, d.path),
+                key: format!("{origin:?}\n{}\n{}\n{sha}", d.signature, d.path),
                 fact: Fact::Malware {
                     signature: d.signature,
                     path: d
@@ -530,6 +565,7 @@ pub async fn malware(st: &AppState, job: &crate::db::jobs::Job, host: &str) {
                         .to_owned(),
                     sha256: d.sha256,
                     job_id: d.job_id,
+                    origin,
                 },
             },
         )
@@ -573,7 +609,7 @@ pub async fn honeytoken(
     label: &str,
     token: &str,
     ip: &str,
-) {
+) -> Recorded {
     record(
         st,
         agent,
@@ -592,7 +628,7 @@ pub async fn honeytoken(
             },
         },
     )
-    .await;
+    .await
 }
 
 /// A host check that found something. `alerted` is false for changes that are only listed.

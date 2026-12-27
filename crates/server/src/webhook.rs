@@ -1211,6 +1211,14 @@ impl Notifier {
         }
     }
 
+    /// The events waiting to be sent, taken out of the queue.
+    #[cfg(test)]
+    pub(crate) fn drain(&self) -> Vec<Event> {
+        let mut g = self.rx.lock().expect("queue");
+        let rx = g.as_mut().expect("no worker took the queue");
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
     /// Count a test send for `who`; false when over the limit.
     pub fn allow_test(&self, who: &str) -> bool {
         self.tests.allow(who) && self.tests.allow("*all*")

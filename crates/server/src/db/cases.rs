@@ -315,19 +315,21 @@ impl Db {
         .await?)
     }
 
-    /// Events of one sensor kept in a case, or without one.
+    /// Events of one sensor and at least this severity kept in a case, or without one.
     pub(crate) async fn count_case_events(
         &self,
         host_id: &str,
         case_id: Option<&str>,
         sensor: &str,
+        severity: i64,
     ) -> Result<i64, DbError> {
         Ok(sqlx::query_scalar(self.sql(
-            "SELECT COUNT(*) FROM case_events WHERE host_id = ? AND sensor = ? \
+            "SELECT COUNT(*) FROM case_events WHERE host_id = ? AND sensor = ? AND severity >= ? \
              AND (case_id = ? OR (? IS NULL AND case_id IS NULL))",
         ))
         .bind(host_id)
         .bind(sensor)
+        .bind(severity)
         .bind(case_id)
         .bind(case_id)
         .fetch_one(self.pool())

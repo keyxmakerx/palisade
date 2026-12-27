@@ -306,8 +306,11 @@ async fn record(st: &AppState, h: Hit) {
             ..Default::default()
         })
         .await;
-    crate::cases::honeytoken(st, h.entry.agent_id, &host, &h.entry.label, what, &ip).await;
-    if !first_in(&st.decoys.told, key, NOTIFY_EVERY) {
+    let news = crate::cases::honeytoken(st, h.entry.agent_id, &host, &h.entry.label, what, &ip)
+        .await
+        .news;
+    // The throttle never holds back something new to a case.
+    if !first_in(&st.decoys.told, key, NOTIFY_EVERY) && !news {
         return;
     }
     let link = st.cfg.public_url.as_ref().map_or_else(String::new, |u| {
@@ -935,6 +938,57 @@ mod tests {
         // The router hands the path over without its leading slash.
         assert_eq!(url_lookup(&u.hint[1..]), u.lookup);
         assert!(mint("bogus", "https://x").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_throttle_lets_a_use_that_opens_a_case_through() {
+        use clap::Parser;
+        let url = "https://alerts.example.com/hook";
+        let cli = crate::config::Cli::parse_from(["palisade", "--webhook-url", url]);
+        let db = crate::db::Db::open("sqlite::memory:", 1).await.expect("db");
+        let st = AppState::new(cli.config, db);
+        // Uses more than RECORD_EVERY apart, but within NOTIFY_EVERY.
+        let send = || async {
+            st.decoys.seen.lock().expect("seen").clear();
+            let hit = Hit {
+                entry: Entry {
+                    id: "t1".into(),
+                    agent_id: None,
+                    kind: URL.into(),
+                    label: "backup link".into(),
+                    decoy_id: None,
+                },
+                ip: "203.0.113.9".parse().expect("ip"),
+                user_agent: None,
+                via: "URL",
+                username: None,
+            };
+            record(&st, hit).await;
+            let sent = st.notifier.drain();
+            sent.iter()
+                .filter(|e| e.event == "honeytoken.tripped")
+                .count()
+        };
+        assert_eq!(send().await, 1);
+        assert_eq!(send().await, 0, "the same again is held back");
+        let cases = st
+            .db
+            .list_cases(&Default::default(), 0, 10)
+            .await
+            .expect("q");
+        let closing = crate::db::cases::Closing {
+            outcome: "expected",
+            evidence_enough: None,
+            note: "",
+            by: "op",
+        };
+        assert!(
+            crate::cases::close(&st, &cases[0].id, &closing)
+                .await
+                .expect("close")
+        );
+        assert_eq!(send().await, 1, "it opened a new case");
+        assert_eq!(st.db.count_cases(None).await.expect("q"), (1, 1));
     }
 
     #[test]
