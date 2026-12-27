@@ -8,10 +8,12 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 - **Activity > Cases** keeps the alarms on one host that belong together, under an id that stays the same through a restart, a renamed agent and activity that lasts for days. A trap, malware, a host check that found changes, a critical Falco alert, a scanner fault or two different sensors within an hour open one. After a quiet day, or a week at most, new alarms start a new case that names the one before. Only a person closes a case, and says what it was and whether the evidence was enough. A case never holds back an alert. Limits per host: 10 new cases a day and 50 different events per sensor and case, where weaker events never take the room of worse ones. A file that was uploaded or passed on by an app is marked as never found on the host.
 - Every host has an id made by this server, on its page. Unlike its name it never changes, and unlike the id an agent sends the host can't choose it.
+- `GET /api/v1/incidents` and `/incidents/{id}` let a service that explains alarms read cases, with a token of its own (**Users > API tokens > Issue Responder token**, scope `incidents:read`). The token can do nothing else, always expires, needs HTTPS and can be limited to hosts. Command lines, user names and source addresses are left out unless you switch each on under Settings; paths outside system folders are shortened. No existing token gets this scope. [Details](docs/SECURITY.md#cases-over-the-api).
+- Any API token can be limited to the addresses it is used from.
 
 ### Changed
 
-- This version adds tables to the database (migration 0029).
+- This version adds tables to the database (migrations 0029 and 0030).
 - An incident (several sensors on one host) alerts as its events arrive, once per case and again for each new kind of sensor, instead of within five minutes. Long activity or a renamed host no longer alerts twice for the same one. A Falco rule that is held back for 10 minutes still alerts if it is something new for its case.
 
 ## [0.5.1] - 2026-12-27

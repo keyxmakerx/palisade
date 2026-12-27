@@ -75,6 +75,24 @@ impl Db {
         Ok(())
     }
 
+    /// One host's latest snapshot. One that can't be read is an error, not "none".
+    pub async fn host_updates(&self, agent: Option<i64>) -> Result<Option<Stored>, DbError> {
+        let r = sqlx::query(self.sql(
+            "SELECT snapshot, checked_at, security_since FROM host_updates WHERE host_key = ?",
+        ))
+        .bind(key(agent))
+        .fetch_optional(self.pool())
+        .await?;
+        let Some(r) = r else { return Ok(None) };
+        let raw: String = r.try_get("snapshot")?;
+        Ok(Some(Stored {
+            agent_id: agent,
+            snapshot: serde_json::from_str(&raw).map_err(|e| DbError::Encode(e.to_string()))?,
+            checked_at: r.try_get("checked_at")?,
+            security_since: r.try_get("security_since")?,
+        }))
+    }
+
     /// Every host's latest snapshot; rows that no longer parse are skipped.
     pub async fn list_updates(&self) -> Result<Vec<Stored>, DbError> {
         let rows = sqlx::query(self.sql(

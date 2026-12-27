@@ -660,6 +660,7 @@ async fn token(st: &AppState, scopes: &[&str], endpoints: Option<&[i64]>) -> Str
             path_roots: None,
             created_by: "admin",
             expires_at: None,
+            ..Default::default()
         })
         .await
         .expect("token")

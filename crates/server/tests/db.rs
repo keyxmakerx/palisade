@@ -546,6 +546,7 @@ async fn tokens_and_audit_pages() {
                 path_roots: Some(&["/data/tv".to_owned()]),
                 created_by: "admin",
                 expires_at: None,
+                ..Default::default()
             })
             .await
             .expect("create");

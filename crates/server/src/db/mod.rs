@@ -234,6 +234,16 @@ impl Db {
         AssertSqlSafe(Cow::Owned(dollar_placeholders(query)))
     }
 
+    /// [`Db::sql`] for a query with one `(..)`, which becomes `n` placeholders.
+    pub(crate) fn sql_in(&self, query: &'static str, n: usize) -> AssertSqlSafe<Cow<'static, str>> {
+        let q = query.replacen("(..)", &format!("({})", vec!["?"; n].join(", ")), 1);
+        AssertSqlSafe(Cow::Owned(if self.kind == Kind::Postgres {
+            dollar_placeholders(&q)
+        } else {
+            q
+        }))
+    }
+
     pub async fn ping(&self) -> Result<(), DbError> {
         sqlx::query("SELECT 1").execute(&self.pool).await?;
         Ok(())

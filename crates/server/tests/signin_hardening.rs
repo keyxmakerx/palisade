@@ -279,6 +279,7 @@ async fn tokens_stop_with_their_creator() {
             path_roots: None,
             created_by: "ops",
             expires_at: None,
+            ..Default::default()
         })
         .await
         .expect("token");

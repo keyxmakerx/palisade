@@ -232,6 +232,62 @@ impl Db {
         rows.iter().map(case_row).collect()
     }
 
+    /// Cases that are new or changed since `after`, in that order, on the given hosts or all.
+    pub async fn changed_cases(
+        &self,
+        after: i64,
+        hosts: Option<&[String]>,
+        limit: i64,
+    ) -> Result<Vec<Case>, DbError> {
+        let sql = match hosts {
+            Some([]) => return Ok(Vec::new()),
+            Some(h) => self.sql_in(
+                cases!("WHERE changed > ? AND host_id IN (..) ORDER BY changed, id LIMIT ?"),
+                h.len(),
+            ),
+            None => self.sql(cases!("WHERE changed > ? ORDER BY changed, id LIMIT ?")),
+        };
+        let mut q = sqlx::query(sql).bind(after);
+        for h in hosts.unwrap_or_default() {
+            q = q.bind(h.as_str());
+        }
+        let rows = q.bind(limit).fetch_all(self.pool()).await?;
+        rows.iter().map(case_row).collect()
+    }
+
+    /// One page of a case's events in the order they arrived, and how many there are.
+    pub async fn case_events_page(
+        &self,
+        case_id: &str,
+        offset: i64,
+        limit: i64,
+    ) -> Result<(Vec<CaseEvent>, i64), DbError> {
+        let total =
+            sqlx::query_scalar(self.sql("SELECT COUNT(*) FROM case_events WHERE case_id = ?"))
+                .bind(case_id)
+                .fetch_one(self.pool())
+                .await?;
+        let rows = sqlx::query(self.sql(events!(
+            "WHERE case_id = ? ORDER BY received_at, id LIMIT ? OFFSET ?"
+        )))
+        .bind(case_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(self.pool())
+        .await?;
+        let events = rows.iter().map(event_row).collect::<Result<_, _>>()?;
+        Ok((events, total))
+    }
+
+    /// The host behind an id.
+    pub async fn host_by_id(&self, id: &str) -> Result<Option<HostId>, DbError> {
+        let r = sqlx::query(self.sql("SELECT id, agent_id, name FROM host_ids WHERE id = ?"))
+            .bind(id)
+            .fetch_optional(self.pool())
+            .await?;
+        r.as_ref().map(host_row).transpose()
+    }
+
     /// (open, closed) cases, on one host or all.
     pub async fn count_cases(&self, host_id: Option<&str>) -> Result<(i64, i64), DbError> {
         let r = sqlx::query(self.sql(

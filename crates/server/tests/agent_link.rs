@@ -99,6 +99,7 @@ async fn token(st: &AppState, scopes: &[&str], eps: Option<&[i64]>) -> String {
             path_roots: None,
             created_by: "admin",
             expires_at: None,
+            ..Default::default()
         })
         .await
         .expect("token");
@@ -589,6 +590,7 @@ async fn a_token_limited_to_folders_reaches_only_their_schedules() {
                 path_roots: Some(&[mine.display().to_string()]),
                 created_by: "admin",
                 expires_at: None,
+                ..Default::default()
             })
             .await
             .expect("token");

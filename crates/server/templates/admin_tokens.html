@@ -29,9 +29,14 @@
 <select class="form-select" id="te" name="endpoint" multiple size="3">{% for e in endpoints %}<option value="{{ e.id }}">{{ e.name }}</option>{% endfor %}</select></div>
 <div class="field"><label class="form-label" for="tr">{{ nav.t("Limit path scans to (comma-separated, empty: all roots)") }}</label>
 <input class="form-control" id="tr" name="roots" maxlength="4096" placeholder="{{ roots }}" autocomplete="off"></div>
+<div class="field"><label class="form-label" for="th">{{ nav.t("Limit incidents:read to hosts (none selected: all)") }}</label>
+<select class="form-select" id="th" name="host" multiple size="3">{% for h in hosts %}<option value="{{ h.id }}">{{ h.name }}</option>{% endfor %}</select></div>
+<div class="field"><label class="form-label" for="tf">{{ nav.t("Only from these addresses (comma-separated, empty: any)") }}</label>
+<input class="form-control" id="tf" name="from" maxlength="4096" placeholder="192.0.2.10" autocomplete="off"></div>
 </div></fieldset>
 <div class="form-actions"><button class="btn btn-primary" type="submit"><i class="fas fa-key" aria-hidden="true"></i> {{ nav.t("Issue token") }}</button>
-<button class="btn btn-outline-secondary" type="submit" name="preset" value="assistant" formnovalidate title="{{ nav.t("Only jobs:read, health:read, endpoints:read and audit:read: it can't scan, upload, quarantine or ban. The ticked scopes are ignored.") }}"><i class="fas fa-robot" aria-hidden="true"></i> {{ nav.t("Issue read-only / assistant token") }}</button></div>
+<button class="btn btn-outline-secondary" type="submit" name="preset" value="assistant" formnovalidate title="{{ nav.t("Only jobs:read, health:read, endpoints:read and audit:read: it can't scan, upload, quarantine or ban. The ticked scopes are ignored.") }}"><i class="fas fa-robot" aria-hidden="true"></i> {{ nav.t("Issue read-only / assistant token") }}</button>
+<button class="btn btn-outline-secondary" type="submit" name="preset" value="responder" formnovalidate title="{{ nav.t("Only incidents:read: it reads cases over HTTPS and is refused everywhere else. It expires after 90 days unless you set fewer or up to 365. The ticked scopes are ignored.") }}"><i class="fas fa-folder-open" aria-hidden="true"></i> {{ nav.t("Issue Responder token") }}</button></div>
 <p class="small text-muted mb-0">{{ nav.t("Connecting an AI assistant? Use the read-only / assistant token: see") }} <code>docs/MCP.md</code>.</p>
 </form>
 </div></details>

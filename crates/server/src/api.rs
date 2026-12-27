@@ -29,13 +29,14 @@ use crate::db::endpoints::Endpoint;
 use crate::db::jobs::{self, Job, JobFilter, NewJob};
 use crate::db::now_ms;
 use crate::db::sessions::Session;
-use crate::db::tokens::{ApiToken, NewToken, SCOPES};
+use crate::db::tokens::{ApiToken, INCIDENTS, INCIDENTS_MAX_DAYS, MAX_LIMITS, NewToken, SCOPES};
 use crate::db::users::User;
 use crate::scan;
 use crate::timefmt::{parse_clamd_date, rfc3339};
 use crate::web::session::{COOKIE, client_ip, cookie, set_cookie};
 
 mod agents;
+mod incidents;
 
 const CSRF_HEADER: &str = "X-CSRF-TOKEN";
 const MAX_PAGE: i64 = 100;
@@ -75,6 +76,8 @@ pub fn routes() -> Router<Arc<AppState>> {
             axum::routing::patch(agents::patch_schedule).delete(agents::delete_schedule),
         )
         .route("/api/v1/schedules/{id}/run", post(agents::run_schedule))
+        .route("/api/v1/incidents", get(incidents::list))
+        .route("/api/v1/incidents/{id}", get(incidents::get))
         .route("/api/v1/scans/paths", post(scan_path))
         .route("/api/v1/audit", get(audit))
         .route(
@@ -196,7 +199,7 @@ pub struct Principal {
 fn role_allows(role: Role, scope: &str) -> bool {
     match scope {
         "health:read" | "endpoints:read" => true,
-        "jobs:read" | "scan:upload" | "scan:path" => role.allows(Role::Operator),
+        "jobs:read" | "scan:upload" | "scan:path" | INCIDENTS => role.allows(Role::Operator),
         "audit:read" | "schedules:read" | "schedules:write" | "agents:enroll" => {
             role.allows(Role::Admin)
         }
@@ -282,6 +285,40 @@ impl Principal {
     }
 }
 
+/// What a token's own limits say about this request.
+fn token_allowed(
+    st: &AppState,
+    parts: &Parts,
+    t: &ApiToken,
+    ip: std::net::IpAddr,
+) -> Result<(), Response> {
+    if !t.from_ok(ip) {
+        tracing::warn!(event = "auth.token_address_refused", ip = %ip, token_id = t.id, "API token refused: not from an address it is limited to");
+        // The answer a wrong token gets: a thief learns nothing from it.
+        return Err(err(
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "Missing, invalid or expired bearer token.",
+        ));
+    }
+    if !t.cases_only() {
+        return Ok(());
+    }
+    let path = parts.uri.path();
+    if path != "/api/v1/incidents" && !path.starts_with("/api/v1/incidents/") {
+        return Err(forbidden());
+    }
+    if !st.cfg.tls_enabled() && !crate::web::session::forwarded_https(st, &parts.headers) {
+        tracing::warn!(event = "auth.token_plain_http", ip = %ip, token_id = t.id, "case token refused over plain HTTP; it was sent unprotected, so replace it");
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "https_required",
+            "Cases are only read over HTTPS. This token was sent unprotected: replace it.",
+        ));
+    }
+    Ok(())
+}
+
 impl FromRequestParts<Arc<AppState>> for Principal {
     type Rejection = Response;
 
@@ -309,7 +346,10 @@ impl FromRequestParts<Arc<AppState>> for Principal {
             Some(a) if a.len() > 7 && a[..7].eq_ignore_ascii_case("bearer ") => {
                 match st.db.token_by_secret(a[7..].trim()).await {
                     Ok(Some(t)) => match creator_problem(st, &t).await {
-                        None => (Who::Token(t), Via::Bearer),
+                        None => {
+                            token_allowed(st, parts, &t, ip)?;
+                            (Who::Token(t), Via::Bearer)
+                        }
                         Some(UNAVAILABLE) => return Err(unavailable()),
                         Some(why) => {
                             tracing::warn!(event = "auth.token_creator_inactive", ip = %ip, token_id = t.id, reason = why, "API token refused: its creator no longer vouches for it");
@@ -1187,7 +1227,8 @@ async fn audit_verify(
 pub fn token_json(t: &ApiToken) -> Value {
     json!({
         "id": t.id, "label": t.label, "prefix": t.prefix, "scopes": t.scopes,
-        "endpointIds": t.endpoint_ids, "pathRoots": t.path_roots, "createdBy": t.created_by,
+        "endpointIds": t.endpoint_ids, "pathRoots": t.path_roots,
+        "hostIds": t.host_ids, "allowFrom": t.allow_from, "createdBy": t.created_by,
         "createdAt": rfc3339(t.created_at), "expiresAt": t.expires_at.map(rfc3339),
         "revokedAt": t.revoked_at.map(rfc3339), "lastUsedAt": t.last_used_at.map(rfc3339),
         "active": t.active(now_ms()),
@@ -1242,19 +1283,20 @@ pub struct TokenRequest {
     pub endpoint_ids: Option<Vec<i64>>,
     #[serde(rename = "pathRoots")]
     pub path_roots: Option<Vec<String>>,
+    /// Only with `incidents:read`: the hosts whose cases it reads.
+    #[serde(rename = "hostIds")]
+    pub host_ids: Option<Vec<String>>,
+    /// Addresses or CIDRs it may be used from.
+    #[serde(rename = "allowFrom")]
+    pub allow_from: Option<Vec<String>>,
     /// Unix milliseconds or RFC 3339 is not parsed here; the UI sends days.
     #[serde(rename = "expiresAt")]
     pub expires_at: Option<String>,
 }
 
 /// Validate a token request; returns a user-facing error message.
-pub async fn validate_token(
-    st: &AppState,
-    label: &str,
-    scopes: &[String],
-    endpoint_ids: Option<&[i64]>,
-    path_roots: Option<&[String]>,
-) -> Result<(), String> {
+pub async fn validate_token(st: &AppState, t: &NewToken<'_>) -> Result<(), String> {
+    let NewToken { label, scopes, .. } = *t;
     if label.trim().is_empty() || label.chars().count() > 100 || label.chars().any(char::is_control)
     {
         return Err("Labels are 1 to 100 characters.".into());
@@ -1262,17 +1304,54 @@ pub async fn validate_token(
     if scopes.is_empty() || scopes.iter().any(|s| !SCOPES.contains(&s.as_str())) {
         return Err(format!("Scopes must be some of: {}.", SCOPES.join(", ")));
     }
-    if let Some(ids) = endpoint_ids {
+    if let Some(ids) = t.endpoint_ids {
         for id in ids {
             if !matches!(st.db.endpoint(*id).await, Ok(Some(_))) {
                 return Err(format!("Unknown endpoint id {id}."));
             }
         }
     }
-    if let Some(roots) = path_roots {
+    if let Some(roots) = t.path_roots {
         for r in roots {
             if scan::resolve_path(&st.cfg.scan_roots, r).await.is_err() {
                 return Err(format!("Path root {r} is not inside SCAN_ROOTS."));
+            }
+        }
+    }
+    if let Some(l) = t.allow_from {
+        if l.is_empty() || l.len() > MAX_LIMITS {
+            return Err(format!("Give 1 to {MAX_LIMITS} addresses, or none."));
+        }
+        for c in l {
+            crate::webhook::Cidr::parse(c)?;
+        }
+    }
+    let cases = scopes.iter().any(|s| s == INCIDENTS);
+    if !cases {
+        return match t.host_ids {
+            Some(_) => Err(format!("A limit to hosts needs the {INCIDENTS} scope.")),
+            None => Ok(()),
+        };
+    }
+    if scopes.len() > 1 || t.endpoint_ids.is_some() || t.path_roots.is_some() {
+        return Err(format!(
+            "A token with {INCIDENTS} has no other scope and no endpoint or path limits."
+        ));
+    }
+    if t.expires_at
+        .is_none_or(|e| e > now_ms() + (INCIDENTS_MAX_DAYS + 1) * 86_400_000)
+    {
+        return Err(format!(
+            "A token with {INCIDENTS} must expire within {INCIDENTS_MAX_DAYS} days."
+        ));
+    }
+    if let Some(l) = t.host_ids {
+        if l.is_empty() || l.len() > MAX_LIMITS {
+            return Err(format!("Give 1 to {MAX_LIMITS} hosts, or none."));
+        }
+        for id in l {
+            if !matches!(st.db.host_by_id(id).await, Ok(Some(_))) {
+                return Err("Unknown host id.".into());
             }
         }
     }
@@ -1329,29 +1408,20 @@ async fn create_token(
             _ => return bad("expiresAt must be a future UTC time like 2027-01-01T00:00:00Z."),
         },
     };
-    if let Err(m) = validate_token(
-        &st,
-        &req.label,
-        &req.scopes,
-        req.endpoint_ids.as_deref(),
-        req.path_roots.as_deref(),
-    )
-    .await
-    {
+    let new = NewToken {
+        label: req.label.trim(),
+        scopes: &req.scopes,
+        endpoint_ids: req.endpoint_ids.as_deref(),
+        path_roots: req.path_roots.as_deref(),
+        host_ids: req.host_ids.as_deref(),
+        allow_from: req.allow_from.as_deref(),
+        created_by: &me.username,
+        expires_at,
+    };
+    if let Err(m) = validate_token(&st, &new).await {
         return bad(&m);
     }
-    match st
-        .db
-        .create_token(NewToken {
-            label: req.label.trim(),
-            scopes: &req.scopes,
-            endpoint_ids: req.endpoint_ids.as_deref(),
-            path_roots: req.path_roots.as_deref(),
-            created_by: &me.username,
-            expires_at,
-        })
-        .await
-    {
+    match st.db.create_token(new).await {
         Ok((secret, t)) => {
             p.audit(
                 &st,

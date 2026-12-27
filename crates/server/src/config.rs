@@ -909,6 +909,28 @@ pub struct Config {
     )]
     pub advanced_features: bool,
 
+    /// Give command lines to services that read cases over the API (scope incidents:read).
+    #[arg(
+        long,
+        env = "CASES_SHOW_COMMANDS",
+        default_value_t = false,
+        global = true
+    )]
+    pub cases_show_commands: bool,
+
+    /// Give user names to services that read cases over the API.
+    #[arg(long, env = "CASES_SHOW_USERS", default_value_t = false, global = true)]
+    pub cases_show_users: bool,
+
+    /// Give source addresses to services that read cases over the API.
+    #[arg(
+        long,
+        env = "CASES_SHOW_ADDRESSES",
+        default_value_t = false,
+        global = true
+    )]
+    pub cases_show_addresses: bool,
+
     /// Refuse HTTP Basic API sign-in over plain HTTP (the Java app always did).
     #[arg(
         long,
