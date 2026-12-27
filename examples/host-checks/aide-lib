@@ -30,8 +30,8 @@ excluded_re() {
 # Left out, or no run could ever be clean: Palisade's own reports and plans, AIDE's database (its
 # hash is kept off this host), what systemd makes under /run for each service it starts and notes for each
 # timer, the lock ufw takes when asked, what is in /tmp (the units have a private one and never see the host's)
-# and the files beside CrowdSec's database that come and go with it.
-skip='var/log/palisade/([^/]+\.(log|txt)|aide-owners\.gz(\.new)?)$|var/lib/palisade/(firewall|timers)/|run/palisade-(firewall|mirror|rkhunter|timers)(/|$)|var/lib/aide/aide\.db(\.new|\.old)?(\.gz)?$|run/credentials(/|$)|run/systemd/(propagate|journal/streams)/|run/ufw\.lock$|var/lib/systemd/timers/stamp-palisade-[a-z-]+\.timer$|(var/)?tmp/|var/lib/crowdsec/data/crowdsec\.db-(shm|wal)$'
+# the files beside CrowdSec's database that come and go with it, and the kernel's log, which the units may not see.
+skip='var/log/palisade/([^/]+\.(log|txt)|aide-owners\.gz(\.new)?)$|var/lib/palisade/(firewall|timers)/|run/palisade-(firewall|mirror|rkhunter|timers)(/|$)|var/lib/aide/aide\.db(\.new|\.old)?(\.gz)?$|run/credentials(/|$)|run/systemd/(propagate|journal/streams)/|run/ufw\.lock$|var/lib/systemd/timers/stamp-palisade-[a-z-]+\.timer$|(var/)?tmp/|var/lib/crowdsec/data/crowdsec\.db-(shm|wal)$|dev/kmsg$'
 # And what Docker, containerd and systemd keep under /run for each container, which every start and stop changes.
 # Only a container's own scope: any other unit in /run/systemd still shows.
 scope='docker-[0-9a-f]{64}\.scope'
@@ -139,6 +139,7 @@ debian_rules() {
 /run/cloud-init/[a-z-]+\.log
 /run/systemd/network(/.*)? +l+sha256
 /run/systemd/generator(\.early|\.late)?(/.*)? +l+sha256
+/run/systemd/system(/.*)? +l+sha256
 /run/systemd/units/invocation:[^/]+
 /run/ubuntu-fan(/.*)? +l+sha256
 /run/udev/rules\.d(/.*)? +l+sha256

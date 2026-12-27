@@ -1565,6 +1565,8 @@ async fn b2_aide_finds_a_new_program_until_it_is_accepted() {
     for f in first.findings.iter().filter(|f| f.starts_with("added: ")) {
         assert!(*f == added || !f.contains("palisade"), "{f}");
     }
+    // The installer made the baseline outside the unit's sandbox, which hides this.
+    assert!(!first.findings.iter().any(|f| f.contains("/dev/kmsg")));
     let was = first.baseline.expect("the baseline is named");
 
     check("aide.accept").await;
