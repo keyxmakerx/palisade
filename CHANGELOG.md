@@ -6,8 +6,6 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 ### Added
 
-- **CrowdSec > Connect CrowdSec** connects a CrowdSec you already run. Palisade makes its own password, registers itself and shows the one `cscli machines validate` command that approves it, with a connection test. For a CrowdSec on the host and Palisade in Docker it shows lines that pass CrowdSec's address on to Palisade's network and nobody else. It only reads unless `CROWDSEC_READ_ONLY=false`.
-- **Host Checks > Changes from updates** sorts what AIDE found into files that match an updated package, files an update brought that no hash proves, and files no update explains. On Debian and Ubuntu the server compares each updated package's hashes with the distribution's own. One passkey accepts the updates, and the host does so only if it still finds exactly what you saw. Needs `host-setup` again on each host.
 - **Activity > Cases** keeps the alarms on one host that belong together, under an id that stays the same through a restart, a renamed agent and activity that lasts for days. A trap, malware, a host check that found changes, a critical Falco alert, a scanner fault or two different sensors within an hour open one. After a quiet day, or a week at most, new alarms start a new case that names the one before. Only a person closes a case, and says what it was and whether the evidence was enough. A case never holds back an alert. Limits per host: 10 new cases a day and 50 different events per sensor and case, where weaker events never take the room of worse ones. A file that was uploaded or passed on by an app is marked as never found on the host.
 - Every host has an id made by this server, on its page. Unlike its name it never changes, and unlike the id an agent sends the host can't choose it.
 
@@ -15,6 +13,24 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 - This version adds tables to the database (migration 0029).
 - An incident (several sensors on one host) alerts as its events arrive, once per case and again for each new kind of sensor, instead of within five minutes. Long activity or a renamed host no longer alerts twice for the same one. A Falco rule that is held back for 10 minutes still alerts if it is something new for its case.
+
+## [0.5.0] - 2026-12-27
+
+To upgrade:
+
+1. If a host runs AIDE through Palisade, run its AIDE check once more before you update, and look at what it finds. Step 4 accepts everything there is by then.
+2. Update agents along with the server. The database gets one new table (migration 0028). SQLite is backed up first. PostgreSQL, MySQL and MariaDB wait until you have your own backup and set `MIGRATE_WITHOUT_BACKUP` to the number in the log.
+3. On every host that has Palisade's units, run `docker run --rm --user 0 --security-opt apparmor=unconfined -v /:/host ghcr.io/keyxmakerx/palisade:latest host-setup` again.
+4. Run the AIDE check on those hosts, then **Accept baseline** once. It lists places AIDE now leaves out as removed (nothing was deleted; about 220 on an Ubuntu test host) and Palisade's own new files.
+5. Optional: change `apparmor=unconfined` to `apparmor=palisade-container` on the Palisade and agent containers ([how](docs/CONFIGURATION.md#managed-host-checks-and-firewall)).
+
+### Added
+
+- **CrowdSec > Connect CrowdSec** connects a CrowdSec you already run. Palisade makes its own password, registers itself and shows the one `cscli machines validate` command that approves it, with a connection test. For a CrowdSec on the host and Palisade in Docker it shows lines that pass CrowdSec's address on to Palisade's network and nobody else. It only reads unless `CROWDSEC_READ_ONLY=false`.
+- **Host Checks > Changes from updates** sorts what AIDE found into files that match an updated package, files an update brought that no hash proves, and files no update explains. On Debian and Ubuntu the server compares each updated package's hashes with the distribution's own. One passkey accepts the updates, and the host does so only if it still finds exactly what you saw. Needs `host-setup` again on each host.
+
+### Changed
+
 - **Set up a host** and **Set up this server** leave `/srv` out of AIDE like `/home`, also where it is on the system disk, so AIDE no longer sees changed programs or web pages there. Answer `-/srv` when the script shows the list to keep it watched. A host with a baseline keeps its list. To leave `/srv` out there too, run `echo /srv | sudo tee -a /etc/palisade/aide-exclude`; its files show as removed until you accept the change on **Host Checks** or build a new baseline.
 - The `clamctl` tests on macOS run in a workflow of their own (`clamctl-macos.yml`), so a missing Mac at GitHub no longer skips the `clamctl` build.
 - Containers that use the host's system bus get an AppArmor profile of their own, `palisade-container`, instead of `apparmor=unconfined`. Under it Palisade can start no other program, and can only ask systemd to look up, start and stop units. `host-setup` installs and loads it; the setup scripts use it where the host can load it. Existing containers keep working with `unconfined`; [how to switch](docs/CONFIGURATION.md#managed-host-checks-and-firewall).
