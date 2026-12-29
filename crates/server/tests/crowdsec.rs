@@ -1429,6 +1429,7 @@ async fn a_linked_machine_counts_for_its_host() {
         ("nas", "x", "That host does not exist."),
         ("%20", "0", "Enter the machine"),
         ("a%0Ab", "0", "Enter the machine"),
+        ("N%2FA", "0", "Enter the machine"),
     ] {
         assert!(send(machine, host).await.contains(said), "{machine} {host}");
     }
@@ -1492,4 +1493,72 @@ async fn a_linked_machine_counts_for_its_host() {
     let r = app.clone().oneshot(get_req("/crowdsec", &op));
     let page = body(r.await.expect("res")).await;
     assert!(page.contains("id=\"machines\"") && !page.contains("action=\"/crowdsec/machines\""));
+}
+
+#[tokio::test]
+async fn only_what_a_machine_saw_counts() {
+    let (url, fake) = fake_lapi().await;
+    let pw = fake.lock().expect("lock").password.clone();
+    // A blocklist: CrowdSec gives such an alert no machine.
+    fake.lock().expect("lock").alerts = vec![alert(
+        3,
+        "192.0.2.77",
+        "",
+        "update : +1/-0 IPs",
+        "N/A",
+        json!([]),
+    )];
+    let pw = format!("--crowdsec-password={pw}");
+    let args = [
+        "--crowdsec-lapi-url",
+        &url,
+        &pw,
+        "--crowdsec-read-only",
+        "false",
+    ];
+    let (app, st, c) = app_with(&args).await;
+    let (a, _) = st.db.create_agent("web 1", "admin").await.expect("agent");
+    let page = async || {
+        palisade::crowdsec::tick(&st, true).await;
+        let r = app.clone().oneshot(get_req("/crowdsec", &c));
+        let page = body(r.await.expect("res")).await;
+        let at = page.find("id=\"machines\"").expect("card");
+        page[at..].to_owned()
+    };
+    let sensed = async || {
+        let items = palisade::timeline::collect(&st, 0).await;
+        items.iter().filter(|i| i.sensor == "CrowdSec").count()
+    };
+    let told = async || {
+        palisade::timeline::check(&st).await;
+        st.db.audit_by_action("INCIDENT", 0).await.expect("q").len()
+    };
+
+    // Palisade answers a trap on "web 1" with a ban, which comes back as an alert of its own.
+    palisade::canary::tripped(&st, Some(a.id), "web 1", "/x", "opened", None).await;
+    let ban = palisade::crowdsec::check_ban("198.51.100.9", "ban", "4h", "trap", None);
+    let ban = ban.expect("ban");
+    st.crowdsec.ban(&ban, "admin").await.expect("banned");
+    let card = page().await;
+    assert_eq!(st.crowdsec.alerts(0, |_| true).len(), 2, "both were read");
+    for not in ["N/A", "<code>palisade</code>", "no host", "without a host"] {
+        assert!(!card.contains(not), "{not}: {card}");
+    }
+    // Not even once Palisade's own machine is linked to that host.
+    let id = st.db.host_id(Some(a.id), "web 1").await.expect("id");
+    let link = st.db.set_crowdsec_host("palisade", Some(&id), "admin");
+    link.await.expect("link");
+    assert_eq!((sensed().await, told().await), (0, 0));
+
+    // What the same machine sees itself counts: it may also be a watcher.
+    fake.lock().expect("lock").alerts.push(alert(
+        4,
+        "198.51.100.9",
+        "NL",
+        "crowdsecurity/ssh-bf",
+        "palisade",
+        json!([]),
+    ));
+    assert!(page().await.contains("<code>palisade</code>"));
+    assert_eq!((sensed().await, told().await), (1, 1));
 }

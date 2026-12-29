@@ -66,6 +66,22 @@ impl Alert {
     pub fn source(&self) -> &str {
         &self.value
     }
+
+    /// Whether a CrowdSec machine saw this. A ban Palisade added is an alert too, told by its
+    /// scenario, as Palisade may sign in as a machine that also watches. A blocklist has no machine.
+    pub fn seen_by_machine(&self) -> bool {
+        real_machine(&self.machine) && !by_palisade(&self.scenario)
+    }
+}
+
+/// CrowdSec writes "N/A" as the machine of an alert that belongs to none.
+pub fn real_machine(name: &str) -> bool {
+    !name.is_empty() && name != "N/A"
+}
+
+/// Whether a scenario is one [`CrowdSec::ban`] wrote.
+fn by_palisade(scenario: &str) -> bool {
+    scenario.starts_with("manual '") && scenario.contains("' from Palisade user ")
 }
 
 #[derive(Debug, Clone, Default)]
@@ -894,7 +910,7 @@ impl Console {
             .await?;
         let now = crate::db::now_ms();
         for d in found.iter().flat_map(|a| a.decisions.iter()) {
-            if d.value == want && d.until > now && d.scenario.contains("from Palisade user") {
+            if d.value == want && d.until > now && by_palisade(&d.scenario) {
                 self.unban(d.id).await?;
             }
         }

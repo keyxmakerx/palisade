@@ -213,7 +213,7 @@ pub async fn collect_up_to(st: &AppState, since: i64, cap: i64) -> (Vec<Item>, V
     let linked = crowdsec_names(st, &agents).await;
     for (n, a) in st
         .crowdsec
-        .alerts(since, |a| !a.simulated)
+        .alerts(since, |a| !a.simulated && a.seen_by_machine())
         .into_iter()
         .enumerate()
     {

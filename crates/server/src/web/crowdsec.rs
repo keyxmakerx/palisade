@@ -452,7 +452,7 @@ struct MachineRow {
     linked: bool,
 }
 
-/// Every machine with a link or with alerts in memory; those without a host first.
+/// Every machine with a link or that saw something in the alerts in memory; those without a host first.
 async fn machine_rows(st: &AppState) -> (Vec<MachineRow>, Vec<(String, String)>) {
     let agents = st.db.list_agents().await.unwrap_or_default();
     let mut choices = vec![("0".to_owned(), crate::canary::hostname())];
@@ -461,7 +461,7 @@ async fn machine_rows(st: &AppState) -> (Vec<MachineRow>, Vec<(String, String)>)
     let mut names: std::collections::BTreeSet<String> = linked.keys().cloned().collect();
     names.extend(
         st.crowdsec
-            .alerts(0, |a| !a.machine.is_empty())
+            .alerts(0, crate::crowdsec::Alert::seen_by_machine)
             .into_iter()
             .map(|a| a.machine),
     );
@@ -994,7 +994,7 @@ async fn save_link(
 ) -> Result<String, String> {
     let down = |_| "Service unavailable.".to_owned();
     let machine = f.machine.trim();
-    if machine.is_empty()
+    if !crate::crowdsec::real_machine(machine)
         || machine.chars().count() > crate::db::crowdsec_hosts::MAX_NAME
         || machine.chars().any(char::is_control)
     {

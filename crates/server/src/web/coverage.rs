@@ -502,7 +502,10 @@ pub(super) async fn facts(st: &AppState, now: i64, role: Role) -> Facts {
     let mut cs_hosts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let agents = st.db.list_agents().await.unwrap_or_default();
     let linked = crate::timeline::crowdsec_names(st, &agents).await;
-    for a in st.crowdsec.alerts(now - WEEK, |_| true) {
+    for a in st
+        .crowdsec
+        .alerts(now - WEEK, crate::crowdsec::Alert::seen_by_machine)
+    {
         let host = linked.get(&a.machine).unwrap_or(&a.machine);
         *cs_hosts.entry(host.to_lowercase()).or_default() += 1;
     }
