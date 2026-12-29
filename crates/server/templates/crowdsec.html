@@ -34,5 +34,15 @@
 {% else %}<tr><td colspan="4"><div class="empty-state empty-state-sm"><i class="fas fa-check-circle empty-state-icon" aria-hidden="true"></i><p class="empty-state-text">{{ nav.t("No alerts in this period.") }}</p></div></td></tr>{% endfor %}
 </tbody></table></div></section>
 </div>
+<section class="card" id="machines"><div class="card-head"><h2 class="card-title">{{ nav.t("Machines and hosts") }}</h2><p class="card-sub">{{ nav.t("CrowdSec names its machines itself. Link one to a host, and its alerts count when several sensors see something there. A machine with a host's exact name needs no link.") }}</p></div>
+{% if self.loose() %}<div class="card-body"><div class="callout callout-warn"><i class="fas fa-exclamation-triangle callout-icon" aria-hidden="true"></i><div class="callout-body">{{ nav.t("Alerts from a machine without a host never count together with what other sensors see.") }}</div></div></div>{% endif %}
+{% if !hosts.is_empty() %}<div class="table-responsive"><table class="table table-sm align-middle"><thead><tr><th>{{ nav.t("CrowdSec machine") }}</th><th>{{ nav.t("Host") }}</th></tr></thead><tbody>
+{% for h in hosts %}<tr><td class="small text-break"><code>{{ h.machine }}</code></td><td class="small text-break">{% if h.host.is_empty() %}<span class="badge badge-warn">{{ nav.t("no host") }}</span>{% else %}{{ h.host }} <span class="badge badge-muted">{% if h.linked %}{{ nav.t("linked") }}{% else %}{{ nav.t("same name") }}{% endif %}</span>{% endif %}</td></tr>{% endfor %}
+</tbody></table></div>{% endif %}
+{% if nav.is_admin %}<form class="card-body form-stack" method="post" action="/crowdsec/machines"><input type="hidden" name="_csrf" value="{{ nav.csrf }}">
+<div class="field"><label class="form-label" for="cs-machine">{{ nav.t("CrowdSec machine") }}</label><input class="form-control" id="cs-machine" name="machine" list="cs-machines" maxlength="128" required autocomplete="off"><datalist id="cs-machines">{% for h in hosts %}<option value="{{ h.machine }}"></option>{% endfor %}</datalist></div>
+<div class="field"><label class="form-label" for="cs-host">{{ nav.t("Host") }}</label><select class="form-select" id="cs-host" name="host">{% for (id, name) in choices %}<option value="{{ id }}">{{ name }}</option>{% endfor %}<option value="">{{ nav.t("No link") }}</option></select></div>
+<button class="btn btn-primary" type="submit">{{ nav.t("Save") }}</button></form>{% endif %}
+</section>
 {% endif %}
 </div>{% endblock %}

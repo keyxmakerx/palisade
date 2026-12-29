@@ -11,6 +11,7 @@ pub mod audit;
 pub mod baitkits;
 pub mod canaries;
 pub mod cases;
+pub mod crowdsec_hosts;
 pub mod decoyd;
 pub mod digest;
 pub mod endpoints;
