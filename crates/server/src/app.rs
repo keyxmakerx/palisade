@@ -598,7 +598,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
         .await
         .map_err(|e| {
             // A refused migration says what to do itself.
-            if e.is::<crate::backup::NoBackup>() {
+            if e.is::<crate::backup::NoBackup>() || e.is::<crate::backup::NewerDatabase>() {
                 return e;
             }
             let fix = if url.starts_with("sqlite:") {
@@ -609,6 +609,13 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
             anyhow::anyhow!("database {}: {e:#}; {fix}", redact_url(&url))
         })?;
     tracing::info!(database = %redact_url(&url), "database ready");
+    // For the older version that someone starts on this database one day.
+    if let Err(e) = db
+        .set_setting(crate::backup::LAST_VERSION, crate::VERSION, None)
+        .await
+    {
+        tracing::warn!(error = %e, "could not note this version in the database");
+    }
     crate::auth::oidc::Oidc::from_config(&cfg)?;
     crate::auth::ldap::Ldap::from_config(&cfg)?;
     for c in &cfg.trusted_proxies {

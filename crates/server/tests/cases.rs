@@ -535,6 +535,26 @@ async fn faults_belong_to_the_host_they_name() {
 }
 
 #[tokio::test]
+async fn a_fresh_ubuntu_opens_no_case_but_a_firewall_switched_off_does() {
+    let st = state(Db::open("sqlite::memory:", 1).await.expect("db"), &[]);
+    let h = Host::new(&st).await;
+    let check = async |ufw: &str, alert: &str, at: i64| {
+        let raw = format!(
+            "Palisade drift check t\nfile /etc/sudoers\taa\nfirewall ufw\t{ufw}\n{alert}Palisade drift check done\n"
+        );
+        palisade::drift::record(&st, Some(h.agent), &h.name, &raw, at).await;
+        h.cases().await.len()
+    };
+    let off = "! ufw's service is active but ufw itself is off (ENABLED=no in /etc/ufw/ufw.conf)\n";
+    let (no, yes) = ("enabled=no service=active", "enabled=yes service=active");
+    let t = now_ms();
+    assert_eq!(check(no, off, t).await, 0, "first check");
+    assert_eq!(check(no, off, t + 1).await, 0, "second check");
+    assert_eq!(check(yes, "", t + 2).await, 0, "switched on");
+    assert_eq!(check(no, off, t + 3).await, 1, "switched off");
+}
+
+#[tokio::test]
 async fn the_pages_show_and_close_cases() {
     let st = state(Db::open("sqlite::memory:", 1).await.expect("db"), &[]);
     let app = router(st.clone(), &st.cfg);
@@ -626,4 +646,29 @@ async fn the_pages_show_and_close_cases() {
     assert_eq!(log.len(), 1);
     let (_, html) = get("/cases", &op).await;
     assert!(!html.contains(&one), "closed ones are under Closed");
+}
+
+#[tokio::test]
+async fn a_drift_run_waits_when_the_last_one_cannot_be_read() {
+    let st = state(Db::open("sqlite::memory:", 1).await.expect("db"), &[]);
+    let h = Host::new(&st).await;
+    let run = |ufw: &str| {
+        format!("Palisade drift check t\nfirewall ufw\t{ufw}\nPalisade drift check done\n")
+    };
+    let (no, yes) = ("enabled=no service=active", "enabled=yes service=active");
+    let sql = async |q: &'static str| {
+        sqlx::query(q).execute(st.db.pool()).await.expect("sql");
+    };
+    let t = now_ms();
+    for (i, v) in [no, yes].iter().enumerate() {
+        let at = t + i64::try_from(i).expect("small");
+        palisade::drift::record(&st, Some(h.agent), &h.name, &run(v), at).await;
+    }
+    sql("ALTER TABLE integrity_reports RENAME TO away").await;
+    palisade::drift::record(&st, Some(h.agent), &h.name, &run(no), t + 2).await;
+    sql("ALTER TABLE away RENAME TO integrity_reports").await;
+    assert_eq!(h.cases().await.len(), 0);
+    // Not lost: the next run still knows that it was on.
+    palisade::drift::record(&st, Some(h.agent), &h.name, &run(no), t + 3).await;
+    assert_eq!(h.cases().await.len(), 1);
 }

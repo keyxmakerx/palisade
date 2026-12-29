@@ -16,6 +16,12 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 - This version adds tables to the database (migrations 0029 and 0030).
 - An incident (several sensors on one host) alerts as its events arrive, once per case and again for each new kind of sensor, instead of within five minutes. Long activity or a renamed host no longer alerts twice for the same one. A Falco rule that is held back for 10 minutes still alerts if it is something new for its case.
+- A ufw that is off while its service runs, as on every fresh Ubuntu, no longer alerts or opens a case when it was already so at a host's first drift check. It is named there once. A firewall (ufw or firewalld) that was on and is switched off now always alerts, also when its service is stopped or it was removed.
+
+### Fixed
+
+- The first Falco alert is no longer skipped when Falco's log file appears while Palisade or an agent runs. Alerts written while Palisade is stopped, or to a log that is just being rotated, are no longer skipped either. An agent needs `AGENT_QUEUE_DIR` for the part about restarts.
+- A version that is older than the database now says so: which version upgraded it (from this release on), that nothing was changed, and how to go back. Before, it said that `DATA_DIR` must be writable. Versions up to 0.5.1 still say that.
 
 ## [0.5.1] - 2026-12-27
 
