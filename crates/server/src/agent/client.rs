@@ -1639,6 +1639,7 @@ fn ok(r: Report) -> ResultRequest {
         report: Some(r),
         failure: None,
         quarantine: None,
+        at: None,
     }
 }
 
@@ -1649,6 +1650,7 @@ fn fail(code: &str) -> ResultRequest {
             code: code.to_owned(),
         }),
         quarantine: None,
+        at: None,
     }
 }
 
@@ -1796,6 +1798,7 @@ fn deliver(a: &Agent, id: &str, mut body: ResultRequest) {
     if let Some(r) = body.report.as_mut() {
         r.fit(super::proto::MAX_BODY);
     }
+    body.at = Some(crate::db::now_ms());
     a.outbox.push(&Item::Result {
         job: id.to_owned(),
         body,
@@ -1962,6 +1965,7 @@ async fn realtime_scan(a: &Agent, p: &std::path::Path) -> AgentEvent {
             path: key,
             report,
             failure,
+            at: Some(crate::db::now_ms()),
         };
     }
     let (key, result) = match p.to_str() {
@@ -2021,6 +2025,7 @@ async fn realtime_scan(a: &Agent, p: &std::path::Path) -> AgentEvent {
         path: key,
         report,
         failure,
+        at: Some(crate::db::now_ms()),
     }
 }
 
@@ -2107,7 +2112,11 @@ fn spawn_canaries(a: Arc<Agent>) {
         while let Some((p, what)) = r.hits.recv().await {
             // Logged here too, so the alert survives a server outage.
             tracing::error!(event = "canary.tripped", path = %p, what = %what, "canary file touched");
-            let ev = AgentEvent::Canary { path: p, what };
+            let ev = AgentEvent::Canary {
+                path: p,
+                what,
+                at: Some(crate::db::now_ms()),
+            };
             send_event(&a, ev);
         }
     });

@@ -8,11 +8,11 @@ Three [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets for the plac
 | `firewall_plan` | `firewall::check` then `firewall::body`: any rules an admin request can carry | every line the generator writes matches the root apply script's allowlist, holds none of its refused words, and braces never close the table |
 | `firewall_snapshot` | `firewall::parse`: a host's snapshot as an agent sends it | no panic; kept text bounded |
 
-Run one (needs nightly; this folder is its own workspace, so the main build stays on stable):
+Run one (needs the nightly that `.github/workflows/fuzz.yml` pins; this folder is its own workspace, so the main build stays on stable):
 
 ```sh
 cargo install cargo-fuzz
-cargo +nightly fuzz run clamd_reply -- -max_total_time=300
+cargo +nightly-2026-12-27 fuzz run clamd_reply -- -max_total_time=300
 ```
 
 CI runs each target for a few minutes on every pull request (`.github/workflows/fuzz.yml`).

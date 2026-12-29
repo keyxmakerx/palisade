@@ -10,6 +10,7 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 - Every host has an id made by this server, on its page. Unlike its name it never changes, and unlike the id an agent sends the host can't choose it.
 - `GET /api/v1/incidents` and `/incidents/{id}` let a service that explains alarms read cases, with a token of its own (**Users > API tokens > Issue Responder token**, scope `incidents:read`). The token can do nothing else, always expires, needs HTTPS and can be limited to hosts. Command lines, user names and source addresses are left out unless you switch each on under Settings; paths outside system folders are shortened. No existing token gets this scope. [Details](docs/SECURITY.md#cases-over-the-api).
 - Any API token can be limited to the addresses it is used from.
+- Agents send the time a trap was touched or a scan ended, so after an outage a case shows when it happened next to when it arrived. It is the agent's word: cases are still sorted by arrival. Agents up to 0.5.1 send no time and keep working.
 
 ### Changed
 

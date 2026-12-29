@@ -212,6 +212,7 @@ mod tests {
             body: AgentEvent::Canary {
                 path: format!("/c/{n}"),
                 what: "open".into(),
+                at: Some(n as i64),
             },
         }
     }
@@ -253,10 +254,10 @@ mod tests {
             Some((
                 _,
                 Item::Event {
-                    body: AgentEvent::Canary { path, .. },
+                    body: AgentEvent::Canary { path, at, .. },
                 },
             )) => {
-                assert_eq!(path, "/c/3")
+                assert_eq!((path.as_str(), at), ("/c/3", Some(3)))
             }
             _ => panic!("expected an event"),
         }

@@ -707,6 +707,8 @@ async fn agent_scans_in_real_time_and_reports_canaries() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(tripped, "canary reported to the server");
+    // Its CANARY_FILES are nowhere in the database, yet the server knows they are watched.
+    assert_eq!(srv.st.agents.canaries(agent.id), Some(Some(true)));
 
     // The server refuses results for paths outside the agent's roots.
     let res = srv

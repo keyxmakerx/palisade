@@ -526,7 +526,7 @@ components:
     ReadState:
       type: string
       enum: [read, cut_short, stale, not_set_up, failed]
-      description: 'cut_short: there was more than is given. stale: too old to describe the host now (host data, 2 days; agent, offline). not_set_up: this source never reported. failed: it could not be read, so nothing follows from it.'
+      description: 'cut_short: there was more than is given. stale: too old to describe the host now (host data, 2 days; agent, offline; canaries, agent not heard from since this server started). not_set_up: this source never reported. failed: it could not be read, so nothing follows from it.'
     Incident:
       type: object
       properties:
@@ -563,7 +563,7 @@ components:
         report: {type: object, description: 'integrity: state, and how many findings the report has'}
         blocks: {type: object, description: 'honeytoken: state, and items with outcome (applied, simulated, ...) and mode'}
         leftOut: {type: array, items: {type: string}}
-        untrusted: {type: object, description: 'Path, signature, rule, container, label, findings and the times the host claims (happenedAt, ranAt)'}
+        untrusted: {type: object, description: 'Path, signature, rule, container, label, findings and the times the host claims (happenedAt, ranAt). A wrong clock or a hacked host can make a time up, so order events by receivedAt. For malware and canaries happenedAt is never later than receivedAt, and is the arrival time when the host sent no usable time, as agents up to 0.5.1 do.'}
     IncidentHost:
       type: object
       description: |

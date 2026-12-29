@@ -253,6 +253,7 @@ async fn hits(st: &AppState, signature: &str, n: usize) {
         sha256: None,
         size_bytes: None,
         hashes: Default::default(),
+        happened_at: None,
     };
     assert!(
         st.db

@@ -59,6 +59,8 @@ pub struct Hub {
     tx: watch::Sender<u64>,
     /// Agents refused for their protocol version: id to (their protocol, their version).
     mismatch: std::sync::Mutex<std::collections::HashMap<i64, (u32, String)>>,
+    /// Whether any canary of an agent is armed, by agent id; `None` when it has none.
+    canaries: std::sync::Mutex<std::collections::HashMap<i64, Option<bool>>>,
     /// The latest problem seen with each agent, for the Agents page: id to (when, what to do).
     problems: std::sync::Mutex<std::collections::HashMap<i64, (i64, String)>>,
     /// Refused connections that name no agent (unknown token, certificate, enrollment), newest first.
@@ -161,6 +163,7 @@ impl Default for Hub {
             tx: watch::channel(0).0,
             mismatch: std::sync::Mutex::default(),
             problems: std::sync::Mutex::default(),
+            canaries: std::sync::Mutex::default(),
             rejections: std::sync::Mutex::default(),
             enroll_per_ip: crate::auth::ratelimit::RateLimit::new(
                 enroll::PER_IP_PER_MIN,
@@ -198,6 +201,20 @@ impl Hub {
         if let Ok(mut g) = self.problems.lock() {
             g.insert(agent_id, (now_ms(), what.into()));
         }
+    }
+
+    /// Remember what an agent's latest poll says of its canaries, those of its CANARY_FILES included.
+    fn note_canaries(&self, agent_id: i64, list: &[proto::CanaryState]) {
+        let any = (!list.is_empty()).then(|| list.iter().any(|c| c.armed));
+        if let Ok(mut g) = self.canaries.lock() {
+            g.insert(agent_id, any);
+        }
+    }
+
+    /// Whether an agent's canaries are watched: `None` when it has not polled since this server
+    /// started, `Some(None)` when it has none, else whether any is armed.
+    pub fn canaries(&self, agent_id: i64) -> Option<Option<bool>> {
+        self.canaries.lock().ok()?.get(&agent_id).copied()
     }
 
     pub fn clear_problem(&self, agent_id: i64) {
@@ -498,6 +515,7 @@ async fn poll(
             tracing::warn!(error = %e, agent = %c.agent.name, "could not store the agent's pending updates");
         }
     }
+    st.agents.note_canaries(c.agent.id, &req.canaries);
     for cs in req
         .canaries
         .iter()
@@ -764,7 +782,8 @@ async fn result(
         )
         .await;
     }
-    let o = match (req.report, req.failure) {
+    let at = proto::claimed_time(req.at, now_ms());
+    let mut o = match (req.report, req.failure) {
         // A permission problem on every file is named as such.
         (Some(r), f) if job.kind == scan::KIND_PATH => {
             let mut o =
@@ -781,6 +800,7 @@ async fn result(
         (None, Some(f)) => failure_outcome(&f, c.agent.relay_mode),
         (None, None) => scan::failure(scan::SCAN_FAILED, "The agent sent an empty result."),
     };
+    o.happened_at = at;
     stored_reply(scan::finish(&st, &job, &c.agent.name, o).await)
 }
 
@@ -832,11 +852,12 @@ async fn events(
         return reply(StatusCode::TOO_MANY_REQUESTS, "too many events");
     }
     match ev {
-        AgentEvent::Canary { path, what } => {
+        AgentEvent::Canary { path, what, at } => {
             let path = proto::clean(&path, 4096);
             let what = proto::clean(&what, 200);
             let _ = st.db.canary_tripped(Some(c.agent.id), &path).await;
-            crate::canary::tripped(&st, Some(c.agent.id), &c.agent.name, &path, &what).await;
+            let at = proto::claimed_time(at, now_ms());
+            crate::canary::tripped(&st, Some(c.agent.id), &c.agent.name, &path, &what, at).await;
         }
         AgentEvent::Falco { alerts } => {
             let alerts: Vec<_> = alerts
@@ -880,6 +901,7 @@ async fn events(
             path,
             report,
             failure,
+            at,
         } => {
             let path = proto::clean(&path, 4096);
             // Raw (non-UTF-8) keys carry the folder as readable text before the mark.
@@ -905,7 +927,7 @@ async fn events(
                 Ok(j) => j,
                 Err(_) => return reply(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
             };
-            let o = match (report, failure) {
+            let mut o = match (report, failure) {
                 (Some(r), _) => scan::outcome(r.into_report()),
                 (None, Some(f)) if f.code == scan::LIMIT_EXCEEDED => scan::failure(
                     scan::LIMIT_EXCEEDED,
@@ -914,6 +936,7 @@ async fn events(
                 (None, Some(f)) => failure_outcome(&f, c.agent.relay_mode),
                 (None, None) => scan::failure(scan::SCAN_FAILED, "The agent sent an empty result."),
             };
+            o.happened_at = proto::claimed_time(at, now_ms());
             return stored_reply(scan::finish(&st, &job, &c.agent.name, o).await);
         }
     }
