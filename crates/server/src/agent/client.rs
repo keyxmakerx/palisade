@@ -2033,8 +2033,11 @@ async fn realtime_scan(a: &Agent, p: &std::path::Path) -> AgentEvent {
 fn spawn_falco(a: Arc<Agent>) {
     let path = a.cfg.falco_events.clone();
     let min = crate::falco::rank(&a.cfg.falco_min_priority);
+    let place = a.cfg.agent_queue_dir.as_ref();
+    let place = place.map(|d| d.join(crate::falco::PLACE));
     crate::falco::follow(
         path,
+        place,
         move || min,
         move |alerts| {
             let a = a.clone();

@@ -123,20 +123,86 @@ pub fn diff(base: &BTreeMap<String, String>, now: &BTreeMap<String, String>) -> 
             Some(_) => {}
         }
     }
-    for k in base.keys().filter(|k| !now.contains_key(*k)) {
-        removed.push(format!("removed: {k}"));
+    for (k, v) in base.iter().filter(|(k, _)| !now.contains_key(*k)) {
+        removed.push(if k.starts_with("firewall ") {
+            format!("removed: {k} (was {v})")
+        } else {
+            format!("removed: {k}")
+        });
     }
     added.into_iter().chain(changed).chain(removed).collect()
 }
 
+/// How the check says that ufw's service runs while ufw is off, as on every fresh Ubuntu.
+const UFW_OFF: &str = "ufw's service is active but ufw itself is off";
+const UFW: &str = "firewall ufw";
+const FIREWALLD: &str = "firewall firewalld";
+
+/// Whether an item's value says this host firewall is on.
+fn firewall_on(key: &str, value: &str) -> bool {
+    match key {
+        UFW => value.contains("enabled=yes") && value.contains("service=active"),
+        _ => value.trim() == "active",
+    }
+}
+
+/// Judge the host's firewalls by what they were. A ufw that is off when it always was is no
+/// alert: the first check lists it, and then the baseline has it. A firewall switched on after
+/// the baseline was taken and then off again looks like the baseline, so `last`, the findings
+/// of the run before, tells; that alert stays until it is on or someone accepts the state.
+fn judge_firewalls(state: &mut State, base: Option<&BTreeMap<String, String>>, last: &[String]) {
+    let mut alerts = Vec::new();
+    for key in [UFW, FIREWALLD] {
+        let on = |v: &String| firewall_on(key, v);
+        if base.is_none() || state.items.get(key).is_some_and(on) {
+            continue;
+        }
+        let off_again = format!("{key} was switched on after the accepted baseline and is off now");
+        let was_on = |f: &String| {
+            let v = f
+                .strip_prefix(&format!("changed: {key}: "))
+                .and_then(|c| c.rsplit_once(" -> "))
+                .map(|(_, v)| v)
+                .or_else(|| {
+                    let v = f.strip_prefix(&format!("added: {key} ("))?;
+                    v.strip_suffix(')')
+                });
+            *f == off_again || v.is_some_and(|v| firewall_on(key, v))
+        };
+        if last.iter().any(was_on) {
+            alerts.push(off_again);
+        }
+    }
+    let was = base.map(|b| b.get(UFW).map_or("", String::as_str));
+    if !was.is_some_and(|v| v.contains("enabled=yes")) {
+        let before = state.alerts.len();
+        state.alerts.retain(|a| !a.starts_with(UFW_OFF));
+        if base.is_none() && state.alerts.len() < before && state.items.contains_key(UFW) {
+            state.risky.insert(UFW.to_owned());
+        }
+    }
+    state.alerts.extend(alerts);
+}
+
 /// Whether a finding alerts (the rest is listed on Host Checks and stored): a new
-/// uid 0 account, SSH key, sudo rule, privileged container or public listener, and
-/// the rootkit signs the check always names. Compose drift is listed only.
+/// uid 0 account, SSH key, sudo rule, privileged container or public listener, a host
+/// firewall that was switched off, and the rootkit signs the check always names. Compose
+/// drift is listed only.
 pub fn high_risk(f: &str) -> bool {
     let Some((what, rest)) = f.split_once(": ") else {
         return !f.starts_with("container ");
     };
     match what {
+        "changed" | "removed" if rest.starts_with("firewall ") => {
+            let split = if what == "removed" { " (was " } else { ": " };
+            let Some((key, v)) = rest.split_once(split) else {
+                return false;
+            };
+            let (old, new) = v
+                .split_once(" -> ")
+                .unwrap_or((v.trim_end_matches(')'), ""));
+            firewall_on(key, old) && !firewall_on(key, new)
+        }
         "added" | "changed" => {
             let key = rest.split(" (").next().unwrap_or(rest);
             let key = key.split(": ").next().unwrap_or(key);
@@ -182,7 +248,8 @@ pub fn report(state: &State, base: Option<&BTreeMap<String, String>>, ran_at: i6
         Some(b) => {
             let mut d = diff(b, &state.items);
             // High-risk first, so a pile of harmless changes cannot push one off the list.
-            d.sort_by_key(|f| !high_risk(f));
+            // Firewalls next: the check after this one looks for them here.
+            d.sort_by_key(|f| (!high_risk(f), !f.contains(": firewall ")));
             let n = d.len();
             let high = d.iter().filter(|f| high_risk(f)).count();
             findings.extend(d);
@@ -216,7 +283,7 @@ pub fn report(state: &State, base: Option<&BTreeMap<String, String>>, ran_at: i6
 /// Compare one report with the host's accepted state, store it and alert on news.
 /// `agent` None is this server.
 pub async fn record(st: &AppState, agent: Option<i64>, host: &str, raw: &str, ran_at: i64) {
-    let Some(state) = parse(raw) else {
+    let Some(mut state) = parse(raw) else {
         return;
     };
     let key = agent.unwrap_or(0);
@@ -238,11 +305,6 @@ pub async fn record(st: &AppState, agent: Option<i64>, host: &str, raw: &str, ra
     };
     let accepting = pin.as_ref().is_some_and(|p| p.accept_until > now);
     let first = pin.is_none() || base.is_none();
-    let r = if accepting {
-        report(&state, Some(&state.items), ran_at)
-    } else {
-        report(&state, if first { None } else { base.as_ref() }, ran_at)
-    };
     // The same findings as the last run were alerted then; store quietly.
     let last = st
         .db
@@ -251,6 +313,17 @@ pub async fn record(st: &AppState, agent: Option<i64>, host: &str, raw: &str, ra
         .unwrap_or_default()
         .into_iter()
         .find(|x| x.agent_id == agent && x.report.tool == TOOL);
+    let was = last.as_ref().map_or(&[][..], |l| &l.report.findings);
+    judge_firewalls(
+        &mut state,
+        base.as_ref().filter(|_| !first && !accepting),
+        was,
+    );
+    let r = if accepting {
+        report(&state, Some(&state.items), ran_at)
+    } else {
+        report(&state, if first { None } else { base.as_ref() }, ran_at)
+    };
     if last.as_ref().is_some_and(|l| l.report.ran_at == ran_at) {
         return; // already have this run
     }
@@ -475,6 +548,67 @@ Palisade drift check done\n";
             ("not listed: 40 more", false),
             (
                 "container web no longer matches its compose file (a.yml): recreate it or check what changed",
+                false,
+            ),
+        ] {
+            assert_eq!(high_risk(f), want, "{f}");
+        }
+    }
+
+    #[test]
+    fn a_firewall_alarms_when_it_was_on_and_goes_off() {
+        let run = |ufw: &str, off: bool| {
+            let mut t = format!("Palisade drift check t\nfirewall ufw\t{ufw}\n");
+            if off {
+                t += "! ufw's service is active but ufw itself is off (ENABLED=no in /etc/ufw/ufw.conf)\n";
+            }
+            parse(&(t + "Palisade drift check done\n")).expect("state")
+        };
+        let check = |mut s: State, base: Option<&State>, last: &[String]| {
+            judge_firewalls(&mut s, base.map(|b| &b.items), last);
+            report(&s, base.map(|b| &b.items), 1).findings
+        };
+        let loud = |f: &[String]| f.iter().any(|f| high_risk(f));
+        let on = run("enabled=yes service=active", false);
+        let off = run("enabled=no service=active", true);
+        let stopped = run("enabled=no service=inactive", false);
+
+        // A fresh Ubuntu: named at the first check, then it is the baseline.
+        let first = check(off.clone(), None, &[]);
+        assert_eq!(
+            first,
+            ["present at the first check: firewall ufw (enabled=no service=active)"]
+        );
+        assert!(!loud(&first));
+        assert!(check(off.clone(), Some(&off), &first).is_empty());
+
+        // On in the baseline, then off in any way.
+        let gone = parse("Palisade drift check t\nPalisade drift check done\n").expect("state");
+        for now in [&off, &stopped, &gone] {
+            let f = check(now.clone(), Some(&on), &[]);
+            assert!(loud(&f), "{f:?}");
+            assert!(loud(&check(now.clone(), Some(&on), &f)), "it stays listed");
+        }
+        // Off in the baseline, switched on later, then off again: on is no alarm, off is.
+        let up = check(on.clone(), Some(&off), &first);
+        assert!(!up.is_empty() && !loud(&up), "{up:?}");
+        for now in [&off, &stopped, &gone] {
+            let down = check(now.clone(), Some(&off), &up);
+            assert!(loud(&down), "{down:?}");
+            assert!(loud(&check(now.clone(), Some(&off), &down)), "it stays");
+        }
+        assert!(!loud(&check(on.clone(), Some(&off), &["x".into()])));
+        // An alert from before this was told apart goes quiet by itself.
+        let before = ["ufw's service is active but ufw itself is off (ENABLED=no)".to_owned()];
+        assert!(check(off.clone(), Some(&off), &before).is_empty());
+
+        for (f, want) in [
+            ("changed: firewall firewalld: active -> inactive", true),
+            ("removed: firewall firewalld (was active)", true),
+            ("removed: firewall firewalld (was inactive)", false),
+            ("changed: firewall firewalld: inactive -> active", false),
+            (
+                "removed: firewall ufw (was enabled=no service=active)",
                 false,
             ),
         ] {

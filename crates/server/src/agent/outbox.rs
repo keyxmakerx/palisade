@@ -183,7 +183,8 @@ impl Outbox {
     }
 }
 
-fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+/// Write `path` whole or not at all, readable by this user only.
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     #[cfg(unix)]
     {

@@ -1,7 +1,7 @@
 //! Runs against SQLite always, plus every URL in `TEST_DATABASE_URLS`
 //! (comma-separated; CI sets PostgreSQL, MySQL and MariaDB).
 
-use palisade::db::{Db, new_id, now_ms};
+use palisade::db::{Db, Kind, new_id, now_ms};
 
 /// Tests share the external databases; open them one at a time.
 static OPEN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -2463,6 +2463,58 @@ async fn triage_follows_a_file_across_scans() {
     }
 }
 
+/// A database that a newer version upgraded: a clear refusal, and nothing changes.
+async fn newer_is_refused(db: &Db, cfg: &palisade::config::Config, back: &str) {
+    use palisade::backup::{LAST_VERSION, NewerDatabase, open_db};
+    let to = db.latest_migration();
+    let (kind, newer) = (db.kind(), to + 1);
+    let copy = match kind {
+        Kind::MySql => {
+            "INSERT INTO _sqlx_migrations (version, description, installed_on, success, checksum, execution_time) \
+             SELECT version + 1, description, installed_on, success, checksum, execution_time \
+             FROM (SELECT * FROM _sqlx_migrations) m WHERE version = ?"
+        }
+        _ => {
+            "INSERT INTO _sqlx_migrations (version, description, installed_on, success, checksum, execution_time) \
+             SELECT version + 1, description, installed_on, success, checksum, execution_time \
+             FROM _sqlx_migrations WHERE version = ?"
+        }
+    };
+    let n = sqlx::query(db.sql(copy)).bind(to).execute(db.pool()).await;
+    assert_eq!(n.expect("newer").rows_affected(), 1);
+    for (left, said) in [
+        (None, "by a newer Palisade"),
+        (Some("9.8.7"), "by Palisade 9.8.7"),
+    ] {
+        if let Some(v) = left {
+            db.set_setting(LAST_VERSION, v, None).await.expect("set");
+        }
+        let e = open_db(cfg, 1).await.expect_err("refused");
+        assert!(e.is::<NewerDatabase>(), "{kind:?}: {e:#}");
+        let msg = format!("{e:#}");
+        for part in [said, back, &format!("(schema {newer})"), palisade::VERSION] {
+            assert!(msg.contains(part), "{kind:?}, {part}: {msg}");
+        }
+        assert_eq!(db.applied_migration().await.expect("version"), newer);
+        let v = db.setting(LAST_VERSION).await.expect("setting");
+        assert_eq!(v.as_deref(), left);
+    }
+}
+
+#[tokio::test]
+async fn an_older_version_refuses_a_newer_sqlite_database() {
+    use clap::Parser;
+    let data = std::env::temp_dir().join(format!("palisade-newer-{}", new_id()));
+    std::fs::create_dir_all(&data).expect("dir");
+    let dir = data.to_str().expect("path");
+    let cfg = palisade::config::Cli::parse_from(["palisade", "--data-dir", dir]).config;
+    let db = palisade::backup::open_db(&cfg, 1).await.expect("new");
+    newer_is_refused(&db, &cfg, &data.join("backups").display().to_string()).await;
+    assert!(!data.join("backups").exists(), "no copy for nothing");
+    db.close().await;
+    let _ = std::fs::remove_dir_all(&data);
+}
+
 /// PostgreSQL, MySQL and MariaDB: Palisade can't back them up, so an upgrade waits for the admin.
 #[tokio::test]
 async fn a_server_database_is_not_upgraded_without_a_word_from_the_admin() {
@@ -2541,6 +2593,7 @@ async fn a_server_database_is_not_upgraded_without_a_word_from_the_admin() {
         // Nothing is pending now, so a leftover number does no harm and none is needed.
         cfg.migrate_without_backup = None;
         open_db(&cfg, 1).await.expect("up to date").close().await;
+        newer_is_refused(&old, &cfg, "your own backup").await;
 
         old.close().await;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))

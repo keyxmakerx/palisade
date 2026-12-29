@@ -344,6 +344,52 @@ const HEADROOM: u64 = 32 * 1024 * 1024;
 #[error("{0}")]
 pub struct NoBackup(String);
 
+/// A newer Palisade upgraded this database; nothing was changed in it.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct NewerDatabase(String);
+
+/// The setting with the version that last ran on this database.
+pub const LAST_VERSION: &str = "last_version";
+
+/// Say what the way back is when a newer Palisade upgraded this database.
+async fn refuse_newer(cfg: &Config, url: &str, db: &Db) -> anyhow::Result<()> {
+    let to = db.latest_migration();
+    if !db.has_column("_sqlx_migrations", "version").await? {
+        return Ok(());
+    }
+    let at = db.applied_migration().await?;
+    if at <= to {
+        return Ok(());
+    }
+    // Versions up to 0.5.1 did not leave their number.
+    let by = match db.setting(LAST_VERSION).await {
+        Ok(Some(v)) => {
+            let v: String = v
+                .chars()
+                .filter(|c| c.is_ascii_graphic())
+                .take(40)
+                .collect();
+            format!("Palisade {v}")
+        }
+        _ => "a newer Palisade".to_owned(),
+    };
+    let back = if sqlite_path(url).is_some() {
+        format!(
+            "restore the copy made before that upgrade, in {}: docker compose run --rm palisade restore --yes <folder>",
+            cfg.data_dir.join("backups").display()
+        )
+    } else {
+        "restore your own backup from before that upgrade".to_owned()
+    };
+    bail!(NewerDatabase(format!(
+        "the database was upgraded by {by} (schema {at}) and this is {} (schema {to}), which cannot use it. \
+         Nothing was changed. Run that version or a newer one again, or to stay on this one, {back}. \
+         What was added since that copy is lost",
+        crate::VERSION
+    )))
+}
+
 /// Connect and bring the schema up to date. Data an upgrade would change is backed up
 /// first; when that fails nothing is migrated, unless MIGRATE_WITHOUT_BACKUP names
 /// exactly this upgrade.
@@ -359,6 +405,7 @@ pub async fn open_db(cfg: &Config, max_connections: u32) -> anyhow::Result<Db> {
 }
 
 async fn migrate_safely(cfg: &Config, url: &str, db: &Db) -> anyhow::Result<()> {
+    refuse_newer(cfg, url, db).await?;
     let pending = db.pending_on_existing().await?;
     let from = if pending.is_empty() {
         0
@@ -366,8 +413,7 @@ async fn migrate_safely(cfg: &Config, url: &str, db: &Db) -> anyhow::Result<()> 
         db.applied_migration().await?
     };
     let to = db.latest_migration();
-    // A database newer than this build is refused by migrate() itself.
-    if pending.is_empty() || from > to {
+    if pending.is_empty() {
         return Ok(db.migrate().await?);
     }
     let made = if cfg.migrate_without_backup == Some(to) {
