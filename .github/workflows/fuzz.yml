@@ -12,6 +12,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_TERM_COLOR: never
+  NIGHTLY: nightly-2026-12-27  # pinned: asn1-rs 0.7.2 does not compile with nightly-2026-12-29
 jobs:
   fuzz:
     runs-on: ubuntu-latest
@@ -26,12 +27,12 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: nightly
+          toolchain: ${{ env.NIGHTLY }}
       - run: cargo install --locked cargo-fuzz --version 0.13.2
       - name: Fuzz ${{ matrix.target }}  # longer on the weekly run
         env:
           SECS: ${{ github.event_name == 'schedule' && '1800' || '240' }}
-        run: cargo +nightly fuzz run "${{ matrix.target }}" -- -max_total_time="$SECS"
+        run: cargo "+$NIGHTLY" fuzz run "${{ matrix.target }}" -- -max_total_time="$SECS"
       - if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
