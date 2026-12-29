@@ -33,7 +33,12 @@ pub struct State {
     pub risky: BTreeSet<String>,
     /// Always findings, whatever the baseline: hidden modules, ld.so.preload...
     pub alerts: Vec<String>,
+    /// The report was cut, so an item that is missing may well be there.
+    pub cut: bool,
 }
+
+/// How every cut report says so.
+const NOT_COMPARED: &str = ": the rest was not compared";
 
 fn clean(s: &str, n: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(n).collect()
@@ -73,9 +78,10 @@ pub fn parse(raw: &str) -> Option<State> {
     }
     if over > 0 {
         st.alerts.push(format!(
-            "this host has more than {MAX_ITEMS} items: the rest was not compared"
+            "this host has more than {MAX_ITEMS} items{NOT_COMPARED}"
         ));
     }
+    st.cut = st.alerts.iter().any(|a| a.ends_with(NOT_COMPARED));
     Some(st)
 }
 
@@ -138,11 +144,21 @@ const UFW_OFF: &str = "ufw's service is active but ufw itself is off";
 const UFW: &str = "firewall ufw";
 const FIREWALLD: &str = "firewall firewalld";
 
-/// Whether an item's value says this host firewall is on.
-fn firewall_on(key: &str, value: &str) -> bool {
-    match key {
-        UFW => value.contains("enabled=yes") && value.contains("service=active"),
-        _ => value.trim() == "active",
+/// Whether an item's value says this host firewall is on; `None` when systemd gave no answer.
+/// One that is just starting or reloading is on.
+fn firewall_on(key: &str, value: &str) -> Option<bool> {
+    let service = if key == UFW {
+        if !value.contains("enabled=yes") {
+            return Some(false);
+        }
+        value.split("service=").nth(1).unwrap_or_default()
+    } else {
+        value
+    };
+    match service.trim() {
+        "active" | "activating" | "reloading" => Some(true),
+        "inactive" | "failed" | "deactivating" => Some(false),
+        _ => None,
     }
 }
 
@@ -153,11 +169,16 @@ fn firewall_on(key: &str, value: &str) -> bool {
 fn judge_firewalls(state: &mut State, base: Option<&BTreeMap<String, String>>, last: &[String]) {
     let mut alerts = Vec::new();
     for key in [UFW, FIREWALLD] {
-        let on = |v: &String| firewall_on(key, v);
-        if base.is_none() || state.items.get(key).is_some_and(on) {
+        let now = match state.items.get(key) {
+            Some(v) => firewall_on(key, v),
+            None if state.cut => None,
+            None => Some(false),
+        };
+        if base.is_none() || now == Some(true) {
             continue;
         }
         let off_again = format!("{key} was switched on after the accepted baseline and is off now");
+        let no_answer = format!("not readable now: {key}, which was on at the last answer");
         let was_on = |f: &String| {
             let v = f
                 .strip_prefix(&format!("changed: {key}: "))
@@ -167,10 +188,12 @@ fn judge_firewalls(state: &mut State, base: Option<&BTreeMap<String, String>>, l
                     let v = f.strip_prefix(&format!("added: {key} ("))?;
                     v.strip_suffix(')')
                 });
-            *f == off_again || v.is_some_and(|v| firewall_on(key, v))
+            *f == no_answer || v.is_some_and(|v| firewall_on(key, v) == Some(true))
         };
-        if last.iter().any(was_on) {
+        if last.contains(&off_again) || (now == Some(false) && last.iter().any(was_on)) {
             alerts.push(off_again);
+        } else if last.iter().any(was_on) {
+            alerts.push(no_answer); // for the next run to know
         }
     }
     let was = base.map(|b| b.get(UFW).map_or("", String::as_str));
@@ -200,8 +223,8 @@ pub fn high_risk(f: &str) -> bool {
             };
             let (old, new) = v
                 .split_once(" -> ")
-                .unwrap_or((v.trim_end_matches(')'), ""));
-            firewall_on(key, old) && !firewall_on(key, new)
+                .unwrap_or((v.trim_end_matches(')'), "inactive"));
+            firewall_on(key, old) == Some(true) && firewall_on(key, new) == Some(false)
         }
         "added" | "changed" => {
             let key = rest.split(" (").next().unwrap_or(rest);
@@ -215,7 +238,7 @@ pub fn high_risk(f: &str) -> bool {
                 || (what == "added" && wildcard(key))
                 || (key.starts_with("user ") && rest.contains("-> uid=0 "))
         }
-        "removed" | "present at the first check" | "not listed" => false,
+        "removed" | "present at the first check" | "not readable now" | "not listed" => false,
         _ => !f.starts_with("container "),
     }
 }
@@ -247,6 +270,7 @@ pub fn report(state: &State, base: Option<&BTreeMap<String, String>>, ran_at: i6
         }
         Some(b) => {
             let mut d = diff(b, &state.items);
+            d.retain(|f| !(state.cut && f.starts_with("removed: firewall ")));
             // High-risk first, so a pile of harmless changes cannot push one off the list.
             // Firewalls next: the check after this one looks for them here.
             d.sort_by_key(|f| (!high_risk(f), !f.contains(": firewall ")));
@@ -306,13 +330,16 @@ pub async fn record(st: &AppState, agent: Option<i64>, host: &str, raw: &str, ra
     let accepting = pin.as_ref().is_some_and(|p| p.accept_until > now);
     let first = pin.is_none() || base.is_none();
     // The same findings as the last run were alerted then; store quietly.
-    let last = st
-        .db
-        .latest_integrity()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .find(|x| x.agent_id == agent && x.report.tool == TOOL);
+    // It is also what remembers that a firewall was on.
+    let last = match st.db.latest_integrity().await {
+        Ok(l) => l
+            .into_iter()
+            .find(|x| x.agent_id == agent && x.report.tool == TOOL),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read the last drift report");
+            return;
+        }
+    };
     let was = last.as_ref().map_or(&[][..], |l| &l.report.findings);
     judge_firewalls(
         &mut state,
@@ -394,7 +421,7 @@ pub fn read(path: &Path, done: &str) -> Option<(String, i64)> {
             return None;
         }
         let end = format!(
-            "! the report is larger than {} KiB: the rest was not compared\n{done}\n",
+            "! the report is larger than {} KiB{NOT_COMPARED}\n{done}\n",
             MAX_REPORT / 1024
         );
         // Whole lines only; bytes that were not UTF-8 may have grown the text.
@@ -614,6 +641,60 @@ Palisade drift check done\n";
         ] {
             assert_eq!(high_risk(f), want, "{f}");
         }
+    }
+
+    #[test]
+    fn a_firewall_without_a_clear_answer_does_not_alarm() {
+        let state = |line: &str| {
+            parse(&format!(
+                "Palisade drift check t\n{line}Palisade drift check done\n"
+            ))
+            .expect("state")
+        };
+        let check = |mut s: State, base: &State, last: &[String]| {
+            judge_firewalls(&mut s, Some(&base.items), last);
+            report(&s, Some(&base.items), 1).findings
+        };
+        let loud = |f: &[String]| f.iter().any(|f| f.contains("firewall") && high_risk(f));
+        let cut = "! the report is larger than 1024 KiB: the rest was not compared\n";
+        for (key, on, off) in [
+            (
+                "firewall ufw",
+                "enabled=yes service=",
+                "enabled=no service=active",
+            ),
+            ("firewall firewalld", "", "inactive"),
+        ] {
+            let with = |v: &str| state(&format!("{key}\t{on}{v}\n"));
+            let (up, down) = (with("active"), state(&format!("{key}\t{off}\n")));
+            for (now, want) in [
+                ("activating", false),
+                ("reloading", false),
+                ("", false),
+                ("unknown", false),
+                ("inactive", true),
+                ("failed", true),
+                ("deactivating", true),
+            ] {
+                assert_eq!(loud(&check(with(now), &up, &[])), want, "{key} {now}");
+            }
+            assert!(loud(&check(state(""), &up, &[])), "{key} removed");
+            assert!(!loud(&check(state(cut), &up, &[])), "{key} cut off");
+            // Switched on after the baseline, no answer or a cut report, then off.
+            let seen = check(up.clone(), &down, &[]);
+            for gap in [with(""), state(cut)] {
+                let mut last = check(gap.clone(), &down, &seen);
+                assert!(!loud(&last), "{last:?}");
+                last = check(gap.clone(), &down, &last);
+                assert!(!loud(&last), "{last:?}");
+                let alarm = check(down.clone(), &down, &last);
+                assert!(loud(&alarm), "{key}: {alarm:?}");
+                assert!(loud(&check(gap, &down, &alarm)), "it stays");
+            }
+        }
+        // Over the item limit is a cut too.
+        let many: String = (0..=MAX_ITEMS).map(|i| format!("k{i}\tv\n")).collect();
+        assert!(state(&many).cut && !state("k\tv\n").cut);
     }
 
     #[test]
