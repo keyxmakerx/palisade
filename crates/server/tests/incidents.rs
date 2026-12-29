@@ -212,8 +212,8 @@ async fn a_limited_token_sees_only_its_hosts_and_the_cursor_follows_changes() {
     for t in all {
         let (a, a_name, a_id) = t.agent().await;
         let (b, b_name, b_id) = t.agent().await;
-        cases::canary(&t.st, Some(a), &a_name, "/etc/x", "opened").await;
-        cases::canary(&t.st, Some(b), &b_name, "/etc/x", "opened").await;
+        cases::canary(&t.st, Some(a), &a_name, "/etc/x", "opened", None).await;
+        cases::canary(&t.st, Some(b), &b_name, "/etc/x", "opened", None).await;
         let tok = t.token(Some(std::slice::from_ref(&a_id)), None).await;
         let (_, l) = t.get(LIST, &tok).await;
         assert_eq!(l["items"].as_array().map(Vec::len), Some(1));
@@ -230,7 +230,7 @@ async fn a_limited_token_sees_only_its_hosts_and_the_cursor_follows_changes() {
         let since = format!("{LIST}?after={next}");
         assert_eq!(t.get(&since, &tok).await.1["items"], json!([]));
         t.st.db.rename_agent(a, &new_id()).await.expect("rename");
-        cases::canary(&t.st, Some(a), "renamed", "/etc/y", "opened").await;
+        cases::canary(&t.st, Some(a), "renamed", "/etc/y", "opened", None).await;
         let (_, l2) = t.get(&since, &tok).await;
         assert_eq!(l2["items"][0]["id"], l["items"][0]["id"]);
         assert!(l2["next"].as_i64() > Some(next));
@@ -266,8 +266,8 @@ async fn full_case(t: &T) -> (i64, String) {
     };
     palisade::falco::record(&t.st, Some(a), &name, vec![alert]).await;
     let who = "opened by /usr/bin/cat (user mallory, pid 7)";
-    cases::canary(&t.st, Some(a), &name, "/home/mallory/pw.xlsx", who).await;
-    cases::canary(&t.st, Some(a), &name, "/etc/x", EVIL).await;
+    cases::canary(&t.st, Some(a), &name, "/home/mallory/pw.xlsx", who, None).await;
+    cases::canary(&t.st, Some(a), &name, "/etc/x", EVIL, None).await;
     cases::honeytoken(&t.st, Some(a), &name, "backup key", "URL", "203.0.113.7").await;
     let changed = format!("changed: /usr/lib/{EVIL}");
     for (tool, findings) in [
@@ -412,6 +412,101 @@ async fn each_switch_gives_out_its_own_part() {
 }
 
 #[tokio::test]
+async fn an_agents_times_are_claims_and_its_own_traps_count() {
+    let t = setup(&[]).await;
+    let name = "edge";
+    let (a, token) = t.st.db.create_agent(name, "boss").await.expect("agent");
+    let host = t.st.db.host_id(Some(a.id), name).await.expect("id");
+    let post = async |path: &str, body: Value| {
+        let mut req = Request::post(format!("/agent/v1/{path}"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("req");
+        let peer: SocketAddr = "192.0.2.7:9".parse().expect("addr");
+        req.extensions_mut().insert(ConnectInfo(peer));
+        let s = t.app.clone().oneshot(req).await.expect("res").status();
+        assert!(s.is_success(), "{path}: {s}");
+    };
+    let poll = async |canaries: Value| {
+        let hello = json!({ "protocol": 2, "version": "t", "roots": ["/data"], "slots": 1, "free": 0, "canaries": canaries });
+        post("poll", hello).await;
+    };
+    poll(json!([])).await;
+    let start = now_ms();
+    let hour = 3_600_000;
+    let found = |p: &str| json!({ "ok": 0, "detections": [{ "path": p, "text": "Eicar" }] });
+    let job =
+        t.st.db
+            .create_job(palisade::db::jobs::NewJob {
+                kind: "PATH",
+                target: "/data",
+                endpoint_id: None,
+                schedule_id: None,
+                agent_id: Some(a.id),
+                submitted_by: None,
+                transport: "TEST",
+                running: true,
+            })
+            .await
+            .expect("job");
+    let mut sent = json!({ "report": found("/etc/job"), "at": start - hour });
+    post(&format!("jobs/{}/result", job.id), sent).await;
+    sent = json!({ "type": "scan", "path": "/data/x", "report": found("/etc/live"), "at": start - 2 * hour });
+    post("events", sent).await;
+    for (path, at) in [
+        ("/etc/late", json!(start - 3 * hour)),
+        ("/etc/old-agent", Value::Null),
+        ("/etc/future", json!(start + 24 * hour)),
+        ("/etc/no-clock", json!(1000)),
+    ] {
+        let mut ev = json!({ "type": "canary", "path": path, "what": "opened" });
+        if !at.is_null() {
+            ev["at"] = at;
+        }
+        post("events", ev).await;
+    }
+
+    let tok = t.token(None, None).await;
+    let uri = format!("{LIST}/{}", t.case_of(&host).await);
+    let c = t.get(&uri, &tok).await.1;
+    let events = c["events"]["items"].as_array().or(c["events"].as_array());
+    let events = events.expect("events");
+    assert_eq!(events.len(), 6, "{c}");
+    let ms = |v: &Value| palisade::timefmt::parse_rfc3339(v.as_str().expect("time")).expect("time");
+    for e in events {
+        let (path, got) = (&e["untrusted"]["path"], ms(&e["untrusted"]["happenedAt"]));
+        let arrived = ms(&e["receivedAt"]);
+        assert!(arrived >= start, "{path}: the arrival is kept");
+        let claim = match path.as_str().expect("path") {
+            "/etc/job" => start - hour,
+            "/etc/live" => start - 2 * hour,
+            "/etc/late" => start - 3 * hour,
+            _ => {
+                assert!(got >= start && got <= arrived, "{path}: {got} {arrived}");
+                continue;
+            }
+        };
+        assert_eq!(got, claim, "{path}");
+    }
+
+    // No trap is in the database: only the agent's word says whether it has any.
+    let state = async || t.get(&uri, &tok).await.1["host"]["sensors"]["canaries"]["state"].clone();
+    assert_eq!(state().await, "not_set_up");
+    poll(json!([{ "path": "/etc/secret-trap", "armed": false }])).await;
+    assert_eq!(state().await, "failed");
+    poll(json!([{ "path": "/etc/secret-trap", "armed": true }])).await;
+    assert_eq!(state().await, "read");
+    assert!(
+        !t.get(&uri, &tok)
+            .await
+            .1
+            .to_string()
+            .contains("secret-trap")
+    );
+}
+
+#[tokio::test]
 async fn a_gap_never_looks_like_nothing_happened() {
     let t = setup(&[]).await;
     let (a, id) = full_case(&t).await;
@@ -428,6 +523,10 @@ async fn a_gap_never_looks_like_nothing_happened() {
     assert_eq!(h["ports"]["state"], "not_set_up");
     assert_eq!(h["sensors"]["falco"]["state"], "read");
     assert_eq!(h["agent"]["state"], "stale", "it never connected");
+    assert_eq!(
+        h["sensors"]["canaries"]["state"], "stale",
+        "it may have some"
+    );
 
     let run = async |sql: String| {
         sqlx::query(sqlx::AssertSqlSafe(sql.clone()))

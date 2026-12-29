@@ -302,6 +302,18 @@ pub struct ResultRequest {
     /// A file this job moved into quarantine.
     #[serde(default)]
     pub quarantine: Option<crate::quarantine::Held>,
+    /// When the job ended by the agent's clock (unix ms); older agents send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
+}
+
+/// 2020-01-01: a clock before this was never set.
+const CLOCK_SET: i64 = 1_577_836_800_000;
+
+/// The time an agent says something happened, for something that arrived at `now`. It is a
+/// claim: never later than `now`, and `None` from an agent whose clock was not set.
+pub fn claimed_time(at: Option<i64>, now: i64) -> Option<i64> {
+    at.filter(|t| *t >= CLOCK_SET).map(|t| t.min(now))
 }
 
 /// Something the agent saw on its own: a real-time scan or a touched canary.
@@ -314,38 +326,29 @@ pub enum AgentEvent {
         report: Option<Report>,
         #[serde(default)]
         failure: Option<Failure>,
+        /// When it happened by the agent's clock (unix ms); older agents send none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<i64>,
     },
     Canary {
         path: String,
         what: String,
+        /// When it happened by the agent's clock (unix ms); older agents send none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<i64>,
     },
     /// Falco alerts from the agent's host.
-    Falco {
-        alerts: Vec<crate::falco::Alert>,
-    },
+    Falco { alerts: Vec<crate::falco::Alert> },
     /// A new AIDE or rkhunter run on the agent's host.
-    Integrity {
-        report: crate::integrity::Report,
-    },
+    Integrity { report: crate::integrity::Report },
     /// What the host's drift check unit wrote, with the report's mtime (unix ms).
-    Drift {
-        snapshot: String,
-        ran_at: i64,
-    },
+    Drift { snapshot: String, ran_at: i64 },
     /// What the host's mirror facts unit wrote, with the file's mtime (unix ms).
-    Mirror {
-        snapshot: String,
-        ran_at: i64,
-    },
+    Mirror { snapshot: String, ran_at: i64 },
     /// Which changes the host's AIDE unit found package updates for, with the file's mtime (unix ms).
-    Updates {
-        notes: String,
-        ran_at: i64,
-    },
+    Updates { notes: String, ran_at: i64 },
     /// What the host's firewall snapshot unit wrote.
-    Firewall {
-        snapshot: String,
-    },
+    Firewall { snapshot: String },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -457,6 +460,33 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_times_are_optional_and_only_a_claim() {
+        let old: AgentEvent =
+            serde_json::from_str(r#"{"type":"canary","path":"/c","what":"opened"}"#).expect("old");
+        assert!(matches!(old, AgentEvent::Canary { at: None, .. }));
+        // What an older version wrote to its queue or sends reads the same without the field.
+        assert!(
+            !serde_json::to_string(&old)
+                .expect("json")
+                .contains("\"at\"")
+        );
+        assert!(
+            serde_json::from_str::<ResultRequest>("{}")
+                .expect("old")
+                .at
+                .is_none()
+        );
+
+        let now = 1_800_000_000_000;
+        assert_eq!(claimed_time(None, now), None);
+        assert_eq!(claimed_time(Some(now - 5), now), Some(now - 5));
+        assert_eq!(claimed_time(Some(i64::MAX), now), Some(now), "never later");
+        for unset in [i64::MIN, 0, CLOCK_SET - 1] {
+            assert_eq!(claimed_time(Some(unset), now), None);
+        }
+    }
 
     #[test]
     fn reports_fit_the_server_limit() {

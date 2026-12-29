@@ -95,6 +95,8 @@ pub struct Outcome {
     pub size_bytes: Option<i64>,
     /// SHA-256 of detected files whose bytes Palisade streamed itself, by path.
     pub hashes: BTreeMap<String, String>,
+    /// When the scan ended, as its agent claims; `None` is now.
+    pub happened_at: Option<i64>,
 }
 
 /// The stored view of an outcome: at most `MAX_STORED_LINES` detection and

@@ -578,11 +578,21 @@ async fn sensors_json(st: &AppState, agent: Option<i64>) -> Value {
                     .map(|p| st.canaries.armed(&p.display().to_string()) == Some(true)),
             );
         }
-        (!armed.is_empty()).then(|| armed.iter().any(|a| *a))
+        // An agent's own CANARY_FILES are only in what it reports.
+        let told = agent.map(|a| st.agents.canaries(a));
+        if let Some(Some(Some(any))) = told {
+            armed.push(any);
+        }
+        match (armed.is_empty(), told) {
+            // Not heard from since this server started: it may well have some.
+            (true, Some(None)) => Some(STALE),
+            (true, _) => None,
+            (false, _) => Some(reading(!armed.contains(&true), false, false)),
+        }
     });
     json!({
         "falco": source(falco, "falco", |()| gap(READ)),
-        "canaries": source(canaries, "canaries", |any| gap(reading(!any, false, false))),
+        "canaries": source(canaries, "canaries", gap),
     })
 }
 

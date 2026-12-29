@@ -867,6 +867,7 @@ fn ok(r: Report) -> ResultRequest {
         report: Some(r),
         failure: None,
         quarantine: None,
+        at: None,
     }
 }
 
@@ -877,6 +878,7 @@ fn fail(code: &str) -> ResultRequest {
             code: code.to_owned(),
         }),
         quarantine: None,
+        at: None,
     }
 }
 

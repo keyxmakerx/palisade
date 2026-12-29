@@ -545,6 +545,7 @@ async fn the_pages_show_and_close_cases() {
         &h.name,
         "/srv/<b>x",
         "opened by /bin/cat (uid 0, pid 7)",
+        None,
     )
     .await;
     cases::canary(
@@ -553,6 +554,7 @@ async fn the_pages_show_and_close_cases() {
         &h.name,
         "/srv/<b>x",
         "opened by /bin/cat (uid 0, pid 8)",
+        None,
     )
     .await;
     let id = h.cases().await.remove(0).id;

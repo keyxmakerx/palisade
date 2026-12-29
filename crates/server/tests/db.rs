@@ -902,6 +902,7 @@ async fn dashboard_and_detection_queries_everywhere() {
             sha256: None,
             size_bytes: None,
             hashes: Default::default(),
+            happened_at: None,
         };
         assert!(
             db.finish_job_if(&j.id, "RUNNING", &o)
@@ -2100,6 +2101,7 @@ async fn extra_signature_sets_ignores_and_false_positives_everywhere() {
             sha256: None,
             size_bytes: None,
             hashes: Default::default(),
+            happened_at: None,
         };
         assert!(
             db.finish_job_if(&j.id, "RUNNING", &o)

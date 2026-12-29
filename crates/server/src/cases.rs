@@ -509,8 +509,8 @@ pub async fn name_hosts(st: &AppState) -> Result<(), DbError> {
     Ok(())
 }
 
-/// The detections of a finished scan.
-pub async fn malware(st: &AppState, job: &crate::db::jobs::Job, host: &str) {
+/// The detections of a finished scan. `at` is when its agent says it ended.
+pub async fn malware(st: &AppState, job: &crate::db::jobs::Job, host: &str, at: Option<i64>) {
     if job.kind == crate::quarantine::KIND {
         return; // looks again at a file that was reported before
     }
@@ -553,7 +553,7 @@ pub async fn malware(st: &AppState, job: &crate::db::jobs::Job, host: &str) {
                 severity: if quiet { 2 } else { 4 },
                 opens: here && !quiet && d.triage.is_none(),
                 standing: here,
-                happened_at: d.found_at,
+                happened_at: at.unwrap_or(d.found_at),
                 key: format!("{origin:?}\n{}\n{}\n{sha}", d.signature, d.path),
                 fact: Fact::Malware {
                     signature: d.signature,
@@ -573,8 +573,16 @@ pub async fn malware(st: &AppState, job: &crate::db::jobs::Job, host: &str) {
     }
 }
 
-/// A touched canary. `what` is "opened" or "opened by /usr/bin/cat (uid 0, pid 7)".
-pub async fn canary(st: &AppState, agent: Option<i64>, host: &str, path: &str, what: &str) {
+/// A touched canary. `what` is "opened" or "opened by /usr/bin/cat (uid 0, pid 7)"; `at` is
+/// when its agent says it happened.
+pub async fn canary(
+    st: &AppState,
+    agent: Option<i64>,
+    host: &str,
+    path: &str,
+    what: &str,
+    at: Option<i64>,
+) {
     let (did, who) = match what.split_once(" by ") {
         Some((d, w)) => (d, Some(w.to_owned())),
         None => (what, None),
@@ -590,7 +598,7 @@ pub async fn canary(st: &AppState, agent: Option<i64>, host: &str, path: &str, w
             severity: 5,
             opens: true,
             standing: false,
-            happened_at: now_ms(),
+            happened_at: at.unwrap_or_else(now_ms),
             key: format!("{path}\n{did}\n{}", same.unwrap_or_default()),
             fact: Fact::Canary {
                 path: path.to_owned(),
