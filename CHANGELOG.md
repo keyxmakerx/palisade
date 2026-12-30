@@ -4,6 +4,15 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-30
+
+To upgrade from 0.5.1:
+
+1. Update the server and the agents. The database gets new tables (migrations 0029 to 0031). SQLite is backed up first. PostgreSQL, MySQL and MariaDB wait until you have your own backup and set `MIGRATE_WITHOUT_BACKUP` to the number in the log. To go back you need that backup.
+2. If you use CrowdSec, open **CrowdSec > Overview > Machines and hosts** and pick a host for each machine marked "no host".
+
+`host-setup` has nothing new since 0.5.1. Coming from an older version, follow the steps under 0.5.1 too. Alarms from before the upgrade don't become cases.
+
 ### Added
 
 - **Activity > Cases** keeps the alarms on one host that belong together, under an id that stays the same through a restart, a renamed agent and activity that lasts for days. A trap, malware, a host check that found changes, a critical Falco alert, a scanner fault or two different sensors within an hour open one. After a quiet day, or a week at most, new alarms start a new case that names the one before. Only a person closes a case, and says what it was and whether the evidence was enough. A case never holds back an alert. Limits per host: 10 new cases a day and 50 different events per sensor and case, where weaker events never take the room of worse ones. A file that was uploaded or passed on by an app is marked as never found on the host.
