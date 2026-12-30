@@ -29,6 +29,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/crowdsec/decisions", get(decisions).post(needs_passkey))
         .route("/crowdsec/decisions/{id}/delete", post(needs_passkey))
         .route("/crowdsec/decisions/remove", post(needs_passkey))
+        .route("/crowdsec/machines", post(link_machine))
         .route("/crowdsec/refresh", post(refresh))
         .route("/crowdsec/notice/dismiss", post(dismiss_notice))
 }
@@ -438,9 +439,57 @@ struct OverviewPage {
     machines: Vec<Top>,
     sources: Vec<Top>,
     recent: Vec<AlertRow>,
+    hosts: Vec<MachineRow>,
+    /// (value, name) of every host a machine can be linked to.
+    choices: Vec<(String, String)>,
+}
+
+/// A CrowdSec machine and the host its alerts count for.
+struct MachineRow {
+    machine: String,
+    /// Empty when no host has it.
+    host: String,
+    linked: bool,
+}
+
+/// Every machine with a link or that saw something in the alerts in memory; those without a host first.
+async fn machine_rows(st: &AppState) -> (Vec<MachineRow>, Vec<(String, String)>) {
+    let agents = st.db.list_agents().await.unwrap_or_default();
+    let mut choices = vec![("0".to_owned(), crate::canary::hostname())];
+    choices.extend(agents.iter().map(|a| (a.id.to_string(), a.name.clone())));
+    let linked = crate::timeline::crowdsec_names(st, &agents).await;
+    let mut names: std::collections::BTreeSet<String> = linked.keys().cloned().collect();
+    names.extend(
+        st.crowdsec
+            .alerts(0, crate::crowdsec::Alert::seen_by_machine)
+            .into_iter()
+            .map(|a| a.machine),
+    );
+    let mut rows: Vec<MachineRow> = names
+        .into_iter()
+        .map(|machine| {
+            let link = linked.get(&machine).cloned();
+            let same = || choices.iter().find(|(_, n)| *n == machine);
+            MachineRow {
+                linked: link.is_some(),
+                host: link
+                    .or_else(|| same().map(|(_, n)| n.clone()))
+                    .unwrap_or_default(),
+                machine,
+            }
+        })
+        .collect();
+    rows.sort_by_key(|r| !r.host.is_empty());
+    rows.truncate(PAGE);
+    (rows, choices)
 }
 
 impl OverviewPage {
+    /// Whether some machine's alerts count for no host.
+    fn loose(&self) -> bool {
+        self.hosts.iter().any(|h| h.host.is_empty())
+    }
+
     fn tops(&self) -> [(&'static str, &[Top]); 5] {
         [
             ("Countries", &self.countries),
@@ -516,6 +565,7 @@ async fn overview(
         },
     ];
     let status = c.status();
+    let (hosts, choices) = machine_rows(&st).await;
     render(
         StatusCode::OK,
         &OverviewPage {
@@ -544,6 +594,8 @@ async fn overview(
             sources: top(list.iter().map(|a| a.value.clone()), "ip", range, 8),
             recent: list.iter().take(8).map(|a| alert_row(a, now)).collect(),
             kpis,
+            hosts,
+            choices,
         },
     )
 }
@@ -903,6 +955,90 @@ async fn dismiss_notice(
     }
     st.crowdsec.set_notice(false);
     super::ux::back(&s, "/crowdsec", None, None)
+}
+
+#[derive(Deserialize)]
+struct MachineForm {
+    #[serde(rename = "_csrf")]
+    csrf: Option<String>,
+    #[serde(default)]
+    machine: String,
+    /// An agent's id, 0 for this server, empty for no link.
+    #[serde(default)]
+    host: String,
+}
+
+/// Say which host a CrowdSec machine is, so its alerts count for that host.
+async fn link_machine(
+    State(st): State<Arc<AppState>>,
+    auth: Auth,
+    info: RequestInfo,
+    Form(f): Form<MachineForm>,
+) -> Response {
+    let (s, me) = match admin_post(auth, f.csrf.as_deref()) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let (error, ok) = match save_link(&st, &me, &info, &f).await {
+        Ok(m) => (None, Some(m)),
+        Err(m) => (Some(m), None),
+    };
+    super::ux::back(&s, "/crowdsec", error, ok)
+}
+
+async fn save_link(
+    st: &AppState,
+    me: &User,
+    info: &RequestInfo,
+    f: &MachineForm,
+) -> Result<String, String> {
+    let down = |_| "Service unavailable.".to_owned();
+    let machine = f.machine.trim();
+    if !crate::crowdsec::real_machine(machine)
+        || machine.chars().count() > crate::db::crowdsec_hosts::MAX_NAME
+        || machine.chars().any(char::is_control)
+    {
+        return Err("Enter the machine's name as cscli machines list shows it.".into());
+    }
+    if f.host.is_empty() {
+        st.db
+            .set_crowdsec_host(machine, None, &me.username)
+            .await
+            .map_err(down)?;
+        audit(
+            st,
+            me,
+            info,
+            "CROWDSEC_MACHINE_UNLINKED",
+            machine.to_owned(),
+        )
+        .await;
+        return Ok(format!("{machine} is no longer linked to a host."));
+    }
+    let no_host = || "That host does not exist.".to_owned();
+    let id: i64 = f.host.parse().map_err(|_| no_host())?;
+    let agent = Some(id).filter(|i| *i != 0);
+    let name = match agent {
+        None => crate::canary::hostname(),
+        Some(id) => {
+            let a = st.db.agent(id).await.map_err(down)?;
+            a.ok_or_else(no_host)?.name
+        }
+    };
+    let host_id = st.db.host_id(agent, &name).await.map_err(down)?;
+    st.db
+        .set_crowdsec_host(machine, Some(&host_id), &me.username)
+        .await
+        .map_err(down)?;
+    audit(
+        st,
+        me,
+        info,
+        "CROWDSEC_MACHINE_LINKED",
+        format!("{machine} to {name} (host {host_id})"),
+    )
+    .await;
+    Ok(format!("Alerts from {machine} now count for {name}."))
 }
 
 async fn refresh(

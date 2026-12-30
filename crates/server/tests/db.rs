@@ -2602,3 +2602,26 @@ async fn a_server_database_is_not_upgraded_without_a_word_from_the_admin() {
             .expect("drop");
     }
 }
+
+#[tokio::test]
+async fn crowdsec_machines_belong_to_one_host_everywhere() {
+    for db in databases().await {
+        let kind = db.kind();
+        let (m, n) = (new_id(), new_id());
+        let (a, _) = db.create_agent(&n, "t").await.expect("agent");
+        let host = db.host_id(Some(a.id), &n).await.expect("id");
+        let here = db.host_id(None, "here").await.expect("id");
+        let up = m.to_uppercase();
+        for (machine, id) in [(&m, &here), (&m, &host), (&up, &here)] {
+            db.set_crowdsec_host(machine, Some(id), "t")
+                .await
+                .expect("link");
+        }
+        let l = db.crowdsec_hosts().await.expect("q");
+        assert_eq!((l[&m], l[&up]), (Some(a.id), None), "{kind:?}");
+        db.set_crowdsec_host(&up, None, "t").await.expect("unlink");
+        db.delete_agent(a.id).await.expect("delete");
+        let l = db.crowdsec_hosts().await.expect("q");
+        assert!(!l.contains_key(&m) && !l.contains_key(&up), "{kind:?}");
+    }
+}

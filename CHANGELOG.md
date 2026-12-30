@@ -10,11 +10,12 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 - Every host has an id made by this server, on its page. Unlike its name it never changes, and unlike the id an agent sends the host can't choose it.
 - `GET /api/v1/incidents` and `/incidents/{id}` let a service that explains alarms read cases, with a token of its own (**Users > API tokens > Issue Responder token**, scope `incidents:read`). The token can do nothing else, always expires, needs HTTPS and can be limited to hosts. Command lines, user names and source addresses are left out unless you switch each on under Settings; paths outside system folders are shortened. No existing token gets this scope. [Details](docs/SECURITY.md#cases-over-the-api).
 - Any API token can be limited to the addresses it is used from.
+- **CrowdSec > Overview > Machines and hosts** links a CrowdSec machine to a host. CrowdSec names its machines itself, by default with a random name, so an attack it saw never counted together with what other sensors saw on that host, and the page didn't say so. Machines without a host are marked. The link stays when the host is renamed.
 - Agents send the time a trap was touched or a scan ended, so after an outage a case shows when it happened next to when it arrived. It is the agent's word: cases are still sorted by arrival. Agents up to 0.5.1 send no time and keep working.
 
 ### Changed
 
-- This version adds tables to the database (migrations 0029 and 0030).
+- This version adds tables to the database (migrations 0029 to 0031).
 - An incident (several sensors on one host) alerts as its events arrive, once per case and again for each new kind of sensor, instead of within five minutes. Long activity or a renamed host no longer alerts twice for the same one. A Falco rule that is held back for 10 minutes still alerts if it is something new for its case.
 - A ufw that is off while its service runs, as on every fresh Ubuntu, no longer alerts or opens a case when it was already so at a host's first drift check. It is named there once. A firewall (ufw or firewalld) that was on and is switched off now always alerts, also when its service is stopped or it was removed.
 

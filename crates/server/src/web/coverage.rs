@@ -428,7 +428,7 @@ async fn firewall(st: &AppState, host: Option<i64>) -> Cell {
     }
 }
 
-/// CrowdSec: connected, up, and alerts from a watcher with this host's name.
+/// CrowdSec: connected, up, and alerts from a watcher that is this host, by link or by name.
 fn crowdsec(
     st: &AppState,
     host: &str,
@@ -448,7 +448,7 @@ fn crowdsec(
         Some(n) => cell("ok", format!("{n} alert(s) this week")),
         None => cell(
             "quiet",
-            format!("quiet: no alerts from a watcher named {host} this week"),
+            format!("quiet: no alerts from a watcher named or linked to {host} this week"),
         ),
     }
 }
@@ -500,8 +500,14 @@ pub(super) async fn facts(st: &AppState, now: i64, role: Role) -> Facts {
     let updates = st.db.list_updates().await.unwrap_or_default();
     let warn_days = st.live().updates_security_warn_days;
     let mut cs_hosts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for a in st.crowdsec.alerts(now - WEEK, |_| true) {
-        *cs_hosts.entry(a.machine.to_lowercase()).or_default() += 1;
+    let agents = st.db.list_agents().await.unwrap_or_default();
+    let linked = crate::timeline::crowdsec_names(st, &agents).await;
+    for a in st
+        .crowdsec
+        .alerts(now - WEEK, crate::crowdsec::Alert::seen_by_machine)
+    {
+        let host = linked.get(&a.machine).unwrap_or(&a.machine);
+        *cs_hosts.entry(host.to_lowercase()).or_default() += 1;
     }
     Facts {
         now,

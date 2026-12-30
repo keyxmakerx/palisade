@@ -67,6 +67,31 @@ impl Incident {
     }
 }
 
+/// The host names CrowdSec machines are linked to. One without a link counts for the host that
+/// has its name.
+pub async fn crowdsec_names(
+    st: &AppState,
+    agents: &[crate::db::agents::Agent],
+) -> BTreeMap<String, String> {
+    let links = match st.db.crowdsec_hosts().await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read which hosts CrowdSec's machines are");
+            return BTreeMap::new();
+        }
+    };
+    links
+        .into_iter()
+        .filter_map(|(machine, agent)| {
+            let name = match agent {
+                None => crate::canary::hostname(),
+                Some(id) => agents.iter().find(|a| a.id == id)?.name.clone(),
+            };
+            Some((machine, name))
+        })
+        .collect()
+}
+
 /// Events read per sensor for the background check and the host page.
 const READ: i64 = 2000;
 
@@ -185,9 +210,10 @@ pub async fn collect_up_to(st: &AppState, since: i64, cap: i64) -> (Vec<Item>, V
             href: "/integrity".into(),
         });
     }
+    let linked = crowdsec_names(st, &agents).await;
     for (n, a) in st
         .crowdsec
-        .alerts(since, |a| !a.simulated)
+        .alerts(since, |a| !a.simulated && a.seen_by_machine())
         .into_iter()
         .enumerate()
     {
@@ -197,7 +223,7 @@ pub async fn collect_up_to(st: &AppState, since: i64, cap: i64) -> (Vec<Item>, V
         }
         out.push(Item {
             at: a.created_at,
-            host: a.machine.clone(),
+            host: linked.get(&a.machine).unwrap_or(&a.machine).clone(),
             sensor: "CrowdSec",
             title: a.scenario.clone(),
             detail: format!("from {} {}", a.value, a.country),
@@ -281,7 +307,7 @@ fn told(inc: &Incident, rows: &[(i64, String)], now: i64) -> bool {
 }
 
 /// Alert on incidents that CrowdSec is part of. The others are told of as their events arrive,
-/// see [`crate::cases`]; CrowdSec names its machines itself, so it can't be tied to a host's id.
+/// see [`crate::cases`], which CrowdSec's own alerts are not part of.
 pub async fn check(st: &AppState) {
     let now = crate::db::now_ms();
     let items = collect(st, now - 4 * WINDOW_MS).await;

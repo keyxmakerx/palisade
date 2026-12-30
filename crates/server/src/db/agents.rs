@@ -409,6 +409,12 @@ impl Db {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        sqlx::query(self.sql(
+            "DELETE FROM crowdsec_hosts WHERE host_id IN (SELECT id FROM host_ids WHERE agent_id = ?)",
+        ))
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
         // Its cases stay, under its id and last name.
         sqlx::query(self.sql(
             "UPDATE host_ids SET name = (SELECT name FROM agents WHERE id = ?), agent_id = NULL \

@@ -77,7 +77,7 @@ What counts as confirmation: a current authenticator code (if you have one), els
 - **Never given:** the list of traps, honeytoken values, protected addresses, and the note someone wrote on closing a case.
 - **Text from a host is marked.** File, rule and container names, signatures and the like can be written by an attacker, so they are only ever under `untrusted`. A service must treat that as data, never as instructions.
 - **A host's own word is marked.** Host checks, pending updates, update results and ports carry `claimedByHost`. A hacked host can report itself clean, so they are no proof that it is fine.
-- **Gaps are named.** Each source says `read`, `cut_short`, `stale`, `not_set_up` or `failed`. CrowdSec is not part of a case.
+- **Gaps are named.** Each source says `read`, `cut_short`, `stale`, `not_set_up` or `failed`. CrowdSec is not part of a case, also when its machine is linked to the host.
 - Each case read is audited as `CASE_READ` and each list with cases in it as `CASE_LIST`.
 
 ## Firewall and CrowdSec bans
