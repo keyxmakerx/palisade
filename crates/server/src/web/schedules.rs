@@ -35,8 +35,9 @@ pub const PRESETS: [(&str, &str); 5] = [
     ("0 12 * * *", "Daily at 12:00"),
 ];
 
-/// The preset a fresh form starts on.
-pub(crate) const DEFAULT_PRESET: &str = "0 2 * * *";
+/// The preset a fresh form and "Protect" start on: weekly, because every run
+/// goes through every file again.
+pub(crate) const DEFAULT_PRESET: &str = "0 3 * * 0";
 
 /// A plain-words name for a cron line, or empty when it has none.
 pub(crate) fn cron_label(cron: &str) -> &'static str {
@@ -208,7 +209,7 @@ async fn page(State(st): State<Arc<AppState>>, auth: Auth) -> Response {
         Ok(x) => x,
         Err(r) => return r,
     };
-    // Start from every scan root, so a nightly scan of everything is one click.
+    // Start from every scan root, so a weekly scan of everything is one click.
     let mut draft = fresh();
     draft.paths = st
         .cfg

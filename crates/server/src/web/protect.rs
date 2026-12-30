@@ -1,6 +1,6 @@
 //! One-click "Protect this server" and "Protect this host" (B2).
 //!
-//! The page first lists exactly what it will create: a nightly scan of the
+//! The page first lists exactly what it will create: a weekly scan of the
 //! scan roots with the EICAR control on, a real-time watch of a downloads
 //! folder if one exists inside the roots (only as a ticked box the admin can
 //! untick), and an EICAR self-test now. Posting it creates only what is still
@@ -44,12 +44,12 @@ pub struct Plan {
     pub agent_id: Option<i64>,
     /// The host's name for the page ("" for this server).
     pub host: String,
-    /// A new nightly schedule: its name and paths.
+    /// A new weekly schedule: its name and paths.
     pub create: Option<(String, Vec<String>)>,
-    /// A paused schedule that already covers the roots: (id, name).
-    pub resume: Option<(String, String)>,
-    /// An enabled schedule that already covers the roots.
-    pub existing: Option<String>,
+    /// A paused schedule that already covers the roots: (id, name, its times).
+    pub resume: Option<(String, String, String)>,
+    /// Enabled schedules that already cover some or all of the roots.
+    pub existing: Vec<String>,
     /// A downloads-style folder inside the roots that is not watched yet.
     pub watch: Option<String>,
     /// Why nothing can be done, or empty.
@@ -59,7 +59,7 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// The nightly preset's words, for the page.
+    /// The default preset's words, for the page.
     pub fn when(&self) -> &'static str {
         super::schedules::cron_label(super::schedules::DEFAULT_PRESET)
     }
@@ -71,13 +71,18 @@ impl Plan {
 
     /// Everything is already in place apart from the self-test.
     pub fn done(&self) -> bool {
-        self.existing.is_some() && self.watch.is_none()
+        self.create.is_none() && self.resume.is_none() && self.watch.is_none()
     }
 }
 
 /// `inner` is `outer` or lies under it.
 fn covers(outer: &str, inner: &str) -> bool {
     Path::new(inner.trim_end_matches('/')).starts_with(outer.trim_end_matches('/'))
+}
+
+/// `s` scans all of `root`: a path covers it and it is not left out.
+fn scans(s: &Schedule, root: &str) -> bool {
+    s.paths.iter().any(|p| covers(p, root)) && !s.exclusions.iter().any(|e| covers(e, root))
 }
 
 /// A schedule that already scans every root on this target.
@@ -87,11 +92,8 @@ fn equivalent<'a>(
     roots: &[String],
     enabled: bool,
 ) -> Option<&'a Schedule> {
-    list.iter().find(|s| {
-        s.agent_id == agent
-            && s.enabled == enabled
-            && roots.iter().all(|r| s.paths.iter().any(|p| covers(p, r)))
-    })
+    list.iter()
+        .find(|s| s.agent_id == agent && s.enabled == enabled && roots.iter().all(|r| scans(s, r)))
 }
 
 /// A schedule name that is free: `base`, then `base 2`, `base 3`...
@@ -217,7 +219,7 @@ pub async fn plan_server(st: &AppState) -> Plan {
         return plan;
     }
     let list = st.db.list_schedules().await.unwrap_or_default();
-    fill_schedule(&mut plan, &list, None, roots, "Nightly scan");
+    fill_schedule(st, &mut plan, &list, None, roots, "Weekly scan");
     // Suggested only if not excluded and not already watched.
     if let Some(path) = dl.filter(|p| !st.excluded(p)) {
         let watched = st.db.list_watches().await.unwrap_or_default();
@@ -257,25 +259,52 @@ pub async fn plan_agent(st: &AppState, id: i64) -> Plan {
         return plan;
     }
     let list = st.db.list_schedules().await.unwrap_or_default();
-    let base = format!("Nightly scan on {}", a.name);
-    fill_schedule(&mut plan, &list, Some(id), a.roots.clone(), &base);
+    let base = format!("Weekly scan on {}", a.name);
+    fill_schedule(st, &mut plan, &list, Some(id), a.roots.clone(), &base);
     plan
 }
 
 fn fill_schedule(
+    st: &AppState,
     plan: &mut Plan,
     list: &[Schedule],
     agent: Option<i64>,
     roots: Vec<String>,
     base: &str,
 ) {
-    if let Some(s) = equivalent(list, agent, &roots, true) {
-        plan.existing = Some(s.name.clone());
-    } else if let Some(s) = equivalent(list, agent, &roots, false) {
-        plan.resume = Some((s.id.clone(), s.name.clone()));
-    } else {
-        plan.create = Some((free_name(list, base), roots));
+    // Several schedules may cover the roots together, e.g. one per folder.
+    let on: Vec<&Schedule> = list
+        .iter()
+        .filter(|s| s.enabled && s.agent_id == agent && roots.iter().any(|r| scans(s, r)))
+        .collect();
+    plan.existing = on.iter().map(|s| s.name.clone()).collect();
+    let (have, missing): (Vec<String>, Vec<String>) = roots
+        .into_iter()
+        .partition(|r| on.iter().any(|s| scans(s, r)));
+    if missing.is_empty() {
+        return;
     }
+    // Resuming one that also scans a covered folder would scan that folder twice.
+    let paused: Vec<Schedule> = list
+        .iter()
+        .filter(|s| !have.iter().any(|r| scans(s, r)))
+        .cloned()
+        .collect();
+    if let Some(s) = equivalent(&paused, agent, &missing, false) {
+        plan.resume = Some((s.id.clone(), s.name.clone(), times(st, s)));
+    } else {
+        plan.create = Some((free_name(list, base), missing));
+    }
+}
+
+/// When a saved schedule runs, in words where the cron line has some, with its zone.
+fn times(st: &AppState, s: &Schedule) -> String {
+    let when = match super::schedules::cron_label(&s.cron) {
+        "" => s.cron.trim(),
+        label => label,
+    };
+    let (zone, _) = crate::schedule::zone_of(&st.live(), s);
+    format!("{when} {zone}")
 }
 
 /// True when this agent has connected but nothing is scheduled on it yet.
@@ -407,13 +436,13 @@ async fn apply(
                 }
             }
         }
-    } else if let Some((id, name)) = &plan.resume {
+    } else if let Some((id, name, when)) = &plan.resume {
         if st.db.set_schedule_enabled(id, true).await.is_err() {
             return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
         }
-        done.push(format!("resumed the schedule {name}"));
+        done.push(format!("resumed the schedule {name} ({when})"));
         sched = st.db.schedule(id).await.ok().flatten();
-    } else if let Some(name) = &plan.existing {
+    } else if let Some(name) = plan.existing.first() {
         sched = st
             .db
             .list_schedules()
@@ -541,13 +570,22 @@ mod tests {
     }
 
     #[test]
+    fn a_left_out_folder_is_not_covered() {
+        let roots = vec!["/scan/docs".to_owned()];
+        let mut s = sched("all but docs", &["/scan"], None, true);
+        assert!(equivalent(std::slice::from_ref(&s), None, &roots, true).is_some());
+        s.exclusions = vec!["/scan/docs".into()];
+        assert!(equivalent(&[s], None, &roots, true).is_none());
+    }
+
+    #[test]
     fn names_are_never_reused() {
         let list = vec![
-            sched("Nightly scan", &[], None, true),
-            sched("nightly scan 2", &[], None, true),
+            sched("Weekly scan", &[], None, true),
+            sched("weekly scan 2", &[], None, true),
         ];
-        assert_eq!(free_name(&list, "Nightly scan"), "Nightly scan 3");
-        assert_eq!(free_name(&[], "Nightly scan"), "Nightly scan");
+        assert_eq!(free_name(&list, "Weekly scan"), "Weekly scan 3");
+        assert_eq!(free_name(&[], "Weekly scan"), "Weekly scan");
     }
 
     #[test]

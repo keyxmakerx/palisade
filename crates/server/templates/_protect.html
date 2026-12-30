@@ -5,10 +5,11 @@
 <p class="protect-lead">{{ nav.t("Nothing changes until you press the button. Pressing it again later only adds what is missing.") }}</p>
 <ul class="protect-items">
 {% if let Some((name, paths)) = plan.create %}<li><i class="fas fa-calendar-plus" aria-hidden="true"></i><div>{{ nav.t("Add the schedule") }} <strong>{{ name }}</strong> ({{ plan.when() }}{% if plan.browser_zone %}<span data-zone-label></span>{% endif %}) {{ nav.t("for") }} {% for p in paths %}<code>{{ p }}</code>{% if !loop.last %}, {% endif %}{% endfor %}, {{ nav.t("with the EICAR control on every run.") }}</div></li>{% endif %}
-{% if let Some((_, name)) = plan.resume %}<li><i class="fas fa-play" aria-hidden="true"></i><div>{{ nav.t("Resume the paused schedule") }} <strong>{{ name }}</strong>{{ nav.t(", which already covers these folders.") }}</div></li>{% endif %}
-{% if let Some(name) = plan.existing %}<li class="is-done"><i class="fas fa-check" aria-hidden="true"></i><div>{{ nav.t("Already scheduled:") }} <strong>{{ name }}</strong>.</div></li>{% endif %}
+{% if let Some((_, name, when)) = plan.resume %}<li><i class="fas fa-play" aria-hidden="true"></i><div>{{ nav.t("Resume the paused schedule") }} <strong>{{ name }}</strong> ({{ when }}){{ nav.t(", which already covers these folders.") }}</div></li>{% endif %}
+{% if !plan.existing.is_empty() %}<li class="is-done"><i class="fas fa-check" aria-hidden="true"></i><div>{{ nav.t("Already scheduled:") }} {% for name in plan.existing %}<strong>{{ name }}</strong>{% if !loop.last %}, {% endif %}{% endfor %}.</div></li>{% endif %}
 {% if let Some(w) = plan.watch %}<li><i class="fas fa-eye" aria-hidden="true"></i><div class="form-check"><input class="form-check-input" type="checkbox" id="protect-watch" name="watch" value="{{ w }}" checked><label class="form-check-label" for="protect-watch">{{ nav.t("Watch") }} <code>{{ w }}</code> {{ nav.t("in real time: new files there are scanned as they arrive. Untick to skip.") }}</label></div></li>{% endif %}
 <li><i class="fas fa-vial" aria-hidden="true"></i><div>{{ nav.t("Run the EICAR self-test now, to prove the scanner detects the test file.") }}</div></li>
 </ul>
+{% if plan.create.is_some() || plan.resume.is_some() %}<p class="small text-muted">{{ nav.t("Every run goes through every file again, changed or not. Between runs, new files are only scanned in watched folders.") }} {{ nav.t("The first scan waits for that time. To start it sooner, press Run now under Scan > Schedules.") }}</p>{% endif %}
 <div class="form-actions"><button class="btn btn-primary" type="submit"><i class="fas fa-shield-alt" aria-hidden="true"></i> {% if plan.agent_id.is_some() %}{{ nav.t("Protect this host") }}{% else %}{{ nav.t("Protect this server") }}{% endif %}</button></div>
 </form>{% endif %}
