@@ -48,8 +48,8 @@ pub struct Plan {
     pub create: Option<(String, Vec<String>)>,
     /// A paused schedule that already covers the roots: (id, name, its times).
     pub resume: Option<(String, String, String)>,
-    /// An enabled schedule that already covers the roots.
-    pub existing: Option<String>,
+    /// Enabled schedules that already cover some or all of the roots.
+    pub existing: Vec<String>,
     /// A downloads-style folder inside the roots that is not watched yet.
     pub watch: Option<String>,
     /// Why nothing can be done, or empty.
@@ -71,13 +71,18 @@ impl Plan {
 
     /// Everything is already in place apart from the self-test.
     pub fn done(&self) -> bool {
-        self.existing.is_some() && self.watch.is_none()
+        self.create.is_none() && self.resume.is_none() && self.watch.is_none()
     }
 }
 
 /// `inner` is `outer` or lies under it.
 fn covers(outer: &str, inner: &str) -> bool {
     Path::new(inner.trim_end_matches('/')).starts_with(outer.trim_end_matches('/'))
+}
+
+/// `s` scans all of `root`: a path covers it and it is not left out.
+fn scans(s: &Schedule, root: &str) -> bool {
+    s.paths.iter().any(|p| covers(p, root)) && !s.exclusions.iter().any(|e| covers(e, root))
 }
 
 /// A schedule that already scans every root on this target.
@@ -87,11 +92,8 @@ fn equivalent<'a>(
     roots: &[String],
     enabled: bool,
 ) -> Option<&'a Schedule> {
-    list.iter().find(|s| {
-        s.agent_id == agent
-            && s.enabled == enabled
-            && roots.iter().all(|r| s.paths.iter().any(|p| covers(p, r)))
-    })
+    list.iter()
+        .find(|s| s.agent_id == agent && s.enabled == enabled && roots.iter().all(|r| scans(s, r)))
 }
 
 /// A schedule name that is free: `base`, then `base 2`, `base 3`...
@@ -270,12 +272,28 @@ fn fill_schedule(
     roots: Vec<String>,
     base: &str,
 ) {
-    if let Some(s) = equivalent(list, agent, &roots, true) {
-        plan.existing = Some(s.name.clone());
-    } else if let Some(s) = equivalent(list, agent, &roots, false) {
+    // Several schedules may cover the roots together, e.g. one per folder.
+    let on: Vec<&Schedule> = list
+        .iter()
+        .filter(|s| s.enabled && s.agent_id == agent && roots.iter().any(|r| scans(s, r)))
+        .collect();
+    plan.existing = on.iter().map(|s| s.name.clone()).collect();
+    let (have, missing): (Vec<String>, Vec<String>) = roots
+        .into_iter()
+        .partition(|r| on.iter().any(|s| scans(s, r)));
+    if missing.is_empty() {
+        return;
+    }
+    // Resuming one that also scans a covered folder would scan that folder twice.
+    let paused: Vec<Schedule> = list
+        .iter()
+        .filter(|s| !have.iter().any(|r| scans(s, r)))
+        .cloned()
+        .collect();
+    if let Some(s) = equivalent(&paused, agent, &missing, false) {
         plan.resume = Some((s.id.clone(), s.name.clone(), times(st, s)));
     } else {
-        plan.create = Some((free_name(list, base), roots));
+        plan.create = Some((free_name(list, base), missing));
     }
 }
 
@@ -424,7 +442,7 @@ async fn apply(
         }
         done.push(format!("resumed the schedule {name} ({when})"));
         sched = st.db.schedule(id).await.ok().flatten();
-    } else if let Some(name) = &plan.existing {
+    } else if let Some(name) = plan.existing.first() {
         sched = st
             .db
             .list_schedules()
@@ -549,6 +567,15 @@ mod tests {
         assert!(equivalent(&list, Some(1), &roots, true).is_some());
         let list = vec![sched("all", &["/"], None, true)];
         assert!(equivalent(&list, None, &roots, true).is_some());
+    }
+
+    #[test]
+    fn a_left_out_folder_is_not_covered() {
+        let roots = vec!["/scan/docs".to_owned()];
+        let mut s = sched("all but docs", &["/scan"], None, true);
+        assert!(equivalent(std::slice::from_ref(&s), None, &roots, true).is_some());
+        s.exclusions = vec!["/scan/docs".into()];
+        assert!(equivalent(&[s], None, &roots, true).is_none());
     }
 
     #[test]

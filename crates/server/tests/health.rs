@@ -394,6 +394,62 @@ async fn protect_keeps_a_nightly_schedule_and_shows_a_paused_ones_times() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[tokio::test]
+async fn protect_counts_one_schedule_per_folder_and_adds_only_missing_ones() {
+    let (a, b) = (temp_root("docs"), temp_root("media"));
+    let paths = [&a, &b].map(|p| p.to_str().expect("utf8").to_owned());
+    let (app, st) = app_with(&["--scan-roots", &paths.join(",")]).await;
+    let (c, t) = session_as(&st, palisade::auth::Role::Admin).await;
+    let add = |name: &'static str, path: &str| {
+        let (st, path) = (st.clone(), vec![path.to_owned()]);
+        async move {
+            st.db
+                .create_schedule(palisade::db::schedules::NewSchedule {
+                    name,
+                    cron: "0 3 * * 0",
+                    paths: &path,
+                    endpoint_id: None,
+                    agent_id: None,
+                    eicar_check: true,
+                    exclusions: &[],
+                    window: None,
+                    time_zone: None,
+                })
+                .await
+                .expect("schedule")
+        }
+    };
+
+    // One folder is covered: only the other is offered and added.
+    add("Docs", &paths[0]).await;
+    let html = page(&app, "/admin/protect", &c).await;
+    assert!(
+        html.contains("Already scheduled:") && html.contains("<strong>Docs</strong>"),
+        "{html}"
+    );
+    assert!(html.contains("<strong>Weekly scan</strong>"));
+    post(&app, "/admin/protect", &format!("_csrf={t}"), &c).await;
+    let list = st.db.list_schedules().await.expect("q");
+    assert_eq!(list.len(), 2);
+    let new = list
+        .iter()
+        .find(|s| s.name == "Weekly scan")
+        .expect("added");
+    assert_eq!(new.paths, vec![paths[1].clone()]);
+
+    // Together they cover everything: both are named and nothing is added.
+    let html = page(&app, "/admin/protect", &c).await;
+    assert!(
+        html.contains("<strong>Docs</strong>") && html.contains("<strong>Weekly scan</strong>")
+    );
+    assert!(!html.contains("Add the schedule"));
+    post(&app, "/admin/protect", &format!("_csrf={t}"), &c).await;
+    assert_eq!(st.db.list_schedules().await.expect("q").len(), 2);
+    for d in [a, b] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 fn obs(key: &str, bad: Option<bool>) -> Observed {
     let mut o = Observed::default();
     o.known.insert(key.to_owned());

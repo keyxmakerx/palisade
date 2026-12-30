@@ -23,6 +23,8 @@ pub fn routes() -> Router<Arc<AppState>> {
 
 const DAY: i64 = 86_400_000;
 const WEEK: i64 = 7 * DAY;
+/// A weekly scan is due after 7 days; a day more lets it finish before a warning.
+const SCAN_STALE_MS: i64 = 8 * DAY;
 
 #[derive(Clone)]
 pub struct Cell {
@@ -301,9 +303,18 @@ fn canaries(armed: usize, missing: usize) -> Cell {
     }
 }
 
+/// The "scanned" cell for a last finished scan that started at `t`.
+fn scan_age(t: i64, now: i64) -> Cell {
+    if now - t <= SCAN_STALE_MS {
+        cell("ok", format!("scanned {}", ago(now, t)))
+    } else {
+        cell("warn", format!("last scan {}", ago(now, t)))
+    }
+}
+
 fn control(controls: &[(Option<i64>, String, i64)], agent: Option<i64>, now: i64) -> Cell {
     match controls.iter().find(|c| c.0 == agent) {
-        Some((_, v, at)) if v == crate::db::jobs::OK && now - at <= WEEK => {
+        Some((_, v, at)) if v == crate::db::jobs::OK && now - at <= SCAN_STALE_MS => {
             cell("ok", format!("passed {}", ago(now, *at)))
         }
         Some((_, v, at)) if v == crate::db::jobs::OK => {
@@ -557,8 +568,7 @@ pub(super) async fn this_server(st: &Arc<AppState>, f: &Facts) -> Host {
     );
     let stored = match (up.is_empty(), scanned) {
         (true, _) => cell("off", "no clamd endpoint answers"),
-        (false, Some(t)) if now - t <= WEEK => cell("ok", format!("scanned {}", ago(now, t))),
-        (false, Some(t)) => cell("warn", format!("last scan {}", ago(now, t))),
+        (false, Some(t)) => scan_age(t, now),
         (false, None) => cell("warn", "no scans in 30 days"),
     };
     let live_watches = f.watches.iter().filter(|w| w.enabled).count();
@@ -655,8 +665,7 @@ pub(super) async fn agent_host(st: &AppState, f: &Facts, a: &crate::db::agents::
     let stored = match (a.enabled, online, scanned) {
         (false, _, _) => cell("off", "agent disabled"),
         (_, false, _) => cell("off", "agent offline"),
-        (_, true, Some(t)) if now - t <= WEEK => cell("ok", format!("scanned {}", ago(now, t))),
-        (_, true, Some(t)) => cell("warn", format!("last scan {}", ago(now, t))),
+        (_, true, Some(t)) => scan_age(t, now),
         (_, true, None) => cell("warn", "no scans in 30 days"),
     };
     let arrive = match last(&f.act, id, &[crate::scan::KIND_WATCH]) {
@@ -763,6 +772,16 @@ mod tests {
         );
         assert_eq!((h.on, h.of), (1, 1), "quiet is neither on nor a gap");
         assert!(fix_for(6, &set_up, None, true).is_empty());
+    }
+
+    #[test]
+    fn a_running_weekly_scan_does_not_warn_about_the_last_one() {
+        let now = 10 * WEEK;
+        let late = now - WEEK - 6 * 3_600_000;
+        let old = now - SCAN_STALE_MS - 1;
+        let eicar = |at| control(&[(None, crate::db::jobs::OK.into(), at)], None, now).state;
+        assert_eq!((scan_age(late, now).state, eicar(late)), ("ok", "ok"));
+        assert_eq!((scan_age(old, now).state, eicar(old)), ("warn", "warn"));
     }
 
     #[test]
