@@ -148,7 +148,8 @@ async fn a_fresh_install_says_not_protected_and_links_each_fix() {
     );
     // The confirm panel lists what it adds before anything changes.
     assert!(html.contains("id=\"protect\"") && html.contains("action=\"/admin/protect\""));
-    assert!(html.contains("Nightly scan") && html.contains("Nightly at 02:00"));
+    assert!(html.contains("Weekly scan") && html.contains("Weekly, Sunday at 03:00"));
+    assert!(html.contains("Every run goes through every file again, changed or not."));
     assert!(st.db.list_schedules().await.expect("q").is_empty());
 
     // Viewers see the same honest headline, without fix buttons or the action.
@@ -222,7 +223,7 @@ async fn protect_this_server_is_admin_only_csrf_checked_audited_and_idempotent()
     let list = st.db.list_schedules().await.expect("q");
     assert_eq!(list.len(), 1);
     let s = &list[0];
-    assert_eq!(s.cron, "0 2 * * *");
+    assert_eq!(s.cron, "0 3 * * 0");
     assert!(s.eicar_check && s.enabled && s.agent_id.is_none());
     assert_eq!(s.paths, vec![root.to_str().expect("utf8").to_owned()]);
     assert!(st.db.list_watches().await.expect("q").is_empty());
@@ -268,7 +269,7 @@ async fn protect_this_server_is_admin_only_csrf_checked_audited_and_idempotent()
         .await
         .expect("audit");
     assert_eq!(audit.len(), 3);
-    assert!(audit[0].1.contains("added the schedule Nightly scan"));
+    assert!(audit[0].1.contains("added the schedule Weekly scan"));
     let html = page(&app, "/dashboard", &c).await;
     assert!(!html.contains("Not protected yet") && !html.contains("id=\"protect\""));
 
@@ -310,7 +311,7 @@ async fn protect_this_host_targets_the_agent_once() {
     let html = page(&app, "/admin/agents", &c).await;
     assert!(html.contains(&format!("href=\"/admin/protect?agent={}\"", a.id)));
     let html = page(&app, &format!("/admin/protect?agent={}", a.id), &c).await;
-    assert!(html.contains("Nightly scan on nas") && html.contains("<code>/data</code>"));
+    assert!(html.contains("Weekly scan on nas") && html.contains("<code>/data</code>"));
     assert!(html.contains(&format!("name=\"agent\" value=\"{}\"", a.id)));
     // The dashboard's coverage check for this host links to it.
     let html = page(&app, "/dashboard", &c).await;
@@ -328,6 +329,7 @@ async fn protect_this_host_targets_the_agent_once() {
     let list = st.db.list_schedules().await.expect("q");
     assert_eq!(list.len(), 1, "not duplicated");
     assert_eq!(list[0].agent_id, Some(a.id));
+    assert_eq!(list[0].cron, "0 3 * * 0");
     assert!(list[0].eicar_check);
     // The self-test is queued for the agent each time it is asked for.
     let queued = controls(&st).await;
@@ -342,6 +344,54 @@ async fn protect_this_host_targets_the_agent_once() {
             .len(),
         2
     );
+}
+
+#[tokio::test]
+async fn protect_keeps_a_nightly_schedule_and_shows_a_paused_ones_times() {
+    let root = temp_root("nightly");
+    let paths = [root.to_str().expect("utf8").to_owned()];
+    let (app, st) = app_with(&["--scan-roots", &paths[0]]).await;
+    let (c, t) = session_as(&st, palisade::auth::Role::Admin).await;
+    let s = st
+        .db
+        .create_schedule(palisade::db::schedules::NewSchedule {
+            name: "Nightly scan",
+            cron: "0 2 * * *",
+            paths: &paths,
+            endpoint_id: None,
+            agent_id: None,
+            eicar_check: true,
+            exclusions: &[],
+            window: None,
+            time_zone: Some("Europe/Berlin"),
+        })
+        .await
+        .expect("schedule");
+
+    // Enabled: named as already there, and pressing changes nothing about it.
+    let html = page(&app, "/admin/protect", &c).await;
+    assert!(html.contains("Already scheduled:") && !html.contains("Weekly scan"));
+    post(&app, "/admin/protect", &format!("_csrf={t}"), &c).await;
+    let list = st.db.list_schedules().await.expect("q");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].cron, "0 2 * * *");
+
+    // Paused: its own times are shown before the press resumes it unchanged.
+    st.db
+        .set_schedule_enabled(&s.id, false)
+        .await
+        .expect("pause");
+    let html = page(&app, "/admin/protect", &c).await;
+    assert!(
+        html.contains("Resume the paused schedule")
+            && html.contains("(Nightly at 02:00 Europe/Berlin)"),
+        "{html}"
+    );
+    post(&app, "/admin/protect", &format!("_csrf={t}"), &c).await;
+    let list = st.db.list_schedules().await.expect("q");
+    assert_eq!(list.len(), 1);
+    assert!(list[0].enabled && list[0].cron == "0 2 * * *");
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 fn obs(key: &str, bad: Option<bool>) -> Observed {

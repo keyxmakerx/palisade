@@ -325,12 +325,12 @@ pub const GUIDES: &[Guide] = &[
     Guide {
         key: "schedules",
         title: "Scheduled scans",
-        gives: "A nightly scan of your folders catches what slipped in during the day.",
+        gives: "A weekly scan of your folders catches what slipped in since the last one.",
         service: "palisade",
         env: &[],
         volumes: &[],
         steps: &[(
-            "Add a schedule, e.g. every night at 03:00 over your scan root, with the EICAR check on.",
+            "Add a schedule, e.g. every Sunday at 03:00 over your scan root, with the EICAR check on.",
             "",
         )],
         page: Some(("/admin/schedules", "Add a schedule")),
@@ -1268,7 +1268,7 @@ async fn schedules(st: &AppState) -> (Health, String) {
         };
         (
             Health::Attention,
-            format!("{what}; add a nightly scan of your folders.{needs}"),
+            format!("{what}; add a weekly scan of your folders.{needs}"),
         )
     } else {
         (Health::Ok, format!("{on} schedule(s) on."))

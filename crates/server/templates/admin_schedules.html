@@ -2,7 +2,7 @@
 {% block title %}{{ nav.t("Schedules · Palisade") }}{% endblock %}
 {% block content %}
 <div class="page-head"><div class="page-head-text"><h1 class="page-title">{{ nav.t("Scheduled scans") }}</h1>
-<p class="page-sub">{{ nav.t("Cron times and scan windows are in each schedule's time zone (default") }} <code>{{ default_zone }}</code>{{ nav.t(", set with") }} <code>SCHEDULE_TZ</code>{{ nav.t("). A run is skipped while the previous one is still going. With the EICAR control on, each run first checks that clamd flags the EICAR test file; a miss logs") }} <code>eicar.control_failed</code>.</p></div></div>
+<p class="page-sub">{{ nav.t("Cron times and scan windows are in each schedule's time zone (default") }} <code>{{ default_zone }}</code>{{ nav.t(", set with") }} <code>SCHEDULE_TZ</code>{{ nav.t("). A run is skipped while the previous one is still going. With the EICAR control on, each run first checks that clamd flags the EICAR test file; a miss logs") }} <code>eicar.control_failed</code>. {{ nav.t("Every run goes through every file again, changed or not. Between runs, new files are only scanned in watched folders.") }}</p></div></div>
 <details class="card add-panel mt-3" id="add-schedule"{% if rows.is_empty() || !preview.is_empty() || self.add_failed() %} open{% endif %}>
 <summary class="card-head"><h2 class="card-title"><i class="fas fa-plus" aria-hidden="true"></i> {{ nav.t("Add schedule") }}</h2><i class="fas fa-chevron-down add-panel-chevron" aria-hidden="true"></i></summary>
 <div class="card-body">
@@ -11,7 +11,7 @@
 <input type="hidden" name="_csrf" value="{{ nav.csrf }}">
 <fieldset class="form-section"><legend class="form-section-title">{{ nav.t("What to scan") }}</legend>
 <div class="form-grid">
-<div class="field"><label class="form-label" for="sn">{{ nav.t("Name") }}</label><input class="form-control" id="sn" name="name" required maxlength="100" placeholder="{{ nav.t("Nightly library") }}" autocomplete="off" value="{{ draft.name }}"></div>
+<div class="field"><label class="form-label" for="sn">{{ nav.t("Name") }}</label><input class="form-control" id="sn" name="name" required maxlength="100" placeholder="{{ nav.t("Weekly library") }}" autocomplete="off" value="{{ draft.name }}"></div>
 <div class="field"><label class="form-label" for="se">{{ nav.t("Run on") }}</label><select class="form-select" id="se" name="endpoint">
 {% if !roots.is_empty() %}<optgroup label="{{ nav.t("This server") }}">{% for e in endpoints %}<option value="{% if !e.is_default %}{{ e.id }}{% endif %}"{% if (draft.endpoint.is_empty() && e.is_default) || draft.endpoint == e.id.to_string() %} selected{% endif %}>{{ e.name }}{% if e.is_default %} {{ nav.t("(default)") }}{% endif %}</option>{% endfor %}</optgroup>{% endif %}{% if !agents.is_empty() %}<optgroup label="{{ nav.t("Agents") }}">{% for a in agents %}<option value="a:{{ a.id }}"{% if draft.endpoint == format!("a:{}", a.id) %} selected{% endif %}>{{ a.name }}{% if !a.online %} {{ nav.t("(offline)") }}{% endif %}</option>{% endfor %}</optgroup>{% endif %}</select></div>
 <div class="field field-half"><label class="form-label" for="sp">{{ nav.t("Paths, one per line") }}</label><textarea class="form-control" id="sp" name="paths" rows="3" required placeholder="{% for r in roots %}{{ r }}&#10;{% endfor %}">{{ draft.paths }}</textarea></div>
@@ -67,7 +67,7 @@
 </form></details>
 <details class="confirm"><summary class="btn btn-sm btn-outline-danger"><i class="fas fa-trash-alt" aria-hidden="true"></i> {{ nav.t("Delete") }}</summary><div class="confirm-box"><p>{{ nav.t("Delete") }} {{ r.name }}{{ nav.t("? This can't be undone.") }}</p><form method="post" action="/admin/schedules/{{ r.id }}/delete"><input type="hidden" name="_csrf" value="{{ nav.csrf }}"><button class="btn btn-sm btn-danger" type="submit">{{ nav.t("Delete schedule") }}</button></form></div></details>
 </div></td>
-</tr>{% else %}<tr><td colspan="6"><div class="empty-state empty-inline"><i class="fas fa-calendar-alt empty-state-icon" aria-hidden="true"></i><p class="empty-state-title">{{ nav.t("No schedules yet.") }}</p><p class="empty-state-text">{{ nav.t("A nightly scan of your important folders is a good start.") }}</p></div></td></tr>{% endfor %}
+</tr>{% else %}<tr><td colspan="6"><div class="empty-state empty-inline"><i class="fas fa-calendar-alt empty-state-icon" aria-hidden="true"></i><p class="empty-state-title">{{ nav.t("No schedules yet.") }}</p><p class="empty-state-text">{{ nav.t("A weekly scan of your important folders is a good start.") }}</p></div></td></tr>{% endfor %}
 </tbody></table>
 </div></section>
 <datalist id="tz-names"></datalist>
