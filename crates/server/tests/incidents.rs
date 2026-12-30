@@ -447,6 +447,7 @@ async fn an_agents_times_are_claims_and_its_own_traps_count() {
                 submitted_by: None,
                 transport: "TEST",
                 running: true,
+                skip: None,
             })
             .await
             .expect("job");

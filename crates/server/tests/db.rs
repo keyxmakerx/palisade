@@ -303,6 +303,7 @@ async fn jobs_claim_filter_and_prune() {
                 submitted_by: Some("admin"),
                 transport: "UI",
                 running: false,
+                skip: None,
             })
             .await
             .expect("create");
@@ -356,6 +357,7 @@ async fn jobs_claim_filter_and_prune() {
                 submitted_by: None,
                 transport: "UI",
                 running: true,
+                skip: None,
             })
             .await
             .expect("create");
@@ -377,6 +379,7 @@ async fn jobs_claim_filter_and_prune() {
                 submitted_by: None,
                 transport: "UI",
                 running: true,
+                skip: None,
             })
             .await
             .expect("create");
@@ -448,6 +451,7 @@ async fn queue_skips_paused_endpoints_and_requeues() {
                     submitted_by: None,
                     transport: "UI",
                     running: false,
+                    skip: None,
                 })
                 .await
                 .expect("create");
@@ -603,6 +607,7 @@ async fn schedules_claim_once() {
                 exclusions: &[],
                 window: None,
                 time_zone: None,
+                skip_unchanged: false,
             })
             .await
             .expect("create");
@@ -745,6 +750,7 @@ async fn agents_claim_heartbeat_and_delete() {
             submitted_by: None,
             transport: "UI",
             running: false,
+            skip: None,
         };
         let j1 = db.create_job(mk("/data/1")).await.expect("j1");
         let j2 = db.create_job(mk("/data/2")).await.expect("j2");
@@ -884,6 +890,7 @@ async fn dashboard_and_detection_queries_everywhere() {
                 submitted_by: Some("watcher"),
                 transport: "WATCH",
                 running: true,
+                skip: None,
             })
             .await
             .expect("create");
@@ -903,6 +910,7 @@ async fn dashboard_and_detection_queries_everywhere() {
             size_bytes: None,
             hashes: Default::default(),
             happened_at: None,
+            ..Default::default()
         };
         assert!(
             db.finish_job_if(&j.id, "RUNNING", &o)
@@ -1335,6 +1343,7 @@ async fn large_results_store_on_every_backend() {
                 submitted_by: Some("t"),
                 transport: "UI",
                 running: true,
+                skip: None,
             })
             .await
             .expect("job");
@@ -2080,6 +2089,7 @@ async fn extra_signature_sets_ignores_and_false_positives_everywhere() {
                 submitted_by: Some("watcher"),
                 transport: "WATCH",
                 running: true,
+                skip: None,
             })
             .await
             .expect("job");
@@ -2102,6 +2112,7 @@ async fn extra_signature_sets_ignores_and_false_positives_everywhere() {
             size_bytes: None,
             hashes: Default::default(),
             happened_at: None,
+            ..Default::default()
         };
         assert!(
             db.finish_job_if(&j.id, "RUNNING", &o)
@@ -2193,6 +2204,7 @@ async fn held_agent_jobs_never_starve_newer_ones_on_every_backend() {
             submitted_by: None,
             transport: "UI",
             running: false,
+            skip: None,
         };
         // More waiting jobs than one look used to cover: held by kind (in the query) ...
         let mut first = None;
@@ -2342,6 +2354,7 @@ async fn triage_follows_a_file_across_scans() {
                         submitted_by: Some("op"),
                         transport: "UI",
                         running: true,
+                        skip: None,
                     })
                     .await
                     .expect("job");

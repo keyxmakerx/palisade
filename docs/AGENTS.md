@@ -213,6 +213,7 @@ A clamd needs 1 to 2 GiB of memory, too much for a Raspberry Pi or a 1 GB VM. Su
 
 How it works:
 
+- A schedule that [skips unchanged files](CONFIGURATION.md#skipping-unchanged-files) still scans everything on such a host.
 - In a container the agent runs as uid 10001 without capabilities, so files only root can read are reported as not scanned. The systemd install below can read them.
 - The agent still checks every path against its own `SCAN_ROOTS` and `AGENT_ALLOW`. For a path scan or a schedule it walks the folder itself and sends one regular file at a time. It does not follow symlinks, never opens devices or pipes, and checks that each file it opens really lies inside `SCAN_ROOTS`; for that it needs `/proc`, and without it every file is reported as not scanned. Real-time folders (`REALTIME_PATHS`), the EICAR self-test and the check before a quarantine move go the same way.
 - Kernel file systems are skipped: `/proc`, `/sys`, cgroups, `/dev/pts`, debugfs, tracefs, securityfs, pstore, bpf, configfs, efivarfs, selinuxfs, mqueue and hugetlbfs. `/dev` itself only holds devices, which are skipped; files in `/dev/shm` and `/run` are scanned.

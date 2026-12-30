@@ -614,6 +614,7 @@ pub async fn run_here(
             submitted_by: Some(by),
             transport: "UI",
             running: true,
+            skip: None,
         })
         .await?;
     let id = job.id.clone();

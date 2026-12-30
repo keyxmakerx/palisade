@@ -292,6 +292,7 @@ pub(crate) async fn queue_path(
             submitted_by: Some(&u.username),
             transport: "UI",
             running: false,
+            skip: None,
         })
         .await
     {
@@ -583,6 +584,7 @@ async fn scan_upload(
                         submitted_by: Some(&u.username),
                         transport: "UI",
                         running: true,
+                        skip: None,
                     })
                     .await
                 {
@@ -965,6 +967,8 @@ struct JobDetail {
     errors: Vec<(String, String)>,
     more_errors: usize,
     omitted: i64,
+    /// A finished path scan of a schedule that skips unchanged files.
+    skip: Option<SkipLine>,
     can_rescan: bool,
     error_code: String,
     error_message: String,
@@ -977,6 +981,15 @@ struct JobDetail {
     attempts: u32,
     /// The agent holds this job until an admin approves it: its id.
     held_by: Option<i64>,
+}
+
+struct SkipLine {
+    scanned: i64,
+    /// `None` when that host can't leave files out.
+    skipped: Option<i64>,
+    full: bool,
+    stopped: bool,
+    always: String,
 }
 
 impl JobDetail {
@@ -1063,6 +1076,13 @@ async fn job_page(State(st): State<Arc<AppState>>, auth: Auth, Path(id): Path<St
             errors,
             more_errors: job.errors.len().saturating_sub(SHOW),
             omitted: job.results_omitted,
+            skip: (job.skip_cycle.is_some() && job.status == jobs::FINISHED).then(|| SkipLine {
+                scanned: job.files_scanned,
+                skipped: job.files_skipped,
+                full: job.full_scan,
+                stopped: job.incomplete,
+                always: job.always_scanned.clone().unwrap_or_default(),
+            }),
             error_code: job.error_code.clone().unwrap_or_default(),
             error_message: job.error_message.clone().unwrap_or_default(),
             refresh: job.status != jobs::FINISHED,

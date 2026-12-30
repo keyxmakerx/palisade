@@ -137,6 +137,7 @@ pub async fn scan_on_agent(st: &AppState, p: &Principal, a: &Agent, path: &str) 
             submitted_by: Some(&name),
             transport: p.transport(),
             running: false,
+            skip: None,
         })
         .await
     {
@@ -232,6 +233,9 @@ fn schedule_json(cfg: &crate::config::Config, s: &Schedule, agents: &[Agent]) ->
         "agent": s.agent_id.and_then(|id| agents.iter().find(|a| a.id == id)).map(|a| a.name.clone()),
         "enabled": s.enabled,
         "eicarCheck": s.eicar_check,
+        "skipUnchanged": s.skip_unchanged,
+        "lastFullScanAt": s.full_done_at.map(rfc3339),
+        "fullScanOverdue": crate::schedule::full_scan_late(cfg, s, now_ms()),
         "createdAt": rfc3339(s.created_at),
         "lastRunAt": s.last_run_at.map(rfc3339),
         "lastJobId": s.last_job_id,
@@ -271,6 +275,9 @@ pub struct NewScheduleBody {
     /// On unless the request turns it off.
     #[serde(default = "eicar_default")]
     eicar_check: bool,
+    /// Off unless the request turns it on.
+    #[serde(default)]
+    skip_unchanged: bool,
     /// IANA zone for the cron fields and the window; empty means the server default.
     time_zone: Option<String>,
     /// Start runs only between these local times.
@@ -446,6 +453,7 @@ pub async fn create_schedule(
             exclusions: &exclusions,
             window,
             time_zone: (!zone_name.is_empty()).then_some(zone_name),
+            skip_unchanged: b.skip_unchanged,
         })
         .await;
     match created {
@@ -454,7 +462,15 @@ pub async fn create_schedule(
                 &st,
                 "SCHEDULE_CREATE",
                 None,
-                Some(format!("{name} [{cron}] {}", paths.join(", "))),
+                Some(format!(
+                    "{name} [{cron}] {}{}",
+                    paths.join(", "),
+                    if b.skip_unchanged {
+                        ", skipping unchanged files"
+                    } else {
+                        ""
+                    }
+                )),
             )
             .await;
             let agents = st.db.list_agents().await.unwrap_or_default();
@@ -511,11 +527,13 @@ pub async fn run_schedule(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PatchBody {
     enabled: Option<bool>,
+    skip_unchanged: Option<bool>,
 }
 
-/// `PATCH /api/v1/schedules/{id}`: pause or resume.
+/// `PATCH /api/v1/schedules/{id}`: pause or resume, skip unchanged files or not.
 pub async fn patch_schedule(
     State(st): State<Arc<AppState>>,
     p: Principal,
@@ -529,24 +547,34 @@ pub async fn patch_schedule(
     {
         return r;
     }
-    let Ok(Json(PatchBody {
-        enabled: Some(enabled),
-    })) = body
-    else {
-        return bad("Send JSON with enabled.");
+    let (enabled, skip) = match body {
+        Ok(Json(b)) if b.enabled.is_some() || b.skip_unchanged.is_some() => {
+            (b.enabled, b.skip_unchanged)
+        }
+        _ => return bad("Send JSON with enabled, skipUnchanged or both."),
     };
     let s = match visible_schedule(&st, &p, &id).await {
         Ok(s) => s,
         Err(r) => return r,
     };
-    if st.db.set_schedule_enabled(&s.id, enabled).await.is_err() {
-        return unavailable();
+    let mut did = Vec::new();
+    if let Some(on) = skip {
+        if st.db.set_schedule_skip(&s.id, on).await.is_err() {
+            return unavailable();
+        }
+        did.push(format!("skipUnchanged={on}"));
+    }
+    if let Some(on) = enabled {
+        if st.db.set_schedule_enabled(&s.id, on).await.is_err() {
+            return unavailable();
+        }
+        did.push(format!("enabled={on}"));
     }
     p.audit(
         &st,
         "SCHEDULE_UPDATE",
         None,
-        Some(format!("{} enabled={enabled}", s.name)),
+        Some(format!("{} {}", s.name, did.join(" "))),
     )
     .await;
     match st.db.schedule(&s.id).await {

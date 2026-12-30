@@ -347,6 +347,15 @@ impl Client {
         self.path_command("MULTISCAN", path).await
     }
 
+    /// A connection that scans one file after the other; it opens on the first scan.
+    pub fn session(&self) -> Session<'_> {
+        Session {
+            client: self,
+            conn: None,
+            sent: 0,
+        }
+    }
+
     /// Like [`Client::multiscan`] but single-threaded inside clamd (lower disk load).
     pub async fn contscan(&self, path: &Path) -> Result<ScanReport, Error> {
         self.path_command("CONTSCAN", path).await
@@ -468,6 +477,103 @@ impl Client {
             return Err(Error::Closed);
         }
         p.finish()
+    }
+}
+
+/// What clamd said about one file of a [`Session`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// clamd answered exactly `OK` for this file.
+    Clean,
+    /// Not scanned by design: excluded in clamd.conf, or empty.
+    NotScanned,
+    /// A detection or an error.
+    Report(ScanReport),
+}
+
+/// clamd ends a quiet session by itself; past this a new connection is opened instead.
+const SESSION_IDLE: Duration = Duration::from_secs(5);
+
+/// One kept-open connection that scans files one after the other (`IDSESSION`).
+/// After an error the next scan opens a new connection.
+pub struct Session<'a> {
+    client: &'a Client,
+    conn: Option<(Box<dyn Conn>, std::time::Instant)>,
+    /// Commands sent on this connection; clamd numbers its answers the same way.
+    sent: u64,
+}
+
+impl Session<'_> {
+    /// Scan one file clamd can see. The caller must have checked the path.
+    pub async fn scan(&mut self, path: &Path) -> Result<Answer, Error> {
+        let raw = path_bytes(path)?;
+        if raw.is_empty() || raw.iter().any(|b| matches!(b, 0 | b'\n' | b'\r')) {
+            return Err(Error::InvalidPath);
+        }
+        let mut conn = match self.conn.take() {
+            Some((c, used)) if used.elapsed() < SESSION_IDLE => c,
+            _ => {
+                let mut c = self.client.connect().await?;
+                self.client.write(&mut c, b"zIDSESSION\0").await?;
+                self.sent = 0;
+                c
+            }
+        };
+        self.sent += 1;
+        let mut line = Vec::with_capacity(raw.len() + 7);
+        line.extend_from_slice(b"zSCAN ");
+        line.extend_from_slice(raw);
+        line.push(0);
+        self.client.write(&mut conn, &line).await?;
+        let reply = Self::read_one(self.client, &mut conn).await?;
+        let reply = String::from_utf8_lossy(&reply);
+        // An answer to anything but this command is never taken for this file's.
+        let body = reply
+            .split_once(": ")
+            .filter(|(n, _)| n.parse() == Ok(self.sent))
+            .map(|(_, b)| b);
+        let base = String::from_utf8_lossy(raw);
+        let answer = match body {
+            None => return Err(Error::Protocol(clip(&reply, 500))),
+            Some(b) if b.strip_prefix(&*base) == Some(": OK") => Answer::Clean,
+            Some(b) if b.ends_with(": Excluded") || b.ends_with(": Empty file") => {
+                Answer::NotScanned
+            }
+            Some(b) => {
+                let r = parse_scan(b.as_bytes(), &base)?;
+                if r.is_clean() {
+                    return Err(Error::Protocol(clip(b, 500)));
+                }
+                Answer::Report(r)
+            }
+        };
+        self.conn = Some((conn, std::time::Instant::now()));
+        Ok(answer)
+    }
+
+    /// Exactly one NUL-terminated answer.
+    async fn read_one(client: &Client, conn: &mut Box<dyn Conn>) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = timeout(client.limits.scan_timeout, conn.read(&mut buf))
+                .await
+                .map_err(|_| Error::Timeout(SCAN_READ))??;
+            if n == 0 {
+                return Err(Error::Closed);
+            }
+            out.extend_from_slice(&buf[..n]);
+            if let Some(end) = out.iter().position(|b| *b == 0) {
+                if end + 1 != out.len() {
+                    return Err(Error::Protocol("more than one answer for a file".into()));
+                }
+                out.truncate(end);
+                return Ok(out);
+            }
+            if out.len() > MAX_RESPONSE_BYTES {
+                return Err(Error::ResponseTooLarge);
+            }
+        }
     }
 }
 

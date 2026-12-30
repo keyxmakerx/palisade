@@ -33,6 +33,12 @@ impl ConfFile {
             .map(|(_, v)| v.as_str())
     }
 
+    /// Files over clamd's size limits are reported instead of passing as clean.
+    pub fn alerts_limits(&self) -> bool {
+        self.get("AlertExceedsMax")
+            .is_some_and(|v| v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true"))
+    }
+
     pub fn excluded(&self, path: &str) -> bool {
         self.excludes.iter().any(|r| r.is_match(path))
     }

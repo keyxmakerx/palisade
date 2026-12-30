@@ -399,6 +399,7 @@ async fn scan(st: &AppState, agent: i64, host: &str, kind: &str, found: &[(&str,
             submitted_by: None,
             transport: "UI",
             running: true,
+            skip: None,
         })
         .await
         .expect("job");

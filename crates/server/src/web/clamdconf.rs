@@ -109,15 +109,14 @@ pub fn checks(c: &ConfFile, max_stream_mb: u64) -> Vec<(bool, String)> {
             ));
         }
     }
-    match c.get("AlertExceedsMax") {
-        Some(v) if v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true") => {
-            out.push((true, "AlertExceedsMax is on: files over the limits are reported.".into()));
-        }
-        _ => out.push((
+    out.push(if c.alerts_limits() {
+        (true, "AlertExceedsMax is on: files over the limits are reported.".into())
+    } else {
+        (
             false,
             "AlertExceedsMax is off: files over MaxFileSize or MaxScanSize pass silently as clean. Turn it on.".into(),
-        )),
-    }
+        )
+    });
     for b in &c.bad_excludes {
         out.push((
             false,

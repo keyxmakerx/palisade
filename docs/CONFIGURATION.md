@@ -99,7 +99,22 @@ clamd refuses streams over its `StreamMaxLength` (100 MB in the official image, 
 
 Every detection explains its signature name (platform, category, family, official or third-party set, and what that kind of hit usually means), read from the name alone. When Palisade streamed the file's bytes itself (uploads, relay mode, watched files with non-UTF-8 names), the detection keeps the file's SHA-256 and links it to `https://www.virustotal.com/gui/file/<sha256>`. That is only a link: Palisade uploads and fetches nothing, and clicking it shares the hash with VirusTotal. Files clamd reads itself (path scans) have no hash.
 
-A scheduled scan goes through every file in its folders on every run. Palisade does not skip files that haven't changed. clamd remembers some files it found clean, but it has to read a file to recognise it, and it forgets them when signatures reload, so the drives work either way. **Protect this server**, **Protect this host** and the Schedules form therefore start on weekly, Sunday at 03:00. For a folder that needs a closer look, add a schedule of its own under **Scan > Schedules**, or on this server watch it: a watched folder scans only new and changed files.
+### Skipping unchanged files
+
+A schedule can **skip unchanged files, with a full scan every month**. The box is ticked in the Schedules form and on **Protect this server** and **Protect this host**. Schedules from before this existed, and ones made through the API or `clamctl` without asking for it, go through every file on every run.
+
+- **What it leaves out.** Files clamd scanned and found clean since the last full scan began, as long as path, size, inode, modification time and change time are the same. The change time also moves when a program puts the old date back. Files with a detection or an error, and files changed in the two seconds before their scan, are scanned again on the next run.
+- **What it can miss.** Between full scans, malware in a file that hasn't changed is not found, even when newer signatures know it. Neither is a change made without a trace, by root or on the raw disk. The next full scan finds both.
+- **The full scan** is the first run after 27 and a half days: every fourth run of a weekly schedule. A full scan that is cut off (clamd or a host away, a cancelled job, the scan window closed on queued folders) carries on with the next run. If it isn't finished after a week, the dashboard warns. A schedule's first run is always a full scan, and so is the next one after you change its folders, exclusions or host.
+- **What makes it forget** and scan everything: another clamd version, another clamd address, a change in the extra signature sets that are on or in a `clamd.conf` Palisade can see, and a damaged memory file. New daily signatures don't.
+- **Where it doesn't work.** Only ext4 (and ext2/3), XFS, Btrfs, ZFS and F2FS keep change times that can be relied on. Files on NFS, SMB, FUSE (mergerfs too), FAT, NTFS, overlay and tmpfs are scanned on every run. The schedule names what it found. An agent without a clamd of its own (relay mode), or one from before this feature, scans everything; the schedule says that too.
+- **clamd's size limits.** With `AlertExceedsMax no`, clamd calls a file over `MaxFileSize` or `MaxScanSize` clean without reading all of it. The schedule says when it is off, or when that `clamd.conf` can't be seen (`CLAMD_CONF_FILE`).
+
+Palisade hands clamd the files one by one and uses at most half of clamd's threads (`MaxThreads`), up to 8, so uploads and watched folders are still answered during a long scan. What was found clean is kept in `DATA_DIR/scan-memory` on the server and `AGENT_QUEUE_DIR/scan-memory` on an agent, 32 bytes per file, as hashes without names. Without `AGENT_QUEUE_DIR` an agent scans everything. Deleting the folder is safe: the next run scans everything.
+
+With the box unticked, a run goes through every file. clamd remembers some files it found clean, but it has to read a file to recognise it, and it forgets them when signatures reload, so the drives work either way. New schedules start on weekly, Sunday at 03:00. For a folder that needs a closer look, add a schedule of its own under **Scan > Schedules**, or on this server watch it: a watched folder scans only new and changed files.
+
+### Watched folders, canaries and bait
 
 Real-time watching sees writes made on the same machine (bind mounts included, NFS or SMB mounts written from elsewhere are not); polling covers the rest. It needs one inotify watch per folder; for very large trees raise `fs.inotify.max_user_watches` on the host. Folders past the limit still get polled.
 
@@ -336,7 +351,7 @@ The script first lists what it will do, then waits for Enter (`--yes` skips the 
 | `AGENT_ENROLL_CODE_FILE` | A file with an enrollment code. When `AGENT_TOKEN_FILE` is missing or empty, the agent enrolls on start, writes its token there (mode 0600), then deletes the code file if it can |
 | `AGENT_NAME` | The name asked for when enrolling (default: the code's name, else the host name) |
 | `AGENT_ALLOW_PLAINTEXT` | `true` accepts an `http://` server URL (token and results unencrypted); only for a private VPN or mesh |
-| `AGENT_QUEUE_DIR` | Writable folder that keeps unsent results, and how far Falco's log was read, across agent restarts (default: memory; up to 5,000 items or 64 MB) |
+| `AGENT_QUEUE_DIR` | Writable folder that keeps unsent results, how far Falco's log was read, and which files a schedule [found clean](#skipping-unchanged-files), across agent restarts (default: memory, and no files are skipped; up to 5,000 items or 64 MB) |
 | `CANARY_DIRS` | Folders where the server may have the agent write decoys; elsewhere a canary is only watched |
 | `REALTIME_PATHS` | Folders inside `SCAN_ROOTS` scanned as soon as files are written; results show up as watch jobs on the server |
 | `AGENT_ALLOW(_FILE)` | What this host lets the server ask for: `scan`, `canaries`, `checks`, `timers`, `baseline`, `firewall`, `quarantine` or `all` (default `scan,canaries,checks`); set only on the agent host. Without `scan`, `SCAN_ROOTS` may be left out: the host then runs host checks only |

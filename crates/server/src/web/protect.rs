@@ -357,6 +357,8 @@ struct ApplyForm {
     agent: Option<String>,
     /// The suggested folder, when its box is ticked.
     watch: Option<String>,
+    /// Leave out unchanged files between monthly full scans, for a new schedule.
+    skip_unchanged: Option<String>,
     /// The browser's time zone, for a new schedule.
     #[serde(default)]
     time_zone: String,
@@ -410,13 +412,19 @@ async fn apply(
             exclusions: &[],
             window: None,
             time_zone: zone,
+            skip_unchanged: f.skip_unchanged.is_some(),
         };
         match st.db.create_schedule(n).await {
             Ok(x) => {
                 done.push(format!(
-                    "added the schedule {name} ({}{}, EICAR control on) for {}",
+                    "added the schedule {name} ({}{}, EICAR control on, {}) for {}",
                     plan.when(),
                     zone.map(|z| format!(" {z}")).unwrap_or_default(),
+                    if x.skip_unchanged {
+                        "skipping unchanged files"
+                    } else {
+                        "every file on every run"
+                    },
                     paths.join(", ")
                 ));
                 sched = Some(x);
@@ -548,6 +556,9 @@ mod tests {
             exclusions: Vec::new(),
             window: None,
             time_zone: None,
+            skip_unchanged: false,
+            full_since: None,
+            full_done_at: None,
         }
     }
 

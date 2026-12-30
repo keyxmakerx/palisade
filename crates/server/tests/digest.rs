@@ -318,6 +318,7 @@ async fn digest_content_for_a_seeded_database() {
             exclusions: &[],
             window: None,
             time_zone: Some("UTC"),
+            skip_unchanged: false,
         })
         .await
         .expect("schedule");

@@ -329,6 +329,7 @@ async fn queue_file(st: &AppState, ep_id: i64, path: &str, stamp: (i64, i64), no
             submitted_by: Some("watcher"),
             transport: "WATCH",
             running: false,
+            skip: None,
         })
         .await;
     match job {

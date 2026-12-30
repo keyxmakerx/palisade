@@ -514,6 +514,7 @@ async fn queue(st: &AppState, agent: i64, op: &Op, by: &str) -> Result<String, S
             submitted_by: Some(by),
             transport: "UI",
             running: false,
+            skip: None,
         })
         .await
         .map_err(|_| "Service unavailable.".to_owned())?;

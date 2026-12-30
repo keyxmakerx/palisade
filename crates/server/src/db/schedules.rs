@@ -27,6 +27,12 @@ pub struct Schedule {
     pub window: Option<(i64, i64)>,
     /// IANA zone for the cron fields and the window; None means the server default.
     pub time_zone: Option<String>,
+    /// Leave out files found clean since the last full scan began (`crate::skip`).
+    pub skip_unchanged: bool,
+    /// The full scan going on; its start is its number.
+    pub full_since: Option<i64>,
+    /// When the last finished full scan began.
+    pub full_done_at: Option<i64>,
 }
 
 pub struct NewSchedule<'a> {
@@ -39,12 +45,27 @@ pub struct NewSchedule<'a> {
     pub exclusions: &'a [String],
     pub window: Option<(i64, i64)>,
     pub time_zone: Option<&'a str>,
+    pub skip_unchanged: bool,
+}
+
+/// What the last run of a schedule left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkipSummary {
+    pub scanned: i64,
+    /// `None` when no job of the run could leave anything out (e.g. an old agent).
+    pub skipped: Option<i64>,
+    pub full: bool,
+    /// Names of file systems whose files are scanned every time.
+    pub always: Vec<String>,
+    /// Files over clamd's size limits pass as clean on that machine, or that can't be seen.
+    pub limits_off: bool,
+    pub limits_unknown: bool,
 }
 
 macro_rules! cols {
     () => {
         "id, name, cron, paths_json, endpoint_id, agent_id, enabled, eicar_check, created_at, last_run_at, \
-         last_job_id, exclusions_json, window_start_min, window_end_min, time_zone"
+         last_job_id, exclusions_json, window_start_min, window_end_min, time_zone, skip_unchanged, full_since, full_done_at"
     };
 }
 
@@ -72,6 +93,9 @@ fn from_row(r: &AnyRow) -> Result<Schedule, DbError> {
             _ => None,
         },
         time_zone: r.try_get("time_zone")?,
+        skip_unchanged: r.try_get::<i64, _>("skip_unchanged")? != 0,
+        full_since: r.try_get("full_since")?,
+        full_done_at: r.try_get("full_done_at")?,
     })
 }
 
@@ -107,8 +131,8 @@ impl Db {
             serde_json::to_string(s.exclusions).map_err(|e| DbError::Encode(e.to_string()))?;
         sqlx::query(self.sql(
             "INSERT INTO scan_schedules (id, name, cron, paths_json, exclusions_json, endpoint_id, agent_id, enabled, \
-             eicar_check, window_start_min, window_end_min, time_zone, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)",
+             eicar_check, window_start_min, window_end_min, time_zone, skip_unchanged, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)",
         ))
         .bind(&id)
         .bind(s.name)
@@ -121,6 +145,7 @@ impl Db {
         .bind(s.window.map(|w| w.0))
         .bind(s.window.map(|w| w.1))
         .bind(s.time_zone)
+        .bind(i64::from(s.skip_unchanged))
         .bind(now)
         .bind(now)
         .execute(self.pool())
@@ -128,14 +153,21 @@ impl Db {
         self.schedule(&id).await?.ok_or(DbError::Missing)
     }
 
-    /// Change what a schedule scans and when; its run history stays.
+    /// Change what a schedule scans and when; its run history stays. When it now covers
+    /// something else, or starts to skip files, its next run is a full scan.
     pub async fn update_schedule(&self, id: &str, s: NewSchedule<'_>) -> Result<bool, DbError> {
+        let other = self.schedule(id).await?.is_some_and(|o| {
+            s.skip_unchanged != o.skip_unchanged
+                || s.paths != o.paths
+                || s.exclusions != o.exclusions
+                || (s.endpoint_id, s.agent_id) != (o.endpoint_id, o.agent_id)
+        });
         let paths = serde_json::to_string(s.paths).map_err(|e| DbError::Encode(e.to_string()))?;
         let excl =
             serde_json::to_string(s.exclusions).map_err(|e| DbError::Encode(e.to_string()))?;
         let r = sqlx::query(self.sql(
             "UPDATE scan_schedules SET name = ?, cron = ?, paths_json = ?, exclusions_json = ?, endpoint_id = ?, \
-             agent_id = ?, eicar_check = ?, window_start_min = ?, window_end_min = ?, time_zone = ?, updated_at = ? \
+             agent_id = ?, eicar_check = ?, window_start_min = ?, window_end_min = ?, time_zone = ?, skip_unchanged = ?, updated_at = ? \
              WHERE id = ?",
         ))
         .bind(s.name)
@@ -148,11 +180,32 @@ impl Db {
         .bind(s.window.map(|w| w.0))
         .bind(s.window.map(|w| w.1))
         .bind(s.time_zone)
+        .bind(i64::from(s.skip_unchanged))
         .bind(now_ms())
         .bind(id)
         .execute(self.pool())
         .await?;
+        if other {
+            self.forget_full_scan(id).await?;
+        }
         Ok(r.rows_affected() > 0)
+    }
+
+    /// Turn skipping unchanged files on or off; turned on, the next run is a full scan.
+    pub async fn set_schedule_skip(&self, id: &str, on: bool) -> Result<(), DbError> {
+        let r = sqlx::query(self.sql(
+            "UPDATE scan_schedules SET skip_unchanged = ?, updated_at = ? WHERE id = ? AND skip_unchanged <> ?",
+        ))
+        .bind(i64::from(on))
+        .bind(now_ms())
+        .bind(id)
+        .bind(i64::from(on))
+        .execute(self.pool())
+        .await?;
+        if on && r.rows_affected() > 0 {
+            self.forget_full_scan(id).await?;
+        }
+        Ok(())
     }
 
     pub async fn set_schedule_enabled(&self, id: &str, enabled: bool) -> Result<(), DbError> {
@@ -200,6 +253,93 @@ impl Db {
             .await?,
         };
         Ok(r.rows_affected() == 1)
+    }
+
+    /// Start or carry on a full scan numbered `cycle`, or (`None`) a run that only looks
+    /// for changes. Call before queueing the run's jobs.
+    pub async fn begin_skip_run(&self, id: &str, full: Option<i64>) -> Result<(), DbError> {
+        sqlx::query(
+            self.sql("UPDATE scan_schedules SET full_since = ?, run_jobs = 0 WHERE id = ?"),
+        )
+        .bind(full)
+        .bind(id)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// The next run of this schedule is a full one: what it covers changed.
+    pub async fn forget_full_scan(&self, id: &str) -> Result<(), DbError> {
+        sqlx::query(self.sql(
+            "UPDATE scan_schedules SET full_since = NULL, full_done_at = NULL, run_jobs = 0 WHERE id = ?",
+        ))
+        .bind(id)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// How many jobs the run just queued has.
+    pub async fn set_run_jobs(&self, id: &str, n: i64) -> Result<(), DbError> {
+        sqlx::query(self.sql("UPDATE scan_schedules SET run_jobs = ? WHERE id = ?"))
+            .bind(n)
+            .bind(id)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    /// Mark the full scan `cycle` finished if every job of the current run went through
+    /// its whole folder. A folder that is missing or refused doesn't hold it up: its
+    /// memory keeps the old number, so it is scanned in full when it is back.
+    pub async fn settle_full_scan(&self, id: &str, cycle: i64) -> Result<bool, DbError> {
+        let r = sqlx::query(self.sql(
+            "UPDATE scan_schedules SET full_done_at = full_since, full_since = NULL \
+             WHERE id = ? AND full_since = ? AND run_jobs > 0 AND run_jobs = (\
+             SELECT COUNT(*) FROM scan_jobs j WHERE j.schedule_id = scan_schedules.id AND j.skip_cycle = ? \
+             AND j.full_scan = 1 AND j.submitted_at >= scan_schedules.last_run_at AND j.status = 'FINISHED' \
+             AND j.incomplete = 0)",
+        ))
+        .bind(id)
+        .bind(cycle)
+        .bind(cycle)
+        .execute(self.pool())
+        .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    /// What the run that began at `since` left out; `None` before one has finished a job.
+    pub async fn skip_summary(&self, id: &str, since: i64) -> Result<Option<SkipSummary>, DbError> {
+        let rows = sqlx::query(self.sql(
+            "SELECT files_scanned, files_skipped, full_scan, always_scanned, limits_alert FROM scan_jobs \
+             WHERE schedule_id = ? AND submitted_at >= ? AND skip_cycle IS NOT NULL AND status = 'FINISHED'",
+        ))
+        .bind(id)
+        .bind(since)
+        .fetch_all(self.pool())
+        .await?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut s = SkipSummary::default();
+        for r in &rows {
+            s.scanned += r.try_get::<i64, _>("files_scanned")?;
+            if let Some(n) = r.try_get::<Option<i64>, _>("files_skipped")? {
+                s.skipped = Some(s.skipped.unwrap_or(0) + n);
+                match r.try_get::<Option<i64>, _>("limits_alert")? {
+                    Some(0) => s.limits_off = true,
+                    Some(_) => {}
+                    None => s.limits_unknown = true,
+                }
+            }
+            s.full |= r.try_get::<i64, _>("full_scan")? != 0;
+            if let Some(a) = r.try_get::<Option<String>, _>("always_scanned")? {
+                s.always.extend(a.split(", ").map(str::to_owned));
+            }
+        }
+        s.always.sort();
+        s.always.dedup();
+        Ok(Some(s))
     }
 
     pub async fn set_schedule_last_job(&self, id: &str, job_id: &str) -> Result<(), DbError> {

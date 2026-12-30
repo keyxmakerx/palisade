@@ -4,6 +4,15 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Added
+
+- Schedules can skip unchanged files, with a full scan every month. The box is ticked for new schedules in the form and on the Protect buttons; schedules you already have keep scanning every file until you tick it under **Edit**. Between full scans, malware in a file that hasn't changed is not found, even when newer signatures know it. Each run shows how many files it scanned and skipped, and the dashboard warns when a full scan is a week late. Files on network and FUSE file systems (mergerfs too) are scanned every time. Update agents too: an older one keeps scanning everything. [Details](docs/CONFIGURATION.md#skipping-unchanged-files).
+- The API has `skipUnchanged`, `lastFullScanAt` and `fullScanOverdue` on schedules and `scanMode` and `filesSkipped` on jobs; `clamctl schedules add` has `--skip-unchanged`, and `schedules list` shows which files each one scans.
+
+### Changed
+
+- This version adds columns to two tables of the database (migration 0032).
+
 ## [0.6.0] - 2026-12-30
 
 To upgrade from 0.5.1:

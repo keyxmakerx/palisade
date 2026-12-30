@@ -54,6 +54,17 @@ pub struct Job {
     pub results_omitted: i64,
     /// A signed approval (JSON) for an agent that runs this kind only with one.
     pub approval: Option<String>,
+    /// The full scan this job belongs to, when its schedule skips unchanged files.
+    pub skip_cycle: Option<i64>,
+    /// Part of the full scan itself, not a run for changes.
+    pub full_scan: bool,
+    /// Files left out because this full scan already found them clean.
+    pub files_skipped: Option<i64>,
+    /// The scan stopped before it had been through the whole folder.
+    pub incomplete: bool,
+    pub always_scanned: Option<String>,
+    /// clamd there reports files over its size limits; `None` when that can't be seen.
+    pub limits_alert: Option<bool>,
 }
 
 impl Job {
@@ -80,6 +91,8 @@ pub struct NewJob<'a> {
     pub transport: &'a str,
     /// Start as RUNNING (uploads scan inside the request).
     pub running: bool,
+    /// Leave out files known clean: the full scan's number, and whether this is a full run.
+    pub skip: Option<(i64, bool)>,
 }
 
 /// The result written when a job finishes.
@@ -97,6 +110,25 @@ pub struct Outcome {
     pub hashes: BTreeMap<String, String>,
     /// When the scan ended, as its agent claims; `None` is now.
     pub happened_at: Option<i64>,
+    /// Files left out as unchanged; `None` when everything was scanned.
+    pub files_skipped: Option<i64>,
+    pub incomplete: bool,
+    /// File systems whose files are scanned every time, comma-separated.
+    pub always_scanned: Option<String>,
+    /// clamd there reports files over its size limits; `None` when that can't be seen.
+    pub limits_alert: Option<bool>,
+}
+
+impl Outcome {
+    /// Whether part of the folder may not have been looked at. A folder that is missing or
+    /// refused is not "part of" anything: it fails loudly on its own.
+    fn stopped_early(&self) -> bool {
+        self.incomplete
+            || (self.errors.is_empty()
+                && self.error_code.is_some_and(|c| {
+                    !matches!(c, crate::scan::PATH_MISSING | crate::scan::POLICY_REJECTED)
+                }))
+    }
 }
 
 /// The stored view of an outcome: at most `MAX_STORED_LINES` detection and
@@ -220,6 +252,12 @@ fn from_row(r: &AnyRow) -> Result<Job, DbError> {
         error_message: r.try_get("error_message")?,
         results_omitted: r.try_get("results_omitted")?,
         approval: r.try_get("approval")?,
+        skip_cycle: r.try_get("skip_cycle")?,
+        full_scan: r.try_get::<i64, _>("full_scan")? != 0,
+        files_skipped: r.try_get("files_skipped")?,
+        incomplete: r.try_get::<i64, _>("incomplete")? != 0,
+        always_scanned: r.try_get("always_scanned")?,
+        limits_alert: r.try_get::<Option<i64>, _>("limits_alert")?.map(|v| v != 0),
     })
 }
 
@@ -228,7 +266,8 @@ macro_rules! select {
         concat!(
             "SELECT id, kind, status, verdict, target, sha256, size_bytes, endpoint_id, schedule_id, agent_id, ",
             "submitted_by, transport, submitted_at, started_at, finished_at, files_scanned, detections_json, ",
-            "errors_json, error_code, error_message, results_omitted, approval FROM scan_jobs ",
+            "errors_json, error_code, error_message, results_omitted, approval, skip_cycle, full_scan, files_skipped, ",
+            "incomplete, always_scanned, limits_alert FROM scan_jobs ",
             $($tail)+
         )
     };
@@ -245,7 +284,8 @@ impl Db {
         };
         sqlx::query(self.sql(
             "INSERT INTO scan_jobs (id, kind, status, target, endpoint_id, schedule_id, agent_id, submitted_by, \
-             transport, submitted_at, started_at, files_scanned) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+             transport, submitted_at, started_at, files_scanned, skip_cycle, full_scan) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
         ))
         .bind(&id)
         .bind(j.kind)
@@ -258,6 +298,8 @@ impl Db {
         .bind(j.transport)
         .bind(now)
         .bind(started)
+        .bind(j.skip.map(|s| s.0))
+        .bind(i64::from(j.skip.is_some_and(|s| s.1)))
         .execute(self.pool())
         .await?;
         self.job(&id).await?.ok_or(DbError::Missing)
@@ -405,7 +447,7 @@ impl Db {
         let r = sqlx::query(self.sql(
             "UPDATE scan_jobs SET status = 'FINISHED', verdict = ?, finished_at = ?, files_scanned = ?, \
              detections_json = ?, errors_json = ?, error_code = ?, error_message = ?, results_omitted = ?, \
-             sha256 = COALESCE(?, sha256), size_bytes = COALESCE(?, size_bytes) \
+             files_skipped = ?, incomplete = ?, always_scanned = ?, limits_alert = ?, sha256 = COALESCE(?, sha256), size_bytes = COALESCE(?, size_bytes) \
              WHERE id = ? AND (? IS NULL OR status = ?)",
         ))
         .bind(o.verdict)
@@ -416,6 +458,10 @@ impl Db {
         .bind(o.error_code)
         .bind(o.error_message.as_deref())
         .bind(omitted)
+        .bind(o.files_skipped)
+        .bind(i64::from(o.stopped_early()))
+        .bind(o.always_scanned.as_deref())
+        .bind(o.limits_alert.map(i64::from))
         .bind(o.sha256.as_deref())
         .bind(o.size_bytes)
         .bind(id)
@@ -636,7 +682,7 @@ impl Db {
         .execute(self.pool())
         .await?;
         let failed = sqlx::query(self.sql(
-            "UPDATE scan_jobs SET status = 'FINISHED', verdict = 'ERROR', finished_at = ?, \
+            "UPDATE scan_jobs SET status = 'FINISHED', incomplete = 1, verdict = 'ERROR', finished_at = ?, \
              error_code = 'INTERRUPTED', error_message = 'Interrupted by a restart.' \
              WHERE status = 'RUNNING' AND agent_id IS NULL",
         ))

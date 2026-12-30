@@ -509,6 +509,7 @@ async fn lost_agent_quarantine_jobs_release_the_entry() {
             submitted_by: Some("admin"),
             transport: "UI",
             running: true,
+            skip: None,
         })
         .await
         .expect("job");
@@ -685,6 +686,7 @@ async fn eicar_control_failure_is_recorded() {
             exclusions: &[],
             window: None,
             time_zone: None,
+            skip_unchanged: false,
         })
         .await
         .expect("schedule");
@@ -830,6 +832,7 @@ async fn closed_windows_drop_queued_paths() {
             exclusions: &[],
             window,
             time_zone: Some("UTC"),
+            skip_unchanged: false,
         })
         .await
         .expect("schedule");
@@ -844,6 +847,7 @@ async fn closed_windows_drop_queued_paths() {
             submitted_by: Some("schedule:w"),
             transport: "SCHEDULER",
             running: false,
+            skip: None,
         })
         .await
         .expect("job");
@@ -1999,6 +2003,7 @@ async fn interrupted_path_scans_run_again_after_a_restart() {
             submitted_by: None,
             transport: "UI",
             running: true,
+            skip: None,
         }
     }
     // Left RUNNING by a crash.

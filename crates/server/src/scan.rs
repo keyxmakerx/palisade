@@ -358,6 +358,31 @@ pub fn path_outcome(report: clamd::ScanReport, base: &str) -> Outcome {
     o
 }
 
+/// The outcome of a scan that left out unchanged files.
+pub fn skip_outcome(done: crate::skip::Done, base: &str) -> Outcome {
+    let (skipped, always, stopped) = (done.skipped, done.always_text(), done.stopped);
+    let limits = done.limits;
+    let mut o = path_outcome(done.report, base);
+    o.files_skipped = skipped.map(|n| i64::try_from(n).unwrap_or(i64::MAX));
+    o.always_scanned = always;
+    o.limits_alert = limits;
+    if let Some(code) = stopped {
+        cut_short(&mut o, code, reason_text(code).to_owned());
+    }
+    o
+}
+
+/// A scan that ended early: what it found counts, the reason names the job, and it is
+/// never clean.
+pub fn cut_short(o: &mut Outcome, code: &'static str, message: String) {
+    o.incomplete = true;
+    if o.verdict != jobs::VIRUS_FOUND {
+        o.verdict = jobs::ERROR;
+        o.error_code = Some(code);
+        o.error_message = Some(message);
+    }
+}
+
 /// A whole-job failure (clamd down, policy, limits) with a fixed public message.
 pub fn failure(code: &'static str, message: &str) -> Outcome {
     Outcome {
@@ -442,7 +467,7 @@ pub async fn finish_from(st: &AppState, job: &Job, status: &str, ep: &str, o: Ou
             tracing::error!(event = "scan.failed", job_id = %job.id, kind = %job.kind, endpoint = ep, scan_target = %job.target, code, reason = o.error_message.as_deref().unwrap_or(""), "scan failed");
         }
         _ => {
-            tracing::info!(event = "scan.finished", job_id = %job.id, kind = %job.kind, endpoint = ep, scan_target = %job.target, verdict = o.verdict, files = o.files_scanned, detections = o.detections.len(), errors = o.errors.len(), "scan finished");
+            tracing::info!(event = "scan.finished", job_id = %job.id, kind = %job.kind, endpoint = ep, scan_target = %job.target, verdict = o.verdict, files = o.files_scanned, skipped = o.files_skipped, detections = o.detections.len(), errors = o.errors.len(), "scan finished");
         }
     }
     let secs = job
@@ -455,6 +480,9 @@ pub async fn finish_from(st: &AppState, job: &Job, status: &str, ep: &str, o: Ou
     crate::health::notify_job(st, job, ep, event("scan.finished", job, ep, &o)).await;
     if stored == Stored::Saved && !o.detections.is_empty() {
         crate::cases::malware(st, job, ep, o.happened_at).await;
+    }
+    if stored == Stored::Saved {
+        crate::schedule::job_done(st, job).await;
     }
     // An app's file never touched this server's disk: nothing to quarantine.
     if stored == Stored::Saved
@@ -763,6 +791,28 @@ async fn run_path(st: &AppState, job: &Job) -> Stored {
         )
         .await;
     };
+    if job.skip_cycle.is_some()
+        && let Some(plan) = crate::schedule::skip_plan(st, job).await
+    {
+        let clamd = st.clamd(addr);
+        let local = crate::skip::Local {
+            clamd: &clamd,
+            health: &st.runner.health,
+            endpoint_id: ep.id,
+            max_wait: st.live().clamd_retry_max(),
+            dir: Some(st.cfg.data_dir.join("scan-memory")),
+            conf: st
+                .clamd_conf
+                .load(st.cfg.clamd_conf_file.as_deref())
+                .ok()
+                .flatten(),
+        };
+        let o = match crate::skip::scan(&local, &plan, &path).await {
+            Ok(done) => skip_outcome(done, &path.to_string_lossy()),
+            Err(code) => failure(code, reason_text(code)),
+        };
+        return finish(st, job, &ep.name, o).await;
+    }
     // Watched files: remember size and mtime as seen before the scan.
     let seen = if job.kind == KIND_WATCH {
         tokio::fs::metadata(&path)
@@ -1138,6 +1188,7 @@ mod tests {
             submitted_by: None,
             transport: "UI",
             running: true,
+            skip: None,
         };
         let job = st.db.create_job(new()).await.expect("job");
         let ok = || outcome(report(&[], &[], 1));

@@ -37,6 +37,7 @@ type schedule struct {
 	Agent      *string  `json:"agent"`
 	Enabled    bool     `json:"enabled"`
 	EicarCheck bool     `json:"eicarCheck"`
+	Skip       bool     `json:"skipUnchanged"`
 	TimeZone   string   `json:"timeZone"`
 	Window     *struct {
 		Start string `json:"start"`
@@ -44,6 +45,8 @@ type schedule struct {
 	} `json:"window"`
 	Exclusions []string   `json:"exclusions"`
 	LastRunAt  *time.Time `json:"lastRunAt"`
+	LastFullAt *time.Time `json:"lastFullScanAt"`
+	FullLate   bool       `json:"fullScanOverdue"`
 	NextRunAt  *time.Time `json:"nextRunAt"`
 }
 
@@ -139,15 +142,22 @@ func scheduleRows(values []schedule) [][]string {
 		if v.Window != nil {
 			window = v.Window.Start + "-" + v.Window.End
 		}
-		rows = append(rows, []string{v.ID, v.Name, v.Cron, where, v.TimeZone, window, strconv.FormatBool(v.Enabled), strings.Join(v.Paths, ","), when(v.NextRunAt)})
+		files := "all"
+		switch {
+		case v.Skip && v.FullLate:
+			files = "changed (full scan overdue)"
+		case v.Skip:
+			files = "changed"
+		}
+		rows = append(rows, []string{v.ID, v.Name, v.Cron, where, v.TimeZone, window, strconv.FormatBool(v.Enabled), strings.Join(v.Paths, ","), files, when(v.LastFullAt), when(v.NextRunAt)})
 	}
 	return rows
 }
 
-var scheduleHeaders = []string{"ID", "NAME", "CRON", "RUNS ON", "ZONE", "WINDOW", "ENABLED", "PATHS", "NEXT RUN"}
+var scheduleHeaders = []string{"ID", "NAME", "CRON", "RUNS ON", "ZONE", "WINDOW", "ENABLED", "PATHS", "FILES", "LAST FULL SCAN", "NEXT RUN"}
 
 func (a *App) schedules(ctx context.Context, options globals, args []string, client *apiClient) (int, error) {
-	const help = "usage: clamctl schedules list | add NAME --cron EXPR --path P [--path P] [--agent NAME] [--zone TZ] [--window HH:MM-HH:MM] [--exclude P] [--eicar] | run|pause|resume|delete ID"
+	const help = "usage: clamctl schedules list | add NAME --cron EXPR --path P [--path P] [--agent NAME] [--zone TZ] [--window HH:MM-HH:MM] [--exclude P] [--eicar] [--skip-unchanged] | run|pause|resume|delete ID"
 	if len(args) == 0 {
 		return 2, usage(help)
 	}
@@ -166,6 +176,7 @@ func (a *App) schedules(ctx context.Context, options globals, args []string, cli
 		cron := fs.String("cron", "", "Five-field cron expression")
 		agentName := fs.String("agent", "", "Run on this agent")
 		eicar := fs.Bool("eicar", false, "Run the EICAR control with each run")
+		skip := fs.Bool("skip-unchanged", false, "Skip files found clean since the last full scan; a full scan runs every month")
 		zone := fs.String("zone", "", "IANA time zone for the cron fields and window (default: the server's)")
 		window := fs.String("window", "", "Only start runs between HH:MM-HH:MM in that zone")
 		var paths, excludes pathList
@@ -178,6 +189,9 @@ func (a *App) schedules(ctx context.Context, options globals, args []string, cli
 			return 2, usage(help)
 		}
 		body := map[string]any{"name": fs.Arg(0), "cron": *cron, "paths": []string(paths), "eicarCheck": *eicar}
+		if *skip {
+			body["skipUnchanged"] = true
+		}
 		if *zone != "" {
 			body["timeZone"] = *zone
 		}

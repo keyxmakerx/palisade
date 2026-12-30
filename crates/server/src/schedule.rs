@@ -149,6 +149,74 @@ pub async fn expand(paths: &[String], exclusions: &[String]) -> Result<Vec<Strin
     Ok(out)
 }
 
+/// The number of the full scan this run belongs to, and whether it is (still) that scan.
+/// One that was cut off is carried on first; a new one begins when the last is old enough.
+fn full_or_changes(s: &Schedule, now: i64) -> (i64, bool) {
+    match (s.full_since, s.full_done_at) {
+        (Some(since), _) => (since, true),
+        (None, Some(done)) if now >= done && now - done < crate::skip::FULL_EVERY_MS => {
+            (done, false)
+        }
+        _ => (now, true),
+    }
+}
+
+/// The monthly full scan of an enabled schedule is overdue: a week went by since it began,
+/// or since it should have.
+pub fn full_scan_late(cfg: &crate::config::Config, s: &Schedule, now: i64) -> bool {
+    if !s.enabled || !s.skip_unchanged {
+        return false;
+    }
+    let due = match (s.full_since, s.full_done_at) {
+        (Some(since), _) => Some(since),
+        (None, Some(done)) => s.cron.parse::<Cron>().ok().and_then(|c| {
+            let from = done + crate::skip::FULL_EVERY_MS;
+            next_runs(&c, s.window, &zone_of(cfg, s).1, from, 1)
+                .first()
+                .copied()
+        }),
+        (None, None) => None,
+    };
+    due.is_some_and(|t| now - t > crate::skip::FULL_LATE_MS)
+}
+
+async fn settle(st: &AppState, schedule: &str, cycle: i64) {
+    match st.db.settle_full_scan(schedule, cycle).await {
+        Ok(true) => {
+            tracing::info!(event = "schedule.full_scan_done", schedule_id = %schedule, "full scan finished")
+        }
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, schedule_id = %schedule, "could not mark the full scan finished; the next run is a full one again")
+        }
+    }
+}
+
+/// A job of a full scan ended: it may have been the last one.
+pub async fn job_done(st: &AppState, job: &Job) {
+    if let (Some(id), Some(cycle), true) = (&job.schedule_id, job.skip_cycle, job.full_scan) {
+        settle(st, id, cycle).await;
+    }
+}
+
+/// What the machine that scans needs to skip unchanged files for this job.
+pub async fn skip_plan(st: &AppState, job: &Job) -> Option<crate::skip::Plan> {
+    let (schedule, cycle) = (job.schedule_id.clone()?, job.skip_cycle?);
+    // Unknown sets can't be told from changed ones: scan everything.
+    let sets = st.db.list_sigsets().await.ok()?;
+    let mut on: Vec<String> = sets
+        .into_iter()
+        .filter(|s| s.enabled)
+        .map(|s| format!("{}\0{}\0{}", s.id, s.name, s.kind))
+        .collect();
+    on.sort();
+    Some(crate::skip::Plan {
+        schedule,
+        cycle,
+        sets: crate::skip::hash(&on.join("\n")),
+    })
+}
+
 /// The EICAR test file, assembled at run time so this binary is not itself flagged.
 pub fn eicar() -> Vec<u8> {
     let mut v = br"X5O!P%@AP[4\PZX54(P^)7CC)7}$".to_vec();
@@ -307,6 +375,14 @@ pub async fn run(st: &AppState, s: &Schedule, trigger: &'static str) -> Result<u
             .cloned()
             .collect(),
     };
+    // Decided here, never by the machine that scans: a full scan can't be put off there.
+    let skip = s.skip_unchanged.then(|| full_or_changes(s, now));
+    if let Some((cycle, full)) = skip {
+        st.db
+            .begin_skip_run(&s.id, full.then_some(cycle))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     let by = format!("schedule:{}", s.name);
     let mut last = None;
     let mut queued = 0;
@@ -322,6 +398,7 @@ pub async fn run(st: &AppState, s: &Schedule, trigger: &'static str) -> Result<u
                 submitted_by: Some(&by),
                 transport: "SCHEDULER",
                 running: false,
+                skip,
             })
             .await
         {
@@ -337,9 +414,22 @@ pub async fn run(st: &AppState, s: &Schedule, trigger: &'static str) -> Result<u
     if let Some(id) = &last {
         let _ = st.db.set_schedule_last_job(&s.id, id).await;
     }
+    if let Some((cycle, true)) = skip {
+        // All paths, so one that could not be queued leaves the full scan unfinished.
+        let all = i64::try_from(paths.len()).unwrap_or(i64::MAX);
+        if let Err(e) = st.db.set_run_jobs(&s.id, all).await {
+            tracing::warn!(error = %e, schedule = %s.name, "the full scan can't be marked finished; the next run is a full one again");
+        }
+        settle(st, &s.id, cycle).await;
+    }
     st.runner.poke();
     st.agents.poke();
-    tracing::info!(event = "schedule.started", schedule = %s.name, endpoint = %where_, jobs = queued, trigger, "scheduled scan started");
+    let mode = match skip {
+        None => "everything",
+        Some((_, true)) => "full",
+        Some(_) => "changes",
+    };
+    tracing::info!(event = "schedule.started", schedule = %s.name, endpoint = %where_, jobs = queued, mode, trigger, "scheduled scan started");
     Ok(queued)
 }
 
@@ -357,6 +447,7 @@ pub async fn control(st: &AppState, s: &Schedule, ep: &Endpoint) -> bool {
             submitted_by: Some(&by),
             transport: "SCHEDULER",
             running: true,
+            skip: None,
         })
         .await
     {
@@ -397,6 +488,7 @@ pub async fn queue_control(st: &AppState, s: &Schedule, agent_id: i64) {
             submitted_by: Some(&by),
             transport: "SCHEDULER",
             running: false,
+            skip: None,
         })
         .await
     {

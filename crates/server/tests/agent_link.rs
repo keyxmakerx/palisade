@@ -83,6 +83,7 @@ async fn queue(st: &AppState, kind: &str, target: &str, agent: i64) -> Job {
             submitted_by: Some("test"),
             transport: "UI",
             running: false,
+            skip: None,
         })
         .await
         .expect("job")

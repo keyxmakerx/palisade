@@ -18,7 +18,7 @@ use crate::app::AppState;
 use crate::auth::Role;
 use crate::cron::Cron;
 use crate::db::endpoints::Endpoint;
-use crate::db::schedules::{NewSchedule, Schedule};
+use crate::db::schedules::{NewSchedule, Schedule, SkipSummary};
 use crate::db::sessions::Session;
 use crate::db::users::User;
 use crate::db::{jobs, now_ms};
@@ -35,8 +35,8 @@ pub const PRESETS: [(&str, &str); 5] = [
     ("0 12 * * *", "Daily at 12:00"),
 ];
 
-/// The preset a fresh form and "Protect" start on: weekly, because every run
-/// goes through every file again.
+/// The preset a fresh form and "Protect" start on: weekly, because a full scan
+/// goes through every file.
 pub(crate) const DEFAULT_PRESET: &str = "0 3 * * 0";
 
 /// A plain-words name for a cron line, or empty when it has none.
@@ -131,6 +131,7 @@ pub struct Draft {
     paths: String,
     endpoint: String,
     eicar: bool,
+    skip_unchanged: bool,
     time_zone: String,
     window_start: String,
     window_end: String,
@@ -170,6 +171,23 @@ pub struct Row {
     window: String,
     exclusions: Vec<String>,
     upcoming: Vec<String>,
+    /// Set for a schedule that leaves out unchanged files.
+    skip: Option<SkipView>,
+}
+
+/// What the page says about a schedule that skips unchanged files.
+pub struct SkipView {
+    /// The last run, once a part of it has finished.
+    last: Option<SkipSummary>,
+    /// When the last finished full scan began, or empty.
+    full: String,
+}
+
+impl SkipView {
+    /// The last run scanned everything because that host can't leave files out.
+    fn cant(&self) -> bool {
+        self.last.as_ref().is_some_and(|l| l.skipped.is_none())
+    }
 }
 
 #[derive(Template)]
@@ -244,6 +262,7 @@ enum Again {
 fn fresh() -> Draft {
     Draft {
         eicar: true,
+        skip_unchanged: true,
         preset: DEFAULT_PRESET.to_owned(),
         ..Draft::default()
     }
@@ -267,6 +286,7 @@ fn saved(s: &Schedule) -> Draft {
             (None, None) => String::new(),
         },
         eicar: s.eicar_check,
+        skip_unchanged: s.skip_unchanged,
         time_zone: s.time_zone.clone().unwrap_or_default(),
         window_start: s.window.map(|w| hhmm(w.0)).unwrap_or_default(),
         window_end: s.window.map(|w| hhmm(w.1)).unwrap_or_default(),
@@ -298,7 +318,20 @@ async fn row(st: &AppState, s: Schedule, names: &super::scan::Names) -> Row {
         Some(j) if j.status == jobs::FINISHED => ("failed", j.id.clone()),
         Some(j) => ("running", j.id.clone()),
     };
+    let skip = if s.skip_unchanged {
+        let last = match s.last_run_at {
+            Some(at) => st.db.skip_summary(&s.id, at).await.ok().flatten(),
+            None => None,
+        };
+        Some(SkipView {
+            last,
+            full: s.full_done_at.map(fmt_ts).unwrap_or_default(),
+        })
+    } else {
+        None
+    };
     Row {
+        skip,
         endpoint: names.label(s.endpoint_id, s.agent_id),
         form: saved(&s),
         editing: false,
@@ -412,6 +445,7 @@ struct CreateForm {
     paths: String,
     endpoint: Option<String>,
     eicar: Option<String>,
+    skip_unchanged: Option<String>,
     #[serde(default)]
     time_zone: String,
     #[serde(default)]
@@ -438,6 +472,7 @@ impl CreateForm {
             paths: self.paths.clone(),
             endpoint: self.endpoint.clone().unwrap_or_default(),
             eicar: self.eicar.is_some(),
+            skip_unchanged: self.skip_unchanged.is_some(),
             time_zone: self.time_zone.clone(),
             window_start: self.window_start.clone(),
             window_end: self.window_end.clone(),
@@ -471,6 +506,7 @@ struct Checked {
     endpoint_id: Option<i64>,
     agent_id: Option<i64>,
     eicar: bool,
+    skip_unchanged: bool,
     exclusions: Vec<String>,
     window: Option<(i64, i64)>,
     zone_name: String,
@@ -497,12 +533,13 @@ impl Checked {
             exclusions: &self.exclusions,
             window: self.window,
             time_zone: (!self.zone_name.is_empty()).then_some(self.zone_name.as_str()),
+            skip_unchanged: self.skip_unchanged,
         }
     }
 
     fn audit_line(&self) -> String {
         format!(
-            "{} [{}{}] {}{}",
+            "{} [{}{}] {}{}{}",
             self.name,
             self.cron,
             if self.zone_name.is_empty() {
@@ -515,6 +552,11 @@ impl Checked {
                 String::new()
             } else {
                 format!(" excluding {}", self.exclusions.join(", "))
+            },
+            if self.skip_unchanged {
+                ", skipping unchanged files"
+            } else {
+                ", every file on every run"
             }
         )
     }
@@ -560,6 +602,7 @@ async fn check(st: &AppState, f: &CreateForm, preview_only: bool) -> Result<Chec
         endpoint_id: None,
         agent_id: None,
         eicar: f.eicar.is_some(),
+        skip_unchanged: f.skip_unchanged.is_some(),
         exclusions: Vec::new(),
         window,
         zone_name: zone_name.to_owned(),
