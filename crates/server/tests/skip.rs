@@ -301,6 +301,73 @@ async fn one_file_clamd_hangs_on_does_not_hide_the_others() {
     assert_eq!(d.stopped, Some(palisade::scan::CLAMD_TIMEOUT));
 }
 
+/// clamd often runs as root, Palisade as uid 10001. Root can open anything, so this only
+/// tests something when run as another user, as CI does.
+#[tokio::test]
+async fn folders_only_clamd_may_open_are_handed_over_whole() {
+    use std::os::unix::fs::PermissionsExt;
+    let b = Bed::new("private").await;
+    let mode = |f: &str, m: u32| {
+        std::fs::set_permissions(b.file(f), std::fs::Permissions::from_mode(m)).expect("chmod");
+    };
+    for d in ["closed", "listed"] {
+        std::fs::create_dir(b.file(d)).expect("mkdir");
+        put(&b.file(d).join("x"), b"x");
+    }
+    mode("closed", 0o000);
+    // Its names can be read, its files can't be looked at.
+    mode("listed", 0o400);
+    if std::fs::read_dir(b.file("closed")).is_ok() {
+        eprintln!("skipped: this user can open everything");
+        return;
+    }
+    for run in 0..2 {
+        let d = b.scan(&plan(1)).await;
+        let seen = b.seen.take();
+        assert!(seen.contains(&"closed".to_owned()) && seen.contains(&"listed".to_owned()));
+        assert_eq!(seen.len(), if run == 0 { 6 } else { 3 }, "{seen:?}");
+        let hits: Vec<&str> = d
+            .report
+            .detections
+            .iter()
+            .map(|h| h.path.as_str())
+            .collect();
+        assert!(hits.iter().any(|p| p.ends_with("/closed/hidden.com")));
+        assert!(hits.iter().any(|p| p.ends_with("/listed/hidden.com")));
+        // The error names the file, not the folder, and is not Palisade's own.
+        assert_eq!(d.report.errors.len(), 2);
+        assert!(d.report.errors.iter().all(|e| e.path.ends_with("/locked")));
+        assert_eq!(d.stopped, None);
+    }
+    mode("closed", 0o700);
+    mode("listed", 0o700);
+}
+
+#[tokio::test]
+async fn links_pipes_and_odd_names() {
+    let mut b = Bed::new("links").await;
+    std::os::unix::fs::symlink("/etc/passwd", b.file("link")).expect("ln");
+    let fifo = std::process::Command::new("mkfifo")
+        .arg(b.file("pipe"))
+        .status()
+        .expect("mkfifo");
+    assert!(fifo.success());
+    // clamd's path commands can't carry this name: Palisade sends the bytes.
+    put(&b.file("odd\nname"), EICAR);
+    let d = b.scan(&plan(1)).await;
+    assert_eq!(b.seen.take(), ALL);
+    assert_eq!((d.report.ok, d.report.detections.len()), (3, 2));
+
+    // A clamd told to follow links goes through everything itself, every time.
+    for key in ["FollowFileSymlinks", "FollowDirectorySymlinks"] {
+        b.conf = conf(&format!("{key} yes\n"));
+        for _ in 0..2 {
+            let d = b.scan(&plan(1)).await;
+            assert_eq!((b.seen.take(), d.skipped), (vec!["data".to_owned()], None));
+        }
+    }
+}
+
 // ---- the server ----
 
 struct Srv {

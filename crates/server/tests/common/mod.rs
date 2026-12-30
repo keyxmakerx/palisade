@@ -316,6 +316,14 @@ pub async fn session_clamd() -> (u16, std::sync::Arc<Sessions>) {
                         }
                         return;
                     }
+                    // Stands in for a clamd with more rights than Palisade.
+                    c if c.starts_with(b"zCONTSCAN ") => {
+                        let p = String::from_utf8_lossy(&c[10..]).into_owned();
+                        st.scanned.lock().expect("lock").push(format!("+ {p}"));
+                        format!(
+                            "{p}/hidden.com: Eicar-Test-Signature FOUND\0{p}/locked: Can't open file or directory ERROR\0"
+                        )
+                    }
                     c if c.starts_with(b"zMULTISCAN ") => {
                         let p = String::from_utf8_lossy(&c[11..]).into_owned();
                         st.scanned.lock().expect("lock").push(format!("* {p}"));

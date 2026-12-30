@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, mpsc};
 
+use crate::agent::relay_fs;
 use crate::outage::{ClamdHealth, Failed};
 
 /// A new full scan starts once the last one began this long ago: every fourth
@@ -281,6 +282,8 @@ fn fs_of(dir: &Path) -> Fs {
 struct Todo {
     path: PathBuf,
     remember: Option<Entry>,
+    /// A folder Palisade may not look into but clamd perhaps may: clamd scans all of it.
+    whole: bool,
 }
 
 /// What the walk and the scans add up.
@@ -361,12 +364,14 @@ fn walk(
     root: &Path,
     old: &Memory,
     may_skip: bool,
+    conf: Option<&crate::clamdconf::ConfFile>,
     kind: &dyn Fn(&Path) -> Fs,
-    excluded: &dyn Fn(&Path) -> bool,
     t: &Tally,
     tx: &mpsc::Sender<Todo>,
 ) {
     use std::os::unix::fs::MetadataExt;
+    let excluded = |p: &Path| conf.is_some_and(|c| c.excluded(&p.to_string_lossy()));
+    let one_fs = conf.is_some_and(crate::clamdconf::ConfFile::one_file_system);
     let file = |path: PathBuf, m: &std::fs::Metadata, fs: &Fs| -> bool {
         let e = (may_skip && *fs == Fs::Sound).then(|| entry(&path, m));
         if let Some(e) = e
@@ -376,15 +381,35 @@ fn walk(
             t.remember(e);
             return true;
         }
-        tx.blocking_send(Todo { path, remember: e }).is_ok()
+        tx.blocking_send(Todo {
+            path,
+            remember: e,
+            whole: false,
+        })
+        .is_ok()
     };
     let note = |fs: &Fs| {
         if let (Fs::Always(n), Ok(mut g)) = (fs, t.always.lock()) {
             g.insert(n);
         }
     };
+    // clamd often runs with more rights than Palisade. What it finds there is counted, and
+    // nothing is remembered.
+    let whole = |path: PathBuf| -> bool {
+        tx.blocking_send(Todo {
+            path,
+            remember: None,
+            whole: true,
+        })
+        .is_ok()
+    };
+    let denied = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied;
     let top = match std::fs::symlink_metadata(root) {
         Ok(m) => m,
+        Err(e) if denied(&e) => {
+            whole(root.to_owned());
+            return;
+        }
         Err(e) => return t.error(root, e.to_string()),
     };
     let top_fs = kind(root);
@@ -401,6 +426,12 @@ fn walk(
         note(&fs);
         let rd = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
+            Err(e) if denied(&e) => {
+                if !whole(dir) {
+                    return;
+                }
+                continue;
+            }
             Err(e) => {
                 t.error(&dir, e.to_string());
                 continue;
@@ -420,20 +451,34 @@ fn walk(
                 Ok(m) => m,
                 // Deleted since it was listed.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                // The folder can be listed but not entered, so this goes for all of it.
+                Err(e) if denied(&e) => {
+                    if !whole(dir) {
+                        return;
+                    }
+                    break;
+                }
                 Err(e) => {
                     t.error(&path, e.to_string());
                     continue;
                 }
             };
+            if !(m.is_dir() || m.is_file()) || (one_fs && m.dev() != top.dev()) {
+                continue;
+            }
+            // A single file can be mounted from elsewhere too; Docker does that.
+            let fs = if m.dev() == dev {
+                fs.clone()
+            } else {
+                kind(&path)
+            };
             if m.is_dir() {
-                let fs = if m.dev() == dev {
-                    fs.clone()
-                } else {
-                    kind(&path)
-                };
                 todo.push((path, m.dev(), fs));
-            } else if m.is_file() && !excluded(&path) && !file(path, &m, &fs) {
-                return;
+            } else if !excluded(&path) {
+                note(&fs);
+                if !file(path, &m, &fs) {
+                    return;
+                }
             }
         }
     }
@@ -560,6 +605,19 @@ async fn scan_with(
             .await
             .map_err(|f| f.code())?;
     let conf = l.conf.as_ref().map(|c| c.text.as_str());
+    // The walk follows no links. Where clamd was told to, it goes through everything itself.
+    if l.conf.as_ref().is_some_and(|c| c.follows_links()) {
+        let report = crate::outage::with_retry(l.health, l.endpoint_id, l.max_wait, || {
+            l.clamd.multiscan(target)
+        })
+        .await
+        .map_err(|f| f.code())?;
+        return Ok(Done {
+            report,
+            limits: l.conf.as_ref().map(|c| c.alerts_limits()),
+            ..Done::default()
+        });
+    }
     let print = fingerprint(plan, target, l.clamd, &version, conf);
     let dir = l.dir.clone().filter(|d| match prepare(d) {
         Ok(()) => true,
@@ -596,11 +654,7 @@ async fn scan_with(
         let (root, t, old, conf) = (target.to_owned(), tally.clone(), old, l.conf.clone());
         let may_skip = keeper.is_some();
         tokio::task::spawn_blocking(move || {
-            let excluded = |p: &Path| {
-                conf.as_ref()
-                    .is_some_and(|c| c.excluded(&p.to_string_lossy()))
-            };
-            walk(&root, &old, may_skip, &kind, &excluded, &t, &tx);
+            walk(&root, &old, may_skip, conf.as_deref(), &kind, &t, &tx);
         })
     };
     let (lane, n) = lanes(l.clamd).await;
@@ -693,6 +747,10 @@ async fn worker(
         };
         let begun = SystemTime::now();
         let r = crate::outage::with_retry(l.health, l.endpoint_id, l.max_wait, || async {
+            if f.whole {
+                // One clamd thread, like every other file here.
+                return l.clamd.contscan(&f.path).await.map(Answer::Report);
+            }
             match session.lock().await.scan(&f.path).await {
                 // A name clamd's path commands can't carry: send the bytes.
                 Err(clamd::Error::InvalidPath) => stream(l.clamd, &f.path).await,
@@ -714,6 +772,7 @@ async fn worker(
             }
             Ok(Answer::NotScanned) => {}
             Ok(Answer::Report(r)) => {
+                t.ok.fetch_add(r.ok, Ordering::Relaxed);
                 t.seen
                     .fetch_add(r.detections.len() as u64, Ordering::Relaxed);
                 if let Ok(mut g) = t.found.lock() {
@@ -733,7 +792,11 @@ async fn worker(
                             return Err(crate::scan::CLAMD_PATH_HIDDEN);
                         }
                     }
-                    t.error(&f.path, e.message);
+                    if f.whole {
+                        t.error(Path::new(&e.path), e.message);
+                    } else {
+                        t.error(&f.path, e.message);
+                    }
                 }
             }
             // One bad file must not keep the rest from being scanned, but a clamd that hangs
@@ -759,9 +822,11 @@ async fn worker(
 }
 
 async fn stream(clamd: &Client, path: &Path) -> Result<Answer, clamd::Error> {
-    let f = tokio::fs::File::open(path)
+    // Never a pipe, a device or through a link, whatever the walk saw there before.
+    let f = relay_fs::open_file(&relay_fs::Source::Path(path.to_owned()))
         .await
         .map_err(clamd::Error::Input)?;
+    let f = tokio::fs::File::from_std(f.file);
     let mut r = clamd.instream(tokio::io::BufReader::new(f)).await?;
     if r.is_clean() {
         return Ok(Answer::Clean);

@@ -663,8 +663,8 @@ impl Parser {
                 None => Item::ClamdErr(rest.to_owned()),
             };
         }
-        if item.ends_with(": Excluded") {
-            // ExcludePath match inside clamd: not scanned by design.
+        if item.ends_with(": Excluded") || item.ends_with(": Excluded (another filesystem)") {
+            // ExcludePath or CrossFilesystems inside clamd: not scanned by design.
             return Item::Excluded;
         }
         Item::Unknown(item.to_owned())
@@ -912,6 +912,9 @@ mod tests {
         let r = parse_scan(reply.as_bytes(), "/data").expect("parsed");
         assert_eq!(r.detections[0].path, "/data/Amélie/日本.mkv");
         assert_eq!(r.ok, 1);
+        let r =
+            parse_scan(b"/d/mnt: Excluded (another filesystem)\0/d: OK\0", "/d").expect("parsed");
+        assert_eq!((r.ok, r.errors.len()), (1, 0));
     }
 
     #[test]
