@@ -23,6 +23,7 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 - The first Falco alert is no longer skipped when Falco's log file appears while Palisade or an agent runs. Alerts written while Palisade is stopped, or to a log that is just being rotated, are no longer skipped either. An agent needs `AGENT_QUEUE_DIR` for the part about restarts.
 - A version that is older than the database now says so: which version upgraded it (from this release on), that nothing was changed, and how to go back. Before, it said that `DATA_DIR` must be writable. Versions up to 0.5.1 still say that.
+- Another program or user on a host could cut off Palisade's connection to systemd with one D-Bus message, or make Palisade use up to 3 GB of memory (RUSTSEC-2026-0740). Host checks and firewall plans could then fail. Versions up to 0.5.1 have this. The D-Bus library, zbus, is now 6.10.0.
 
 ## [0.5.1] - 2026-12-27
 
