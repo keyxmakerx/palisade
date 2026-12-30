@@ -25,6 +25,9 @@ To upgrade from 0.5.1:
 ### Changed
 
 - This version adds tables to the database (migrations 0029 to 0031).
+- **Protect this server** and **Protect this host** add a weekly scan (Sunday at 03:00) instead of a nightly one, and the Schedules form starts on weekly too. Every run goes through every file again, changed or not, which is hard on drives with large folders; the pages now say so. Schedules you already have keep their times: to change one, use **Edit** under **Scan > Schedules**. The button shows a paused schedule's times before it resumes it.
+- The Protect buttons count folders as covered when several schedules cover them together, such as one per folder, and otherwise add a scan of the missing folders only. A folder a schedule leaves out is not counted as covered.
+- The Coverage page warns about an old scan or EICAR check after 8 days instead of 7, so it doesn't warn while a weekly scan runs.
 - An incident (several sensors on one host) alerts as its events arrive, once per case and again for each new kind of sensor, instead of within five minutes. Long activity or a renamed host no longer alerts twice for the same one. A Falco rule that is held back for 10 minutes still alerts if it is something new for its case.
 - A ufw that is off while its service runs, as on every fresh Ubuntu, no longer alerts or opens a case when it was already so at a host's first drift check. It is named there once. A firewall (ufw or firewalld) that was on and is switched off now always alerts, also when its service is stopped or it was removed.
 
