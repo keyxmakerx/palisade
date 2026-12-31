@@ -282,12 +282,9 @@ pub struct Report {
     /// Files left out as unchanged; `None` from an agent that scanned everything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped: Option<u64>,
-    /// File systems whose files are scanned every time.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub always: Vec<String>,
-    /// This host's clamd reports files over its size limits; `None` when that can't be seen.
+    /// What this host found out about skipping in the folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limits: Option<bool>,
+    pub note: Option<crate::skip::Note>,
 }
 
 /// `text` is the signature for a detection and the reason for an error.
@@ -395,15 +392,8 @@ impl Report {
                 })
                 .collect(),
             skipped: None,
-            always: Vec::new(),
-            limits: None,
+            note: None,
         }
-    }
-
-    /// The file systems scanned every time, bounded: an agent's words end up on a page.
-    pub fn always_text(&self) -> Option<String> {
-        let names: Vec<String> = self.always.iter().take(8).map(|n| clean(n, 24)).collect();
-        (!names.is_empty()).then(|| names.join(", "))
     }
 
     /// Trim to what the server accepts: detections are kept first, then errors, with a note for the rest.
@@ -513,8 +503,7 @@ mod tests {
     fn reports_fit_the_server_limit() {
         let mut r = Report {
             skipped: None,
-            always: vec![],
-            limits: None,
+            note: None,
             ok: 3,
             detections: vec![Entry {
                 path: "/d/x".into(),
@@ -544,8 +533,7 @@ mod tests {
     fn reports_are_bounded_and_cleaned() {
         let r = Report {
             skipped: None,
-            always: vec![],
-            limits: None,
+            note: None,
             ok: 1,
             detections: vec![Entry {
                 path: "/d/a\u{1b}[31m".into(),

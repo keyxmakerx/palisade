@@ -557,6 +557,7 @@ mod tests {
             window: None,
             time_zone: None,
             skip_unchanged: false,
+            skip_off: Vec::new(),
             full_since: None,
             full_done_at: None,
         }

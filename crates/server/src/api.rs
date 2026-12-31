@@ -767,6 +767,7 @@ fn job_json(j: &Job) -> Value {
         "durationMillis": j.duration_ms(),
         "scanMode": j.skip_cycle.map(|_| if j.full_scan { "FULL" } else { "CHANGES" }),
         "filesSkipped": j.files_skipped,
+        "skipNote": j.skip_note,
         "quarantineStatus": if j.kind == scan::KIND_UPLOAD { "NOT_APPLICABLE" } else { "UNKNOWN" },
         "error": error,
         "waiting": waiting,

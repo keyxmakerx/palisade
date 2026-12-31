@@ -789,12 +789,15 @@ async fn result(
         // A permission problem on every file is named as such.
         (Some(r), f) if job.kind == scan::KIND_PATH => {
             let skipped = r.skipped.filter(|_| job.skip_cycle.is_some());
-            let (always, limits) = (r.always_text(), r.limits);
+            let note = r
+                .note
+                .clone()
+                .filter(|_| job.skip_cycle.is_some())
+                .map(crate::skip::Note::cleaned);
             let mut o =
                 relay_client::name_too_large(scan::path_outcome(r.into_report(), &job.target));
             o.files_skipped = skipped.map(|n| i64::try_from(n).unwrap_or(i64::MAX));
-            o.always_scanned = always;
-            o.limits_alert = limits;
+            o.skip_note = note;
             o.incomplete = f.is_some();
             // A skipping scan that stopped early is never clean, whatever it found so far.
             if job.skip_cycle.is_some()

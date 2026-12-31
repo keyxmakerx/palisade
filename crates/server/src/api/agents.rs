@@ -234,6 +234,7 @@ fn schedule_json(cfg: &crate::config::Config, s: &Schedule, agents: &[Agent]) ->
         "enabled": s.enabled,
         "eicarCheck": s.eicar_check,
         "skipUnchanged": s.skip_unchanged,
+        "skipOffPaths": s.skip_off,
         "lastFullScanAt": s.full_done_at.map(rfc3339),
         "fullScanOverdue": crate::schedule::full_scan_late(cfg, s, now_ms()),
         "createdAt": rfc3339(s.created_at),

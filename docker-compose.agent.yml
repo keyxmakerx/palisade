@@ -22,6 +22,7 @@ services:
       AGENT_QUEUE_DIR: /app/data/queue  # keeps unsent results across agent restarts (in the volume below)
       CLAMD_ENDPOINT: tcp://clamav:3310  # the clamd below
       # CLAMD_ENDPOINT: tcp://192.168.1.20:3310  # an external clamd instead; it must see the same paths
+      CLAMD_MAX_FILE_MB: "100"  # the MaxFileSize of clamd below (its default); lets schedules skip unchanged files up to this size
       SCAN_ROOTS: /data  # folders this agent may scan; clamd must see the same paths
       # REALTIME_PATHS: /data/downloads  # scan files here as soon as they are written
       # CANARY_FILES: /srv/secrets/passwords.kdbx  # decoy; any access alerts (mount it read-only)

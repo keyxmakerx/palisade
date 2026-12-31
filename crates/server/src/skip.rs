@@ -10,10 +10,11 @@
 //! settings, empties it. So a new cycle scans everything, a full scan that was
 //! cut off carries on where it stopped, and no two clocks are compared.
 //!
-//! Only a file clamd answered `OK` for, and that did not change around the
-//! scan, is remembered. Whatever goes wrong here means scanning more.
+//! Only a file clamd answered `OK` for, that was not over one of its limits
+//! and did not change around the scan, is remembered. Whatever goes wrong or
+//! can't be told here means scanning more.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -26,6 +27,13 @@ use tokio::sync::{Semaphore, mpsc};
 
 use crate::agent::relay_fs;
 use crate::outage::{ClamdHealth, Failed};
+
+mod fs;
+mod limits;
+
+use fs::Fs;
+pub use fs::why;
+use limits::Quiet;
 
 /// A new full scan starts once the last one began this long ago: every fourth
 /// weekly run, with half a day for runs that start a little early.
@@ -76,6 +84,110 @@ pub struct Local<'a> {
     /// Folder for the memories; `None` scans everything.
     pub dir: Option<PathBuf>,
     pub conf: Option<Arc<crate::clamdconf::ConfFile>>,
+    /// clamd's file size limit in bytes, as the operator says; used without a `conf`.
+    pub max_file: Option<u64>,
+}
+
+/// Why a machine left nothing out (`Note::off`).
+pub mod off {
+    /// Its clamd.conf follows links.
+    pub const LINKS: &str = "links";
+    /// There is nowhere to remember files.
+    pub const MEMORY: &str = "memory";
+    /// clamd's version can't be told.
+    pub const ENGINE: &str = "engine";
+    pub const ALL: [&str; 3] = [LINKS, MEMORY, ENGINE];
+}
+
+/// Files of one kind of file system in a folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    pub fs: String,
+    /// Why they are scanned on every run (`why`); empty when unchanged ones are skipped.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why: String,
+    pub files: u64,
+}
+
+/// What a run found out about skipping in its folder, for people.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    /// Why nothing at all was left out (`off`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub places: Vec<Place>,
+    /// clamd doesn't report files over its limits, so larger ones are scanned on every run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+    /// `limit` is clamd's default, not something Palisade was told.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guessed: bool,
+}
+
+/// Skipping in one folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Skipping {
+    On,
+    Partly,
+    Off,
+}
+
+impl Note {
+    /// An agent's words end up on a page: only what this version knows, and not too much.
+    pub fn cleaned(self) -> Self {
+        let known = |s: &str, all: &[&str], or: &str| {
+            all.iter().find(|a| **a == s).map_or(or, |a| *a).to_owned()
+        };
+        Self {
+            off: self.off.map(|o| known(&o, &off::ALL, off::ENGINE)),
+            places: self
+                .places
+                .into_iter()
+                .take(32)
+                .map(|p| Place {
+                    fs: crate::agent::proto::clean(&p.fs, 24),
+                    why: known(&p.why, &why::ALL, why::TIMES),
+                    files: p.files,
+                })
+                .collect(),
+            ..self
+        }
+    }
+
+    /// Add what another part of the same folder found.
+    pub fn merge(&mut self, o: Self) {
+        self.off = self.off.take().or(o.off);
+        self.guessed |= o.guessed;
+        self.limit = self.limit.into_iter().chain(o.limit).min();
+        for p in o.places {
+            match self
+                .places
+                .iter_mut()
+                .find(|x| x.fs == p.fs && x.why == p.why)
+            {
+                Some(x) => x.files = x.files.saturating_add(p.files),
+                None => self.places.push(p),
+            }
+        }
+    }
+
+    pub fn skipping(&self) -> Skipping {
+        if self.off.is_some() {
+            return Skipping::Off;
+        }
+        let on = self.places.iter().any(|p| p.why.is_empty());
+        // A few odd or huge files don't make a folder "partly" skipped.
+        let all = self
+            .places
+            .iter()
+            .all(|p| ["", why::DATES, why::LARGE].contains(&p.why.as_str()));
+        match (on, all) {
+            (false, false) => Skipping::Off,
+            (_, true) => Skipping::On,
+            (true, false) => Skipping::Partly,
+        }
+    }
 }
 
 /// What a run did.
@@ -84,10 +196,7 @@ pub struct Done {
     pub report: ScanReport,
     /// `None` when there is nowhere to remember files, or clamd's version can't be told.
     pub skipped: Option<u64>,
-    /// File systems whose files are scanned every time.
-    pub always: Vec<String>,
-    /// clamd reports files over its size limits; `None` when its clamd.conf can't be seen.
-    pub limits: Option<bool>,
+    pub note: Note,
     /// Why the run stopped early (a `scan::*` code); `report` still holds what it found.
     pub stopped: Option<&'static str>,
 }
@@ -121,6 +230,7 @@ fn fingerprint(
     clamd: &Client,
     version: &str,
     conf: Option<&str>,
+    quiet: Option<Quiet>,
 ) -> Option<[u8; 32]> {
     // "ClamAV 1.5.5/27800/Mon ...": the daily part changes every day and is left out on purpose.
     let engine = version.split('/').next().map(str::trim)?;
@@ -136,6 +246,7 @@ fn fingerprint(
         engine,
         if conf.is_some() { "conf" } else { "no conf" },
         conf.unwrap_or_default(),
+        &quiet.map(|q| q.size.to_string()).unwrap_or_default(),
     ] {
         h.update((part.len() as u64).to_le_bytes());
         h.update(part.as_bytes());
@@ -211,28 +322,6 @@ impl Memory {
     }
 }
 
-/// What makes a file "the same file": inode, size, and both change times to the
-/// nanosecond. ctime can't be set back without root or a wrong clock.
-fn state(m: &std::fs::Metadata) -> [u8; 16] {
-    use std::os::unix::fs::MetadataExt;
-    half(&[
-        &m.ino().to_le_bytes(),
-        &m.size().to_le_bytes(),
-        &m.mtime().to_le_bytes(),
-        &m.mtime_nsec().to_le_bytes(),
-        &m.ctime().to_le_bytes(),
-        &m.ctime_nsec().to_le_bytes(),
-    ])
-}
-
-fn entry(path: &Path, m: &std::fs::Metadata) -> Entry {
-    use std::os::unix::ffi::OsStrExt;
-    let mut e = [0u8; ENTRY];
-    e[..16].copy_from_slice(&half(&[path.as_os_str().as_bytes()]));
-    e[16..].copy_from_slice(&state(m));
-    e
-}
-
 /// The file's last change is far enough in the past to be told from the next one.
 fn settled(m: &std::fs::Metadata, now: SystemTime) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -243,45 +332,11 @@ fn settled(m: &std::fs::Metadata, now: SystemTime) -> bool {
     changed + SETTLE_NS < i128::try_from(now).unwrap_or(0)
 }
 
-/// How far a file system's change times can be trusted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Fs {
-    Sound,
-    /// Scanned every time; the name is for people.
-    Always(&'static str),
-    /// `/proc` and the like: never files to scan.
-    Pseudo,
-}
-
-fn fs_kind(magic: u64) -> Fs {
-    match magic {
-        // ext2/3/4, XFS, Btrfs, ZFS, F2FS
-        0xef53 | 0x5846_5342 | 0x9123_683e | 0x2fc1_2fc1 | 0xf2f5_2010 => Fs::Sound,
-        m if crate::agent::relay_fs::PSEUDO_FS.contains(&m) => Fs::Pseudo,
-        0x6969 => Fs::Always("NFS"),
-        0xff53_4d42 | 0xfe53_4d42 | 0x517b => Fs::Always("SMB"),
-        0x6573_5546 => Fs::Always("FUSE"),
-        0x2011_bab0 | 0x4d44 => Fs::Always("FAT/exFAT"),
-        0x7366_746e | 0x5346_544e => Fs::Always("NTFS"),
-        0x794c_7630 => Fs::Always("overlay"),
-        0x0102_1994 => Fs::Always("tmpfs"),
-        _ => Fs::Always("another file system"),
-    }
-}
-
-fn fs_of(dir: &Path) -> Fs {
-    rustix::fs::statfs(dir)
-        .ok()
-        .and_then(|s| u64::try_from(s.f_type).ok())
-        .map_or(Fs::Always("another file system"), |t| {
-            fs_kind(t & 0xffff_ffff)
-        })
-}
-
 /// A file to scan, with its state when the walk saw it (`None`: don't remember it).
 struct Todo {
     path: PathBuf,
     remember: Option<Entry>,
+    fs: Fs,
     /// A folder Palisade may not look into but clamd perhaps may: clamd scans all of it.
     whole: bool,
 }
@@ -299,7 +354,8 @@ struct Tally {
     missing: AtomicU64,
     /// Files clamd gave no answer for within the scan timeout.
     timeouts: AtomicU64,
-    always: Mutex<BTreeSet<&'static str>>,
+    /// Files by file system and the reason they can't be skipped.
+    places: Mutex<BTreeMap<(&'static str, &'static str), u64>>,
     /// Known clean in this run: skipped files and clean scans.
     clean: Mutex<Vec<Entry>>,
 }
@@ -323,6 +379,29 @@ impl Tally {
         self.ok.load(Ordering::Relaxed) == 0
             && self.skipped.load(Ordering::Relaxed) == 0
             && self.seen.load(Ordering::Relaxed) == 0
+    }
+
+    fn place(&self, (name, why): (&'static str, &'static str), files: u64) {
+        if let Ok(mut g) = self.places.lock() {
+            *g.entry((name, why)).or_default() += files;
+        }
+    }
+
+    fn places(&self) -> Vec<Place> {
+        self.places.lock().map_or_else(
+            |_| Vec::new(),
+            |g| {
+                g.iter()
+                    // A folder without files of its own adds nothing next to others.
+                    .filter(|(_, n)| **n > 0 || g.len() == 1)
+                    .map(|((fs, why), files)| Place {
+                        fs: (*fs).to_owned(),
+                        why: (*why).to_owned(),
+                        files: *files,
+                    })
+                    .collect()
+            },
+        )
     }
 
     fn remember(&self, e: Entry) {
@@ -365,15 +444,20 @@ fn walk(
     old: &Memory,
     may_skip: bool,
     conf: Option<&crate::clamdconf::ConfFile>,
-    kind: &dyn Fn(&Path) -> Fs,
+    quiet: Option<Quiet>,
     t: &Tally,
     tx: &mpsc::Sender<Todo>,
 ) {
     use std::os::unix::fs::MetadataExt;
     let excluded = |p: &Path| conf.is_some_and(|c| c.excluded(&p.to_string_lossy()));
     let one_fs = conf.is_some_and(crate::clamdconf::ConfFile::one_file_system);
-    let file = |path: PathBuf, m: &std::fs::Metadata, fs: &Fs| -> bool {
-        let e = (may_skip && *fs == Fs::Sound).then(|| entry(&path, m));
+    let file = |path: PathBuf, m: &std::fs::Metadata, fs: Fs| -> bool {
+        let known = match fs.recognise(&path, m, SystemTime::now()) {
+            Ok(_) if quiet.is_some_and(|q| m.size() > q.size) => Err(why::LARGE),
+            r => r,
+        };
+        t.place((fs.label().0, known.err().unwrap_or(why::NONE)), 1);
+        let e = known.ok().filter(|_| may_skip);
         if let Some(e) = e
             && old.knows(&e)
         {
@@ -384,14 +468,10 @@ fn walk(
         tx.blocking_send(Todo {
             path,
             remember: e,
+            fs,
             whole: false,
         })
         .is_ok()
-    };
-    let note = |fs: &Fs| {
-        if let (Fs::Always(n), Ok(mut g)) = (fs, t.always.lock()) {
-            g.insert(n);
-        }
     };
     // clamd often runs with more rights than Palisade. What it finds there is counted, and
     // nothing is remembered.
@@ -399,6 +479,7 @@ fn walk(
         tx.blocking_send(Todo {
             path,
             remember: None,
+            fs: Fs::Pseudo,
             whole: true,
         })
         .is_ok()
@@ -412,18 +493,18 @@ fn walk(
         }
         Err(e) => return t.error(root, e.to_string()),
     };
-    let top_fs = kind(root);
+    let top_fs = fs::of(root);
     if !top.is_dir() {
-        note(&top_fs);
-        file(root.to_owned(), &top, &top_fs);
+        file(root.to_owned(), &top, top_fs);
         return;
     }
+    // Shown for an empty folder too.
+    t.place(top_fs.label(), 0);
     let mut todo = vec![(root.to_owned(), top.dev(), top_fs)];
     while let Some((dir, dev, fs)) = todo.pop() {
         if fs == Fs::Pseudo || excluded(&dir) {
             continue;
         }
-        note(&fs);
         let rd = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(e) if denied(&e) => {
@@ -467,18 +548,11 @@ fn walk(
                 continue;
             }
             // A single file can be mounted from elsewhere too; Docker does that.
-            let fs = if m.dev() == dev {
-                fs.clone()
-            } else {
-                kind(&path)
-            };
+            let fs = if m.dev() == dev { fs } else { fs::of(&path) };
             if m.is_dir() {
                 todo.push((path, m.dev(), fs));
-            } else if !excluded(&path) {
-                note(&fs);
-                if !file(path, &m, &fs) {
-                    return;
-                }
+            } else if !excluded(&path) && !file(path, &m, fs) {
+                return;
             }
         }
     }
@@ -581,25 +655,9 @@ fn prepare(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-impl Done {
-    /// The names for `Outcome::always_scanned`.
-    pub fn always_text(&self) -> Option<String> {
-        (!self.always.is_empty()).then(|| self.always.join(", "))
-    }
-}
-
 /// Scan `target`, leaving out the files this cycle already found clean.
 /// `Err` is the reason code when clamd could not be reached at all.
 pub async fn scan(l: &Local<'_>, plan: &Plan, target: &Path) -> Result<Done, &'static str> {
-    scan_with(l, plan, target, fs_of).await
-}
-
-async fn scan_with(
-    l: &Local<'_>,
-    plan: &Plan,
-    target: &Path,
-    kind: fn(&Path) -> Fs,
-) -> Result<Done, &'static str> {
     let version =
         crate::outage::with_retry(l.health, l.endpoint_id, l.max_wait, || l.clamd.version())
             .await
@@ -614,11 +672,18 @@ async fn scan_with(
         .map_err(|f| f.code())?;
         return Ok(Done {
             report,
-            limits: l.conf.as_ref().map(|c| c.alerts_limits()),
+            note: Note {
+                off: Some(off::LINKS.into()),
+                ..Note::default()
+            },
             ..Done::default()
         });
     }
-    let print = fingerprint(plan, target, l.clamd, &version, conf);
+    let quiet = match &l.conf {
+        Some(c) => limits::from_conf(c, &version),
+        None => limits::ask(l.clamd, &version, l.max_file).await,
+    };
+    let print = fingerprint(plan, target, l.clamd, &version, conf, quiet);
     let dir = l.dir.clone().filter(|d| match prepare(d) {
         Ok(()) => true,
         Err(e) => {
@@ -626,6 +691,11 @@ async fn scan_with(
             false
         }
     });
+    let off = match (&dir, &print) {
+        (None, _) => Some(off::MEMORY),
+        (_, None) => Some(off::ENGINE),
+        _ => None,
+    };
     let place = dir
         .zip(print)
         .map(|(d, p)| (memory_file(&d, plan, target), p));
@@ -654,13 +724,13 @@ async fn scan_with(
         let (root, t, old, conf) = (target.to_owned(), tally.clone(), old, l.conf.clone());
         let may_skip = keeper.is_some();
         tokio::task::spawn_blocking(move || {
-            walk(&root, &old, may_skip, conf.as_deref(), &kind, &t, &tx);
+            walk(&root, &old, may_skip, conf.as_deref(), quiet, &t, &tx);
         })
     };
     let (lane, n) = lanes(l.clamd).await;
     let mut saved = Instant::now();
     let mut work: Vec<_> = (0..n)
-        .map(|_| Box::pin(worker(l, &rx, &lane, &tally)))
+        .map(|_| Box::pin(worker(l, &rx, &lane, &tally, quiet)))
         .collect();
     let result = loop {
         tokio::select! {
@@ -695,12 +765,12 @@ async fn scan_with(
         skipped: keeper
             .is_some()
             .then(|| tally.skipped.load(Ordering::Relaxed)),
-        always: tally
-            .always
-            .lock()
-            .map(|g| g.iter().map(|s| (*s).to_owned()).collect())
-            .unwrap_or_default(),
-        limits: l.conf.as_ref().map(|c| c.alerts_limits()),
+        note: Note {
+            off: off.map(str::to_owned),
+            places: tally.places(),
+            limit: quiet.map(|q| q.size),
+            guessed: quiet.is_some_and(|q| q.guessed),
+        },
         report,
         stopped,
     })
@@ -736,6 +806,7 @@ async fn worker(
     rx: &tokio::sync::Mutex<mpsc::Receiver<Todo>>,
     lane: &Semaphore,
     t: &Tally,
+    quiet: Option<Quiet>,
 ) -> Result<(), &'static str> {
     let session = tokio::sync::Mutex::new(l.clamd.session());
     loop {
@@ -745,7 +816,7 @@ async fn worker(
         let Ok(_slot) = lane.acquire().await else {
             return Ok(());
         };
-        let begun = SystemTime::now();
+        let (begun, clock) = (SystemTime::now(), Instant::now());
         let r = crate::outage::with_retry(l.health, l.endpoint_id, l.max_wait, || async {
             if f.whole {
                 // One clamd thread, like every other file here.
@@ -762,10 +833,11 @@ async fn worker(
             Ok(Answer::Clean) => {
                 t.ok.fetch_add(1, Ordering::Relaxed);
                 if let Some(e) = f.remember
-                    && let Ok(m) = tokio::fs::symlink_metadata(&f.path).await
-                    && m.is_file()
-                    && entry(&f.path, &m) == e
-                    && settled(&m, begun)
+                    // After its time limit clamd says "clean" as well.
+                    && quiet.is_none_or(|q| clock.elapsed() < q.time)
+                    && tokio::task::spawn_blocking(move || same(&f.path, f.fs, e, begun))
+                        .await
+                        .unwrap_or(false)
                 {
                     t.remember(e);
                 }
@@ -819,6 +891,12 @@ async fn worker(
             Err(Failed::Final(e)) => t.error(&f.path, e.to_string()),
         }
     }
+}
+
+/// The file is still what the walk saw, and has been since well before `begun`.
+fn same(path: &Path, fs: Fs, e: Entry, begun: SystemTime) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_file() && settled(&m, begun) && fs.recognise(path, &m, begun) == Ok(e))
 }
 
 async fn stream(clamd: &Client, path: &Path) -> Result<Answer, clamd::Error> {

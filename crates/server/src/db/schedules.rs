@@ -29,10 +29,35 @@ pub struct Schedule {
     pub time_zone: Option<String>,
     /// Leave out files found clean since the last full scan began (`crate::skip`).
     pub skip_unchanged: bool,
+    /// The folders among `paths` where nothing is skipped all the same.
+    pub skip_off: Vec<String>,
     /// The full scan going on; its start is its number.
     pub full_since: Option<i64>,
     /// When the last finished full scan began.
     pub full_done_at: Option<i64>,
+}
+
+impl Schedule {
+    /// The folder of this schedule that a job's target is, or lies in.
+    pub fn folder_of(&self, target: &str) -> Option<&str> {
+        self.paths
+            .iter()
+            .filter(|p| std::path::Path::new(target).starts_with(p))
+            .max_by_key(|p| p.len())
+            .map(String::as_str)
+    }
+
+    /// Unchanged files may be left out in this folder, or in what lies in it.
+    pub fn skips(&self, target: &str) -> bool {
+        self.skip_unchanged
+            && !self
+                .folder_of(target)
+                .is_some_and(|f| self.skip_off.iter().any(|o| o == f))
+    }
+
+    pub fn skips_any(&self) -> bool {
+        self.paths.iter().any(|p| self.skips(p))
+    }
 }
 
 pub struct NewSchedule<'a> {
@@ -48,24 +73,27 @@ pub struct NewSchedule<'a> {
     pub skip_unchanged: bool,
 }
 
-/// What the last run of a schedule left out.
+/// What the last run of a schedule left out, and where it could.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SkipSummary {
+    /// Of the current or last run, once a job of it has finished.
+    pub last: Option<SkipRun>,
+    /// What the newest scan of each folder found out; `None` when that machine said nothing.
+    pub folders: Vec<(String, Option<crate::skip::Note>)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkipRun {
     pub scanned: i64,
     /// `None` when no job of the run could leave anything out (e.g. an old agent).
     pub skipped: Option<i64>,
     pub full: bool,
-    /// Names of file systems whose files are scanned every time.
-    pub always: Vec<String>,
-    /// Files over clamd's size limits pass as clean on that machine, or that can't be seen.
-    pub limits_off: bool,
-    pub limits_unknown: bool,
 }
 
 macro_rules! cols {
     () => {
         "id, name, cron, paths_json, endpoint_id, agent_id, enabled, eicar_check, created_at, last_run_at, \
-         last_job_id, exclusions_json, window_start_min, window_end_min, time_zone, skip_unchanged, full_since, full_done_at"
+         last_job_id, exclusions_json, window_start_min, window_end_min, time_zone, skip_unchanged, skip_off_json, full_since, full_done_at"
     };
 }
 
@@ -94,6 +122,10 @@ fn from_row(r: &AnyRow) -> Result<Schedule, DbError> {
         },
         time_zone: r.try_get("time_zone")?,
         skip_unchanged: r.try_get::<i64, _>("skip_unchanged")? != 0,
+        skip_off: r
+            .try_get::<Option<String>, _>("skip_off_json")?
+            .and_then(|p| serde_json::from_str(&p).ok())
+            .unwrap_or_default(),
         full_since: r.try_get("full_since")?,
         full_done_at: r.try_get("full_done_at")?,
     })
@@ -156,7 +188,15 @@ impl Db {
     /// Change what a schedule scans and when; its run history stays. When it now covers
     /// something else, or starts to skip files, its next run is a full scan.
     pub async fn update_schedule(&self, id: &str, s: NewSchedule<'_>) -> Result<bool, DbError> {
-        let other = self.schedule(id).await?.is_some_and(|o| {
+        let old = self.schedule(id).await?;
+        // The choice per folder stays with the folders that stay.
+        let off: Vec<&String> = old
+            .iter()
+            .flat_map(|o| &o.skip_off)
+            .filter(|p| s.paths.contains(p))
+            .collect();
+        let off = serde_json::to_string(&off).map_err(|e| DbError::Encode(e.to_string()))?;
+        let other = old.is_some_and(|o| {
             s.skip_unchanged != o.skip_unchanged
                 || s.paths != o.paths
                 || s.exclusions != o.exclusions
@@ -167,7 +207,7 @@ impl Db {
             serde_json::to_string(s.exclusions).map_err(|e| DbError::Encode(e.to_string()))?;
         let r = sqlx::query(self.sql(
             "UPDATE scan_schedules SET name = ?, cron = ?, paths_json = ?, exclusions_json = ?, endpoint_id = ?, \
-             agent_id = ?, eicar_check = ?, window_start_min = ?, window_end_min = ?, time_zone = ?, skip_unchanged = ?, updated_at = ? \
+             agent_id = ?, eicar_check = ?, window_start_min = ?, window_end_min = ?, time_zone = ?, skip_unchanged = ?, skip_off_json = ?, updated_at = ? \
              WHERE id = ?",
         ))
         .bind(s.name)
@@ -181,6 +221,7 @@ impl Db {
         .bind(s.window.map(|w| w.1))
         .bind(s.time_zone)
         .bind(i64::from(s.skip_unchanged))
+        .bind(off)
         .bind(now_ms())
         .bind(id)
         .execute(self.pool())
@@ -204,6 +245,30 @@ impl Db {
         .await?;
         if on && r.rows_affected() > 0 {
             self.forget_full_scan(id).await?;
+        }
+        Ok(())
+    }
+
+    /// Skip unchanged files in one folder of a schedule, or not.
+    pub async fn set_folder_skip(&self, s: &Schedule, path: &str, on: bool) -> Result<(), DbError> {
+        let mut now = s.clone();
+        now.skip_off.retain(|p| p != path);
+        if !on {
+            now.skip_off.push(path.to_owned());
+        }
+        let off =
+            serde_json::to_string(&now.skip_off).map_err(|e| DbError::Encode(e.to_string()))?;
+        sqlx::query(
+            self.sql("UPDATE scan_schedules SET skip_off_json = ?, updated_at = ? WHERE id = ?"),
+        )
+        .bind(off)
+        .bind(now_ms())
+        .bind(&s.id)
+        .execute(self.pool())
+        .await?;
+        // Nobody kept the full scans going while no folder used them.
+        if now.skips_any() && !s.skips_any() {
+            self.forget_full_scan(&s.id).await?;
         }
         Ok(())
     }
@@ -308,38 +373,66 @@ impl Db {
         Ok(r.rows_affected() == 1)
     }
 
-    /// What the run that began at `since` left out; `None` before one has finished a job.
-    pub async fn skip_summary(&self, id: &str, since: i64) -> Result<Option<SkipSummary>, DbError> {
+    /// What the last run left out, and what is known about skipping in each folder.
+    pub async fn skip_summary(&self, s: &Schedule) -> Result<SkipSummary, DbError> {
+        // The jobs of one run are queued within moments of each other.
+        const ONE_RUN_MS: i64 = 60_000;
+        let mut out = SkipSummary::default();
+        // Not run since what it covers changed: older jobs say nothing about it.
+        let (Some(since), true) = (
+            s.last_run_at,
+            s.full_since.is_some() || s.full_done_at.is_some(),
+        ) else {
+            return Ok(out);
+        };
         let rows = sqlx::query(self.sql(
-            "SELECT files_scanned, files_skipped, full_scan, always_scanned, limits_alert FROM scan_jobs \
-             WHERE schedule_id = ? AND submitted_at >= ? AND skip_cycle IS NOT NULL AND status = 'FINISHED'",
+            "SELECT target, submitted_at, verdict, files_scanned, files_skipped, full_scan, skip_note_json FROM scan_jobs \
+             WHERE schedule_id = ? AND skip_cycle IS NOT NULL AND status = 'FINISHED' \
+             ORDER BY submitted_at DESC, id DESC LIMIT 1000",
         ))
-        .bind(id)
-        .bind(since)
+        .bind(&s.id)
         .fetch_all(self.pool())
         .await?;
-        if rows.is_empty() {
-            return Ok(None);
-        }
-        let mut s = SkipSummary::default();
+        let mut newest: std::collections::BTreeMap<String, (i64, Option<crate::skip::Note>)> =
+            std::collections::BTreeMap::new();
         for r in &rows {
-            s.scanned += r.try_get::<i64, _>("files_scanned")?;
-            if let Some(n) = r.try_get::<Option<i64>, _>("files_skipped")? {
-                s.skipped = Some(s.skipped.unwrap_or(0) + n);
-                match r.try_get::<Option<i64>, _>("limits_alert")? {
-                    Some(0) => s.limits_off = true,
-                    Some(_) => {}
-                    None => s.limits_unknown = true,
+            let at: i64 = r.try_get("submitted_at")?;
+            let skipped: Option<i64> = r.try_get("files_skipped")?;
+            if at >= since {
+                let l = out.last.get_or_insert_default();
+                l.scanned += r.try_get::<i64, _>("files_scanned")?;
+                l.full |= r.try_get::<i64, _>("full_scan")? != 0;
+                if let Some(n) = skipped {
+                    l.skipped = Some(l.skipped.unwrap_or(0) + n);
                 }
             }
-            s.full |= r.try_get::<i64, _>("full_scan")? != 0;
-            if let Some(a) = r.try_get::<Option<String>, _>("always_scanned")? {
-                s.always.extend(a.split(", ").map(str::to_owned));
+            let note: Option<crate::skip::Note> = r
+                .try_get::<Option<String>, _>("skip_note_json")?
+                .and_then(|n| serde_json::from_str(&n).ok());
+            // A job that failed before it got that far says nothing.
+            if note.is_none()
+                && r.try_get::<Option<String>, _>("verdict")?.as_deref() == Some("ERROR")
+            {
+                continue;
+            }
+            let target: String = r.try_get("target")?;
+            let Some(folder) = s.folder_of(&target) else {
+                continue;
+            };
+            match newest.get_mut(folder) {
+                None => {
+                    newest.insert(folder.to_owned(), (at, note));
+                }
+                Some((t, sum)) if *t - at < ONE_RUN_MS => match (sum.as_mut(), note) {
+                    (Some(sum), Some(n)) => sum.merge(n),
+                    (None, n) => *sum = n,
+                    _ => {}
+                },
+                Some(_) => {}
             }
         }
-        s.always.sort();
-        s.always.dedup();
-        Ok(Some(s))
+        out.folders = newest.into_iter().map(|(p, (_, n))| (p, n)).collect();
+        Ok(out)
     }
 
     pub async fn set_schedule_last_job(&self, id: &str, job_id: &str) -> Result<(), DbError> {

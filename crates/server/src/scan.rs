@@ -360,12 +360,10 @@ pub fn path_outcome(report: clamd::ScanReport, base: &str) -> Outcome {
 
 /// The outcome of a scan that left out unchanged files.
 pub fn skip_outcome(done: crate::skip::Done, base: &str) -> Outcome {
-    let (skipped, always, stopped) = (done.skipped, done.always_text(), done.stopped);
-    let limits = done.limits;
+    let (skipped, note, stopped) = (done.skipped, done.note, done.stopped);
     let mut o = path_outcome(done.report, base);
     o.files_skipped = skipped.map(|n| i64::try_from(n).unwrap_or(i64::MAX));
-    o.always_scanned = always;
-    o.limits_alert = limits;
+    o.skip_note = Some(note);
     if let Some(code) = stopped {
         cut_short(&mut o, code, reason_text(code).to_owned());
     }
@@ -801,6 +799,7 @@ async fn run_path(st: &AppState, job: &Job) -> Stored {
             endpoint_id: ep.id,
             max_wait: st.live().clamd_retry_max(),
             dir: Some(st.cfg.data_dir.join("scan-memory")),
+            max_file: st.cfg.clamd_max_file(),
             conf: st
                 .clamd_conf
                 .load(st.cfg.clamd_conf_file.as_deref())

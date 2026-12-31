@@ -18,7 +18,7 @@ use crate::app::AppState;
 use crate::auth::Role;
 use crate::cron::Cron;
 use crate::db::endpoints::Endpoint;
-use crate::db::schedules::{NewSchedule, Schedule, SkipSummary};
+use crate::db::schedules::{NewSchedule, Schedule, SkipRun, SkipSummary};
 use crate::db::sessions::Session;
 use crate::db::users::User;
 use crate::db::{jobs, now_ms};
@@ -144,6 +144,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/admin/schedules/{id}/run", post(run_now))
         .route("/admin/schedules/{id}/edit", post(edit))
         .route("/admin/schedules/{id}/enabled", post(toggle))
+        .route("/admin/schedules/{id}/skip", post(skip_folder))
         .route("/admin/schedules/{id}/delete", post(delete))
 }
 
@@ -154,7 +155,7 @@ pub struct Row {
     /// The cron line in words, e.g. "Nightly at 02:00", or empty.
     cron_label: &'static str,
     next: String,
-    paths: Vec<String>,
+    folders: Vec<Folder>,
     endpoint: String,
     /// What the edit form holds: the saved schedule, or what was just typed.
     form: Draft,
@@ -178,16 +179,27 @@ pub struct Row {
 /// What the page says about a schedule that skips unchanged files.
 pub struct SkipView {
     /// The last run, once a part of it has finished.
-    last: Option<SkipSummary>,
+    last: Option<SkipRun>,
     /// When the last finished full scan began, or empty.
     full: String,
+    limit: Option<super::scan::LimitView>,
 }
 
-impl SkipView {
-    /// The last run scanned everything because that host can't leave files out.
-    fn cant(&self) -> bool {
-        self.last.as_ref().is_some_and(|l| l.skipped.is_none())
-    }
+/// A folder of a schedule, and whether unchanged files are skipped there.
+pub struct Folder {
+    path: String,
+    /// `None` for a schedule that scans everything.
+    skip: Option<FolderSkip>,
+}
+
+pub enum FolderSkip {
+    /// An admin turned it off here.
+    Unwanted,
+    /// Its first scan has yet to find out.
+    Unknown,
+    /// The agent is too old, or has no clamd of its own.
+    Unable,
+    Known(super::scan::NoteView),
 }
 
 #[derive(Template)]
@@ -318,18 +330,37 @@ async fn row(st: &AppState, s: Schedule, names: &super::scan::Names) -> Row {
         Some(j) if j.status == jobs::FINISHED => ("failed", j.id.clone()),
         Some(j) => ("running", j.id.clone()),
     };
-    let skip = if s.skip_unchanged {
-        let last = match s.last_run_at {
-            Some(at) => st.db.skip_summary(&s.id, at).await.ok().flatten(),
-            None => None,
-        };
-        Some(SkipView {
-            last,
-            full: s.full_done_at.map(fmt_ts).unwrap_or_default(),
-        })
+    let sum = if s.skips_any() {
+        st.db.skip_summary(&s).await.unwrap_or_default()
     } else {
-        None
+        SkipSummary::default()
     };
+    let folders = s
+        .paths
+        .iter()
+        .map(|p| Folder {
+            path: p.clone(),
+            skip: s.skip_unchanged.then(|| {
+                if !s.skips(p) {
+                    return FolderSkip::Unwanted;
+                }
+                match sum.folders.iter().find(|(f, _)| f == p) {
+                    None => FolderSkip::Unknown,
+                    Some((_, None)) => FolderSkip::Unable,
+                    Some((_, Some(n))) => FolderSkip::Known(n.into()),
+                }
+            }),
+        })
+        .collect();
+    let skip = s.skips_any().then(|| SkipView {
+        limit: sum
+            .folders
+            .iter()
+            .filter_map(|(_, n)| super::scan::LimitView::of(n.as_ref()?))
+            .next(),
+        last: sum.last,
+        full: s.full_done_at.map(fmt_ts).unwrap_or_default(),
+    });
     Row {
         skip,
         endpoint: names.label(s.endpoint_id, s.agent_id),
@@ -345,7 +376,7 @@ async fn row(st: &AppState, s: Schedule, names: &super::scan::Names) -> Row {
         name: s.name,
         cron_label: cron_label(&s.cron),
         cron: s.cron,
-        paths: s.paths,
+        folders,
         enabled: s.enabled,
         eicar: s.eicar_check,
         zone,
@@ -830,6 +861,43 @@ async fn toggle(
     .await;
     let word = if enabled { "resumed" } else { "paused" };
     result(&st, &s, &me, None, Some(format!("{} {word}.", sch.name))).await
+}
+
+#[derive(Deserialize)]
+struct SkipForm {
+    #[serde(rename = "_csrf")]
+    csrf: Option<String>,
+    path: String,
+    /// Present to skip unchanged files in this folder.
+    on: Option<String>,
+}
+
+async fn skip_folder(
+    State(st): State<Arc<AppState>>,
+    auth: Auth,
+    info: RequestInfo,
+    Path(id): Path<String>,
+    Form(f): Form<SkipForm>,
+) -> Response {
+    let (s, me, sch) = match target(&st, auth, f.csrf.as_deref(), &id).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if !sch.skip_unchanged || !sch.paths.contains(&f.path) {
+        return result(&st, &s, &me, Some("No such folder.".into()), None).await;
+    }
+    let on = f.on.is_some();
+    if st.db.set_folder_skip(&sch, &f.path, on).await.is_err() {
+        return error_page(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable.");
+    }
+    let detail = format!("{} skipUnchanged={on} {}", sch.name, f.path);
+    audit(&st, &me, &info, "SCHEDULE_UPDATE", detail).await;
+    let now = if on {
+        "unchanged files are skipped where that is safe"
+    } else {
+        "every file is scanned on every run"
+    };
+    result(&st, &s, &me, None, Some(format!("{}: {now}.", f.path))).await
 }
 
 async fn delete(

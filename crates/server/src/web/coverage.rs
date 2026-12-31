@@ -321,7 +321,7 @@ fn with_full_scan(
 ) -> Cell {
     let mine: Vec<Option<i64>> = schedules
         .iter()
-        .filter(|s| s.enabled && s.skip_unchanged && s.agent_id == agent)
+        .filter(|s| s.enabled && s.skips_any() && s.agent_id == agent)
         .map(|s| s.full_done_at)
         .collect();
     // The oldest counts; one that never finished is older than any.

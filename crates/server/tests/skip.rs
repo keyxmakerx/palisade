@@ -56,6 +56,7 @@ struct Bed {
     clamd: clamd::Client,
     seen: Arc<Sessions>,
     conf: Option<Arc<palisade::clamdconf::ConfFile>>,
+    max_file: Option<u64>,
 }
 
 fn conf(text: &str) -> Option<Arc<palisade::clamdconf::ConfFile>> {
@@ -81,6 +82,7 @@ impl Bed {
             clamd: clamd::Client::new(ep, clamd::Limits::default()),
             seen,
             conf: conf("AlertExceedsMax yes\n"),
+            max_file: None,
         }
     }
 
@@ -97,6 +99,7 @@ impl Bed {
             max_wait: Duration::ZERO,
             dir: Some(self.t.0.join("memory")),
             conf: self.conf.clone(),
+            max_file: self.max_file,
         };
         skip::scan(&l, plan, &self.t.0.join("data"))
             .await
@@ -123,11 +126,11 @@ async fn only_new_and_changed_files_are_scanned_again() {
         (d.report.ok, d.skipped, d.report.detections.len()),
         (3, Some(0), 1)
     );
-    assert_eq!((d.stopped, d.limits), (None, Some(true)));
+    assert_eq!((d.stopped, d.note.limit), (None, None));
     assert!(
-        d.always.is_empty(),
+        d.note.skipping() == skip::Skipping::On,
         "{:?}: see the top of this file",
-        d.always
+        d.note
     );
 
     // Clean files are left out; the infected one is found again, every time.
@@ -210,10 +213,10 @@ async fn a_new_cycle_or_other_settings_scan_everything() {
     // clamd.conf changed, then out of sight.
     b.conf = conf("AlertExceedsMax no\n");
     let d = b.scan(&sets).await;
-    assert_eq!((b.seen.take().len(), d.limits), (4, Some(false)));
+    assert_eq!((b.seen.take().len(), d.note.limit), (4, Some(100 << 20)));
     b.conf = None;
     let d = b.scan(&sets).await;
-    assert_eq!((b.seen.take().len(), d.limits), (4, None));
+    assert_eq!((b.seen.take().len(), d.note.guessed), (4, true));
     b.scan(&sets).await;
     assert_eq!(b.seen.take(), ["bad.com"]);
 }
@@ -563,7 +566,8 @@ async fn a_full_scan_then_changes_then_a_full_scan_a_month_later() {
         "{html}"
     );
     assert!(
-        html.contains("clamd.conf can&#39;t be seen") || html.contains("clamd.conf can't be seen")
+        html.contains("Skipping on") && html.contains("That is clamd&#39;s default."),
+        "{html}"
     );
 
     let (j, sch) = s.run(&id).await;
@@ -765,6 +769,110 @@ async fn protect_adds_it_only_when_ticked() {
     }
 }
 
+#[tokio::test]
+async fn one_folder_can_be_scanned_whole_while_the_others_skip() {
+    let s = Srv::new("folders").await;
+    let (all, sub) = (s.data(), format!("{}/sub", s.data()));
+    let id = s.schedule(true, None).await.id;
+    let html = s.page("/admin/schedules").await;
+    assert!(html.contains("is known after its next scan"), "{html}");
+    let edit = |paths: &str| format!("name=weekly&preset=0+3+*+*+0&skip_unchanged=1&paths={paths}");
+    let at = format!("/admin/schedules/{id}");
+    let both = edit(&format!("{all}%0A{sub}"));
+    assert!(s.post(&format!("{at}/edit"), &both).await.is_redirection());
+    let toggle = |path: &str, on: bool| format!("path={path}{}", if on { "&on=1" } else { "" });
+    let skip = format!("{at}/skip");
+    assert!(s.post(&skip, &toggle(&sub, false)).await.is_redirection());
+    let sch = s.now(&id).await;
+    assert_eq!(sch.skip_off, [sub.as_str()]);
+    assert!(sch.skips(&all) && !sch.skips(&sub) && !sch.skips(&format!("{sub}/x")));
+
+    let run = async || {
+        let sch = s.now(&id).await;
+        let n = palisade::schedule::run(&s.st, &sch, "test").await;
+        assert_eq!(n.expect("run"), 2);
+        for j in
+            s.st.db
+                .list_jobs(&JobFilter::default(), 0, 2)
+                .await
+                .expect("jobs")
+                .0
+        {
+            s.done(&j.id).await;
+        }
+        s.seen.take()
+    };
+    // The folder that is off goes to clamd whole and doesn't hold up the full scan.
+    assert_eq!(run().await, ["a.txt", "b.txt", "c.txt", "sub"]);
+    assert!(s.now(&id).await.full_done_at.is_some());
+    assert_eq!(run().await, ["sub"]);
+    let html = s.page("/admin/schedules").await;
+    assert!(html.contains("Skipping on") && html.contains("turned off for this folder"));
+    let (_, v) = s.api("GET", "/api/v1/schedules", "").await;
+    assert_eq!(v[0]["skipOffPaths"][0], sub.as_str());
+
+    // Off everywhere is like a schedule that never skips; on again starts with a full scan.
+    assert!(s.post(&skip, &toggle(&all, false)).await.is_redirection());
+    assert!(!s.now(&id).await.skips_any());
+    assert_eq!(run().await, ["data", "sub"]);
+    assert!(s.post(&skip, &toggle(&sub, true)).await.is_redirection());
+    let sch = s.now(&id).await;
+    assert_eq!((sch.skips_any(), sch.full_done_at), (true, None));
+    // An edit keeps the choice for folders that stay.
+    assert!(s.post(&format!("{at}/edit"), &both).await.is_redirection());
+    assert_eq!(s.now(&id).await.skip_off, [all.as_str()]);
+    let only = edit(&sub);
+    assert!(s.post(&format!("{at}/edit"), &only).await.is_redirection());
+    // Not a folder of this schedule.
+    assert!(s.post(&skip, &toggle("/etc", false)).await.is_redirection());
+    assert!(s.now(&id).await.skip_off.is_empty());
+}
+
+/// Without a clamd.conf to look at, files larger than clamd may read are not remembered.
+#[tokio::test]
+async fn files_over_the_size_limit_are_never_remembered() {
+    let mut b = Bed::new("large").await;
+    b.conf = None;
+    b.max_file = Some(8);
+    put(&b.file("large.bin"), b"123456789");
+    settle().await;
+    for _ in 0..2 {
+        let d = b.scan(&plan(1)).await;
+        assert!(b.seen.take().contains(&"large.bin".to_owned()));
+        assert_eq!((d.note.limit, d.note.guessed), (Some(8), false));
+        let large = d.note.places.iter().find(|p| p.why == skip::why::LARGE);
+        // So are EICAR and sub/c.txt, by a byte.
+        assert_eq!(large.map(|p| p.files), Some(3));
+    }
+    b.conf = conf("AlertExceedsMax yes\n");
+    b.scan(&plan(1)).await;
+    b.seen.take();
+    b.scan(&plan(1)).await;
+    assert_eq!(b.seen.take(), ["bad.com"]);
+}
+
+/// An agent's words are cut down to what this server knows.
+#[test]
+fn a_note_from_an_agent_is_cleaned() {
+    let place = |why: &str| skip::Place {
+        fs: "x\n".repeat(50),
+        why: why.into(),
+        files: 1,
+    };
+    let n = skip::Note {
+        off: Some("<b>".into()),
+        places: vec![place("bogus"); 100],
+        limit: None,
+        guessed: false,
+    }
+    .cleaned();
+    assert_eq!((n.off.as_deref(), n.places.len()), (Some("engine"), 32));
+    assert_eq!(
+        (n.places[0].fs.len(), n.places[0].why.as_str()),
+        (24, "times")
+    );
+}
+
 // ---- agents ----
 
 async fn serve(s: &Srv) -> String {
@@ -871,7 +979,7 @@ async fn an_old_agent_scans_everything_and_the_page_says_so() {
         assert_eq!(j.verdict.as_deref(), Some(jobs::OK));
     }
     let html = s.page("/admin/schedules").await;
-    assert!(html.contains("This host scans everything"), "{html}");
+    assert!(html.contains("the agent there is too old"), "{html}");
 }
 
 /// The jobs of other kinds are untouched.

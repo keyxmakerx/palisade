@@ -164,7 +164,7 @@ fn full_or_changes(s: &Schedule, now: i64) -> (i64, bool) {
 /// The monthly full scan of an enabled schedule is overdue: a week went by since it began,
 /// or since it should have.
 pub fn full_scan_late(cfg: &crate::config::Config, s: &Schedule, now: i64) -> bool {
-    if !s.enabled || !s.skip_unchanged {
+    if !s.enabled || !s.skips_any() {
         return false;
     }
     let due = match (s.full_since, s.full_done_at) {
@@ -376,7 +376,7 @@ pub async fn run(st: &AppState, s: &Schedule, trigger: &'static str) -> Result<u
             .collect(),
     };
     // Decided here, never by the machine that scans: a full scan can't be put off there.
-    let skip = s.skip_unchanged.then(|| full_or_changes(s, now));
+    let skip = s.skips_any().then(|| full_or_changes(s, now));
     if let Some((cycle, full)) = skip {
         st.db
             .begin_skip_run(&s.id, full.then_some(cycle))
@@ -398,7 +398,7 @@ pub async fn run(st: &AppState, s: &Schedule, trigger: &'static str) -> Result<u
                 submitted_by: Some(&by),
                 transport: "SCHEDULER",
                 running: false,
-                skip,
+                skip: skip.filter(|_| s.skips(p)),
             })
             .await
         {
@@ -415,8 +415,9 @@ pub async fn run(st: &AppState, s: &Schedule, trigger: &'static str) -> Result<u
         let _ = st.db.set_schedule_last_job(&s.id, id).await;
     }
     if let Some((cycle, true)) = skip {
-        // All paths, so one that could not be queued leaves the full scan unfinished.
-        let all = i64::try_from(paths.len()).unwrap_or(i64::MAX);
+        // All that skip, so one that could not be queued leaves the full scan unfinished.
+        let all = paths.iter().filter(|p| s.skips(p)).count();
+        let all = i64::try_from(all).unwrap_or(i64::MAX);
         if let Err(e) = st.db.set_run_jobs(&s.id, all).await {
             tracing::warn!(error = %e, schedule = %s.name, "the full scan can't be marked finished; the next run is a full one again");
         }

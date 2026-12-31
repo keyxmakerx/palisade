@@ -321,6 +321,11 @@ pub struct Config {
     )]
     pub clamd_max_stream_mb: u64,
 
+    /// clamd's MaxFileSize or MaxScanSize, whichever is smaller, in MiB. Only for scheduled scans
+    /// that skip unchanged files, when CLAMD_CONF_FILE isn't set: larger files are scanned every time.
+    #[arg(long, env = "CLAMD_MAX_FILE_MB", global = true)]
+    pub clamd_max_file_mb: Option<u64>,
+
     /// Longest wait for clamd's verdict on one scan, in minutes; a hung clamd holds a scan slot this long.
     #[arg(
         long,
@@ -1353,6 +1358,13 @@ impl Config {
     /// How long scans wait for an unreachable clamd before failing.
     pub fn clamd_retry_max(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.clamd_retry_max_minutes.saturating_mul(60))
+    }
+
+    /// `CLAMD_MAX_FILE_MB` in bytes.
+    pub fn clamd_max_file(&self) -> Option<u64> {
+        self.clamd_max_file_mb
+            .filter(|n| *n > 0)
+            .map(|n| n.saturating_mul(1024 * 1024))
     }
 
     /// The scrape token, if one is configured and non-empty.

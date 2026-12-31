@@ -989,7 +989,40 @@ struct SkipLine {
     skipped: Option<i64>,
     full: bool,
     stopped: bool,
-    always: String,
+    note: Option<NoteView>,
+    limit: Option<LimitView>,
+}
+
+/// Whether and why files are skipped in a folder, for `_skip_note.html`.
+pub struct NoteView {
+    pub state: crate::skip::Skipping,
+    pub off: String,
+    pub places: Vec<crate::skip::Place>,
+}
+
+impl From<&crate::skip::Note> for NoteView {
+    fn from(n: &crate::skip::Note) -> Self {
+        Self {
+            state: n.skipping(),
+            off: n.off.clone().unwrap_or_default(),
+            places: n.places.clone(),
+        }
+    }
+}
+
+/// clamd doesn't report files over its limits: from how many MB on files are always scanned.
+pub struct LimitView {
+    pub mb: u64,
+    pub guessed: bool,
+}
+
+impl LimitView {
+    pub fn of(n: &crate::skip::Note) -> Option<Self> {
+        n.limit.map(|b| Self {
+            mb: b.div_ceil(1024 * 1024),
+            guessed: n.guessed,
+        })
+    }
 }
 
 impl JobDetail {
@@ -1081,7 +1114,8 @@ async fn job_page(State(st): State<Arc<AppState>>, auth: Auth, Path(id): Path<St
                 skipped: job.files_skipped,
                 full: job.full_scan,
                 stopped: job.incomplete,
-                always: job.always_scanned.clone().unwrap_or_default(),
+                note: job.skip_note.as_ref().map(NoteView::from),
+                limit: job.skip_note.as_ref().and_then(LimitView::of),
             }),
             error_code: job.error_code.clone().unwrap_or_default(),
             error_message: job.error_message.clone().unwrap_or_default(),

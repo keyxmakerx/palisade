@@ -62,9 +62,8 @@ pub struct Job {
     pub files_skipped: Option<i64>,
     /// The scan stopped before it had been through the whole folder.
     pub incomplete: bool,
-    pub always_scanned: Option<String>,
-    /// clamd there reports files over its size limits; `None` when that can't be seen.
-    pub limits_alert: Option<bool>,
+    /// What a run that may skip files found out about its folder.
+    pub skip_note: Option<crate::skip::Note>,
 }
 
 impl Job {
@@ -113,10 +112,8 @@ pub struct Outcome {
     /// Files left out as unchanged; `None` when everything was scanned.
     pub files_skipped: Option<i64>,
     pub incomplete: bool,
-    /// File systems whose files are scanned every time, comma-separated.
-    pub always_scanned: Option<String>,
-    /// clamd there reports files over its size limits; `None` when that can't be seen.
-    pub limits_alert: Option<bool>,
+    /// What a run that may skip files found out about its folder.
+    pub skip_note: Option<crate::skip::Note>,
 }
 
 impl Outcome {
@@ -256,8 +253,9 @@ fn from_row(r: &AnyRow) -> Result<Job, DbError> {
         full_scan: r.try_get::<i64, _>("full_scan")? != 0,
         files_skipped: r.try_get("files_skipped")?,
         incomplete: r.try_get::<i64, _>("incomplete")? != 0,
-        always_scanned: r.try_get("always_scanned")?,
-        limits_alert: r.try_get::<Option<i64>, _>("limits_alert")?.map(|v| v != 0),
+        skip_note: r
+            .try_get::<Option<String>, _>("skip_note_json")?
+            .and_then(|n| serde_json::from_str(&n).ok()),
     })
 }
 
@@ -267,7 +265,7 @@ macro_rules! select {
             "SELECT id, kind, status, verdict, target, sha256, size_bytes, endpoint_id, schedule_id, agent_id, ",
             "submitted_by, transport, submitted_at, started_at, finished_at, files_scanned, detections_json, ",
             "errors_json, error_code, error_message, results_omitted, approval, skip_cycle, full_scan, files_skipped, ",
-            "incomplete, always_scanned, limits_alert FROM scan_jobs ",
+            "incomplete, skip_note_json FROM scan_jobs ",
             $($tail)+
         )
     };
@@ -442,12 +440,18 @@ impl Db {
             .then(|| serde_json::to_string(&errors))
             .transpose()
             .map_err(|e| DbError::Encode(e.to_string()))?;
+        let note = o
+            .skip_note
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| DbError::Encode(e.to_string()))?;
         let mut tx = self.pool().begin().await?;
         let now = now_ms();
         let r = sqlx::query(self.sql(
             "UPDATE scan_jobs SET status = 'FINISHED', verdict = ?, finished_at = ?, files_scanned = ?, \
              detections_json = ?, errors_json = ?, error_code = ?, error_message = ?, results_omitted = ?, \
-             files_skipped = ?, incomplete = ?, always_scanned = ?, limits_alert = ?, sha256 = COALESCE(?, sha256), size_bytes = COALESCE(?, size_bytes) \
+             files_skipped = ?, incomplete = ?, skip_note_json = ?, sha256 = COALESCE(?, sha256), size_bytes = COALESCE(?, size_bytes) \
              WHERE id = ? AND (? IS NULL OR status = ?)",
         ))
         .bind(o.verdict)
@@ -460,8 +464,7 @@ impl Db {
         .bind(omitted)
         .bind(o.files_skipped)
         .bind(i64::from(o.stopped_early()))
-        .bind(o.always_scanned.as_deref())
-        .bind(o.limits_alert.map(i64::from))
+        .bind(note)
         .bind(o.sha256.as_deref())
         .bind(o.size_bytes)
         .bind(id)

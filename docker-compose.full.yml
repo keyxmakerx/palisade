@@ -17,6 +17,7 @@ services:
         condition: service_started  # the CrowdSec pages show it as down until its API answers
     environment:
       SCAN_ROOTS: /scan  # path scans, schedules and watched folders stay inside these folders
+      CLAMD_MAX_FILE_MB: "1024"  # the MaxFileSize and MaxScanSize of clamd below; lets schedules skip unchanged files up to this size
       TLS_SELF_SIGNED: "true"  # HTTPS with a certificate kept in the data volume; agents pin its fingerprint (Admin > Agents)
       # TLS_SELF_SIGNED_NAMES: nas.lan,192.168.1.10  # names and IPs you open Palisade at; changing it makes a new certificate with the same key
       # AGENT_LISTEN: 0.0.0.0:8444  # a port for agents only, without the pages; publish it below too

@@ -1814,6 +1814,7 @@ async fn scan_changes(
             .as_ref()
             .map(|d| d.join("scan-memory")),
         conf: a.conf.load(a.cfg.clamd_conf_file.as_deref()).ok().flatten(),
+        max_file: a.cfg.clamd_max_file(),
     };
     let done = match crate::skip::scan(&local, plan, path).await {
         Ok(d) => d,
@@ -1831,8 +1832,7 @@ async fn scan_changes(
     tracing::info!(event = "agent.scan_finished", job_id = %j.id, scan_target = %j.target, files = rep.ok, skipped = done.skipped, detections = rep.detections.len(), errors = rep.errors.len(), stopped = done.stopped, "scan finished");
     let mut report = Report::from_clamd(done.report);
     report.skipped = done.skipped;
-    report.always = done.always;
-    report.limits = done.limits;
+    report.note = Some(done.note);
     ResultRequest {
         failure: done
             .stopped
