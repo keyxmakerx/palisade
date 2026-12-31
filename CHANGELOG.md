@@ -4,6 +4,17 @@ All notable changes to Palisade. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-31
+
+To upgrade from 0.6.0:
+
+1. Update the server and the agents. Two tables get new columns (migration 0032). SQLite is backed up first. PostgreSQL, MySQL and MariaDB wait until you have your own backup and set `MIGRATE_WITHOUT_BACKUP` to the number in the log. To go back you need that backup.
+2. Schedules you already have still scan every file. To skip unchanged ones, tick the box under **Scan > Schedules > Edit**. The next run is a full scan.
+3. If a folder is a mergerfs pool and Palisade runs in a container, mount each disk behind the pool into the Palisade (or agent) container, read-only and at the same path as on the host, such as `/mnt/disk1:/mnt/disk1:ro`. Otherwise everything in the pool is scanned on every run. Don't add the disks to `SCAN_ROOTS`.
+4. If your clamd's `MaxFileSize` and `MaxScanSize` are higher than its defaults, as in our `docker-compose.yml`, set `CLAMD_MAX_FILE_MB` to the smaller of the two in the Palisade service (`"1024"` for that file).
+
+`host-setup` has nothing new since 0.5.1. Coming from an older version, follow the steps under 0.6.0 too.
+
 ### Added
 
 - Schedules can skip unchanged files, with a full scan every month. The box is ticked for new schedules in the form and on the Protect buttons; schedules you already have keep scanning every file until you tick it under **Edit**. Between full scans, malware in a file that hasn't changed is not found, even when newer signatures know it. Each run shows how many files it scanned and skipped, and the dashboard warns when a full scan is a week late. Palisade finds out by itself, for each folder, whether change times can be trusted: files on ext4, XFS, Btrfs, ZFS and F2FS can be skipped, files in a mergerfs pool only if the disks behind it can be seen, and everything on network shares and other file systems is scanned every time. The Schedules page shows for each folder whether skipping is on and why, and can turn it off there. Files that may be over clamd's limits are always scanned; if you raised clamd's `MaxFileSize`, set `CLAMD_CONF_FILE` or the new `CLAMD_MAX_FILE_MB`. Update agents too: an older one keeps scanning everything. [Details](docs/CONFIGURATION.md#skipping-unchanged-files).
