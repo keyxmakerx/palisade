@@ -1839,7 +1839,7 @@
   "always scanned, their dates are missing or in the future": "always scanned, their dates are missing or in the future",
   "always scanned, they may be over clamd's size limit": "always scanned, they may be over clamd's size limit",
   "always scanned, change times there can't be relied on": "always scanned, change times there can't be relied on",
-  "clamd there doesn't say when a file is over its limits, so larger files are scanned on every run. From, in MB:": "clamd there doesn't say when a file is over its limits, so larger files are scanned on every run. From, in MB:",
+  "clamd there doesn't say when a file is over its limits. Files over this size are scanned on every run:": "clamd there doesn't say when a file is over its limits. Files over this size are scanned on every run:",
   "That is clamd's default. If yours is higher, set CLAMD_CONF_FILE or CLAMD_MAX_FILE_MB.": "That is clamd's default. If yours is higher, set CLAMD_CONF_FILE or CLAMD_MAX_FILE_MB.",
   "A smaller archive that goes over a limit once unpacked can still pass as clean.": "A smaller archive that goes over a limit once unpacked can still pass as clean."
 }

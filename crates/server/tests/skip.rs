@@ -576,6 +576,7 @@ async fn a_full_scan_then_changes_then_a_full_scan_a_month_later() {
     assert_eq!(j.verdict.as_deref(), Some(jobs::OK));
     assert_eq!(sch.full_done_at, Some(first));
     let html = s.page("/admin/schedules").await;
+    assert!(html.contains("(3 files)"), "one run, not both: {html}");
     assert!(html.contains("Changes only: 0 scanned, 3 unchanged and skipped"));
     let html = s.page(&format!("/jobs/{}", j.id)).await;
     assert!(html.contains("0 scanned, 3 unchanged and skipped · new and changed files only"));

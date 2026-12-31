@@ -1838,7 +1838,7 @@
   "always scanned, their dates are missing or in the future": "se analizan siempre, sus fechas faltan o son futuras",
   "always scanned, they may be over clamd's size limit": "se analizan siempre, pueden superar el límite de tamaño de clamd",
   "always scanned, change times there can't be relied on": "se analizan siempre, las fechas de cambio allí no son fiables",
-  "clamd there doesn't say when a file is over its limits, so larger files are scanned on every run. From, in MB:": "El clamd de allí no avisa cuando un archivo supera sus límites, así que los archivos mayores se analizan en cada ejecución. Desde, en MB:",
+  "clamd there doesn't say when a file is over its limits. Files over this size are scanned on every run:": "El clamd de allí no avisa cuando un archivo supera sus límites. Los archivos mayores de este tamaño se analizan en cada ejecución:",
   "That is clamd's default. If yours is higher, set CLAMD_CONF_FILE or CLAMD_MAX_FILE_MB.": "Es el valor predeterminado de clamd. Si el suyo es mayor, defina CLAMD_CONF_FILE o CLAMD_MAX_FILE_MB.",
   "A smaller archive that goes over a limit once unpacked can still pass as clean.": "Un archivo comprimido menor que supere un límite al descomprimirse aún puede pasar por limpio.",
   "files": "archivos"

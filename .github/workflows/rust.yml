@@ -80,7 +80,7 @@ jobs:
       - run: cargo test --locked -p palisade --test db -- --test-threads=1  # the tests share these databases and some touch every job
 
   mounts:  # skipping unchanged files on real file systems and with a real clamd
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04  # the mergerfs package below is for this release
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -93,15 +93,16 @@ jobs:
       - name: File system tools, NFS, Samba, clamd
         run: |
           sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xfsprogs btrfs-progs dosfstools zfsutils-linux nfs-kernel-server samba cifs-utils clamav-daemon "linux-modules-extra-$(uname -r)" >/dev/null
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xfsprogs btrfs-progs dosfstools zfsutils-linux nfs-kernel-server samba cifs-utils clamav-daemon >/dev/null
+          sudo modprobe -a xfs btrfs zfs nfs nfsd cifs || sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null
           sudo systemctl stop smbd clamav-freshclam || true
           # clamd here reads a folder in /tmp, which its own profile forbids.
           sudo apparmor_parser -R /etc/apparmor.d/usr.sbin.clamd || true
       - name: mergerfs 2.42.0 (release package pinned by SHA-256)
         run: |
-          curl -fsSL -o /tmp/mergerfs.deb https://github.com/trapexit/mergerfs/releases/download/2.42.0/mergerfs_2.42.0.ubuntu-noble_amd64.deb
-          echo "7161ac65fb12cda88832a32226451d2dd83d1f56b84f3ed18f3e303233bc7760  /tmp/mergerfs.deb" | sha256sum -c -
-          sudo dpkg -i /tmp/mergerfs.deb
+          curl -fsSL -o /tmp/mergerfs.deb https://github.com/trapexit/mergerfs/releases/download/2.42.0/mergerfs_2.42.0.ubuntu-resolute_amd64.deb
+          echo "7789fe7dfb0205c92b5a4542a0a301e2fa0eb77a991a332b2bbab2b1899e3434  /tmp/mergerfs.deb" | sha256sum -c -
+          sudo apt-get install -y -qq /tmp/mergerfs.deb >/dev/null
       - name: Build the tests
         run: |
           bin=$(cargo test --locked --no-run -p palisade --test skip_mounts --message-format=json | jq -r 'select(.executable != null and .target.name == "skip_mounts") | .executable')

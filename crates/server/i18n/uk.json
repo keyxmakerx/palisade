@@ -1838,7 +1838,7 @@
   "always scanned, their dates are missing or in the future": "скануються завжди, їхні дати відсутні або в майбутньому",
   "always scanned, they may be over clamd's size limit": "скануються завжди, вони можуть перевищувати ліміт розміру clamd",
   "always scanned, change times there can't be relied on": "скануються завжди, часу змін там не можна довіряти",
-  "clamd there doesn't say when a file is over its limits, so larger files are scanned on every run. From, in MB:": "clamd там не повідомляє, коли файл перевищує його ліміти, тому більші файли скануються під час кожного запуску. Від, у МБ:",
+  "clamd there doesn't say when a file is over its limits. Files over this size are scanned on every run:": "clamd там не повідомляє, коли файл перевищує його ліміти. Файли, більші за цей розмір, скануються під час кожного запуску:",
   "That is clamd's default. If yours is higher, set CLAMD_CONF_FILE or CLAMD_MAX_FILE_MB.": "Це типове значення clamd. Якщо ваше більше, задайте CLAMD_CONF_FILE або CLAMD_MAX_FILE_MB.",
   "A smaller archive that goes over a limit once unpacked can still pass as clean.": "Менший архів, який перевищує ліміт після розпакування, усе ще може вважатися чистим.",
   "files": "файлів"

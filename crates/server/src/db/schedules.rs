@@ -395,6 +395,7 @@ impl Db {
         .await?;
         let mut newest: std::collections::BTreeMap<String, (i64, Option<crate::skip::Note>)> =
             std::collections::BTreeMap::new();
+        let mut seen = std::collections::HashSet::new();
         for r in &rows {
             let at: i64 = r.try_get("submitted_at")?;
             let skipped: Option<i64> = r.try_get("files_skipped")?;
@@ -416,6 +417,9 @@ impl Db {
                 continue;
             }
             let target: String = r.try_get("target")?;
+            if !seen.insert(target.clone()) {
+                continue;
+            }
             let Some(folder) = s.folder_of(&target) else {
                 continue;
             };

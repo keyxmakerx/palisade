@@ -255,6 +255,7 @@ mod tests {
 
     #[test]
     fn missing_or_future_dates_are_not_trusted() {
+        // nosemgrep: rust.lang.security.temp-dir, rust.lang.security.temp-dir.temp-dir -- test-only scratch file with a random name
         let p = std::env::temp_dir().join(format!("palisade-dates-{}", crate::db::new_id()));
         std::fs::write(&p, b"x").expect("write");
         let now = SystemTime::now() + Duration::from_secs(1);
