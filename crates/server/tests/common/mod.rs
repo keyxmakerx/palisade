@@ -188,3 +188,156 @@ pub async fn loading_clamd(
     });
     (port, reloads)
 }
+
+/// What [`session_clamd`] was asked to scan, and what it does.
+#[derive(Default)]
+pub struct Sessions {
+    /// Paths of `SCAN`, in order; `MULTISCAN` as `* path`.
+    pub scanned: std::sync::Mutex<Vec<String>>,
+    /// The VERSION answer; empty is a fixed one.
+    pub version: std::sync::Mutex<String>,
+    /// Drop every connection once this many files were scanned (0: never).
+    pub die_after: std::sync::atomic::AtomicUsize,
+}
+
+impl Sessions {
+    /// The file names scanned since the last call, sorted.
+    pub fn take(&self) -> Vec<String> {
+        let mut v: Vec<String> = std::mem::take(&mut *self.scanned.lock().expect("lock"))
+            .into_iter()
+            .map(|p| p.rsplit('/').next().unwrap_or_default().to_owned())
+            .collect();
+        v.sort();
+        v
+    }
+}
+
+/// A clamd that really reads files: `IDSESSION` with `SCAN`, `MULTISCAN`, `INSTREAM`;
+/// FOUND on EICAR.
+pub async fn session_clamd() -> (u16, std::sync::Arc<Sessions>) {
+    use std::sync::atomic::Ordering;
+    async fn line(s: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+        let mut cmd = Vec::new();
+        let mut b = [0u8; 1];
+        loop {
+            s.read_exact(&mut b).await.ok()?;
+            if b[0] == 0 {
+                return Some(cmd);
+            }
+            cmd.push(b[0]);
+        }
+    }
+    fn verdict(path: &str) -> String {
+        // Like clamd: too large to read, and called clean.
+        if std::fs::metadata(path).is_ok_and(|m| m.len() >= 1 << 31) {
+            return format!("{path}: OK");
+        }
+        match std::fs::read(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                format!("{path}: File path check failure: No such file or directory. ERROR")
+            }
+            Err(_) => format!("{path}: Can't open file or directory ERROR"),
+            Ok(d) if d.windows(EICAR.len()).any(|w| w == EICAR) => {
+                format!("{path}: Eicar-Test-Signature FOUND")
+            }
+            Ok(_) => format!("{path}: OK"),
+        }
+    }
+    let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = l.local_addr().expect("addr").port();
+    let state = std::sync::Arc::new(Sessions::default());
+    let shared = state.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let st = shared.clone();
+            tokio::spawn(async move {
+                let Some(cmd) = line(&mut s).await else {
+                    return;
+                };
+                let max = st.die_after.load(Ordering::SeqCst);
+                if max > 0 && st.scanned.lock().expect("lock").len() >= max {
+                    return;
+                }
+                let reply = match cmd.as_slice() {
+                    b"zPING" => "PONG\0".to_owned(),
+                    b"zVERSION" => {
+                        let v = st.version.lock().expect("lock").clone();
+                        let v = if v.is_empty() {
+                            "ClamAV 1.4.0/27000/Thu Nov 12 09:00:00 2026".to_owned()
+                        } else {
+                            v
+                        };
+                        format!("{v}\0")
+                    }
+                    b"zSTATS" => "THREADS: live 1  idle 0 max 4 idle-timeout 30\nEND\0".to_owned(),
+                    b"zINSTREAM" => {
+                        let mut data = Vec::new();
+                        loop {
+                            let mut len = [0u8; 4];
+                            if s.read_exact(&mut len).await.is_err() {
+                                return;
+                            }
+                            let n = u32::from_be_bytes(len) as usize;
+                            if n == 0 {
+                                break;
+                            }
+                            let mut c = vec![0u8; n];
+                            if s.read_exact(&mut c).await.is_err() {
+                                return;
+                            }
+                            data.extend_from_slice(&c);
+                        }
+                        if data.windows(EICAR.len()).any(|w| w == EICAR) {
+                            "stream: Eicar-Test-Signature FOUND\0".to_owned()
+                        } else {
+                            "stream: OK\0".to_owned()
+                        }
+                    }
+                    b"zIDSESSION" => {
+                        let mut n = 0;
+                        while let Some(c) = line(&mut s).await {
+                            n += 1;
+                            let p =
+                                String::from_utf8_lossy(c.strip_prefix(b"zSCAN ").unwrap_or(&c))
+                                    .into_owned();
+                            {
+                                let mut g = st.scanned.lock().expect("lock");
+                                let max = st.die_after.load(Ordering::SeqCst);
+                                if max > 0 && g.len() >= max {
+                                    return;
+                                }
+                                g.push(p.clone());
+                            }
+                            if p.contains("/hang-") {
+                                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                            }
+                            if s.write_all(format!("{n}: {}\0", verdict(&p)).as_bytes())
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        return;
+                    }
+                    // Stands in for a clamd with more rights than Palisade.
+                    c if c.starts_with(b"zCONTSCAN ") => {
+                        let p = String::from_utf8_lossy(&c[10..]).into_owned();
+                        st.scanned.lock().expect("lock").push(format!("+ {p}"));
+                        format!(
+                            "{p}/hidden.com: Eicar-Test-Signature FOUND\0{p}/locked: Can't open file or directory ERROR\0"
+                        )
+                    }
+                    c if c.starts_with(b"zMULTISCAN ") => {
+                        let p = String::from_utf8_lossy(&c[11..]).into_owned();
+                        st.scanned.lock().expect("lock").push(format!("* {p}"));
+                        format!("{p}: OK\0")
+                    }
+                    _ => "UNKNOWN COMMAND\0".to_owned(),
+                };
+                let _ = s.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    (port, state)
+}

@@ -705,11 +705,13 @@ async fn claim(
             .as_deref()
             .and_then(|s| serde_json::from_str::<approval::Approval>(s).ok());
         tracing::info!(event = "agent.job_assigned", agent = %a.name, job_id = %j.id, kind = %j.kind, scan_target = %j.target, approved = approval.is_some(), "job sent to agent");
+        let skip = crate::schedule::skip_plan(st, &j).await;
         out.push(Assignment {
             id: j.id,
             kind: j.kind,
             target: j.target,
             approval,
+            skip,
         });
     }
     out
@@ -786,8 +788,26 @@ async fn result(
     let mut o = match (req.report, req.failure) {
         // A permission problem on every file is named as such.
         (Some(r), f) if job.kind == scan::KIND_PATH => {
+            let skipped = r.skipped.filter(|_| job.skip_cycle.is_some());
+            let note = r
+                .note
+                .clone()
+                .filter(|_| job.skip_cycle.is_some())
+                .map(crate::skip::Note::cleaned);
             let mut o =
                 relay_client::name_too_large(scan::path_outcome(r.into_report(), &job.target));
+            o.files_skipped = skipped.map(|n| i64::try_from(n).unwrap_or(i64::MAX));
+            o.skip_note = note;
+            o.incomplete = f.is_some();
+            // A skipping scan that stopped early is never clean, whatever it found so far.
+            if job.skip_cycle.is_some()
+                && let Some(f) = &f
+            {
+                let why = failure_outcome(f, c.agent.relay_mode);
+                if let Some(code) = why.error_code {
+                    scan::cut_short(&mut o, code, why.error_message.unwrap_or_default());
+                }
+            }
             // A relayed walk that stopped early: what it found counts, the reason names the job.
             if let Some(f) = f.filter(|_| o.verdict == jobs::ERROR) {
                 let why = failure_outcome(&f, c.agent.relay_mode);
@@ -921,6 +941,7 @@ async fn events(
                     submitted_by: Some(&submitted),
                     transport: "AGENT_REALTIME",
                     running: true,
+                    skip: None,
                 })
                 .await
             {

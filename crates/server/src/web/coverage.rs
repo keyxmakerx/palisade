@@ -312,6 +312,34 @@ fn scan_age(t: i64, now: i64) -> Cell {
     }
 }
 
+/// Add when this host's files were last all scanned, where a schedule leaves some out.
+fn with_full_scan(
+    mut c: Cell,
+    schedules: &[crate::db::schedules::Schedule],
+    agent: Option<i64>,
+    now: i64,
+) -> Cell {
+    let mine: Vec<Option<i64>> = schedules
+        .iter()
+        .filter(|s| s.enabled && s.skips_any() && s.agent_id == agent)
+        .map(|s| s.full_done_at)
+        .collect();
+    // The oldest counts; one that never finished is older than any.
+    let Some(oldest) = mine.into_iter().min() else {
+        return c;
+    };
+    match oldest {
+        Some(t) => c.text = format!("{}; last full scan {}", c.text, ago(now, t)),
+        None => c.text = format!("{}; no full scan finished yet", c.text),
+    }
+    if oldest.is_none_or(|t| now - t > crate::skip::FULL_EVERY_MS + crate::skip::FULL_LATE_MS)
+        && c.state == "ok"
+    {
+        c.state = "warn";
+    }
+    c
+}
+
 fn control(controls: &[(Option<i64>, String, i64)], agent: Option<i64>, now: i64) -> Cell {
     match controls.iter().find(|c| c.0 == agent) {
         Some((_, v, at)) if v == crate::db::jobs::OK && now - at <= SCAN_STALE_MS => {
@@ -482,6 +510,7 @@ pub(super) struct Facts {
     /// Package names and versions tell an attacker what is unpatched: not for viewers.
     show_packages: bool,
     cs_hosts: std::collections::HashMap<String, usize>,
+    schedules: Vec<crate::db::schedules::Schedule>,
 }
 
 pub(super) async fn facts(st: &AppState, now: i64, role: Role) -> Facts {
@@ -521,6 +550,7 @@ pub(super) async fn facts(st: &AppState, now: i64, role: Role) -> Facts {
         *cs_hosts.entry(host.to_lowercase()).or_default() += 1;
     }
     Facts {
+        schedules: st.db.list_schedules().await.unwrap_or_default(),
         now,
         act,
         controls,
@@ -568,7 +598,7 @@ pub(super) async fn this_server(st: &Arc<AppState>, f: &Facts) -> Host {
     );
     let stored = match (up.is_empty(), scanned) {
         (true, _) => cell("off", "no clamd endpoint answers"),
-        (false, Some(t)) => scan_age(t, now),
+        (false, Some(t)) => with_full_scan(scan_age(t, now), &f.schedules, None, now),
         (false, None) => cell("warn", "no scans in 30 days"),
     };
     let live_watches = f.watches.iter().filter(|w| w.enabled).count();
@@ -665,7 +695,7 @@ pub(super) async fn agent_host(st: &AppState, f: &Facts, a: &crate::db::agents::
     let stored = match (a.enabled, online, scanned) {
         (false, _, _) => cell("off", "agent disabled"),
         (_, false, _) => cell("off", "agent offline"),
-        (_, true, Some(t)) => scan_age(t, now),
+        (_, true, Some(t)) => with_full_scan(scan_age(t, now), &f.schedules, id, now),
         (_, true, None) => cell("warn", "no scans in 30 days"),
     };
     let arrive = match last(&f.act, id, &[crate::scan::KIND_WATCH]) {

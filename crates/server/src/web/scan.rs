@@ -292,6 +292,7 @@ pub(crate) async fn queue_path(
             submitted_by: Some(&u.username),
             transport: "UI",
             running: false,
+            skip: None,
         })
         .await
     {
@@ -583,6 +584,7 @@ async fn scan_upload(
                         submitted_by: Some(&u.username),
                         transport: "UI",
                         running: true,
+                        skip: None,
                     })
                     .await
                 {
@@ -965,6 +967,8 @@ struct JobDetail {
     errors: Vec<(String, String)>,
     more_errors: usize,
     omitted: i64,
+    /// A finished path scan of a schedule that skips unchanged files.
+    skip: Option<SkipLine>,
     can_rescan: bool,
     error_code: String,
     error_message: String,
@@ -977,6 +981,48 @@ struct JobDetail {
     attempts: u32,
     /// The agent holds this job until an admin approves it: its id.
     held_by: Option<i64>,
+}
+
+struct SkipLine {
+    scanned: i64,
+    /// `None` when that host can't leave files out.
+    skipped: Option<i64>,
+    full: bool,
+    stopped: bool,
+    note: Option<NoteView>,
+    limit: Option<LimitView>,
+}
+
+/// Whether and why files are skipped in a folder, for `_skip_note.html`.
+pub struct NoteView {
+    pub state: crate::skip::Skipping,
+    pub off: String,
+    pub places: Vec<crate::skip::Place>,
+}
+
+impl From<&crate::skip::Note> for NoteView {
+    fn from(n: &crate::skip::Note) -> Self {
+        Self {
+            state: n.skipping(),
+            off: n.off.clone().unwrap_or_default(),
+            places: n.places.clone(),
+        }
+    }
+}
+
+/// clamd doesn't report files over its limits: from how many MB on files are always scanned.
+pub struct LimitView {
+    pub mb: u64,
+    pub guessed: bool,
+}
+
+impl LimitView {
+    pub fn of(n: &crate::skip::Note) -> Option<Self> {
+        n.limit.map(|b| Self {
+            mb: b.div_ceil(1024 * 1024),
+            guessed: n.guessed,
+        })
+    }
 }
 
 impl JobDetail {
@@ -1063,6 +1109,14 @@ async fn job_page(State(st): State<Arc<AppState>>, auth: Auth, Path(id): Path<St
             errors,
             more_errors: job.errors.len().saturating_sub(SHOW),
             omitted: job.results_omitted,
+            skip: (job.skip_cycle.is_some() && job.status == jobs::FINISHED).then(|| SkipLine {
+                scanned: job.files_scanned,
+                skipped: job.files_skipped,
+                full: job.full_scan,
+                stopped: job.incomplete,
+                note: job.skip_note.as_ref().map(NoteView::from),
+                limit: job.skip_note.as_ref().and_then(LimitView::of),
+            }),
             error_code: job.error_code.clone().unwrap_or_default(),
             error_message: job.error_message.clone().unwrap_or_default(),
             refresh: job.status != jobs::FINISHED,

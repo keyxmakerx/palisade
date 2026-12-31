@@ -149,7 +149,7 @@ async fn a_fresh_install_says_not_protected_and_links_each_fix() {
     // The confirm panel lists what it adds before anything changes.
     assert!(html.contains("id=\"protect\"") && html.contains("action=\"/admin/protect\""));
     assert!(html.contains("Weekly scan") && html.contains("Weekly, Sunday at 03:00"));
-    assert!(html.contains("Every run goes through every file again, changed or not."));
+    assert!(html.contains("Between runs, new files are only scanned in watched folders."));
     assert!(st.db.list_schedules().await.expect("q").is_empty());
 
     // Viewers see the same honest headline, without fix buttons or the action.
@@ -364,6 +364,7 @@ async fn protect_keeps_a_nightly_schedule_and_shows_a_paused_ones_times() {
             exclusions: &[],
             window: None,
             time_zone: Some("Europe/Berlin"),
+            skip_unchanged: false,
         })
         .await
         .expect("schedule");
@@ -414,6 +415,7 @@ async fn protect_counts_one_schedule_per_folder_and_adds_only_missing_ones() {
                     exclusions: &[],
                     window: None,
                     time_zone: None,
+                    skip_unchanged: false,
                 })
                 .await
                 .expect("schedule")
@@ -527,6 +529,7 @@ async fn a_clamd_outage_sends_one_alert_instead_of_one_per_job() {
                 submitted_by: None,
                 transport: "SCHEDULER",
                 running: true,
+                skip: None,
             })
             .await
             .expect("job");
@@ -576,6 +579,7 @@ async fn a_paused_endpoint_holds_job_alerts_before_the_sampler_looks() {
                 submitted_by: None,
                 transport: "SCHEDULER",
                 running: true,
+                skip: None,
             })
             .await
             .expect("job");
@@ -615,6 +619,7 @@ async fn eicar_failures_alert_once_and_recoveries_once() {
                 submitted_by: Some("schedule:nightly"),
                 transport: "SCHEDULER",
                 running: true,
+                skip: None,
             })
             .await
             .expect("job")

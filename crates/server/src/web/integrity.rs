@@ -110,6 +110,7 @@ pub(super) async fn dispatch(
                     submitted_by: Some(&me.username),
                     transport: "UI",
                     running: false,
+                    skip: None,
                 })
                 .await
                 .map_err(|_| "Service unavailable.".to_owned())?;
@@ -237,6 +238,7 @@ async fn timer(
                 submitted_by: Some(&me.username),
                 transport: "UI",
                 running: false,
+                skip: None,
             })
             .await
             .map(|_| st.agents.poke())

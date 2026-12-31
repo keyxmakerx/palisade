@@ -236,6 +236,7 @@ async fn hits(st: &AppState, signature: &str, n: usize) {
             submitted_by: Some("watcher"),
             transport: "WATCH",
             running: true,
+            skip: None,
         })
         .await
         .expect("job");
@@ -254,6 +255,7 @@ async fn hits(st: &AppState, signature: &str, n: usize) {
         size_bytes: None,
         hashes: Default::default(),
         happened_at: None,
+        ..Default::default()
     };
     assert!(
         st.db

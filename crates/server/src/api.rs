@@ -765,6 +765,9 @@ fn job_json(j: &Job) -> Value {
         "finishedAt": j.finished_at.map(rfc3339),
         "signatures": j.signatures().into_iter().take(1000).map(|s| s.chars().take(256).collect::<String>()).collect::<Vec<_>>(),
         "durationMillis": j.duration_ms(),
+        "scanMode": j.skip_cycle.map(|_| if j.full_scan { "FULL" } else { "CHANGES" }),
+        "filesSkipped": j.files_skipped,
+        "skipNote": j.skip_note,
         "quarantineStatus": if j.kind == scan::KIND_UPLOAD { "NOT_APPLICABLE" } else { "UNKNOWN" },
         "error": error,
         "waiting": waiting,
@@ -1017,6 +1020,7 @@ async fn scan_path(
             submitted_by: Some(&name),
             transport: p.transport(),
             running: false,
+            skip: None,
         })
         .await
     {
@@ -1092,6 +1096,7 @@ async fn scan_uploads(
                         submitted_by: Some(&name),
                         transport: p.transport(),
                         running: true,
+                        skip: None,
                     })
                     .await
                 {

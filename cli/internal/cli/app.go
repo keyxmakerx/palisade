@@ -750,7 +750,7 @@ Health and scanning:
   clamctl jobs watch JOB_ID [--interval 2s] [--timeout 30m] [--json]
   clamctl jobs cancel JOB_ID
   clamctl schedules list
-  clamctl schedules add NAME --cron '0 3 * * *' --path /data [--path ...] [--agent NAME] [--zone TZ] [--window HH:MM-HH:MM] [--exclude P] [--eicar]
+  clamctl schedules add NAME --cron '0 3 * * *' --path /data [--path ...] [--agent NAME] [--zone TZ] [--window HH:MM-HH:MM] [--exclude P] [--eicar] [--skip-unchanged]
   clamctl schedules run|pause|resume|delete SCHEDULE_ID
   clamctl audit list [--limit 20] [--page 0]
   clamctl mcp serve [--upload-root DIRECTORY] [--transport stdio|http]

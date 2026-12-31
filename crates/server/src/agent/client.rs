@@ -1762,6 +1762,9 @@ async fn scan_path(a: &Agent, j: &Assignment) -> ResultRequest {
         )
         .await;
     }
+    if let Some(plan) = &j.skip {
+        return scan_changes(a, j, plan, &path).await;
+    }
     // A clamd that is down or still loading is waited for, up to CLAMD_RETRY_MAX_MINUTES.
     let r = crate::outage::with_retry(&a.health, 0, a.cfg.clamd_retry_max(), || {
         a.clamd.multiscan(&path)
@@ -1790,6 +1793,51 @@ async fn scan_path(a: &Agent, j: &Assignment) -> ResultRequest {
             tracing::warn!(event = "scan.failed", job_id = %j.id, reason = code, error = ?f, "clamd path scan failed");
             fail(code)
         }
+    }
+}
+
+/// A scheduled scan that leaves out files this full scan already found clean.
+async fn scan_changes(
+    a: &Agent,
+    j: &Assignment,
+    plan: &crate::skip::Plan,
+    path: &std::path::Path,
+) -> ResultRequest {
+    let local = crate::skip::Local {
+        clamd: &a.clamd,
+        health: &a.health,
+        endpoint_id: 0,
+        max_wait: a.cfg.clamd_retry_max(),
+        dir: a
+            .cfg
+            .agent_queue_dir
+            .as_ref()
+            .map(|d| d.join("scan-memory")),
+        conf: a.conf.load(a.cfg.clamd_conf_file.as_deref()).ok().flatten(),
+        max_file: a.cfg.clamd_max_file(),
+    };
+    let done = match crate::skip::scan(&local, plan, path).await {
+        Ok(d) => d,
+        Err(code) => {
+            tracing::warn!(event = "scan.failed", job_id = %j.id, reason = code, "clamd path scan failed");
+            return fail(code);
+        }
+    };
+    let rep = &done.report;
+    for d in &rep.detections {
+        if !d.is_limit_exceeded() {
+            tracing::warn!(event = "scan.detected", job_id = %j.id, path = %d.path, signature = %d.signature, "malware detected");
+        }
+    }
+    tracing::info!(event = "agent.scan_finished", job_id = %j.id, scan_target = %j.target, files = rep.ok, skipped = done.skipped, detections = rep.detections.len(), errors = rep.errors.len(), stopped = done.stopped, "scan finished");
+    let mut report = Report::from_clamd(done.report);
+    report.skipped = done.skipped;
+    report.note = Some(done.note);
+    ResultRequest {
+        failure: done
+            .stopped
+            .map(|c| super::proto::Failure { code: c.to_owned() }),
+        ..ok(report)
     }
 }
 

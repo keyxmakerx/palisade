@@ -1058,6 +1058,7 @@ async fn record(
                 submitted_by: Some(&by),
                 transport: "CLAMD",
                 running: true,
+                skip: None,
             })
             .await
         {

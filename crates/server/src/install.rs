@@ -367,6 +367,9 @@ impl Plan {
         }
         if self.scanner == Scanner::Own {
             l("      CLAMD_MAX_STREAM_MB: \"1024\"  # matches the bundled clamd's limits");
+            l(
+                "      CLAMD_MAX_FILE_MB: \"1024\"  # the bundled clamd's MaxFileSize and MaxScanSize",
+            );
         }
         l("      LOG_FORMAT: json  # one JSON object per line");
         l("    read_only: true");

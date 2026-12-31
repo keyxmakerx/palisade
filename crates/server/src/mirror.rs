@@ -654,6 +654,7 @@ pub async fn after_alert(st: &AppState, agent: Option<i64>) {
                     submitted_by: Some("palisade"),
                     transport: "INTEGRITY",
                     running: false,
+                    skip: None,
                 })
                 .await;
             if job.is_ok() {

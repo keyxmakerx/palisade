@@ -267,6 +267,9 @@ pub struct Assignment {
     /// A signed approval for this job, from a server that holds jobs for one; older sides omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<super::approval::Approval>,
+    /// Leave out files known clean; older agents ignore it and scan everything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip: Option<crate::skip::Plan>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -276,6 +279,12 @@ pub struct Report {
     pub detections: Vec<Entry>,
     #[serde(default)]
     pub errors: Vec<Entry>,
+    /// Files left out as unchanged; `None` from an agent that scanned everything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<u64>,
+    /// What this host found out about skipping in the folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<crate::skip::Note>,
 }
 
 /// `text` is the signature for a detection and the reason for an error.
@@ -382,6 +391,8 @@ impl Report {
                     sha256: None,
                 })
                 .collect(),
+            skipped: None,
+            note: None,
         }
     }
 
@@ -491,6 +502,8 @@ mod tests {
     #[test]
     fn reports_fit_the_server_limit() {
         let mut r = Report {
+            skipped: None,
+            note: None,
             ok: 3,
             detections: vec![Entry {
                 path: "/d/x".into(),
@@ -519,6 +532,8 @@ mod tests {
     #[test]
     fn reports_are_bounded_and_cleaned() {
         let r = Report {
+            skipped: None,
+            note: None,
             ok: 1,
             detections: vec![Entry {
                 path: "/d/a\u{1b}[31m".into(),

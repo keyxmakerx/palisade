@@ -33,6 +33,29 @@ impl ConfFile {
             .map(|(_, v)| v.as_str())
     }
 
+    fn is_yes(&self, key: &str) -> bool {
+        self.get(key).is_some_and(|v| {
+            ["yes", "true", "1"]
+                .iter()
+                .any(|y| v.eq_ignore_ascii_case(y))
+        })
+    }
+
+    /// clamd follows links it meets inside a folder.
+    pub fn follows_links(&self) -> bool {
+        self.is_yes("FollowFileSymlinks") || self.is_yes("FollowDirectorySymlinks")
+    }
+
+    /// clamd leaves out what is mounted inside a folder from another file system.
+    pub fn one_file_system(&self) -> bool {
+        self.get("CrossFilesystems").is_some() && !self.is_yes("CrossFilesystems")
+    }
+
+    /// Files over clamd's size limits are reported instead of passing as clean.
+    pub fn alerts_limits(&self) -> bool {
+        self.is_yes("AlertExceedsMax")
+    }
+
     pub fn excluded(&self, path: &str) -> bool {
         self.excludes.iter().any(|r| r.is_match(path))
     }

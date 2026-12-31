@@ -11,6 +11,7 @@ services:
       # CLAMD_CONF_FILE: /etc/clamav/clamd.conf  # mount it read-only to view it and apply its ExcludePath
       # CANARY_FILES: /srv/secrets/passwords.kdbx  # decoy; any access alerts (mount it read-only)
       # CLAMD_MAX_STREAM_MB: "1024"  # default; clamd StreamMaxLength must be at least this
+      # CLAMD_MAX_FILE_MB: "100"  # without CLAMD_CONF_FILE: that clamd's MaxFileSize or MaxScanSize, the smaller; larger files are never skipped as unchanged
       CLAMD_HOST_ALLOWLIST: clamav  # admins can only add endpoints on these hosts
       SCAN_ROOTS: /data,/documents,/games  # clamd must see these at the same paths
       # APP_CLAMD_LISTEN: 0.0.0.0:3310  # shared clamd for apps on this Docker network (Admin > Apps, docs/APPS.md); never publish 3310

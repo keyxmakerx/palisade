@@ -201,7 +201,8 @@ paths:
                 endpointId: {type: integer, format: int64}
                 agentId: {type: integer, format: int64}
                 agent: {type: string, description: Agent name; instead of agentId}
-                eicarCheck: {type: boolean, default: false}
+                eicarCheck: {type: boolean, default: true}
+                skipUnchanged: {type: boolean, default: false, description: 'Leave out files found clean since the last full scan began; a full scan runs every month. Between full scans, malware in a file that has not changed is not found, even when newer signatures know it'}
                 timeZone: {type: string, example: Europe/Berlin, description: IANA zone for the cron fields and window; empty means the server default}
                 window: {$ref: '#/components/schemas/Window'}
                 exclusions: {type: array, maxItems: 50, items: {type: string}, description: Paths or globs to skip; on an agent only whole paths}
@@ -212,11 +213,11 @@ paths:
   /schedules/{id}:
     patch:
       tags: [Schedules]
-      summary: Pause or resume
+      summary: Pause or resume, and skip unchanged files or not
       parameters: [{name: id, in: path, required: true, schema: {type: string}}]
       requestBody:
         required: true
-        content: {application/json: {schema: {type: object, required: [enabled], properties: {enabled: {type: boolean}}}}}
+        content: {application/json: {schema: {type: object, minProperties: 1, properties: {enabled: {type: boolean}, skipUnchanged: {type: boolean, description: 'Turned on, the next run is a full scan'}}}}}
       responses:
         '200': {description: Updated, content: {application/json: {schema: {$ref: '#/components/schemas/Schedule'}}}}
     delete:
@@ -457,6 +458,24 @@ components:
         finishedAt: {type: string, format: date-time, nullable: true}
         signatures: {type: array, maxItems: 1000, items: {type: string, maxLength: 256}, description: Distinct sorted signature values only. Internal filenames and raw detection JSON are omitted. Missing/unreadable metadata produces an empty array.}
         durationMillis: {type: integer, format: int64, nullable: true, description: Execution duration from startedAt to finishedAt; queue time is excluded}
+        scanMode: {type: string, nullable: true, enum: [FULL, CHANGES], description: 'Runs of a schedule that skips unchanged files: part of a full scan, or new and changed files only'}
+        filesSkipped: {type: integer, format: int64, nullable: true, description: 'Unchanged files left out; null when everything was scanned'}
+        skipNote:
+          type: object
+          nullable: true
+          description: 'What the scanning machine found out about skipping in this folder'
+          properties:
+            off: {type: string, enum: [links, memory, engine], description: 'Why nothing could be skipped at all'}
+            places:
+              type: array
+              items:
+                type: object
+                properties:
+                  fs: {type: string, description: 'File system'}
+                  why: {type: string, enum: [network, times, hidden, disk, copies, dates, large], description: 'Why these files are scanned on every run; absent when they can be skipped'}
+                  files: {type: integer, format: int64}
+            limit: {type: integer, format: int64, description: 'clamd does not report files over its limits: files larger than this many bytes are never skipped'}
+            guessed: {type: boolean, description: 'limit is the default of clamd'}
         quarantineStatus: {type: string, enum: [PENDING, RECORDED, NOT_RECORDED, NOT_APPLICABLE, UNKNOWN], description: Recorded quarantine evidence only; no live filesystem check. PATH/WATCH history without a recorded location is UNKNOWN.}
         error: {$ref: '#/components/schemas/JobError'}
         waiting: {allOf: [{$ref: '#/components/schemas/JobError'}], description: 'Set on a QUEUED job that already tried: clamd was unreachable (it waits and runs once clamd answers) or a restart interrupted it'}
@@ -509,6 +528,10 @@ components:
         agent: {type: string, nullable: true}
         enabled: {type: boolean}
         eicarCheck: {type: boolean}
+        skipUnchanged: {type: boolean}
+        skipOffPaths: {type: array, items: {type: string}, description: 'Folders where every file is scanned although skipUnchanged is on'}
+        lastFullScanAt: {type: string, format: date-time, nullable: true, description: 'With skipUnchanged: when the last finished full scan began'}
+        fullScanOverdue: {type: boolean, description: 'The monthly full scan did not finish within a week'}
         timeZone: {type: string}
         window: {allOf: [{$ref: '#/components/schemas/Window'}], nullable: true}
         exclusions: {type: array, items: {type: string}}

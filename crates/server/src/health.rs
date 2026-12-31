@@ -254,6 +254,8 @@ pub struct Inputs {
     pub controls: Vec<(Option<i64>, String, i64)>,
     /// The last run of each enabled schedule that ran.
     pub runs: Vec<(String, RunSummary)>,
+    /// Schedules whose monthly full scan is overdue (ids).
+    pub full_late: Vec<String>,
     pub server_version: String,
     /// The endpoint relay agents' files go to (RELAY_ENDPOINT or the default), by name.
     pub relay_endpoint: Option<String>,
@@ -413,6 +415,11 @@ pub async fn gather(st: &AppState, now: i64) -> Inputs {
             .await
             .unwrap_or_default(),
         runs,
+        full_late: schedules
+            .iter()
+            .filter(|s| crate::schedule::full_scan_late(&st.live(), s, now))
+            .map(|s| s.id.clone())
+            .collect(),
         schedules,
         server_version: crate::VERSION.to_owned(),
         apps: st
@@ -946,6 +953,29 @@ fn run_checks(i: &Inputs, out: &mut Vec<Check>) {
     }
 }
 
+/// Schedules that skip unchanged files and are late with their full scan.
+fn full_scan_checks(i: &Inputs, now: i64, out: &mut Vec<Check>) {
+    for s in i.schedules.iter().filter(|s| i.full_late.contains(&s.id)) {
+        let last = s.full_done_at.map_or_else(
+            || "No full scan has finished yet.".to_owned(),
+            |t| format!("The last finished one began {} ago.", ago(now, t)),
+        );
+        out.push(
+            Check::new(
+                format!("full_scan:{}", s.id),
+                "full_scan",
+                &s.name,
+                Level::Warn,
+                format!(
+                    "The monthly full scan is overdue. {last} Until one finishes, malware that newer signatures would find in unchanged files can stay unseen. Each run carries on with it; if none gets to the end, look at the last run or allow more time."
+                ),
+            )
+            .since(s.full_since.or(s.full_done_at))
+            .fix("/admin/schedules"),
+        );
+    }
+}
+
 /// Apps that use this server as their clamd: informational, never a failure.
 /// An app silent for APP_CLAMD_SILENT_DAYS may have lost its settings, so it needs a look.
 fn app_checks(i: &Inputs, now: i64, out: &mut Vec<Check>) {
@@ -1018,6 +1048,7 @@ pub fn compute(i: &Inputs, now: i64) -> Vec<Check> {
     }
     agent_checks(i, now, &mut out);
     run_checks(i, &mut out);
+    full_scan_checks(i, now, &mut out);
     app_checks(i, now, &mut out);
     update_checks(i, now, &mut out);
     sigset_checks(i, now, &mut out);
@@ -1864,6 +1895,10 @@ mod tests {
             exclusions: Vec::new(),
             window: None,
             time_zone: None,
+            skip_unchanged: false,
+            skip_off: Vec::new(),
+            full_since: None,
+            full_done_at: None,
         }
     }
 

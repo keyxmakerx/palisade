@@ -1687,6 +1687,7 @@ async fn never_folders_are_report_only() {
             submitted_by: Some("admin"),
             transport: "UI",
             running: true,
+            skip: None,
         })
         .await
         .expect("job");

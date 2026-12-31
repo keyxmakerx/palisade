@@ -393,7 +393,7 @@ impl Db {
     pub async fn delete_agent(&self, id: i64) -> Result<bool, DbError> {
         let mut tx = self.pool().begin().await?;
         sqlx::query(self.sql(
-            "UPDATE scan_jobs SET status = 'FINISHED', verdict = 'ERROR', finished_at = ?, \
+            "UPDATE scan_jobs SET status = 'FINISHED', incomplete = 1, verdict = 'ERROR', finished_at = ?, \
              error_code = 'CONFIGURATION_UNAVAILABLE', error_message = 'The agent was removed.' \
              WHERE agent_id = ? AND status <> 'FINISHED'",
         ))

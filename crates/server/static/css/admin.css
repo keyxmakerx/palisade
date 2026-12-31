@@ -343,3 +343,8 @@ td > .empty-setup { margin: 0; }
 
 /* An open confirm/edit popover inside a scrolling table wrapper would be clipped: let it overflow while open. */
 .table-responsive:has(details.confirm[open], details.edit[open]) { overflow: visible; }
+
+/* Schedules: whether unchanged files are skipped in a folder */
+.folder-skip { margin: 2px 0 10px; }
+.folder-skip form { margin-top: 4px; }
+.folder-skip .btn { white-space: nowrap; }

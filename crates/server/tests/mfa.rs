@@ -1171,6 +1171,7 @@ async fn agent_jobs_are_approved_with_a_passkey_or_an_offline_key() {
                     submitted_by: Some("admin"),
                     transport: "UI",
                     running: false,
+                    skip: None,
                 })
                 .await
                 .expect("job")

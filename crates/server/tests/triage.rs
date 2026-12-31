@@ -99,6 +99,7 @@ impl Env {
                 submitted_by: Some("op"),
                 transport: "UI",
                 running: true,
+                skip: None,
             })
             .await
             .expect("job");
