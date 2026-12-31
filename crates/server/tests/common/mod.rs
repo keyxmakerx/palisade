@@ -228,6 +228,10 @@ pub async fn session_clamd() -> (u16, std::sync::Arc<Sessions>) {
         }
     }
     fn verdict(path: &str) -> String {
+        // Like clamd: too large to read, and called clean.
+        if std::fs::metadata(path).is_ok_and(|m| m.len() >= 1 << 31) {
+            return format!("{path}: OK");
+        }
         match std::fs::read(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 format!("{path}: File path check failure: No such file or directory. ERROR")

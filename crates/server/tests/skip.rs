@@ -852,6 +852,24 @@ async fn files_over_the_size_limit_are_never_remembered() {
     assert_eq!(b.seen.take(), ["bad.com"]);
 }
 
+/// clamd reads no file of 2 GiB or more, so its "clean" is not believed whatever it is set to.
+#[tokio::test]
+async fn files_of_two_gib_are_never_remembered() {
+    let mut b = Bed::new("huge").await;
+    b.conf = conf("AlertExceedsMax yes\nMaxFileSize 0\nMaxScanSize 0\n");
+    std::fs::File::create(b.file("huge.bin"))
+        .and_then(|f| f.set_len(1 << 31))
+        .expect("sparse");
+    settle().await;
+    for _ in 0..2 {
+        let d = b.scan(&plan(1)).await;
+        assert!(b.seen.take().contains(&"huge.bin".to_owned()));
+        assert_eq!(d.note.limit, None);
+        let large = d.note.places.iter().find(|p| p.why == skip::why::LARGE);
+        assert_eq!(large.map(|p| p.files), Some(1));
+    }
+}
+
 /// An agent's words are cut down to what this server knows.
 #[test]
 fn a_note_from_an_agent_is_cleaned() {

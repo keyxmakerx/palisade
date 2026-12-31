@@ -453,7 +453,7 @@ fn walk(
     let one_fs = conf.is_some_and(crate::clamdconf::ConfFile::one_file_system);
     let file = |path: PathBuf, m: &std::fs::Metadata, fs: Fs| -> bool {
         let known = match fs.recognise(&path, m, SystemTime::now()) {
-            Ok(_) if quiet.is_some_and(|q| m.size() > q.size) => Err(why::LARGE),
+            Ok(_) if m.size() > quiet.map_or(limits::NEVER, |q| q.size) => Err(why::LARGE),
             r => r,
         };
         t.place((fs.label().0, known.err().unwrap_or(why::NONE)), 1);

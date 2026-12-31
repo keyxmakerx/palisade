@@ -11,7 +11,7 @@ use crate::clamdconf::{ConfFile, size_bytes};
 /// The deepest `MaxRecursion` clamd accepts is 100.
 const LAYERS: usize = 130;
 /// clamd reads no file of 2 GiB or more, whatever its limits say.
-const NEVER: u64 = i32::MAX as u64;
+pub(super) const NEVER: u64 = i32::MAX as u64 - 1;
 
 /// The limits clamd keeps quiet about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
